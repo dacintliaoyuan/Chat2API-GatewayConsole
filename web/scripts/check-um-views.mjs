@@ -50,6 +50,7 @@ vm.runInContext(
     module,
     exports: module.exports,
     console,
+    AbortController,
     queueMicrotask,
     setTimeout,
     clearTimeout,
@@ -1187,6 +1188,35 @@ test("a forced login event reaches account.login with force and visible", async 
   assert.equal(calls[0].target, "account");
   assert.equal(calls[0].params.force, true);
   assert.equal(calls[0].params.visible, true);
+});
+
+test("opening upstream diagnostics first loads history and refresh reads it again", async () => {
+  let reads = 0;
+  const client = {
+    readUmUpstreamFaults: async () => {
+      reads++;
+      return { active: null, history: [], lastCheck: null, nextCheckAt: null };
+    },
+  };
+  const gate = {
+    verdict: () => ({ state: "confirmed", reason: "" }),
+    onChange: () => () => {},
+  };
+  const controller = new um.UmDataController({ gate, client, summaryClient: client });
+  controller.prepare();
+  controller.resolveRole();
+  const route = { page: "requests", view: "upstream" };
+  try {
+    controller.handleEvent({ type: "page", ...route });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(reads, 1);
+    assert.equal(controller.viewState().overview.upstream.state, "ready");
+    controller.handleEvent({ type: "refresh", ...route });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(reads, 2);
+  } finally {
+    controller.dispose();
+  }
 });
 
 test("upstream status stays on overview and fault history moves to diagnostics", () => {

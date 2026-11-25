@@ -513,9 +513,10 @@ export class UmDataReads extends UmDataState {
 
   protected ensureRequests(view: RequestsView, force: boolean): void {
     if (view === "upstream") {
-      const { state } = this.state.overview.upstream;
-      if (force || state === "unwired" || state === "failed" || state === "stale")
+      // Startup marks the section loading before its first read is sent.
+      if (force || this.state.overview.upstream.state !== "ready") {
         void this.roleThen(() => this.readUpstreamFaults());
+      }
       return;
     }
     if (view === "logs") {
