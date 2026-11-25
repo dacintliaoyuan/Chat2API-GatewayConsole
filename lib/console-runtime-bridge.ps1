@@ -205,12 +205,33 @@ function Invoke-ConsoleServiceReady {
         $LockTimeoutSeconds = [Math]::Max(15, $ReadyWaitSeconds + 30)
     }
 
+    $intentReady = {
+        if (-not $script:GatewayDesiredStateEnabled -or -not (Test-GatewayDesiredStateTracked -Key $Key)) {
+            return $true
+        }
+        $desired = Read-GatewayDesiredState -Key $Key
+        if ($null -eq $desired -or $desired.state -ne 'running' -or
+                -not $desired.PSObject.Properties['start_outcome'] -or $desired.start_outcome -ne 'succeeded') {
+            return $false
+        }
+        $bootId = Get-GatewayBootIdentity
+        return ($bootId -and $desired.PSObject.Properties['boot_id'] -and $desired.boot_id -eq $bootId)
+    }
+    $startService = {
+        $result = Start-GatewayService -Key $Key -HttpChecker $HttpChecker -Sleeper $Sleeper
+        if ($result.Status -in @('Started', 'AlreadyRunning') -and -not (& $intentReady)) {
+            return [pscustomobject]@{ Status = 'Failed'; Detail = '网关已监听，但未能写入当前开机的运行状态' }
+        }
+        return $result
+    }
+
     # 1) Brief recheck BEFORE taking the lock: a managed instance that is
     #    already starting may become ready, in which case it is reused without
-    #    terminating or launching anything.
-    if (Wait-ConsoleServiceHealth -Key $Key -TimeoutSeconds $ReadyWaitSeconds `
+    #    terminating or launching anything. Health alone can pass while the
+    #    model ingress still refuses requests under a stale stop intent.
+    if ((Wait-ConsoleServiceHealth -Key $Key -TimeoutSeconds $ReadyWaitSeconds `
             -PollMilliseconds $ReadyPollMilliseconds -HttpChecker $HttpChecker `
-            -Sleeper $Sleeper) {
+            -Sleeper $Sleeper) -and (& $intentReady)) {
         return (New-ConsoleServiceReadyResult -Key $Key -Status 'AlreadyRunning' `
             -Detail '复用已就绪实例')
     }
@@ -224,14 +245,27 @@ function Invoke-ConsoleServiceReady {
         }
         # 2) Recheck under the lock: a concurrent opener may have started the
         #    service while this one waited for the lock.
-        if (Wait-ConsoleServiceHealth -Key $Key -TimeoutSeconds 0 `
-                -HttpChecker $HttpChecker) {
+        if ((Wait-ConsoleServiceHealth -Key $Key -TimeoutSeconds 0 `
+                -HttpChecker $HttpChecker) -and (& $intentReady)) {
             return (New-ConsoleServiceReadyResult -Key $Key -Status 'AlreadyRunning' `
                 -Detail '复用已就绪实例')
         }
 
         $inspection = Get-GatewayServiceInspection -Key $Key
         if ($inspection.State -eq 'Running') {
+            if (-not (& $intentReady)) {
+                # The ordinary start path confirms the intent and reuses the
+                # running gateway. Do this under the same lock as a stop.
+                $start = & $startService
+                if ($start.Status -eq 'Started') {
+                    return (New-ConsoleServiceReadyResult -Key $Key -Status 'Started' -Detail '已启动')
+                }
+                if ($start.Status -ne 'AlreadyRunning') {
+                    $detail = [string]$start.Status
+                    if ($start.PSObject.Properties['Detail'] -and $start.Detail) { $detail = [string]$start.Detail }
+                    return (New-ConsoleServiceReadyResult -Key $Key -Status 'Failed' -Detail $detail)
+                }
+            }
             return (New-ConsoleServiceReadyResult -Key $Key -Status 'AlreadyRunning' `
                 -Detail '复用已就绪实例' -ProcessIds @($inspection.ProcessIds))
         }
@@ -244,8 +278,7 @@ function Invoke-ConsoleServiceReady {
         $componentMode = Test-GatewayComponentMode -Descriptor $desc -StartPath $startPath
         if ($inspection.State -eq 'Degraded') {
             if ($componentMode) {
-                $start = Start-GatewayService -Key $Key -HttpChecker $HttpChecker `
-                    -Sleeper $Sleeper
+                $start = & $startService
                 if ($start.Status -eq 'Started') {
                     $processIds = @()
                     try {
@@ -334,7 +367,7 @@ function Invoke-ConsoleServiceReady {
         }
 
         # 4) Start exactly once.
-        $start = Start-GatewayService -Key $Key -HttpChecker $HttpChecker -Sleeper $Sleeper
+        $start = & $startService
         if ($start.Status -eq 'Started') {
             $processIds = @()
             try {

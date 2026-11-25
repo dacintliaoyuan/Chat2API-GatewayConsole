@@ -13,6 +13,9 @@ $here = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 . (Join-Path $here 'lib\gateway-runtime.ps1')
 . (Join-Path $here 'lib\console-runtime-bridge.ps1')
 
+# Opening this shortcut explicitly starts the local gateway when needed.
+Enable-GatewayDesiredState
+
 $base = 'http://127.0.0.1:8001'
 
 try {

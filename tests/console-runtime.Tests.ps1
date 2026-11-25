@@ -411,6 +411,39 @@ function Get-EntryHealth {
 $entryScratch = Join-Path ([System.IO.Path]::GetTempPath()) ('console-entry-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $entryScratch | Out-Null
 
+& {
+    $oldWatchDir = $env:SELFUSEAI_GATEWAY_WATCH_DIR
+    $env:SELFUSEAI_GATEWAY_WATCH_DIR = Join-Path $entryScratch 'gateway-intent'
+    $script:intentArmCalls = 0
+    function Get-GatewayBootIdentity { 'shortcut-test-boot' }
+    function Wait-ConsoleServiceHealth { $true }
+    function Get-GatewayServiceInspection {
+        [pscustomobject]@{ State = 'Running'; ProcessIds = @(990251, 990252) }
+    }
+    function Set-GatewayWatchScheduling {
+        param($Key, $Enabled)
+        if ($Key -eq 'chat2api' -and $Enabled) { $script:intentArmCalls++ }
+    }
+    function Start-Process { throw 'a healthy gateway must not start another process' }
+    function Stop-Process { throw 'a healthy gateway must not terminate any process' }
+    Enable-GatewayDesiredState
+    try {
+        Assert-True (Write-GatewayDesiredState -Key 'chat2api' -State stopped) 'shortcut fixture starts with a persisted stop intent'
+        $ready = Invoke-ConsoleServiceReady -Key 'chat2api' -LockDir $entryScratch
+        $desired = Read-GatewayDesiredState -Key 'chat2api'
+        Assert-Equal $ready.Status 'AlreadyRunning' 'explicit start reuses an already listening gateway'
+        Assert-Equal ([string]$desired.state) 'running' 'explicit start clears the stopped intent even when health is already up'
+        Assert-Equal ([string]$desired.start_outcome) 'succeeded' 'the existing live gateway confirms the running intent'
+        Assert-Equal $script:intentArmCalls 1 'restoring the running intent arms the watchdog once'
+        $reused = Invoke-ConsoleServiceReady -Key 'chat2api' -LockDir $entryScratch
+        Assert-Equal $reused.Status 'AlreadyRunning' 'reopening an active gateway is idempotent'
+        Assert-Equal $script:intentArmCalls 1 'reopening with a current running intent does not rearm the watchdog'
+    } finally {
+        $script:GatewayDesiredStateEnabled = $false
+        $env:SELFUSEAI_GATEWAY_WATCH_DIR = $oldWatchDir
+    }
+}
+
 # Concurrency: a REAL second process holds the same service lock while the
 # readiness helper is called. The holder simulates the first opener finishing its
 # start; the helper must wait, recheck and reuse instead of starting twice.
