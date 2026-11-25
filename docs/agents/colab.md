@@ -95,8 +95,10 @@ Key 不打印、不写进 `probe.json`；仍只允许可随时吊销的专用只
 
 - Colab VM：Ubuntu 24.04.5 LTS、2 vCPU、12 GiB、226 GB、Python 3.13.18、Node 22.23.4、uv 0.13.5、无 Rust；
 - 本机：Ryzen 9 9955HX 16C/32T、32 GiB，比 Colab CPU 快，所以 Colab 不用来"加速"；
-- `check:cloud-console` 用 `channel: "chrome"`，脚本会装 Google Chrome stable；没有 Chrome 时 16 个浏览器用例失败；
+- `check:cloud-console` 用 `channel: "chrome"`，脚本会装 Google Chrome stable；2026-11-25 实跑 73/74，剩 1 条时区测试；
 - `check:cloud-console` 有一条纯渲染测试按宿主时区断言北京时间，UTC 机器上会失败（repo 既有缺陷，另票修）；
+- `cargo test --workspace` 的 `unix_socket` 有 8 个用例假设 `tempfile` 目录是 0700；Colab 的 `/tmp` 下是 0755，8 个失败（repo 既有测试假设，另票修）；
+- `rust-smoke`（`display_rfb`）2026-11-25 实跑 9/9，`91c0272` 的 Linux 编译修复已验证；
 - `um-cloud-deploy/run-linux-checks.sh` 仍启动已删除的 `chat2api/chat2api.py`，这条链现在是死的，不在 Colab 里跑。
 
 ## 排障
