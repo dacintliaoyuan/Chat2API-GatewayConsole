@@ -1,37 +1,37 @@
 #!/usr/bin/env python3
 """Run the supplementary Linux gates on a disposable Colab VM.
 
-Sent by ``scripts/check-colab.sh`` through ``colab run`` (gates/repeat) or
-``colab exec --env`` (probe). Everything is cloned into ``/content/repo``; the
-evidence tarball is written to ``/content/evidence.tar.gz`` for
-``colab download``.
+The local orchestrator uploads ``/content/source.zip`` and its sha256; this script
+verifies the archive, extracts it to ``/content/repo`` and runs the gates. It never
+clones from origin, so unpushed local commits are covered. The VM is disposable:
+no credentials, no production data and no user state ever reach it.
 
-The VM is disposable. This script never reads local credentials, production data
-or the user's ``data/``, ``profile/`` or token files.
+Exit codes: 0 success, 1 gate failure, 3 infrastructure failure.
 """
 from __future__ import annotations
 
-import argparse
+import hashlib
 import json
 import os
 import platform
 import shutil
 import subprocess
 import sys
-import tarfile
 import time
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 CONTENT = Path("/content")
 REPO = CONTENT / "repo"
+SOURCE_ARCHIVE = CONTENT / "source.zip"
 VENV = CONTENT / "venv"
 VENV_PY = VENV / "bin" / "python"
 EVIDENCE = CONTENT / "evidence"
-TARBALL = CONTENT / "evidence.tar.gz"
-DEFAULT_REPO = "https://github.com/dacintliaoyuan/Chat2API-GatewayConsole.git"
+PINNED = {"python": "3.14.9", "node": "22.23.4", "rust": "1.100.0"}
+EXIT_OK, EXIT_GATE, EXIT_INFRA = 0, 1, 3
 
-# These freshness checks need machine-local state that a fresh clone never has:
+# These freshness checks need machine-local state that a fresh archive never has:
 # the committed fixtures were generated with the local share secret key, and the
 # docs hash depends on the local generator run. They stay on the machine that
 # owns that state; the rest of the suite runs here.
@@ -40,19 +40,24 @@ EXCLUDED_SUITE_MODULES = frozenset({
     "test_rust_store_fixture",
 })
 
+# These gates compare the working tree with git history. The archive is a clean
+# snapshot without .git, so there is nothing to compare; the machine that owns
+# the repository runs them in scripts/check.sh.
+EXCLUDED_GATES = frozenset({"check-line-endings"})
+
 
 def run(name: str, command: list[str], *, cwd: Path | None = None,
         env: dict[str, str] | None = None) -> dict[str, object]:
-    command = [str(part) for part in command]
+    parts = [str(part) for part in command]
     print(f"\n== {name}", flush=True)
-    print("$ " + " ".join(command), flush=True)
+    print("$ " + " ".join(parts), flush=True)
     started = time.monotonic()
     code = 0
     try:
-        process = subprocess.Popen(command, cwd=str(cwd) if cwd else None,
-                                   env=env, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT, text=True,
-                                   bufsize=1)
+        process = subprocess.Popen(parts, cwd=str(cwd) if cwd else None,
+                                    env=env, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True,
+                                    bufsize=1)
     except FileNotFoundError as error:
         print(f"missing: {error}", flush=True)
         code = 127
@@ -63,8 +68,7 @@ def run(name: str, command: list[str], *, cwd: Path | None = None,
         code = process.wait()
     duration = time.monotonic() - started
     print(f"exit={code} duration={duration:.1f}s", flush=True)
-    return {"name": name, "command": command, "exit": code,
-            "duration_s": round(duration, 1)}
+    return {"name": name, "exit": code, "duration_s": round(duration, 1)}
 
 
 def capture(command: list[str], *, cwd: Path | None = None) -> str:
@@ -74,8 +78,8 @@ def capture(command: list[str], *, cwd: Path | None = None) -> str:
                                 capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as error:
         return f"missing: {error}"
-    output = (result.stdout + result.stderr).strip().splitlines()
-    return output[0] if output else "missing"
+    lines = (result.stdout + result.stderr).strip().splitlines()
+    return lines[0] if lines else "missing"
 
 
 def root_prefix() -> list[str]:
@@ -93,55 +97,41 @@ def apt_update(prefix: list[str]) -> list[dict[str, object]]:
     return [run("apt-update", [*prefix, "apt-get", "update"])]
 
 
-def clone(repo_url: str, ref: str) -> list[dict[str, object]]:
-    results: list[dict[str, object]] = []
+def extract_source(archive: Path, expected: str) -> bool:
+    if not archive.exists():
+        print(f"missing source archive: {archive}", flush=True)
+        return False
+    actual = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if actual != expected:
+        print(f"source sha256 mismatch: {actual} != {expected}", flush=True)
+        return False
     if REPO.exists():
-        results.append(run("clean-repo", ["rm", "-rf", str(REPO)]))
-    results.append(run("clone", ["git", "clone", "--depth", "1",
-                                repo_url, str(REPO)]))
-    if results[-1]["exit"] != 0:
-        return results
-    if ref and ref != "HEAD":
-        fetched = run("fetch-ref", ["git", "fetch", "--depth", "1",
-                                    "origin", ref], cwd=REPO)
-        results.append(fetched)
-        if fetched["exit"] != 0:
-            print("ERROR: ref is not on origin; push the commit first or "
-                  "pass a pushed --ref", flush=True)
-            results.append({"name": "ref-mismatch", "command": [],
-                            "exit": 1, "duration_s": 0})
-            return results
-        results.append(run("checkout", ["git", "checkout", "--detach",
-                                        "FETCH_HEAD"], cwd=REPO))
-        head = capture(["git", "rev-parse", "HEAD"], cwd=REPO)
-        if len(ref) == 40 and head != ref:
-            print(f"ERROR: checked out {head}, expected {ref}", flush=True)
-            results.append({"name": "ref-mismatch", "command": [],
-                            "exit": 1, "duration_s": 0})
-            return results
-    results.append(run("rev-parse", ["git", "rev-parse", "HEAD"], cwd=REPO))
-    return results
+        shutil.rmtree(REPO)
+    REPO.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive) as bundle:
+        bundle.extractall(REPO)
+    print(f"source verified and extracted to {REPO}", flush=True)
+    return True
 
 
 def install_node() -> list[dict[str, object]]:
     results: list[dict[str, object]] = []
     node = shutil.which("node")
-    major = 0
     if node:
         version = capture(["node", "--version"])
-        try:
-            major = int(version.lstrip("v").split(".")[0])
-        except ValueError:
-            major = 0
-    if major >= 22:
-        print(f"node already present: {version}", flush=True)
-        return results
+        if version == f"v{PINNED['node']}":
+            print(f"node already present: {version}", flush=True)
+            return results
     prefix = root_prefix()
     results.extend(apt_update(prefix))
-    results.append(run("node-source", ["bash", "-c",
-        "curl -fsSL https://deb.nodesource.com/setup_22.x | bash -"]))
-    results.append(run("apt-node", [*prefix, "apt-get", "install", "-y",
-                                    "nodejs"]))
+    results.append(run("download-node", ["bash", "-c",
+        "curl -fsSL https://nodejs.org/dist/v22.23.4/"
+        "node-v22.23.4-linux-x64.tar.xz -o /tmp/node.tar.xz"]))
+    results.append(run("extract-node", ["bash", "-c",
+        "mkdir -p /opt/node-22.23.4 && tar -xJf /tmp/node.tar.xz "
+        "-C /opt/node-22.23.4 --strip-components=1"]))
+    os.environ["PATH"] = "/opt/node-22.23.4/bin:" + os.environ["PATH"]
+    results.append(run("node-version", ["node", "--version"]))
     return results
 
 
@@ -152,9 +142,10 @@ def install_python() -> list[dict[str, object]]:
             "curl -LsSf https://astral.sh/uv/install.sh | sh"]))
         os.environ["PATH"] = (str(Path.home() / ".local" / "bin")
                              + os.pathsep + os.environ["PATH"])
-    results.append(run("python-3.14", ["uv", "python", "install", "3.14"]))
-    results.append(run("venv", ["uv", "venv", "--python", "3.14",
-                               str(VENV)]))
+    results.append(run("python", ["uv", "python", "install",
+                                  PINNED["python"]]))
+    results.append(run("venv", ["uv", "venv", "--python", PINNED["python"],
+                                str(VENV)]))
     results.append(run("pip", ["uv", "pip", "install", "--python",
                               str(VENV_PY), "requests", "cryptography",
                               "ruff", "pyyaml"]))
@@ -168,12 +159,16 @@ def install_rust() -> list[dict[str, object]]:
         results.extend(apt_update(prefix))
         results.append(run("apt-build-essential", [*prefix, "apt-get", "install",
                                                    "-y", "build-essential"]))
-    if shutil.which("cargo") is None:
-        results.append(run("install-rust", ["bash", "-c",
+    if shutil.which("rustup") is None:
+        results.append(run("install-rustup", ["bash", "-c",
             "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs"
-            " | sh -s -- -y --profile minimal --default-toolchain stable"]))
+            " | sh -s -- -y --profile minimal --default-toolchain none"]))
         os.environ["PATH"] = (str(Path.home() / ".cargo" / "bin")
                              + os.pathsep + os.environ["PATH"])
+    results.append(run("rust-toolchain", ["rustup", "toolchain", "install",
+                                          PINNED["rust"], "--profile",
+                                          "minimal"]))
+    results.append(run("rust-default", ["rustup", "default", PINNED["rust"]]))
     results.append(run("cargo-version", ["cargo", "--version"]))
     return results
 
@@ -195,7 +190,6 @@ def install_chrome() -> list[dict[str, object]]:
 def python_env() -> dict[str, str]:
     env = os.environ.copy()
     env["PATH"] = str(VENV / "bin") + os.pathsep + env["PATH"]
-    # Explicit module names (unittest discover normally adds tests/ itself).
     env["PYTHONPATH"] = os.pathsep.join(
         [str(REPO / "tests"), str(REPO),
          env.get("PYTHONPATH", "")]).rstrip(os.pathsep)
@@ -214,14 +208,13 @@ def rust_env() -> dict[str, str]:
 
 def suite_modules() -> list[str]:
     modules = sorted(path.stem for path in (REPO / "tests").glob("test_*.py"))
-    return [name for name in modules
-            if name not in EXCLUDED_SUITE_MODULES]
+    return [name for name in modules if name not in EXCLUDED_SUITE_MODULES]
 
 
 def run_python_gates() -> list[dict[str, object]]:
     env = python_env()
     python = str(VENV_PY)
-    results = [
+    return [
         run("compileall", [python, "-m", "compileall", "-q", ".", "-x",
             r"(^|[/\\])(node_modules|web/node_modules|\.git|\.worktrees)([/\\]|$)"],
             cwd=REPO, env=env),
@@ -230,8 +223,6 @@ def run_python_gates() -> list[dict[str, object]]:
             cwd=REPO, env=env),
         run("check-retired-features",
             [python, "scripts/check_retired_features.py"], cwd=REPO, env=env),
-        run("check-line-endings", [python, "scripts/check_line_endings.py"],
-            cwd=REPO, env=env),
         run("check-process-kills", [python, "scripts/check_process_kills.py"],
             cwd=REPO, env=env),
         run("check-desktop-ui", [python, "scripts/check_desktop_ui.py"],
@@ -243,12 +234,11 @@ def run_python_gates() -> list[dict[str, object]]:
         run("python-suite", [python, "-m", "unittest", *suite_modules()],
             cwd=REPO, env=env),
     ]
-    return results
 
 
 def run_web_gates() -> list[dict[str, object]]:
     web = REPO / "web"
-    results = [
+    return [
         run("npm-ci", ["npm", "ci", "--no-audit", "--no-fund"], cwd=web),
         run("tsc", ["npx", "tsc", "--noEmit"], cwd=web),
         run("check-contracts", ["npm", "run", "check:contracts"], cwd=web),
@@ -257,7 +247,12 @@ def run_web_gates() -> list[dict[str, object]]:
         run("check-cloud-console", ["npm", "run", "check:cloud-console"],
             cwd=web),
     ]
-    return results
+
+
+def rust_smoke() -> list[dict[str, object]]:
+    return [run("rust-smoke", ["cargo", "test", "--locked", "-p",
+                                "um-console", "--test", "display_rfb"],
+                cwd=REPO / "rust", env=rust_env())]
 
 
 def run_rust_gates() -> list[dict[str, object]]:
@@ -278,85 +273,93 @@ def environment() -> dict[str, object]:
     return {
         "platform": platform.platform(),
         "cpu_count": os.cpu_count(),
-        "python": sys.version.split()[0],
+        "python": (capture([str(VENV_PY), "--version"])
+                   if VENV_PY.exists() else capture(["python3", "--version"])),
         "node": capture(["node", "--version"]),
         "cargo": capture(["cargo", "--version"]),
+        "rustc": capture(["rustc", "--version"]),
+        "uv": capture(["uv", "--version"]),
         "git": capture(["git", "--version"]),
     }
 
 
-def write_summary(job: str, ref: str, repo_url: str,
-                  results: list[dict[str, object]],
-                  started: str) -> None:
+def write_receipt(job: str, ref: str, source_sha256: str,
+                  results: list[dict[str, object]], failure_kind: str | None,
+                  exit_code: int) -> int:
     EVIDENCE.mkdir(parents=True, exist_ok=True)
-    head = (capture(["git", "rev-parse", "HEAD"], cwd=REPO)
-            if REPO.exists() else "missing")
-    summary = {
+    receipt = {
+        "authority_tier": "supplemental",
         "job": job,
         "ref": ref,
-        "repo": repo_url,
-        "repo_head": head,
-        "started_at": started,
-        "finished_at": datetime.now(timezone.utc).isoformat(),
-        "environment": environment(),
+        "source_sha256": source_sha256,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "toolchain": environment(),
         "excluded_suite_modules": sorted(EXCLUDED_SUITE_MODULES),
+        "excluded_gates": sorted(EXCLUDED_GATES),
         "results": results,
         "failed": [item["name"] for item in results if item["exit"] != 0],
+        "failure_kind": failure_kind,
+        "exit_code": exit_code,
+        "session_stopped": False,
     }
-    (EVIDENCE / "summary.json").write_text(
-        json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8")
-    with tarfile.open(TARBALL, "w:gz") as archive:
-        archive.add(EVIDENCE, arcname="evidence")
-    print(f"\nEVIDENCE_TARBALL={TARBALL}", flush=True)
-    print(f"SUMMARY={EVIDENCE / 'summary.json'}", flush=True)
+    path = EVIDENCE / "receipt.json"
+    path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n",
+                     encoding="utf-8")
+    print(f"\nRECEIPT={path}", flush=True)
+    return exit_code
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--job", required=True,
-                        choices=["gates", "rust-repeat", "python-repeat"])
-    parser.add_argument("--ref", default="HEAD")
-    parser.add_argument("--repeat", type=int, default=3)
-    parser.add_argument("--repo", default=DEFAULT_REPO)
-    args = parser.parse_args()
+    job = os.environ.get("UM_COLAB_JOB", "")
+    ref = os.environ.get("UM_COLAB_REF", "HEAD")
+    source_sha256 = os.environ.get("UM_COLAB_SOURCE_SHA256", "")
+    repeat = int(os.environ.get("UM_COLAB_REPEAT", "3"))
+    if job not in ("gates", "rust-repeat", "python-repeat"):
+        print("unknown job", file=sys.stderr)
+        return EXIT_INFRA
+    if not source_sha256:
+        print("missing source sha256", file=sys.stderr)
+        return EXIT_INFRA
 
-    started = datetime.now(timezone.utc).isoformat()
-    EVIDENCE.mkdir(parents=True, exist_ok=True)
     results: list[dict[str, object]] = []
+    if not extract_source(SOURCE_ARCHIVE, source_sha256):
+        results.append({"name": "extract-source", "exit": EXIT_INFRA,
+                        "duration_s": 0})
+        return write_receipt(job, ref, source_sha256, results, "infra",
+                             EXIT_INFRA)
 
-    results.extend(clone(args.repo, args.ref))
-    if any(item["exit"] != 0 for item in results):
-        write_summary(args.job, args.ref, args.repo, results, started)
-        return 1
-    if args.job in ("gates", "python-repeat"):
-        results.extend(install_node())
-        results.extend(install_python())
-    if args.job in ("gates", "rust-repeat"):
-        results.extend(install_rust())
+    toolchain: list[dict[str, object]] = []
+    if job in ("gates", "python-repeat"):
+        toolchain.extend(install_node())
+        toolchain.extend(install_python())
+    if job in ("gates", "rust-repeat"):
+        toolchain.extend(install_rust())
+    if job == "gates":
+        toolchain.extend(install_chrome())
+    results.extend(toolchain)
+    if any(item["exit"] != 0 for item in toolchain):
+        return write_receipt(job, ref, source_sha256, results, "infra",
+                             EXIT_INFRA)
 
-    if args.job == "gates":
-        results.extend(install_chrome())
-        results.extend(run_python_gates())
-        results.extend(run_web_gates())
-        results.extend(run_rust_gates())
-    elif args.job == "python-repeat":
-        results.extend(repeat("python-suite",
+    gate_results: list[dict[str, object]] = []
+    if job == "gates":
+        gate_results.extend(run_python_gates())
+        gate_results.extend(run_web_gates())
+        gate_results.extend(rust_smoke())
+        gate_results.extend(run_rust_gates())
+    elif job == "python-repeat":
+        gate_results.extend(repeat("python-suite",
             [str(VENV_PY), "-m", "unittest", *suite_modules()],
-            cwd=REPO, env=python_env(), times=args.repeat))
-    elif args.job == "rust-repeat":
-        results.extend(repeat("rust-tests",
+            cwd=REPO, env=python_env(), times=repeat))
+    elif job == "rust-repeat":
+        gate_results.extend(repeat("rust-tests",
             ["cargo", "test", "--workspace", "--", "--test-threads=1"],
-            cwd=REPO / "rust", env=rust_env(), times=args.repeat))
-
-    write_summary(args.job, args.ref, args.repo, results, started)
-    failed = [item for item in results if item["exit"] != 0]
-    if failed:
-        print(f"\nFAILED: {', '.join(str(item['name']) for item in failed)}",
-              flush=True)
-        return 1
-    print("\nPASS", flush=True)
-    return 0
+            cwd=REPO / "rust", env=rust_env(), times=repeat))
+    results.extend(gate_results)
+    if any(item["exit"] != 0 for item in gate_results):
+        return write_receipt(job, ref, source_sha256, results, "gate",
+                             EXIT_GATE)
+    return write_receipt(job, ref, source_sha256, results, None, EXIT_OK)
 
 
 if __name__ == "__main__":
