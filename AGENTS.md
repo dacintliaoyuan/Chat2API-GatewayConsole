@@ -25,6 +25,7 @@
 | 旧 Windows 分享链（已退役） | Git 历史；当前云端见 [um-cloud-deploy/README.md](um-cloud-deploy/README.md) |
 | 分享链旧/新名字与边界 | [docs/share-chain-map.md](docs/share-chain-map.md) |
 | 本机/云端进程监督边界 | [ADR 0013](docs/adr/0013-process-supervision-boundary.md) |
+| 本机 8000 中断、8001 页面/API 错配、发布产物核验 | [本机网关运维](docs/agents/local-gateway.md) |
 | 桌面 App 构建/预览/安全重启 | [docs/agents/desktop-preview.md](docs/agents/desktop-preview.md)；[desktop/README.md](desktop/README.md) |
 | 桌面 UI 评审偏好与评分口径 | [docs/agents/desktop-review.md](docs/agents/desktop-review.md) |
 | 当前前端 worktree 路径 | `git worktree list`；`integration/desktop-122` 在 `.worktrees/122-acceptance`（`.worktrees` 是旧目录，不要用） |
@@ -48,7 +49,7 @@
 
 `8000-8009` 是网关/控制台配对段：8000/8001 本机对，8002/8003 云端对，8004–8009 预留。`7998/7999` 是桌面 App 的测试/本实例回环端口，不属于该配对段；网关 production 已显式允许这两个 local 端口，现有 8000/8001 保留。`8090-8099` 是控制台/管理段，`8100-8119` 是分享段（唯一允许非 loopback 的段，偏离须登记），`8300-8399` 是协议网关段。
 
-本机 8000 已切到 Rust（`um-gateway-candidate.exe --mode production --port 8000 --role local`）：`lib/gateway-runtime.ps1` 的 `StartPath` 指向 Rust 二进制，`/health` 与 `/admin/shutdown` 契约不变。回滚点改为 `tmp/python-rollback-<date>.tar.gz` 离线包（Python 闭包已退役，#90）；parity、切流与回滚演练记录见 [docs/rust-contract.md](docs/rust-contract.md) §2.4。
+本机 8000 的入口和 worker 分进程运行。运行中的身份、启动参数和版本按[本机网关运维](docs/agents/local-gateway.md)核验。切流与回滚契约见 [docs/rust-contract.md](docs/rust-contract.md) §2.4。
 
 本机 8001 已切到 Rust（`um-console-candidate.exe --mode production --bind-port 8001 --role local`）：`lib/gateway-runtime.ps1` 的 `usage` 描述符 `StartPath` 指向 Rust 二进制，`--role local` 应用本机默认路径（不需要 `UM_SHARE_ROLE` 环境覆盖），`/health` 与 `/` 契约不变。回滚点改为 `tmp/python-rollback-<date>.tar.gz` 离线包（Python 闭包已退役，#90）；parity、切流与回滚演练记录见 [docs/rust-contract.md](docs/rust-contract.md) §2.5。
 

@@ -56,11 +56,13 @@ export function startFixtureServer({
   port = 0,
   build = ROLE_BUILDS.local,
   fixtures = paths.fixtures,
+  overrides = {},
 } = {}) {
   const BUILD = resolve(build);
-  const read = makeReader(
-    prepareFixtures(JSON.parse(readFileSync(fixtures, "utf8")))
-  );
+  const read = makeReader({
+    ...prepareFixtures(JSON.parse(readFileSync(fixtures, "utf8"))),
+    ...overrides,
+  });
   const log = { nonGet: [], unanswered: [], served: 0 };
   const server = createServer((req, res) => {
     const u = new URL(req.url, "http://127.0.0.1");

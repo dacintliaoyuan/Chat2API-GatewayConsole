@@ -108,6 +108,8 @@ const PRODUCTION_OUT_DIRS: Readonly<Record<ConsoleRole, string>> = {
 };
 /** Set by the production build itself: `CONSOLE_PRODUCTION_BUILD=1`. */
 const PRODUCTION_BUILD_ENV = "CONSOLE_PRODUCTION_BUILD";
+const STAGED_LOCAL_MODE = "production-local-stage";
+const STAGED_LOCAL_OUT_DIR = "release/staged-local";
 
 /** Build inputs whose bytes define the build identity. The identity file lists
  *  each with its sha256 plus one aggregate `sourceHash`, so re-hashing this
@@ -152,6 +154,16 @@ function buildOutputGuard(mode: string, role: ConsoleRole): Plugin {
         );
       }
       const production = productionBuildDeclared();
+      const staging = resolve(config.root, STAGED_LOCAL_OUT_DIR);
+      if (mode === STAGED_LOCAL_MODE) {
+        if (!production || role !== "local" || outDir !== staging) {
+          throw new Error(`本机生产预检只允许构建 local 角色到 ${STAGED_LOCAL_OUT_DIR}/。`);
+        }
+        return;
+      }
+      if (outDir === staging || outDir.startsWith(staging + sep)) {
+        throw new Error(`${STAGED_LOCAL_OUT_DIR}/ 只接受 ${STAGED_LOCAL_MODE} 构建。`);
+      }
       if (owner && !production) {
         throw new Error(
           `拒绝写 ${PRODUCTION_OUT_DIRS[owner.role]}/：该目录是生产页面的托管目录，写入它等于生产切换；`
@@ -230,7 +242,7 @@ function consoleBuildIdentity(mode: string, role: ConsoleRole): Plugin {
     },
     async writeBundle(_options, bundle) {
       const line = candidateLineFor(root, outDir);
-      const production = outDir === resolve(root, PRODUCTION_OUT_DIRS[role]);
+      const production = outDir === resolve(root, PRODUCTION_OUT_DIRS[role]) || mode === STAGED_LOCAL_MODE;
       const paths = [...CANDIDATE_SOURCE_FILES];
       for (const dir of CANDIDATE_SOURCE_DIRS) paths.push(...await listBuildInputs(root, dir));
       const sources = paths.sort().map(path => {
@@ -329,7 +341,9 @@ const consoleConfig = (mode: string, role: ConsoleRole): UserConfig => ({
           outDir: candidateLineOf(mode)!.outDir,
           ...(mode === "candidate" ? { emptyOutDir: false } : {}),
         }
-      : productionBuildDeclared() ? { outDir: PRODUCTION_OUT_DIRS[role] } : {}),
+      : productionBuildDeclared() ? {
+          outDir: mode === STAGED_LOCAL_MODE ? STAGED_LOCAL_OUT_DIR : PRODUCTION_OUT_DIRS[role],
+        } : {}),
     rollupOptions: {
       input: {
         index: fileURLToPath(new URL("./index.html", import.meta.url)),

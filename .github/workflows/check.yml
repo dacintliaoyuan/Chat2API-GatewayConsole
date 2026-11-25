@@ -34,6 +34,20 @@ jobs:
         working-directory: web
         run: npm run check:cloud-console
 
+      - name: Install Chromium for production console gate
+        working-directory: web
+        run: npx playwright install --with-deps --only-shell chromium
+
+      - name: Local production console direct-link gate
+        working-directory: web
+        env:
+          CONSOLE_PRODUCTION_BUILD: '1'
+          CONSOLE_ROLE: local
+          CONSOLE_LOCAL_SHARE_RETIRED: '1'
+        run: |
+          npm run build -- --mode production-local-stage
+          npm run check:local-release
+
   rust:
     runs-on: ubuntu-latest
     steps:
@@ -55,3 +69,18 @@ jobs:
 
       - name: Real Edge login regression
         run: bash scripts/check-rust.sh --edge
+
+  windows-runtime:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Gateway and console runtime regressions
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File tests/gateway-runtime.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File tests/console-runtime.Tests.ps1
+          exit $LASTEXITCODE

@@ -26,6 +26,20 @@ node scripts/console-gate/run.mjs --role local
 
 Playwright 是 `web` 的开发依赖；默认取 `web/node_modules/playwright/index.mjs`，可用 `PLAYWRIGHT_MODULE` 指定其它模块。浏览器用本机 Chrome。
 
+## 本机生产页面直达验收
+
+从 `web/` 用 PowerShell 运行。暂存目录为 `release/staged-local`，本机生产装配会接线到随机回环端口上的离线夹具。
+
+```powershell
+$env:CONSOLE_PRODUCTION_BUILD = '1'
+$env:CONSOLE_ROLE = 'local'
+$env:CONSOLE_LOCAL_SHARE_RETIRED = '1'
+npm run build -- --mode production-local-stage
+npm run check:local-release
+```
+
+检查覆盖直接打开 `#requests/upstream`、显示故障历史和刷新数据。Windows 本机使用 Edge，CI 安装 Playwright 的 Chromium。运行时的发布产物核验见[本机网关运维](../../../docs/agents/local-gateway.md)。
+
 ## 隔离边界
 
 - 每个浏览器上下文在第一次导航前注册守卫：非 GET / HEAD 一律本地应答（默认 403，情景可指定本地的拒绝状态），从不转发；目标源以外的主机一律中止；禁用 Service Worker。

@@ -12,6 +12,7 @@
     "check:cloud-console": "node --test scripts/check-cloud-console.mjs",
     "check:um": "node --test scripts/check-um-views.mjs",
     "check:console": "node scripts/console-gate/run.mjs",
+    "check:local-release": "node scripts/console-gate/local-release.mjs",
     "format": "prettier --write src scripts index.html package.json tsconfig.json",
     "preview": "vite preview --host 127.0.0.1",
     "prepare": "husky"
