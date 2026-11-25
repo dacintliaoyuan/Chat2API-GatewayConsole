@@ -1189,8 +1189,8 @@ test("a forced login event reaches account.login with force and visible", async 
   assert.equal(calls[0].params.visible, true);
 });
 
-test("upstream fault card shows the active record, next check and recovery history", () => {
-  const overview = um.unwiredState().overview;
+test("upstream status stays on overview and fault history moves to diagnostics", () => {
+  const { overview, requests } = um.unwiredState();
   overview.upstream = ready({
     active: {
       id: "fault-1",
@@ -1231,7 +1231,15 @@ test("upstream fault card shows the active record, next check and recovery histo
   assert.match(html, /HTTP 503/);
   assert.match(html, /no healthy upstream/);
   assert.match(html, /下次后台复查/);
-  assert.match(html, /已恢复 · timeout/);
-  assert.match(html, /恢复证据 active_probe HTTP 200/);
-  assert.doesNotMatch(html, /<img src=x/);
+  assert.doesNotMatch(html, /上游故障历史|已恢复 · timeout/);
+
+  const history = um.requestsHtml(requests, { view: "upstream" }, overview.upstream);
+  assert.match(history, /data-um-view="upstream">上游故障/);
+  assert.match(history, /aria-labelledby="um-tab-upstream"/);
+  assert.match(history, /<h2>上游故障历史<\/h2>/);
+  assert.match(history, /当前异常 · upstream_5xx/);
+  assert.match(history, /下次复查/);
+  assert.match(history, /已恢复 · timeout/);
+  assert.match(history, /恢复证据 active_probe HTTP 200/);
+  assert.doesNotMatch(history, /<img src=x/);
 });

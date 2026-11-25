@@ -11,6 +11,8 @@ import type {
   UmMaintenanceRow,
   UmRequestRow,
   UmRequests,
+  UmUpstreamFault,
+  UmUpstreamFaults,
 } from "./contract";
 import { ACTION_LABEL } from "./overview";
 import {
@@ -31,9 +33,10 @@ import {
   wordOf,
 } from "./format";
 
-/** 请求与诊断: request records first (newest first, filters by time, model and
- *  real result, plus search), then run logs and the maintenance record. No
- *  trend chart here; maintenance is kept apart from request counts. */
+/** 请求与诊断: request records, run logs, maintenance and upstream faults.
+ *  Maintenance stays apart from request counts. */
+
+export type PaginatedRequestsView = Exclude<RequestsView, "upstream">;
 
 export type RequestsUi = {
   view: RequestsView;
@@ -43,10 +46,10 @@ export type RequestsUi = {
   /** The row whose linked logs were asked for and have not arrived yet. */
   detailAsked: string | null;
   /** Per view: the 「加载更早」 cursor sent and not answered yet. */
-  earlier: Readonly<Record<RequestsView, string | null>>;
+  earlier: Readonly<Record<PaginatedRequestsView, string | null>>;
   /** Per view: the cursor whose read came back failed, and why. */
   earlierFailed: Readonly<
-    Record<RequestsView, { cursor: string; reason: string } | null>
+    Record<PaginatedRequestsView, { cursor: string; reason: string } | null>
   >;
 };
 
@@ -54,6 +57,7 @@ export const VIEWS: readonly { id: RequestsView; label: string }[] = [
   { id: "records", label: "请求记录" },
   { id: "logs", label: "运行日志" },
   { id: "maintenance", label: "维护操作" },
+  { id: "upstream", label: "上游故障" },
 ];
 const WINDOWS: readonly { id: TimeWindow; label: string }[] = [
   { id: "today", label: "今天" },
@@ -100,7 +104,7 @@ function windowSeg(
 /** 「加载更早」 of one view. Closed while its own read is out or the page is
  *  refreshing; after a failed read the kept rows stay and it offers a retry. */
 function moreButton(
-  view: RequestsView,
+  view: PaginatedRequestsView,
   cursor: string | null,
   attr: string,
   page: { refreshing: boolean; stale: Failure | null },
@@ -384,13 +388,50 @@ function maintenanceHtml(
   return `<section class="card um-maint" aria-label="维护操作">${head}${meta}<div class="um-table-scroll"><table class="data-table um-maint-table" role="table"><thead><tr role="row"><th scope="col" role="columnheader">开始</th><th scope="col" role="columnheader">操作</th><th scope="col" role="columnheader">状态</th><th scope="col" role="columnheader">结果</th><th scope="col" class="num" role="columnheader">用时</th></tr></thead><tbody>${body}</tbody></table></div>${moreButton("maintenance", earlier, "data-um-mearlier", shown, ui)}</section>`;
 }
 
-export function requestsHtml(r: UmRequests, ui: RequestsUi): string {
+function upstreamHistoryHtml(load: Load<UmUpstreamFaults>): string {
+  const upstream = loaded(load);
+  const head = `<div class="card-head"><h2>上游故障历史</h2><span class="card-meta">由 8000 持久记录，8001 只读展示</span></div>`;
+  if (!upstream)
+    return `<section class="card um-issues">${head}${placeholderHtml(load, "上游故障历史")}</section>`;
+  const data: UmUpstreamFaults = upstream.data;
+  const rows: string[] = [];
+  if (data.active) {
+    const fault = data.active;
+    rows.push(
+      `<li class="um-issue" data-tone="err"><span class="status" data-tone="err"><span class="dot" aria-hidden="true"></span>当前异常 · ${esc(fault.classification)}</span><span class="um-issue-count">${full(fault.failures)} 次</span><span class="um-issue-detail">${esc(upstreamReason(fault))} · 开始 ${esc(when(fault.startedAt))} · 最近 ${esc(when(fault.lastAt))} · 尚未恢复</span><span class="um-issue-time">${esc(fault.source)}</span></li>`
+    );
+  }
+  for (const fault of data.history) {
+    rows.push(
+      `<li class="um-issue" data-tone="ok"><span class="status" data-tone="ok"><span class="dot" aria-hidden="true"></span>已恢复 · ${esc(fault.classification)}</span><span class="um-issue-count">${full(fault.failures)} 次</span><span class="um-issue-detail">${esc(upstreamReason(fault))} · ${esc(when(fault.startedAt))} – ${esc(when(fault.recoveredAt))} · 恢复证据 ${esc(fault.recoverySource)}${fault.recoveryStatus === null ? "" : ` HTTP ${fault.recoveryStatus}`}${fault.recoveryDetail ? ` · ${esc(fault.recoveryDetail)}` : ""}</span><span class="um-issue-time">最近 ${esc(when(fault.lastAt))}</span></li>`
+    );
+  }
+  const meta = data.lastCheck
+    ? `最近核验 ${esc(when(data.lastCheck.at))} · ${esc(data.lastCheck.result)}${data.nextCheckAt ? ` · 下次复查 ${esc(when(data.nextCheckAt))}` : ""}`
+    : "尚无上游核验";
+  if (!rows.length)
+    return `<section class="card um-issues">${head}<p class="card-meta">${meta}</p><p class="um-empty"><span class="dot" data-tone="ok" aria-hidden="true"></span>没有上游故障记录。</p></section>`;
+  return `<section class="card um-issues">${head}<p class="card-meta">${meta}</p><ul class="um-issue-list">${rows.join("")}</ul></section>`;
+}
+
+function upstreamReason(fault: UmUpstreamFault): string {
+  const status = fault.upstreamStatus === null ? "" : ` HTTP ${fault.upstreamStatus}`;
+  return `${fault.classification}${status}${fault.summary ? ` · ${fault.summary}` : ""}`;
+}
+
+export function requestsHtml(
+  r: UmRequests,
+  ui: RequestsUi,
+  upstream: Load<UmUpstreamFaults> = { state: "unwired" }
+): string {
   const tabs = `<div class="um-subtabs" role="tablist" aria-label="请求与诊断">${VIEWS.map((v) => `<button type="button" role="tab" id="um-tab-${v.id}" aria-controls="um-panel" aria-selected="${v.id === ui.view}" tabindex="${v.id === ui.view ? 0 : -1}" data-um-view="${v.id}">${v.label}</button>`).join("")}</div>`;
   const panel =
     ui.view === "records"
       ? recordsHtml(r, ui)
       : ui.view === "logs"
         ? `${loginRoundsHtml(r, ui)}${logsHtml(r, ui)}`
-        : maintenanceHtml(r.maintenance, ui);
+        : ui.view === "maintenance"
+          ? maintenanceHtml(r.maintenance, ui)
+          : upstreamHistoryHtml(upstream);
   return `<div class="um-page um-requests">${tabs}<div id="um-panel" role="tabpanel" aria-labelledby="um-tab-${ui.view}">${panel}</div></div>`;
 }

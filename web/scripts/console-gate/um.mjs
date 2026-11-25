@@ -139,8 +139,14 @@ export async function runUm(c) {
     check(
       "F1",
       JSON.stringify(views) ===
-        JSON.stringify(["请求记录", "运行日志", "维护操作"]),
-      `诊断二级视图应为 请求记录／运行日志／维护操作，实际 ${JSON.stringify(views)}`
+        JSON.stringify(["请求记录", "运行日志", "维护操作", "上游故障"]),
+      `诊断二级视图应为 请求记录／运行日志／维护操作／上游故障，实际 ${JSON.stringify(views)}`
+    );
+    await go(page, "requests/upstream");
+    check(
+      "F1",
+      (await text(page, "#um-panel h2")) === "上游故障历史",
+      "上游故障标签应打开上游故障历史板块"
     );
     check(
       "F7",

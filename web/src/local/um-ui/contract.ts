@@ -224,7 +224,7 @@ export type UmOverview = {
 
 // ---------------------------------------------------------------- 请求与诊断
 
-export type RequestsView = "records" | "logs" | "maintenance";
+export type RequestsView = "records" | "logs" | "maintenance" | "upstream";
 /** HTTP 200 does not make a truncated reply a success, and a client that went
  *  away is not a cancel anybody asked for. */
 export type RequestResult =

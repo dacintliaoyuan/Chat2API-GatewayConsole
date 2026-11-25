@@ -24,7 +24,7 @@ import {
   overviewHtml,
   type OverviewUi,
 } from "./overview";
-import { requestsHtml, VIEWS, type RequestsUi } from "./requests";
+import { requestsHtml, VIEWS, type PaginatedRequestsView } from "./requests";
 import {
   catalogIds,
   modelsHtml,
@@ -118,7 +118,7 @@ const EARLIER_EVENT = {
 /** The read section a diagnostics view pages through with 「加载更早」. */
 function earlierLoad(
   state: UmViewState,
-  view: RequestsView
+  view: PaginatedRequestsView
 ): Load<{ earlier: string | null }> {
   return view === "records"
     ? state.requests.page
@@ -150,18 +150,18 @@ export function mountUmConsole(
     openSteps: new Set<string>(),
     detailAsked: null as string | null,
     earlier: { records: null, logs: null, maintenance: null } as Record<
-      RequestsView,
+      PaginatedRequestsView,
       string | null
     >,
     earlierFailed: { records: null, logs: null, maintenance: null } as Record<
-      RequestsView,
+      PaginatedRequestsView,
       { cursor: string; reason: string } | null
     >,
   };
   // Per view, the 「加载更早」 read that is out: the page's failure when it was
   // asked, and whether the controller was seen reading it.
   const earlierAsks: Record<
-    RequestsView,
+    PaginatedRequestsView,
     { failure: string | null; busy: boolean } | null
   > = { records: null, logs: null, maintenance: null };
   const modelsUi = {
@@ -299,11 +299,13 @@ export function mountUmConsole(
             state.overview.trend,
           ]
         : route.page === "requests"
-          ? [
-              state.requests.page,
-              state.requests.logs.page,
-              state.requests.maintenance,
-            ]
+          ? route.view === "upstream"
+            ? [state.overview.upstream]
+            : [
+                state.requests.page,
+                state.requests.logs.page,
+                state.requests.maintenance,
+              ]
           : [state.models.access, state.models.catalog];
     const newest = Math.max(0, ...loads.map((l) => loaded(l)?.at ?? 0));
     const failed = loads.filter(
@@ -316,7 +318,7 @@ export function mountUmConsole(
     if (route.page === "overview")
       return overviewHtml(state.overview, overviewUi, chart);
     if (route.page === "requests")
-      return requestsHtml(state.requests, requestsUi as RequestsUi);
+      return requestsHtml(state.requests, requestsUi, state.overview.upstream);
     return modelsHtml(state.models, modelsUi as ModelsUi);
   }
 
@@ -622,7 +624,7 @@ export function mountUmConsole(
   }
   /** One 「加载更早」 read per view at a time; once the controller answers it
    *  (see update), the same cursor may be asked again. */
-  function earlier(view: RequestsView, cursor: string): void {
+  function earlier(view: PaginatedRequestsView, cursor: string): void {
     if (requestsUi.earlier[view] !== null) return;
     requestsUi.earlier[view] = cursor;
     requestsUi.earlierFailed[view] = null;
@@ -1166,6 +1168,7 @@ export function mountUmConsole(
       // newer failure, or when a read seen in flight stops (cancelled): the
       // button opens again, and after a failure the same cursor can be retried.
       for (const { id: view } of VIEWS) {
+        if (view === "upstream") continue;
         const cursor = requestsUi.earlier[view],
           ask = earlierAsks[view];
         if (cursor === null || ask === null) continue;

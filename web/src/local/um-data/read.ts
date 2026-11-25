@@ -512,6 +512,12 @@ export class UmDataReads extends UmDataState {
   // ---------------------------------------------------------------- requests
 
   protected ensureRequests(view: RequestsView, force: boolean): void {
+    if (view === "upstream") {
+      const { state } = this.state.overview.upstream;
+      if (force || state === "unwired" || state === "failed" || state === "stale")
+        void this.roleThen(() => this.readUpstreamFaults());
+      return;
+    }
     if (view === "logs") {
       const logsLoaded =
         this.logsLoadedFor === logQueryKey(this.state.requests.logs.query);
