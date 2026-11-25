@@ -155,7 +155,7 @@ impl Drop for FakeDisplay {
     }
 }
 
-pub fn recv_exact(stream: &mut TcpStream, size: usize) -> std::io::Result<Vec<u8>> {
+pub fn recv_exact(stream: &mut impl std::io::Read, size: usize) -> std::io::Result<Vec<u8>> {
     let mut data = Vec::with_capacity(size);
     let mut buffer = [0u8; 4096];
     while data.len() < size {

@@ -377,7 +377,7 @@ fn the_helper_socket_supplies_the_challenge_response() {
         novnc_root: temp.path().to_path_buf(),
         launcher_file: temp.path().join("launcher.html"),
         vnc_auth_socket: socket_path.to_string_lossy().to_string(),
-        ..DisplayConfig::default()
+        ..um_console::display_relay::DisplayConfig::default()
     };
     let relay = um_console::display_relay::DisplayRelay::new(config);
     let challenge: [u8; 16] = (0u8..16).collect::<Vec<u8>>().try_into().unwrap();
