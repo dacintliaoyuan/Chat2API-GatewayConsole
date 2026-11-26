@@ -306,6 +306,7 @@ impl LoginPage for FakePage {
 
 struct FakeFactoryState {
     page: Arc<FakePage>,
+    headful_page: Mutex<Option<Arc<FakePage>>>,
     requests: Mutex<Vec<LaunchRequest>>,
     cleanup_calls: AtomicUsize,
     closes: AtomicUsize,
@@ -326,6 +327,7 @@ impl FakeFactory {
         Arc::new(Self {
             state: Arc::new(FakeFactoryState {
                 page,
+                headful_page: Mutex::new(None),
                 requests: Mutex::new(Vec::new()),
                 cleanup_calls: AtomicUsize::new(0),
                 closes: AtomicUsize::new(0),
@@ -358,7 +360,16 @@ impl LoginBrowserFactory for FakeFactory {
             .expect("fake requests")
             .push(request.clone());
         Ok(Box::new(FakeBrowser {
-            page: Arc::clone(&self.state.page),
+            page: if request.headful {
+                self.state
+                    .headful_page
+                    .lock()
+                    .expect("headful page")
+                    .clone()
+                    .unwrap_or_else(|| Arc::clone(&self.state.page))
+            } else {
+                Arc::clone(&self.state.page)
+            },
             state: Arc::clone(&self.state),
         }))
     }
@@ -1744,6 +1755,70 @@ fn a_closed_visible_window_cancels_the_round() {
     let status = wait_for(&service, |status| status["state"] == json!("cancelled"));
     assert_eq!(status["error"], json!("window_closed"));
     assert_eq!(status["label"], json!("已取消登录"));
+}
+
+#[test]
+fn a_visible_request_takes_over_the_background_verification_in_the_same_round() {
+    let temp = TempDir::new("um-rust-visible-takeover-");
+    let page = FakePage::new("http://127.0.0.1:9", None);
+    page.account_prefilled.store(true, Ordering::SeqCst);
+    page.password_prefilled.store(true, Ordering::SeqCst);
+    page.submit_visible.store(true, Ordering::SeqCst);
+    *page.click_steps.lock().expect("click steps") = vec![
+        (trusted_umpass_url().to_string(), None),
+        (
+            "http://127.0.0.1:9".to_string(),
+            Some("pending-token".to_string()),
+        ),
+    ];
+    let headful_page = FakePage::new("http://127.0.0.1:9", None);
+    let probe = ManualProbe::new(vec![unknown_verdict(), unknown_verdict()]);
+    let sink = Arc::new(FakeSink::default());
+    let (service, factory) = login_service_with_probe(
+        &temp,
+        page.clone(),
+        probe.clone(),
+        sink.clone(),
+        |config| {
+            config.login_timeout = Duration::from_secs(8);
+            config.max_sessions = 1;
+        },
+    );
+    *factory.state.headful_page.lock().expect("headful page") = Some(headful_page.clone());
+
+    service.start_explicit(false);
+    let background = wait_for(&service, |status| status["login"]["phase"] == "verifying_login");
+    assert_eq!(page.submit_clicks(), 1);
+    assert!(!factory.requests()[0].headful);
+    write_display_marker(&temp);
+    for _ in 0..2 {
+        let joined = service.start_explicit(true);
+        assert_eq!(
+            joined["recovery"]["round"],
+            background["recovery"]["round"]
+        );
+        assert_eq!(
+            joined["login_window_deadline_epoch"],
+            background["login_window_deadline_epoch"]
+        );
+    }
+    wait_until(|| factory.requests().len() >= 2);
+    assert!(factory.requests()[1].headful);
+    assert_eq!(factory.closes(), 1);
+    assert!(acquire_profile_lock(&temp.path().join("profile")).is_err());
+    assert!(!temp.path().join("token.json").exists());
+
+    // The reopened profile need not expose localStorage immediately. The
+    // candidate already acquired by this round still needs its own verdict.
+    probe.release();
+    let restored = wait_for(&service, |status| status["state"] == "valid");
+    assert_eq!(restored["recovery"]["round"], background["recovery"]["round"]);
+    assert_eq!(restored["recovery"]["last_submit_count"], 1);
+    assert_eq!(restored["recovery"]["session_starts"], 1);
+    assert_eq!(factory.requests().len(), 2);
+    assert_eq!(factory.closes(), 2);
+    assert_eq!(headful_page.submit_clicks(), 0);
+    assert_eq!(sink.published(), vec![("pending-token".to_string(), None)]);
 }
 
 #[test]

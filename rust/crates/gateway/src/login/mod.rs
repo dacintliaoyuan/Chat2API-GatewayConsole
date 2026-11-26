@@ -1827,7 +1827,7 @@ fn run_browser_session(
         };
     }
     let headful = visible || display.is_some();
-    let request = LaunchRequest {
+    let mut request = LaunchRequest {
         executable: browser_path,
         profile_dir: inner.config.profile_dir.clone(),
         headful,
@@ -1835,15 +1835,15 @@ fn run_browser_session(
         initial_url: inner.config.base_url.clone(),
     };
     let mut browser = match inner.factory.launch(&request) {
-        Ok(browser) => browser,
+        Ok(browser) => Some(browser),
         Err(error) => {
             return LoginOutcome::Unavailable {
                 reason: error.reason,
             }
         }
     };
-    let outcome = drive_login(inner, round, session, browser.page(), visible);
-    let close_error = browser.close().err();
+    let outcome = drive_login(inner, round, session, &mut browser, &mut request, visible);
+    let close_error = browser.as_mut().and_then(|browser| browser.close().err());
     drop(browser);
     drop(lock);
     match outcome {
@@ -1865,13 +1865,7 @@ fn run_browser_session(
     }
 }
 
-fn drive_login(
-    inner: &Arc<LoginInner>,
-    round: u64,
-    session: &Arc<LoginSession>,
-    page: &dyn LoginPage,
-    visible: bool,
-) -> LoginOutcome {
+fn navigate_login_page(inner: &Arc<LoginInner>, round: u64, page: &dyn LoginPage) {
     let mut navigation_error = None;
     for _ in 0..inner.config.navigation_attempts.max(1) {
         if page.bring_to_front().is_err() {
@@ -1897,16 +1891,68 @@ fn drive_login(
             None,
         );
     }
+}
 
+/// Change presentation with the existing profile lock held. Chromium's
+/// headless flag belongs to the process and cannot be changed via DevTools.
+fn reopen_visible_browser(
+    inner: &LoginInner,
+    session: &LoginSession,
+    browser: &mut Option<Box<dyn LoginBrowser>>,
+    request: &mut LaunchRequest,
+) -> Result<(), LoginOutcome> {
+    request.display = manual_display(&inner.config.display_file);
+    if request.display.is_none() && !visible_login_supported() {
+        return Err(LoginOutcome::Unavailable {
+            reason: "visible_login_unavailable".to_string(),
+        });
+    }
+    let mut previous = browser.take().expect("active headless browser");
+    previous.close().map_err(|detail| LoginOutcome::Terminal {
+        reason: format!("browser_cleanup_failed: {detail}"),
+    })?;
+    drop(previous);
+    if session.cancel.load(Ordering::SeqCst) {
+        return Err(LoginOutcome::Cancelled {
+            reason: "cancelled".to_string(),
+        });
+    }
+    if Instant::now() >= session.deadline {
+        return Err(LoginOutcome::Manual {
+            reason: "timeout".to_string(),
+        });
+    }
+    request.headful = true;
+    *browser = Some(
+        inner
+            .factory
+            .launch(request)
+            .map_err(|error| LoginOutcome::Unavailable {
+                reason: error.reason,
+            })?,
+    );
+    Ok(())
+}
+
+fn drive_login(
+    inner: &Arc<LoginInner>,
+    round: u64,
+    session: &Arc<LoginSession>,
+    browser: &mut Option<Box<dyn LoginBrowser>>,
+    request: &mut LaunchRequest,
+    mut visible: bool,
+) -> LoginOutcome {
+    let page = browser.as_ref().expect("active login browser").page();
+    navigate_login_page(inner, round, page);
     let deadline = session.deadline;
     let mut idle_deadline = Instant::now() + inner.config.idle_timeout;
     let mut last_url = page.url();
     let mut last_token: Option<String> = None;
     let mut rejected_tokens: HashSet<String> = HashSet::new();
     let mut verifying: Option<String> = None;
+    let mut use_pending_candidate = false;
     let mut verification_retries = 0;
     let mut next_verification = Instant::now();
-    let recheck_headless = !visible && inner.config.role == Role::Local;
     let mut clicks = HashMap::new();
     let mut stage_seen: HashMap<String, Instant> = HashMap::new();
     let mut manual_reason: Option<String> = None;
@@ -1914,7 +1960,13 @@ fn drive_login(
     let mut duo_manual_published = false;
     // #101: the UMPASS form may be submitted automatically at most once per
     // round. The submit count and the observed form state are part of the status.
-    let mut auto_submissions = 0usize;
+    let mut auto_submissions = inner
+        .state
+        .lock()
+        .expect("login state poisoned")
+        .login
+        .as_ref()
+        .map_or(0, |progress| progress.submit_count);
     let mut last_click_swallowed = false;
     let mut saw_umpass_form = false;
     let mut manual_account_takeover = false;
@@ -1925,6 +1977,42 @@ fn drive_login(
                 reason: "cancelled".to_string(),
             };
         }
+        if !visible
+            && inner.config.role == Role::Local
+            && inner.state.lock().expect("login state poisoned").recovery.visible
+        {
+            visible = true;
+            if !request.headful {
+                if let Err(outcome) = reopen_visible_browser(inner, session, browser, request) {
+                    return outcome;
+                }
+                let page = browser.as_ref().expect("active visible browser").page();
+                navigate_login_page(inner, round, page);
+                if session.cancel.load(Ordering::SeqCst) {
+                    return LoginOutcome::Cancelled {
+                        reason: "cancelled".to_string(),
+                    };
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                // Continue verifying the candidate already acquired in this
+                // round, even if the new page has yet to restore localStorage.
+                use_pending_candidate = verifying.is_some();
+                next_verification = Instant::now();
+                idle_deadline = Instant::now() + inner.config.idle_timeout;
+                last_url = page.url();
+                if !use_pending_candidate {
+                    clicks.clear();
+                    stage_seen.clear();
+                    manual_reason = None;
+                    duo_manual_since = None;
+                    duo_manual_published = false;
+                }
+            }
+        }
+        let page = browser.as_ref().expect("active login browser").page();
+        let recheck_headless = !visible && inner.config.role == Role::Local;
         if let Some(outcome) = check_login_window(page, visible) {
             return outcome;
         }
@@ -1933,7 +2021,14 @@ fn drive_login(
                 reason: "idle_timeout".to_string(),
             };
         }
-        let token = page.read_token();
+        let token = match page.read_token() {
+            Some(token) => {
+                use_pending_candidate = false;
+                Some(token)
+            }
+            None if use_pending_candidate => verifying.clone(),
+            None => None,
+        };
         if let Some(token) = token.as_ref() {
             if last_token.as_ref() != Some(token) {
                 last_token = Some(token.clone());
@@ -1963,7 +2058,7 @@ fn drive_login(
                 }
             }
             if !rejected_tokens.contains(token) && Instant::now() >= next_verification {
-                let verdict = if recheck_headless {
+                let verdict = if recheck_headless || visible {
                     inner.probe.classify_with_budget(
                         token,
                         deadline.saturating_duration_since(Instant::now()),
@@ -1971,7 +2066,10 @@ fn drive_login(
                 } else {
                     inner.probe.classify(token)
                 };
-                if recheck_headless && Instant::now() >= deadline {
+                if let Some(outcome) = check_login_window(page, visible) {
+                    return outcome;
+                }
+                if (recheck_headless || visible) && Instant::now() >= deadline {
                     return LoginOutcome::VerificationUnknown {
                         reason: "verification_timeout".to_string(),
                     };

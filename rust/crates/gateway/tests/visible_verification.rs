@@ -23,6 +23,7 @@ use um_gateway::login::{
 struct CountingFactory {
     inner: SystemBrowserFactory,
     launches: AtomicUsize,
+    headful_launches: AtomicUsize,
     closes: Arc<AtomicUsize>,
 }
 
@@ -31,6 +32,7 @@ impl CountingFactory {
         Arc::new(Self {
             inner: SystemBrowserFactory,
             launches: AtomicUsize::new(0),
+            headful_launches: AtomicUsize::new(0),
             closes: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -67,7 +69,13 @@ impl LoginBrowserFactory for CountingFactory {
 
     fn launch(&self, request: &LaunchRequest) -> Result<Box<dyn LoginBrowser>, LoginFailure> {
         self.launches.fetch_add(1, Ordering::SeqCst);
-        let inner = self.inner.launch(request)?;
+        let mut request = request.clone();
+        // The login driver navigates the fixture after attaching to DevTools.
+        request.initial_url = "about:blank".to_string();
+        let inner = self.inner.launch(&request)?;
+        if request.headful {
+            self.headful_launches.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(Box::new(CountingBrowser {
             inner,
             closes: Arc::clone(&self.closes),
@@ -82,13 +90,15 @@ impl LoginBrowserFactory for CountingFactory {
 struct ShortOutageProbe {
     calls: AtomicUsize,
     first_call: Mutex<Option<Instant>>,
+    outage: Duration,
 }
 
 impl ShortOutageProbe {
-    fn new() -> Arc<Self> {
+    fn new(outage: Duration) -> Arc<Self> {
         Arc::new(Self {
             calls: AtomicUsize::new(0),
             first_call: Mutex::new(None),
+            outage,
         })
     }
 
@@ -102,7 +112,7 @@ impl CredentialProbe for ShortOutageProbe {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let mut first_call = self.first_call.lock().expect("probe first call");
         let first = *first_call.get_or_insert_with(Instant::now);
-        if first.elapsed() < Duration::from_secs(2) {
+        if first.elapsed() < self.outage {
             CredentialVerdict::unknown("network_error", None)
         } else {
             CredentialVerdict::valid(200)
@@ -160,7 +170,7 @@ fn serve_token_page() -> (String, Arc<AtomicBool>) {
                     break;
                 }
             }
-            let body = "<!doctype html><script>\
+            let body = "<!doctype html><title>UM verification fixture</title><script>\
                         localStorage.setItem('token','pending-token')\
                         </script>";
             let response = format!(
@@ -204,10 +214,20 @@ fn login_config(base_url: String, temp: &support::TempDir) -> LoginConfig {
 #[test]
 #[ignore = "opens a real visible Edge window; only uses an isolated profile and loopback fixture"]
 fn a_visible_edge_window_survives_a_short_verification_outage() {
+    check_visible_window_during_verification(false);
+}
+
+#[test]
+#[ignore = "opens a real visible Edge window; only uses an isolated profile and loopback fixture"]
+fn a_visible_request_reopens_the_background_edge_in_the_same_round() {
+    check_visible_window_during_verification(true);
+}
+
+fn check_visible_window_during_verification(takeover: bool) {
     let temp = support::TempDir::new("um-rust-visible-window-");
     let (base, stopped) = serve_token_page();
     let factory = CountingFactory::new();
-    let probe = ShortOutageProbe::new();
+    let probe = ShortOutageProbe::new(Duration::from_secs(if takeover { 10 } else { 2 }));
     let sink = Arc::new(RecordingSink::default());
     let service = LoginService::new(
         login_config(base, &temp),
@@ -216,13 +236,32 @@ fn a_visible_edge_window_survives_a_short_verification_outage() {
         sink.clone(),
     );
 
-    service.start_explicit(true);
+    let started = service.start_explicit(!takeover);
+    if takeover {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let status = service.status();
+            if status["login"]["phase"] == "verifying_login" {
+                assert_eq!(factory.headful_launches.load(Ordering::SeqCst), 0);
+                let joined = service.start_explicit(true);
+                assert_eq!(joined["recovery"]["round"], started["recovery"]["round"]);
+                assert_eq!(joined["login_window_deadline_epoch"], started["login_window_deadline_epoch"]);
+                break;
+            }
+            assert!(Instant::now() < deadline, "headless Edge did not reach verification: {status}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let expected_launches = if takeover { 2 } else { 1 };
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let status = service.status();
-        if status["login"]["phase"] == json!("verifying_login") && probe.calls() >= 2 {
+        if status["login"]["phase"] == json!("verifying_login")
+            && probe.calls() >= 2
+            && factory.headful_launches.load(Ordering::SeqCst) == 1
+        {
             assert_eq!(status["state"], json!("logging_in"));
-            assert_eq!(factory.launches(), 1, "核验复查期间不得重开窗口");
+            assert_eq!(factory.launches(), expected_launches, "核验复查期间不得重开可见窗口");
             assert!(
                 !temp.path().join("token.json").exists(),
                 "未核验的凭据不得落盘"
@@ -252,8 +291,9 @@ fn a_visible_edge_window_survives_a_short_verification_outage() {
         );
         thread::sleep(Duration::from_millis(200));
     }
-    assert_eq!(factory.launches(), 1, "全程只启动一个 Edge 窗口");
-    assert_eq!(factory.closes(), 1, "核验通过后才正常关闭窗口");
+    assert_eq!(factory.launches(), expected_launches);
+    assert_eq!(factory.closes(), expected_launches);
+    assert_eq!(service.status()["recovery"]["round"], started["recovery"]["round"]);
     assert_eq!(sink.tokens(), vec!["pending-token".to_string()]);
     let lock =
         acquire_profile_lock(&temp.path().join("profile")).expect("本轮结束后必须释放 profile 锁");
