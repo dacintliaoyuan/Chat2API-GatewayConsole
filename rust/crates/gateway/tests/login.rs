@@ -30,8 +30,8 @@ use um_gateway::{GatewayServer, ServerHandle};
 use um_gateway::login::history::read_records;
 
 use support::{
-    client_request, legacy_share_config, ChatAttempt, ChatStub, ClientRequest, StubUpstream,
-    TempDir, CONTROL_TOKEN, SHARE_SECRET, STUB_TOKEN,
+    client_request, legacy_share_config, ChatAttempt, ChatStub, ClientRequest, StubBehaviour,
+    StubUpstream, TempDir, CONTROL_TOKEN, SHARE_SECRET, STUB_TOKEN,
 };
 
 struct FakePage {
@@ -3425,6 +3425,65 @@ fn a_business_401_starts_one_background_round_and_later_requests_use_the_restore
 }
 
 #[test]
+fn a_recovered_credential_logs_its_verification_and_first_rejection() {
+    let temp = TempDir::new("um-rust-reauth-credential-log-");
+    let stub = StubUpstream::start();
+    let new_token = "fixture.eyJpYXQiOjE3MDAwMDAwMDAsImV4cCI6NDEwMjQ0NDgwMH0.signature";
+    let page = FakePage::new("http://127.0.0.1:9", Some(new_token));
+    let log_path = temp.path().join("service.log");
+    let mut config = reauth_gateway_config(&temp, &stub.url());
+    config.service_log = Some(log_path.clone());
+    let server = GatewayServer::start_with_login(
+        config,
+        FakeFactory::new(page),
+        ScriptedProbe::valid(),
+    )
+    .expect("start isolated gateway");
+
+    let started = start_background_round(&server);
+    wait_for_status(&server, |status| status["state"] == "valid");
+    stub.set(StubBehaviour {
+        models_status: 401,
+        ..StubBehaviour::default()
+    });
+    let verify = ClientRequest::get("/admin/auth/verify").header("X-Admin-Control", CONTROL_TOKEN);
+    for _ in 0..2 {
+        let response = client_request(server.addr(), &verify).expect("active verification");
+        assert_eq!(response.json()["upstream_status"], 401);
+    }
+    let ready = client_request(server.addr(), &ClientRequest::get("/ready")).expect("readiness");
+    assert_eq!(ready.status, 503);
+    assert_eq!(ready.json()["upstream_status"], 401);
+
+    let log = fs::read_to_string(log_path).expect("credential lifecycle runtime log");
+    assert!(!log.contains(new_token));
+    let rows: Vec<Value> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let verified = rows
+        .iter()
+        .find(|row| row["event"] == "um_credential_verified")
+        .expect("verification event");
+    let rejected: Vec<_> = rows
+        .iter()
+        .filter(|row| row["event"] == "um_credential_first_rejected")
+        .collect();
+    assert_eq!(rejected.len(), 1, "{rows:?}");
+    let rejected = rejected[0];
+    assert_eq!(rejected["round"], started["recovery"]["round"]);
+    assert_eq!(rejected["round"], verified["round"]);
+    assert_eq!(rejected["round_started_epoch"], verified["round_started_epoch"]);
+    assert_eq!(rejected["token_iat"], 1_700_000_000);
+    assert_eq!(rejected["verified_epoch"], verified["verified_epoch"]);
+    assert_eq!(rejected["upstream_status"], 401);
+    assert!(
+        rejected["first_rejected_epoch"].as_f64().unwrap()
+            >= verified["verified_epoch"].as_f64().unwrap()
+    );
+}
+
+#[test]
 fn a_late_401_for_the_previous_bearer_retries_with_the_already_published_bearer() {
     let temp = TempDir::new("um-rust-reauth-late-401-");
     let stub = ChatStub::start();
@@ -3439,23 +3498,39 @@ fn a_late_401_for_the_previous_bearer_retries_with_the_already_published_bearer(
             body: chat_success(),
         },
     ]);
-    let page = FakePage::new("http://127.0.0.1:9", Some("fresh-token"));
-    let factory = FakeFactory::new(page);
-    let config = reauth_gateway_config(&temp, &stub.url());
+    let page = FakePage::new("http://127.0.0.1:9", Some(STUB_TOKEN));
+    let factory = FakeFactory::new(page.clone());
+    let log_path = temp.path().join("service.log");
+    let mut config = reauth_gateway_config(&temp, &stub.url());
+    config.service_log = Some(log_path.clone());
     let server = GatewayServer::start_with_login(config, factory.clone(), ScriptedProbe::valid())
         .expect("start reauth gateway");
+    let first = start_background_round(&server);
+    wait_for_status(&server, |status| status["state"] == "valid");
+    page.set_token(Some("fresh-token"));
+    page.closed.store(false, Ordering::SeqCst);
     let address = server.addr();
     let request = thread::spawn(move || client_request(address, &chat_request()).unwrap());
     wait_for_chat_attempts(&stub, 1);
     start_background_round(&server);
     wait_for_status(&server, |status| status["state"] == "valid");
     assert_eq!(request.join().unwrap().status, 200);
-    assert_eq!(factory.requests().len(), 1);
+    assert_eq!(factory.requests().len(), 2);
     let seen = stub.seen();
     let stale = format!("Bearer {STUB_TOKEN}");
     assert_eq!(seen[0].authorization.as_deref(), Some(stale.as_str()));
     assert_eq!(seen[1].authorization.as_deref(), Some("Bearer fresh-token"));
-    assert_eq!(auth_status(&server)["recovery"]["round"], 1);
+    let status = auth_status(&server);
+    assert_eq!(status["recovery"]["round"], 2);
+    assert_eq!(status["state"], "valid");
+    let rows = fs::read_to_string(log_path).expect("runtime log");
+    let rejected: Vec<Value> = rows
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row["event"] == "um_credential_first_rejected")
+        .collect();
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert_eq!(rejected[0]["round"], first["recovery"]["round"]);
 }
 
 #[test]
@@ -3621,6 +3696,94 @@ fn a_rejected_watch_probe_starts_one_background_round_with_its_source() {
         "{status}"
     );
     assert_eq!(factory.requests().len(), 1);
+}
+
+#[test]
+fn an_expired_login_cap_wakes_the_watch_and_reopens_one_background_round() {
+    check_login_cap_release(401, false, "rejected", 2);
+}
+
+#[test]
+fn an_expired_login_cap_clears_after_a_valid_probe() {
+    check_login_cap_release(200, false, "valid", 1);
+}
+
+#[test]
+fn an_expired_login_cap_backs_off_an_unknown_probe_without_logging_in() {
+    check_login_cap_release(503, false, "unknown", 1);
+}
+
+#[test]
+fn an_expired_login_cap_backs_off_a_disconnected_probe_without_logging_in() {
+    check_login_cap_release(200, true, "unknown", 1);
+}
+
+fn check_login_cap_release(
+    upstream_status: u16,
+    drop_connection: bool,
+    verdict: &str,
+    expected_round: u64,
+) {
+    let temp = TempDir::new("um-rust-reauth-cap-watch-");
+    let stub = StubUpstream::start();
+    let page = FakePage::new("http://127.0.0.1:9", Some(STUB_TOKEN));
+    let factory = FakeFactory::new(page.clone());
+    let mut config = reauth_gateway_config(&temp, &stub.url());
+    config.auth_watch_interval = Some(Duration::from_millis(450));
+    config.reauth_attempt_window = Duration::from_millis(1700);
+    config.reauth_max_attempts_per_window = 1;
+    let server = GatewayServer::start_with_login(config, factory.clone(), ScriptedProbe::valid())
+        .expect("start isolated gateway");
+
+    start_background_round(&server);
+    wait_for_status(&server, |status| status["state"] == json!("valid"));
+    page.set_token(Some("fresh-fixture-token"));
+    page.closed.store(false, Ordering::SeqCst);
+    stub.set(StubBehaviour {
+        models_status: 401,
+        ..StubBehaviour::default()
+    });
+    let refused = wait_for_status(&server, |status| {
+        status["error"] == json!("reauth_refused:global_attempt_cap")
+            && status["watch"]["rounds"].as_u64().unwrap_or(0) >= 2
+    });
+    assert_eq!(refused["recovery"]["round"], json!(1));
+    assert_eq!(factory.requests().len(), 1);
+    let release = refused["recovery"]["next_attempt_epoch"]
+        .as_f64()
+        .expect("quota release time");
+    let watch_due = refused["watch"]["next_round_due"]
+        .as_f64()
+        .expect("next watch time");
+
+    stub.set(StubBehaviour {
+        models_status: upstream_status,
+        drop_connection,
+        ..StubBehaviour::default()
+    });
+    let status = wait_for_status(&server, |status| {
+        status["watch"]["last_round_epoch"].as_f64().unwrap_or(0.0) >= release
+            && status["watch"]["last_round_outcome"] == json!(verdict)
+            && status["recovery"]["round"] == json!(expected_round)
+            && status["error"] != json!("reauth_refused:global_attempt_cap")
+    });
+    assert!(
+        (watch_due - release).abs() < 0.05,
+        "published watch time must match quota release: {refused}"
+    );
+    if expected_round == 2 {
+        wait_for_browser_launches(&factory, 2);
+        assert_eq!(status["recovery"]["trigger_source"], json!("auth_watch"));
+        assert!(!factory.requests()[1].headful);
+        stub.set(StubBehaviour::default());
+        wait_for_status(&server, |status| status["state"] == "valid");
+        let ready = client_request(server.addr(), &ClientRequest::get("/ready")).expect("readiness");
+        assert_eq!(ready.status, 200);
+    } else {
+        assert_eq!(factory.requests().len(), 1);
+        assert_eq!(status["recovery"]["next_attempt_epoch"], Value::Null);
+        assert_eq!(status["state"], json!(verdict));
+    }
 }
 
 #[test]

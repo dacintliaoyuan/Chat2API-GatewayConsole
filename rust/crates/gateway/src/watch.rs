@@ -23,6 +23,7 @@ struct WatchRound {
     last_round_epoch: Option<f64>,
     last_round_outcome: Option<String>,
     next_round_interval: Option<Duration>,
+    quota_recheck_epoch: Option<f64>,
     rounds: u64,
 }
 
@@ -68,6 +69,13 @@ impl WatchStatus {
         round.rounds = round.rounds.saturating_add(1);
     }
 
+    pub(crate) fn set_quota_recheck(&self, epoch: Option<f64>) {
+        self.round
+            .lock()
+            .expect("watch status poisoned")
+            .quota_recheck_epoch = epoch;
+    }
+
     /// The additive `watch` object served by `/admin/auth/status` and `/health`.
     pub fn snapshot(&self) -> Value {
         let round = self.round.lock().expect("watch status poisoned");
@@ -75,6 +83,10 @@ impl WatchStatus {
             .last_round_epoch
             .zip(round.next_round_interval)
             .map(|(epoch, interval)| epoch + interval.as_secs_f64());
+        let next_round_due = match (next_round_due, round.quota_recheck_epoch) {
+            (Some(regular), Some(quota)) => Some(regular.min(quota)),
+            (regular, quota) => regular.or(quota),
+        };
         json!({
             "thread_alive": self.is_alive(),
             "last_round_epoch": round.last_round_epoch,

@@ -4,22 +4,23 @@
 //! `readiness_snapshot`, the `/v1/version` handler and `list_models`). Missing
 //! observations stay `null` and are never folded into 0/false.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use serde_json::{json, Number, Value};
 use sha2::{Digest, Sha256};
 
 use crate::config::{
     parse_upstream_base_url, upstream_host_header, upstream_uses_tls, ConfigError, GatewayConfig, Role,
 };
 use crate::error::GatewayError;
+use crate::event_log::EventLog;
 use crate::http::Response;
-use crate::login::{CredentialEvidence, CredentialSink};
+use crate::login::{CredentialEvidence, CredentialSink, VerifiedLogin};
 use crate::tls::{self, UpstreamStream};
 use crate::upstream_fault::{
     fault_class_of_status, summarize_error_text, FaultClass, FaultObservation, FaultSource,
@@ -407,6 +408,8 @@ pub struct ProxyState {
     bearer: Arc<Mutex<String>>,
     local_recovery: bool,
     bearer_rejection: Mutex<Option<BearerRejection>>,
+    verified_bearers: Mutex<VecDeque<VerifiedBearer>>,
+    pub(crate) event_log: Arc<EventLog>,
     api_key: Mutex<Option<String>>,
     api_key_rejected: AtomicBool,
     credential_observation: Mutex<Option<StoredCredentialObservation>>,
@@ -422,6 +425,13 @@ pub struct ProxyState {
     faults: UpstreamFaultLog,
     admin: crate::admin::AdminState,
     pub(crate) recovery: Option<crate::upstream_recovery::Recovery>,
+}
+
+struct VerifiedBearer {
+    fingerprint: [u8; 32],
+    login: VerifiedLogin,
+    issued_epoch: Option<Number>,
+    first_rejection_logged: bool,
 }
 
 impl ProxyState {
@@ -442,6 +452,8 @@ impl ProxyState {
             bearer,
             local_recovery: config.role == Role::Local,
             bearer_rejection: Mutex::new(None),
+            verified_bearers: Mutex::new(VecDeque::new()),
+            event_log: Arc::new(EventLog::new(config.service_log.clone())),
             api_key: Mutex::new(None),
             api_key_rejected: AtomicBool::new(false),
             credential_observation: Mutex::new(None),
@@ -756,11 +768,10 @@ impl ProxyState {
         let stale_success = self.recovery.is_some()
             && observation.verdict == "valid"
             && self.upstream_credential() != used_credential;
-        let stale_rejection = remember_rejection
-            && !used_credential.api_key
+        let stale_rejection = !used_credential.api_key
             && observation.verdict == "rejected"
             && observation.upstream_status.is_some_and(|status| {
-                !self.record_bearer_rejection(&used_credential.value, status)
+                !self.observe_bearer_rejection(&used_credential.value, status, remember_rejection)
             });
         if stale_success || stale_rejection {
             return CredentialObservation {
@@ -1127,19 +1138,41 @@ impl ProxyState {
 
     /// Return false for an observation that completed after the bearer changed.
     pub(crate) fn record_bearer_rejection(&self, used: &str, status: u16) -> bool {
+        self.observe_bearer_rejection(used, status, true)
+    }
+
+    fn observe_bearer_rejection(&self, used: &str, status: u16, remember: bool) -> bool {
         if !self.local_recovery || used.is_empty() {
             return true;
         }
         let bearer = self.bearer.lock().expect("bearer poisoned");
+        let fingerprint: [u8; 32] = Sha256::digest(used.as_bytes()).into();
+        let now = epoch_now();
+        if self.event_log.enabled() {
+            let mut verified = self.verified_bearers.lock().expect("verified bearers poisoned");
+            if let Some(record) = verified.iter_mut().rev().find(|row| row.fingerprint == fingerprint) {
+                if !record.first_rejection_logged {
+                    self.event_log.credential_lifecycle(
+                        &record.login,
+                        record.issued_epoch.as_ref(),
+                        Some((now, status)),
+                    );
+                    record.first_rejection_logged = true;
+                }
+            }
+        }
         if bearer.as_str() != used {
             return false;
+        }
+        if !remember {
+            return true;
         }
         let mut rejection = self.bearer_rejection.lock().expect("bearer rejection poisoned");
         if rejection.is_none() {
             *rejection = Some(BearerRejection {
-                fingerprint: Sha256::digest(used.as_bytes()).into(),
+                fingerprint,
                 status,
-                before_expiry: crate::auth_state::rejected_before_expiry(used, epoch_now()),
+                before_expiry: crate::auth_state::rejected_before_expiry(used, now),
             });
         }
         true
@@ -1248,6 +1281,10 @@ impl ProxyState {
     /// Publish a newly committed credential into the running process.
     pub fn set_bearer(&self, token: &str) {
         let mut bearer = self.bearer.lock().expect("bearer poisoned");
+        self.replace_bearer(&mut bearer, token);
+    }
+
+    fn replace_bearer(&self, bearer: &mut String, token: &str) {
         if bearer.as_str() != token {
             *bearer = token.to_string();
             *self.bearer_rejection.lock().expect("bearer rejection poisoned") = None;
@@ -1367,17 +1404,34 @@ fn explicit_outage_summary(text: &str) -> Option<String> {
 impl CredentialSink for ProxyState {
     fn publish_credential(&self, token: &str, api_key: Option<&str>) {
         self.set_bearer(token);
-        if let Some(api_key) = api_key {
-            let api_key = api_key.trim();
-            let mut stored = self.api_key.lock().expect("api key poisoned");
-            let changed = stored.as_deref() != (!api_key.is_empty()).then_some(api_key);
-            *stored = (!api_key.is_empty()).then(|| api_key.to_string());
-            drop(stored);
-            if changed {
-                self.api_key_rejected.store(false, Ordering::SeqCst);
+        self.publish_login_api_key(api_key);
+    }
+
+    fn publish_verified_credential(&self, token: &str, api_key: Option<&str>, login: VerifiedLogin) {
+        {
+            let mut bearer = self.bearer.lock().expect("bearer poisoned");
+            self.replace_bearer(&mut bearer, token);
+            if self.local_recovery && self.event_log.enabled() {
+                let issued_epoch = crate::auth_state::jwt_payload(token)
+                    .and_then(|claims| claims.get("iat").and_then(Value::as_number).cloned());
+                let fingerprint = Sha256::digest(token.as_bytes()).into();
+                let mut verified = self.verified_bearers.lock().expect("verified bearers poisoned");
+                if !verified.iter().any(|record| record.fingerprint == fingerprint) {
+                    self.event_log.credential_lifecycle(&login, issued_epoch.as_ref(), None);
+                    // Keep recently replaced credentials for in-flight responses.
+                    if verified.len() == 16 {
+                        verified.pop_front();
+                    }
+                    verified.push_back(VerifiedBearer {
+                        fingerprint,
+                        login,
+                        issued_epoch,
+                        first_rejection_logged: false,
+                    });
+                }
             }
         }
-        self.invalidate_models();
+        self.publish_login_api_key(api_key);
     }
 
     fn credential_evidence(&self) -> CredentialEvidence {
@@ -1395,6 +1449,23 @@ impl CredentialSink for ProxyState {
         }
         Some((rejection.status, rejection.before_expiry))
     }
+}
+
+impl ProxyState {
+    fn publish_login_api_key(&self, api_key: Option<&str>) {
+        if let Some(api_key) = api_key {
+            let api_key = api_key.trim();
+            let mut stored = self.api_key.lock().expect("api key poisoned");
+            let changed = stored.as_deref() != (!api_key.is_empty()).then_some(api_key);
+            *stored = (!api_key.is_empty()).then(|| api_key.to_string());
+            drop(stored);
+            if changed {
+                self.api_key_rejected.store(false, Ordering::SeqCst);
+            }
+        }
+        self.invalidate_models();
+    }
+
 }
 
 /// Python `Proxy.list_models` default catalog: append one virtual variant per

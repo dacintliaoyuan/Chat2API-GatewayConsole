@@ -11,10 +11,12 @@ use std::fs::OpenOptions;
 use std::io::{self, Cursor, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
 
 use chrono::{Local, SecondsFormat, Utc};
-use serde_json::json;
+use serde_json::{json, Number};
+
+use crate::login::VerifiedLogin;
 
 /// The retry counters of one logical request.
 ///
@@ -91,6 +93,34 @@ impl EventLog {
             "error_body": evidence.error_body,
             "stream_options": evidence.stream_options,
             "retry_without_stream_options": evidence.retry_without_stream_options,
+        }));
+    }
+
+    pub(crate) fn credential_lifecycle(
+        &self,
+        login: &VerifiedLogin,
+        issued_epoch: Option<&Number>,
+        rejection: Option<(f64, u16)>,
+    ) {
+        let verified_epoch = login
+            .verified_at
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|time| time.as_secs_f64());
+        self.append_event(json!({
+            "time": Local::now().to_rfc3339_opts(SecondsFormat::Secs, false),
+            "service": "chat2api",
+            "event": if rejection.is_some() {
+                "um_credential_first_rejected"
+            } else {
+                "um_credential_verified"
+            },
+            "round": login.round,
+            "round_started_epoch": login.round_started_epoch,
+            "token_iat": issued_epoch,
+            "verified_epoch": verified_epoch,
+            "first_rejected_epoch": rejection.map(|(epoch, _)| epoch),
+            "upstream_status": rejection.map(|(_, status)| status),
         }));
     }
 

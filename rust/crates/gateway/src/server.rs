@@ -268,7 +268,7 @@ impl GatewayServer {
         let local_api_key = config.local_api_key.clone();
         let require_local_api_key = !local_api_key.is_empty();
         let ledger = Arc::new(Ledger::new(config.usage_log.clone()));
-        let event_log = Arc::new(EventLog::new(config.service_log.clone()));
+        let event_log = Arc::clone(&proxy.event_log);
         let desktop_drain = config.desktop_instance.then(Mutex::<DesktopDrain>::default);
         let state = Arc::new(AppState {
             config: config.clone(),
@@ -406,11 +406,17 @@ fn spawn_auth_watch(state: Arc<AppState>, shutdown: Arc<AtomicBool>) -> JoinHand
             }
             let recovery = state.proxy.recovery.as_ref();
             let mut shared_probe = None;
+            let mut quota_check = None;
             while !shutdown.load(Ordering::SeqCst) {
                 let now = Instant::now();
                 shared_probe = recovery.and_then(|gate| gate.take_probe(now));
-                let remaining = next_probe.saturating_duration_since(now);
-                if shared_probe.is_some() || remaining.is_zero() {
+                let quota_deadline = state.login.as_ref().and_then(|login| login.quota_recheck_at());
+                quota_check = quota_deadline.filter(|deadline| {
+                    *deadline <= now
+                        && state.login.as_ref().is_some_and(|login| login.begin_quota_recheck(*deadline))
+                });
+                let wake_at = quota_deadline.map_or(next_probe, |quota| next_probe.min(quota));
+                if shared_probe.is_some() || quota_check.is_some() || next_probe <= now {
                     break;
                 }
                 let tick = if recovery.is_some() {
@@ -418,7 +424,12 @@ fn spawn_auth_watch(state: Arc<AppState>, shutdown: Arc<AtomicBool>) -> JoinHand
                 } else {
                     Duration::from_secs(1)
                 };
-                thread::sleep(remaining.min(tick));
+                let remaining = wake_at.saturating_duration_since(now);
+                thread::sleep(if remaining.is_zero() {
+                    tick
+                } else {
+                    remaining.min(tick)
+                });
             }
             if shutdown.load(Ordering::SeqCst) {
                 break;
@@ -435,9 +446,9 @@ fn spawn_auth_watch(state: Arc<AppState>, shutdown: Arc<AtomicBool>) -> JoinHand
                 .get("upstream_status")
                 .and_then(Value::as_u64)
                 .map(|value| value as u16);
-            if let Some(login) = &state.login {
-                login.note_probe(verdict, reason, upstream_status);
-            }
+            let current_probe = state.login.as_ref().map_or(true, |login| {
+                login.note_watch_probe(verdict, reason, upstream_status, quota_check)
+            });
             if let Some((gate, generation)) = recovery.zip(shared_probe) {
                 gate.finish_probe(
                     generation,
@@ -450,7 +461,7 @@ fn spawn_auth_watch(state: Arc<AppState>, shutdown: Arc<AtomicBool>) -> JoinHand
                         ),
                 );
             }
-            if shared_probe.is_none() || Instant::now() >= next_probe {
+            if shared_probe.is_none() || quota_check.is_some() || Instant::now() >= next_probe {
                 let next_interval = if verdict == "valid" {
                     base_interval
                 } else {
@@ -462,7 +473,7 @@ fn spawn_auth_watch(state: Arc<AppState>, shutdown: Arc<AtomicBool>) -> JoinHand
                 next_probe = Instant::now() + next_interval;
                 interval = next_interval;
             }
-            if verdict == "valid" {
+            if !current_probe || verdict == "valid" {
                 continue;
             }
             if verdict != "rejected" && verdict != "needs_login" {

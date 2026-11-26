@@ -1070,6 +1070,37 @@ test("a start-cap refusal shows the reason and the local retry time", () => {
   assert.match(login.detail, /可重试时间/);
 });
 
+test("automatic login recovery shows the next scheduled gateway check before and after the cap", () => {
+  const nextWatch = Date.UTC(2026, 10, 26, 4, 24, 12) / 1000;
+  const read = (result) =>
+    um.loginFrom({ state: "succeeded", operation: { result } });
+  const limited = read({
+    state: "needs_login",
+    error: "reauth_refused:global_attempt_cap",
+    recovery: { state: "waiting", next_attempt_epoch: nextWatch + 5 },
+    next_watch_epoch: nextWatch,
+  });
+  assert.equal(limited.word, "登录被限流");
+  assert.match(limited.detail, /可重试时间：2026-11-26 12:24:17/);
+  assert.match(limited.detail, /下次后台复查：2026-11-26 12:24:12/);
+
+  const rejected = read({
+    state: "needs_login",
+    label: "UM 已拒绝当前凭据（尚未到期）",
+    rejected_before_expiry_status: 401,
+    verification_reason: "upstream_5xx",
+    next_watch_epoch: nextWatch + 60,
+  });
+  assert.equal(rejected.word, "UM 已拒绝当前凭据（尚未到期）");
+  assert.match(rejected.detail, /核验原因：upstream_5xx/);
+  assert.match(rejected.detail, /下次后台复查：2026-11-26 12:25:12/);
+  assert.doesNotMatch(rejected.detail, /12:24:|重登启动上限/);
+
+  const valid = read({ state: "valid", next_watch_epoch: nextWatch + 120 });
+  assert.equal(valid.word, "已登录");
+  assert.doesNotMatch(valid.detail, /重登启动上限|下次后台复查/);
+});
+
 test("a Duo auto-pass keeps the login operation pending and shows its progress", async () => {
   let release;
   const gate = {

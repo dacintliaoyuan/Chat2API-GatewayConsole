@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -184,7 +184,7 @@ impl AuthState {
 pub enum LoginOutcome {
     Valid,
     VerificationUnknown { reason: String },
-    Token { token: String },
+    Token { token: String, verified_at: SystemTime },
     Manual { reason: String },
     Rejected { reason: String },
     Unavailable { reason: String },
@@ -232,6 +232,15 @@ pub struct CredentialEvidence {
 pub trait CredentialSink: Send + Sync {
     fn publish_credential(&self, token: &str, api_key: Option<&str>);
 
+    fn publish_verified_credential(
+        &self,
+        token: &str,
+        api_key: Option<&str>,
+        _login: VerifiedLogin,
+    ) {
+        self.publish_credential(token, api_key);
+    }
+
     /// The latest credential probe evidence, if the sink records any.
     fn credential_evidence(&self) -> CredentialEvidence {
         CredentialEvidence::default()
@@ -241,6 +250,14 @@ pub trait CredentialSink: Send + Sync {
     fn bearer_rejection(&self, _candidate: Option<&str>) -> Option<(u16, bool)> {
         None
     }
+}
+
+/// Identifies a completed verification without carrying the credential itself.
+#[derive(Debug)]
+pub struct VerifiedLogin {
+    pub round: u64,
+    pub round_started_epoch: Option<f64>,
+    pub verified_at: SystemTime,
 }
 
 /// Resolved login paths and budgets.
@@ -489,6 +506,7 @@ struct LoginState {
     evidence: Evidence,
     login: Option<LoginProgress>,
     gate: Option<Value>,
+    quota_recheck_at: Option<Instant>,
     recovery: Recovery,
     login_window: Option<LoginWindow>,
     round: u64,
@@ -585,6 +603,7 @@ impl LoginService {
                     evidence: Evidence::default(),
                     login: None,
                     gate: None,
+                    quota_recheck_at: None,
                     recovery,
                     login_window: None,
                     round: 0,
@@ -696,16 +715,8 @@ impl LoginService {
                 state.primary = None;
                 state.login = None;
             }
-            if let Err(retry_after) = self.inner.allow_start() {
-                state.auth_state = AuthState::NeedsLogin;
-                state.error = Some("reauth_refused:global_attempt_cap".to_string());
-                state.recovery.state = "waiting".to_string();
-                state.recovery.next_attempt_epoch = Some(profile::epoch_now() + retry_after as f64);
-                state.recovery.pause_reason = None;
-                state.recovery.retry_scheduled = false;
-                state.gate = Some(self.inner.refused_gate("global_attempt_cap"));
-                self.inner.condvar.notify_all();
-                persist_auth_state_locked(&self.inner, &state);
+            if let Err(release) = self.inner.allow_start() {
+                self.inner.record_quota_refusal(&mut state, release);
                 return status_from_locked(&state, &self.inner);
             }
             begin_round_locked(
@@ -721,7 +732,7 @@ impl LoginService {
     /// Cancel THIS round; the service keeps running.
     pub fn cancel(&self) -> Value {
         let mut state = self.inner.state.lock().expect("login state poisoned");
-        let active = active_round(&state) || state.auth_state == AuthState::LoggingIn;
+        let active = state.session.is_some() || state.auth_state == AuthState::LoggingIn;
         if !active {
             if state.auth_state == AuthState::Cancelled {
                 return json!({
@@ -774,7 +785,44 @@ impl LoginService {
     /// Record one auth-watch probe so `/admin/auth/status` carries evidence
     /// without a login round. Python records the same fields from its watch.
     pub fn note_probe(&self, verdict: &str, reason: Option<&str>, upstream_status: Option<u16>) {
+        self.note_watch_probe(verdict, reason, upstream_status, None);
+    }
+
+    pub(crate) fn quota_recheck_at(&self) -> Option<Instant> {
+        self.inner
+            .state
+            .lock()
+            .expect("login state poisoned")
+            .quota_recheck_at
+    }
+
+    /// Keep the quota reservation until the probe completes, so concurrent
+    /// business requests cannot start a round while this check is in flight.
+    pub(crate) fn begin_quota_recheck(&self, deadline: Instant) -> bool {
         let mut state = self.inner.state.lock().expect("login state poisoned");
+        if state.quota_recheck_at != Some(deadline) || state.shutdown {
+            return false;
+        }
+        state.error = None;
+        state.gate = None;
+        state.recovery.state = "idle".to_string();
+        state.recovery.next_attempt_epoch = None;
+        self.inner.watch.set_quota_recheck(None);
+        true
+    }
+
+    /// False means the scheduled quota check was superseded by another round.
+    pub(crate) fn note_watch_probe(
+        &self,
+        verdict: &str,
+        reason: Option<&str>,
+        upstream_status: Option<u16>,
+        quota_check: Option<Instant>,
+    ) -> bool {
+        let mut state = self.inner.state.lock().expect("login state poisoned");
+        if quota_check.is_some() && state.quota_recheck_at != quota_check {
+            return false;
+        }
         if self.inner.config.role == Role::Local
             && state
                 .login
@@ -783,7 +831,7 @@ impl LoginService {
                 == Some("verifying_login")
         {
             // 巡检查的是已发布的凭据，进行中的轮次需要保留候选凭据的核验证据。
-            return;
+            return true;
         }
         let now = profile::epoch_now();
         let last_valid_epoch = if verdict == "valid" {
@@ -799,11 +847,18 @@ impl LoginService {
             last_valid_epoch,
             source: Some("auth_watch".to_string()),
         };
-        if active_round(&state)
+        if quota_check.is_some() || (verdict == "valid" && state.quota_recheck_at.is_some()) {
+            self.inner.clear_quota_recheck(&mut state);
+            state.error = None;
+            state.gate = None;
+            state.recovery.state = "idle".to_string();
+            state.recovery.next_attempt_epoch = None;
+        }
+        if state.quota_recheck_at.is_some() || active_round(&state)
             || matches!(state.auth_state, AuthState::Failed | AuthState::Cancelled)
         {
             persist_auth_state_locked(&self.inner, &state);
-            return;
+            return true;
         }
         match verdict {
             "valid" => {
@@ -822,15 +877,20 @@ impl LoginService {
                 state.auth_state = AuthState::NeedsLogin;
                 state.error = None;
             }
+            "unknown" if quota_check.is_some() => {
+                state.auth_state = AuthState::Unknown;
+            }
             _ => {}
         }
         persist_auth_state_locked(&self.inner, &state);
+        true
     }
 
     /// Stop the executor for shutdown: the current round is cancelled.
     pub fn shutdown(&self) {
         let mut state = self.inner.state.lock().expect("login state poisoned");
         state.shutdown = true;
+        self.inner.clear_quota_recheck(&mut state);
         if let Some(session) = &state.session {
             session.cancel.store(true, Ordering::SeqCst);
             session.condvar.notify_all();
@@ -925,6 +985,21 @@ impl LoginService {
             }
             if let Some(session) = state.session.clone() {
                 session
+            } else if let Some(release) = state.quota_recheck_at {
+                return ReauthProviderResult::Unavailable {
+                    reason: if Instant::now() < release {
+                        "global_attempt_cap"
+                    } else {
+                        "recovery_in_progress"
+                    }
+                    .to_string(),
+                    retry_after: Some(quota_retry_after(release)),
+                };
+            } else if self.inner.config.role == Role::Local
+                && trigger == Some(ReauthTrigger::AuthWatch)
+                && state.auth_state == AuthState::Valid
+            {
+                return ReauthProviderResult::Restored;
             } else if let Some(reason) = state
                 .error
                 .as_deref()
@@ -952,18 +1027,11 @@ impl LoginService {
                     retry_after,
                 };
             } else {
-                if let Err(retry_after) = self.inner.allow_start() {
-                    state.auth_state = AuthState::NeedsLogin;
-                    state.error = Some("reauth_refused:global_attempt_cap".to_string());
-                    state.recovery.state = "waiting".to_string();
-                    state.recovery.next_attempt_epoch =
-                        Some(profile::epoch_now() + retry_after as f64);
-                    state.recovery.pause_reason = None;
-                    state.gate = Some(self.inner.refused_gate("global_attempt_cap"));
-                    self.inner.condvar.notify_all();
+                if let Err(release) = self.inner.allow_start() {
+                    self.inner.record_quota_refusal(&mut state, release);
                     return ReauthProviderResult::Unavailable {
                         reason: "global_attempt_cap".to_string(),
-                        retry_after: Some(retry_after),
+                        retry_after: Some(quota_retry_after(release)),
                     };
                 }
                 begin_round_locked(&self.inner, &mut state, false, trigger)
@@ -1024,7 +1092,7 @@ fn outcome_to_provider(outcome: LoginOutcome) -> ReauthProviderResult {
 }
 
 impl LoginInner {
-    fn allow_start(&self) -> Result<usize, u64> {
+    fn allow_start(&self) -> Result<usize, Instant> {
         let now = Instant::now();
         let mut attempts = self.attempts.lock().expect("login attempts poisoned");
         while attempts.front().is_some_and(|oldest| {
@@ -1033,18 +1101,37 @@ impl LoginInner {
             attempts.pop_front();
         }
         if attempts.len() >= self.config.max_attempts_per_window {
-            let retry_after = attempts
+            return Err(attempts
                 .front()
-                .map(|oldest| {
-                    let wait =
-                        (*oldest + self.config.attempt_window).saturating_duration_since(now);
-                    wait.as_secs().clamp(1, 900)
-                })
-                .unwrap_or(1);
-            return Err(retry_after);
+                .map(|oldest| *oldest + self.config.attempt_window)
+                .unwrap_or(now + Duration::from_secs(1)));
         }
         attempts.push_back(now);
         Ok(attempts.len())
+    }
+
+    fn record_quota_refusal(&self, state: &mut LoginState, release: Instant) {
+        let epoch =
+            profile::epoch_now() + release.saturating_duration_since(Instant::now()).as_secs_f64();
+        state.auth_state = AuthState::NeedsLogin;
+        state.error = Some("reauth_refused:global_attempt_cap".to_string());
+        state.recovery.state = "waiting".to_string();
+        state.recovery.next_attempt_epoch = Some(epoch);
+        state.recovery.pause_reason = None;
+        state.recovery.retry_scheduled = false;
+        state.gate = Some(self.refused_gate("global_attempt_cap"));
+        if self.config.role == Role::Local {
+            state.quota_recheck_at = Some(release);
+            self.watch.set_quota_recheck(Some(epoch));
+        }
+        self.condvar.notify_all();
+        persist_auth_state_locked(self, state);
+    }
+
+    fn clear_quota_recheck(&self, state: &mut LoginState) {
+        if state.quota_recheck_at.take().is_some() {
+            self.watch.set_quota_recheck(None);
+        }
     }
 
     fn refund_start(&self, start: Instant) {
@@ -1113,12 +1200,21 @@ impl LoginInner {
     }
 }
 
+fn quota_retry_after(release: Instant) -> u64 {
+    release
+        .saturating_duration_since(Instant::now())
+        .as_secs_f64()
+        .ceil()
+        .clamp(1.0, 900.0) as u64
+}
+
 fn begin_round_locked(
     inner: &Arc<LoginInner>,
     state: &mut LoginState,
     visible: bool,
     trigger: Option<ReauthTrigger>,
 ) -> Arc<LoginSession> {
+    inner.clear_quota_recheck(state);
     let timeout = inner.config.login_timeout;
     let deadline = Instant::now() + timeout;
     let started_epoch = profile::epoch_now();
@@ -1751,8 +1847,8 @@ fn run_browser_session(
     drop(browser);
     drop(lock);
     match outcome {
-        LoginOutcome::Token { token } => match close_error {
-            None => commit_token(inner, round, session, &token),
+        LoginOutcome::Token { token, verified_at } => match close_error {
+            None => commit_token(inner, round, session, &token, verified_at),
             Some(detail) => LoginOutcome::Terminal {
                 reason: format!("browser_cleanup_failed: {detail}"),
             },
@@ -1882,6 +1978,7 @@ fn drive_login(
                 }
                 match verdict.verdict {
                     "valid" => {
+                        let verified_at = SystemTime::now();
                         // Keep the valid probe's upstream status in the round
                         // evidence; the history record reads it before the round
                         // finishes.
@@ -1894,6 +1991,7 @@ fn drive_login(
                         );
                         return LoginOutcome::Token {
                             token: token.clone(),
+                            verified_at,
                         };
                     }
                     "rejected" => {
@@ -2447,20 +2545,22 @@ fn commit_token(
     round: u64,
     session: &Arc<LoginSession>,
     token: &str,
+    verified_at: SystemTime,
 ) -> LoginOutcome {
     if session.cancel.load(Ordering::SeqCst) {
         return LoginOutcome::Cancelled {
             reason: "cancelled".to_string(),
         };
     }
-    {
+    let round_started_epoch = {
         let state = inner.state.lock().expect("login state poisoned");
         if state.round != round {
             return LoginOutcome::Terminal {
                 reason: "superseded".to_string(),
             };
         }
-    }
+        state.recovery.trigger_epoch
+    };
     let document = match inner.token_store.save(token, None) {
         Ok(document) => document,
         Err(_) => {
@@ -2469,9 +2569,15 @@ fn commit_token(
             }
         }
     };
-    inner
-        .credentials
-        .publish_credential(&document.token, document.api_key.as_deref());
+    inner.credentials.publish_verified_credential(
+        &document.token,
+        document.api_key.as_deref(),
+        VerifiedLogin {
+            round,
+            round_started_epoch,
+            verified_at,
+        },
+    );
     let now = profile::epoch_now();
     let mut state = inner.state.lock().expect("login state poisoned");
     let upstream_status = state.evidence.upstream_status;

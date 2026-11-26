@@ -45,7 +45,7 @@ import type {
   UmUpstreamFaults,
   UmVerify,
 } from "../um-ui/contract";
-import { when } from "../um-ui/format";
+import { fullWhen } from "../um-ui/format";
 
 /** chat2api on 8000: the only service the local UM console manages. */
 export const CHAT2API = "chat2api";
@@ -365,17 +365,21 @@ export function loginFrom(result: OperationResult): UmLogin {
   const rejection = rowNumber(raw, "rejected_before_expiry_status");
   const temporarilyUnknown = state === "unknown" && label === "暂时无法核验";
   const nextWatch = rowNumber(raw, "next_watch_epoch");
-  const verificationReason = rowText(raw, "last_failure_reason") ?? rowText(raw, "verification_reason");
+  const nextWatchDetail = nextWatch === null ? null : `下次后台复查：${fullWhen(nextWatch * 1000)}`;
+  const verificationReason = rowText(raw, "verification_reason") ?? rowText(raw, "last_failure_reason");
+  const waitingForWatch = !verifying && (state === "needs_login" || temporarilyUnknown);
   const verificationDetails = [
     raw.browser_catalog_valid === true ? "网页登录正常，网关待核验" : null,
     rejection === null || state === "valid"
       ? null
       : `旧凭据尚未到期，已被 UM 拒绝（HTTP ${rejection}）`,
-    (verifying || temporarilyUnknown) && verificationReason
+    (verifying || waitingForWatch) && verificationReason
       ? `核验原因：${verificationReason}`
       : null,
-    temporarilyUnknown && nextWatch !== null ? `下次后台复查：${when(nextWatch * 1000)}` : null,
   ].filter(Boolean).join(" · ");
+  const statusDetail = error ??
+    (verificationDetails || note) ??
+    (state === null ? "认证状态无法确认" : `chat2api 内存态：${state}`);
   const mapped: UmLogin["state"] =
     state === "valid"
       ? "valid"
@@ -402,16 +406,17 @@ export function loginFrom(result: OperationResult): UmLogin {
               ? "需要本人继续登录"
               : (label ?? LOGIN_WORD[mapped]),
     detail: rateLimited
-      ? `${RATE_LIMIT_DETAIL}；可重试时间：${
-          retryEpoch === null ? "网关未上报" : when(retryEpoch * 1000)
-        }`
+      ? [
+          RATE_LIMIT_DETAIL,
+          `可重试时间：${retryEpoch === null ? "网关未上报" : fullWhen(retryEpoch * 1000)}`,
+          nextWatchDetail,
+        ].filter(Boolean).join(" · ")
       : duoWaiting
         ? DUO_TAKEOVER_DETAIL
         : duoAuto
           ? DUO_AUTO_DETAIL
-          : (takeoverDetail ?? error ??
-            (verificationDetails || note) ??
-            (state === null ? "认证状态无法确认" : `chat2api 内存态：${state}`)),
+          : takeoverDetail ??
+            [statusDetail, waitingForWatch ? nextWatchDetail : null].filter(Boolean).join(" · "),
     checkedAt: stamp,
     phase,
     origin,
