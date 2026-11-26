@@ -26,9 +26,19 @@ python scripts/local-gateway-timeline.py --since 2026-11-25T17:04:00 --until 202
 
 ## 本机发布验收
 
+8000 入口和 worker 共用 `data/runtime/bin/um-gateway-candidate.exe`，8001 使用
+`data/runtime/bin/um-console-candidate.exe`。日常快捷方式、命令行启动和 8000 守护均从
+`lib/gateway-runtime.ps1` 读取这两个已部署路径。运行工作目录仍是仓库根。
+`rust/target` 可以清理，`data/runtime` 随本机运行数据保留。
+
+一键部署在 `rust/target/local-deploy-build` 构建 Rust，校验两份产物后才逐项启停并安装。
+首次迁移可用 `-SkipRustBuild` 导入旧 `rust/target/release` 二进制。已有安装时该参数复用
+`data/runtime/bin`。二进制未改变且服务健康时复用现有进程。每项安装的旧二进制备份在
+该次发布记录目录，启动失败时恢复旧二进制。
+
 一键部署先构建本机生产前端到 `web/release/staged-local`，在随机回环端口用离线 API 夹具打开 `#requests/upstream`。浏览器须读到接口结果、渲染历史，再次点击刷新时须重新读取。验收通过后部署同一份产物。
 
-启动后，部署把预期值与实测结果写入 `tmp/local-release-*/expected.json` 和 `observed.json`。核验失败时部署返回失败，恢复已备份的前端目录，并保留两份记录。要复查同一批发布，传入原来的预期清单。
+启动后，部署把预期值与实测结果写入 `data/runtime/releases/local-release-*/expected.json` 和 `observed.json`。核验失败时部署返回失败，恢复已备份的前端目录，并保留两份记录。要复查同一批发布，传入原来的预期清单。
 
 ```powershell
 pwsh -NoProfile -File scripts/verify-local-release.ps1 -Manifest $expectedFile

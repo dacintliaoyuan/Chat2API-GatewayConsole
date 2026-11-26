@@ -75,8 +75,8 @@ systemd
 
 ### 2.4 本机 8000 启动器与回滚
 
-- 构建：在 `rust/` 下运行 `cargo build --release -p um-gateway`，产物为
-  `rust/target/release/um-gateway-candidate.exe`。
+- 部署：一键部署从 Cargo 构建目录校验并安装网关到
+  `data/runtime/bin/um-gateway-candidate.exe`。
 - 启动器：`lib/gateway-runtime.ps1` 的 `chat2api` 描述符 `StartPath` 指向该二进制。
   `StartArguments`（`--mode production --port 8000 --role local ...`）仍是单进程形状，
   只在 `.bat` 回滚或过渡期使用；`StartWorkingDirectory` 固定为仓库根，使 Rust 的
@@ -131,8 +131,8 @@ systemd
 
 ### 2.5 本机 8001 启动器与回滚
 
-- 构建：在 `rust/` 下运行 `cargo build --release -p um-console`，产物为
-  `rust/target/release/um-console-candidate.exe`。
+- 部署：一键部署从 Cargo 构建目录校验并安装控制台到
+  `data/runtime/bin/um-console-candidate.exe`。
 - 启动器：`lib/gateway-runtime.ps1` 的 `usage` 描述符 `StartPath` 指向该二进制，
   `StartArguments` 为
   `--mode production --bind-port 8001 --report-port 8001 --role local --gateway-port 8000 --state-file data/console-state.sqlite3 --dist-dir web/dist --usage-log data/usage-chat2api.jsonl --service-log chat2api/chat2api.log`，

@@ -680,7 +680,7 @@ foreach ($scriptName in @(
         Assert-Equal $script:ticket80Launches.Count 2 'split launcher starts the worker and the ingress'
         $workerLaunch = $script:ticket80Launches[0]
         Assert-Equal ($workerLaunch.ObserverCommand -match 'observe-chat2api\.ps1') $true 'the worker launches through its exit observer'
-        Assert-Equal $workerLaunch.FilePath (Join-Path $root 'rust\target\release\um-gateway-candidate.exe') 'observer launches the Rust binary'
+        Assert-Equal $workerLaunch.FilePath (Join-Path $root 'data\runtime\bin\um-gateway-candidate.exe') 'observer launches the Rust binary'
         Assert-Equal ($workerLaunch.ArgumentList -match '^--mode worker --port 0 --role local --worker-port-file ') $true 'the worker argument line matches the fixed CLI'
         Assert-Equal ($workerLaunch.ArgumentList -match '--upstream-base-url https://chat.genai.um.edu.mo') $true 'the worker keeps the production upstream'
         Assert-Equal ([IO.Path]::GetFullPath($workerLaunch.WorkingDirectory)) $root 'the worker runs from the repository root'
@@ -688,7 +688,7 @@ foreach ($scriptName in @(
         Assert-Equal ($ingressLaunch.ObserverCommand -match 'observe-chat2api\.ps1') $true 'the ingress launches through its own exit observer'
         Assert-Equal $workerLaunch.Component 'worker' 'the worker has its own exit record identity'
         Assert-Equal $ingressLaunch.Component 'ingress' 'the ingress has its own exit record identity'
-        Assert-Equal $ingressLaunch.FilePath (Join-Path $root 'rust\target\release\um-gateway-candidate.exe') 'the ingress launches the Rust binary'
+        Assert-Equal $ingressLaunch.FilePath (Join-Path $root 'data\runtime\bin\um-gateway-candidate.exe') 'the ingress launches the Rust binary'
         Assert-Equal ($ingressLaunch.ArgumentList -match '^--mode ingress --port 8000 --worker-port-file ') $true 'the ingress argument line matches the fixed CLI'
         Assert-Equal ($ingressLaunch.ArgumentList -match '--desired-state-file ') $true 'the ingress receives the desired-state file'
         Assert-Equal ($ingressLaunch.ArgumentList -match '--boot-id ') $true 'the ingress receives the boot id'
@@ -728,8 +728,8 @@ foreach ($scriptName in @(
         ForEach-Object { [string]$_.Component }) -join ',') 'worker,ingress' 'stop identities name both split components'
     $ownerIdentities = @(Get-GatewayOwnerIdentities -Descriptor $desc)
     Assert-Equal (($ownerIdentities | ForEach-Object { [string]$_.ProcessName }) -join ',') 'python.exe,um-gateway-candidate.exe,um-gateway-candidate.exe,um-gateway-candidate.exe' 'owner identities cover the Python rollback and both Rust split forms'
-    $workerCommandLine = ('"' + (Join-Path (Get-GatewayRoot) 'rust\target\release\um-gateway-candidate.exe') + '" --mode worker --port 0 --role local --worker-port-file data/chat2api-worker.port --upstream-base-url https://chat.example.invalid')
-    $ingressCommandLine = ('"' + (Join-Path (Get-GatewayRoot) 'rust\target\release\um-gateway-candidate.exe') + '" --mode ingress --port 8000 --worker-port-file data/chat2api-worker.port --boot-id fixture-boot')
+    $workerCommandLine = ('"' + (Join-Path (Get-GatewayRoot) 'data\runtime\bin\um-gateway-candidate.exe') + '" --mode worker --port 0 --role local --worker-port-file data/chat2api-worker.port --upstream-base-url https://chat.example.invalid')
+    $ingressCommandLine = ('"' + (Join-Path (Get-GatewayRoot) 'data\runtime\bin\um-gateway-candidate.exe') + '" --mode ingress --port 8000 --worker-port-file data/chat2api-worker.port --boot-id fixture-boot')
     $workerProcess = [pscustomobject]@{
         ProcessId = 990206; Name = 'um-gateway-candidate.exe'
         CommandLine = $workerCommandLine; CreationDate = [datetime]'2026-11-21T10:00:00'
@@ -803,7 +803,7 @@ foreach ($scriptName in @(
         }
     }
 
-    $rustBinary = '"' + (Join-Path (Get-GatewayRoot) 'rust\target\release\um-gateway-candidate.exe') + '"'
+    $rustBinary = '"' + (Join-Path (Get-GatewayRoot) 'data\runtime\bin\um-gateway-candidate.exe') + '"'
     $worker = New-Ticket80Process -ProcessId 990206 -Name 'um-gateway-candidate.exe' `
         -CommandLine ($rustBinary + ' --mode worker --port 0 --role local --worker-port-file ' + $script:ticket80WorkerPortFile + ' --upstream-base-url https://chat.example.invalid')
     $ingress = New-Ticket80Process -ProcessId 990207 -Name 'um-gateway-candidate.exe' `
@@ -932,12 +932,12 @@ foreach ($scriptName in @(
 
     $script:componentWorker = [pscustomobject]@{
         ProcessId = 990206; Name = 'um-gateway-candidate.exe'
-        CommandLine = ('"' + (Join-Path (Get-GatewayRoot) 'rust\target\release\um-gateway-candidate.exe') + '" --mode worker --port 0 --role local --worker-port-file ' + $script:componentWorkerPortFile)
+        CommandLine = ('"' + (Join-Path (Get-GatewayRoot) 'data\runtime\bin\um-gateway-candidate.exe') + '" --mode worker --port 0 --role local --worker-port-file ' + $script:componentWorkerPortFile)
         CreationDate = [datetime]'2026-11-21T10:00:00'
     }
     $script:componentIngress = [pscustomobject]@{
         ProcessId = 990207; Name = 'um-gateway-candidate.exe'
-        CommandLine = ('"' + (Join-Path (Get-GatewayRoot) 'rust\target\release\um-gateway-candidate.exe') + '" --mode ingress --port 8000 --worker-port-file ' + $script:componentWorkerPortFile)
+        CommandLine = ('"' + (Join-Path (Get-GatewayRoot) 'data\runtime\bin\um-gateway-candidate.exe') + '" --mode ingress --port 8000 --worker-port-file ' + $script:componentWorkerPortFile)
         CreationDate = [datetime]'2026-11-21T10:00:00'
     }
 
@@ -1164,7 +1164,7 @@ foreach ($scriptName in @(
         # never force-stops a starting worker.
         $startingWorker = [pscustomobject]@{
             ProcessId = 990206; Name = 'um-gateway-candidate.exe'
-            CommandLine = ('"' + (Join-Path (Get-GatewayRoot) 'rust\target\release\um-gateway-candidate.exe') +
+            CommandLine = ('"' + (Join-Path (Get-GatewayRoot) 'data\runtime\bin\um-gateway-candidate.exe') +
                 '" --mode worker --port 0 --role local --worker-port-file ' +
                 $script:componentWorkerPortFile)
             CreationDate = [datetime]::UtcNow
@@ -1202,7 +1202,7 @@ foreach ($scriptName in @(
         # force-restarts it.
         $staleWorker = [pscustomobject]@{
             ProcessId = 990211; Name = 'um-gateway-candidate.exe'
-            CommandLine = ('"' + (Join-Path (Get-GatewayRoot) 'rust\target\release\um-gateway-candidate.exe') +
+            CommandLine = ('"' + (Join-Path (Get-GatewayRoot) 'data\runtime\bin\um-gateway-candidate.exe') +
                 '" --mode worker --port 0 --role local --worker-port-file ' +
                 $script:componentWorkerPortFile)
             CreationDate = [datetime]::UtcNow.AddSeconds(-30)
@@ -1458,7 +1458,7 @@ foreach ($scriptName in @(
     $spacedDesiredState = Join-Path $spacedRoot 'desired state.json'
     try {
         Start-GatewayObservedProcess `
-            -Executable (Join-Path $root 'rust\target\release\um-gateway-candidate.exe') `
+            -Executable (Join-Path $root 'data\runtime\bin\um-gateway-candidate.exe') `
             -Arguments @(
                 '--mode', 'worker', '--port', '0', '--role', 'local',
                 '--worker-port-file', $spacedPortFile,
@@ -1521,7 +1521,7 @@ foreach ($scriptName in @(
     $desc = (Get-GatewayServiceDescriptors)['chat2api']
     $spacedRoot = Join-Path ([IO.Path]::GetTempPath()) ('gateway root ' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     $workerIdentity = Get-GatewayComponentIdentity -Descriptor $desc -Name 'worker'
-    $expectedWorker = Join-Path $spacedRoot 'rust\target\release\um-gateway-candidate.exe'
+    $expectedWorker = Join-Path $spacedRoot 'data\runtime\bin\um-gateway-candidate.exe'
     $workerProcess = [pscustomobject]@{
         ProcessId = 990301; Name = 'um-gateway-candidate.exe'
         CommandLine = ('"' + $expectedWorker +
@@ -1537,7 +1537,7 @@ foreach ($scriptName in @(
     $foreignRoot = Join-Path ([IO.Path]::GetTempPath()) ('other root ' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     $foreignWorker = [pscustomobject]@{
         ProcessId = 990302; Name = 'um-gateway-candidate.exe'
-        CommandLine = ('"' + (Join-Path $foreignRoot 'rust\target\release\um-gateway-candidate.exe') +
+        CommandLine = ('"' + (Join-Path $foreignRoot 'data\runtime\bin\um-gateway-candidate.exe') +
             '" --mode worker --port 0 --role local --worker-port-file "' +
             (Join-Path $spacedRoot 'worker port.port') + '"')
         CreationDate = [datetime]'2026-11-21T10:00:00'
@@ -1629,7 +1629,7 @@ foreach ($scriptName in @(
     function New-Ticket80Rust {
         return [pscustomobject]@{
             ProcessId = 990201; Name = 'um-gateway-candidate.exe'
-            CommandLine = ('"' + (Join-Path (Get-GatewayRoot) 'rust\target\release\um-gateway-candidate.exe') + '" --mode production --port 8000 --role local')
+            CommandLine = ('"' + (Join-Path (Get-GatewayRoot) 'data\runtime\bin\um-gateway-candidate.exe') + '" --mode production --port 8000 --role local')
             CreationDate = [datetime]'2026-11-17T10:00:00'
         }
     }
@@ -2018,7 +2018,7 @@ foreach ($scriptName in @(
         Assert-Equal $started.Status 'StartPending' 'Rust usage launch without a listener reports StartPending'
         Assert-Equal $script:ticket85Launches.Count 1 'Rust usage launcher starts exactly once'
         $launch = $script:ticket85Launches[0]
-        Assert-Equal $launch.FilePath (Join-Path $root 'rust\target\release\um-console-candidate.exe') 'usage launcher runs the Rust binary directly'
+        Assert-Equal $launch.FilePath (Join-Path $root 'data\runtime\bin\um-console-candidate.exe') 'usage launcher runs the Rust binary directly'
         Assert-Equal ($launch.ArgumentList -join ' ') '--mode production --bind-port 8001 --report-port 8001 --role local --gateway-port 8000 --state-file data/console-state.sqlite3 --dist-dir web/dist --usage-log data/usage-chat2api.jsonl --service-log chat2api/chat2api.log' 'usage launcher passes the production/local/8001 arguments'
         Assert-Equal ([IO.Path]::GetFullPath($launch.WorkingDirectory)) $root 'usage launcher runs from the repository root'
         Assert-Equal ([string]::IsNullOrEmpty($launch.ShareRole)) $true 'usage launcher does not set UM_SHARE_ROLE; --role local applies the Rust local defaults'
@@ -2094,7 +2094,7 @@ foreach ($scriptName in @(
     }
 
     $rustPrivate = New-Ticket85Process -ProcessId 990301 -Name 'um-console-candidate.exe' `
-        -CommandLine ('"' + (Join-Path (Get-GatewayRoot) 'rust\target\release\um-console-candidate.exe') + '" --mode production --bind-port 8001 --report-port 8001 --role local --gateway-port 8000 --state-file data/console-state.sqlite3 --dist-dir web/dist --usage-log data/usage-chat2api.jsonl --service-log chat2api/chat2api.log')
+        -CommandLine ('"' + (Join-Path (Get-GatewayRoot) 'data\runtime\bin\um-console-candidate.exe') + '" --mode production --bind-port 8001 --report-port 8001 --role local --gateway-port 8000 --state-file data/console-state.sqlite3 --dist-dir web/dist --usage-log data/usage-chat2api.jsonl --service-log chat2api/chat2api.log')
     $rustCandidate = New-Ticket85Process -ProcessId 990302 -Name 'um-console-candidate.exe' `
         -CommandLine 'um-console-candidate.exe --mode candidate --role local --bind-port 0 --report-port 8001'
     $pythonPrivate = New-Ticket85Process -ProcessId 990303 `

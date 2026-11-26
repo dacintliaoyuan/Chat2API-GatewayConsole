@@ -12,6 +12,10 @@
 # Descriptors
 # ---------------------------------------------------------------------------
 
+$script:LocalGatewayBinary = 'data\runtime\bin\um-gateway-candidate.exe'
+
+$script:LocalConsoleBinary = 'data\runtime\bin\um-console-candidate.exe'
+
 # #133 A2: the local 8000 shape is split into two private processes of the same
 # Rust binary. The worker owns model processing and publishes its ephemeral
 # loopback port in WorkerPortFile; the ingress owns 127.0.0.1:8000 and forwards
@@ -23,7 +27,7 @@ $script:Chat2ApiWorkerIdentity = [pscustomobject]@{
     Component = 'worker'
     ProcessName = 'um-gateway-candidate.exe'
     CommandLinePattern = '(^|\s)um-gateway-candidate(\.exe)?(\s|$)'
-    InstanceScript = 'rust\target\release\um-gateway-candidate.exe'
+    InstanceScript = $script:LocalGatewayBinary
     RequiredArgumentPatterns = @('--mode worker(\s|$)')
     ForeignArgumentPatterns = @(
         '--mode ingress(\s|$)',
@@ -40,7 +44,7 @@ $script:Chat2ApiIngressIdentity = [pscustomobject]@{
     Component = 'ingress'
     ProcessName = 'um-gateway-candidate.exe'
     CommandLinePattern = '(^|\s)um-gateway-candidate(\.exe)?(\s|$)'
-    InstanceScript = 'rust\target\release\um-gateway-candidate.exe'
+    InstanceScript = $script:LocalGatewayBinary
     RequiredArgumentPatterns = @('--mode ingress(\s|$)')
     ForeignArgumentPatterns = @(
         '--mode worker(\s|$)',
@@ -67,7 +71,7 @@ $script:GatewayServiceDescriptors = [ordered]@{
         # port change. StartArguments/StartWorkingDirectory are harmless for a
         # batch launcher (the batch ignores them) so the rollback stays a
         # one-line change.
-        StartPath    = 'rust\target\release\um-gateway-candidate.exe'
+        StartPath    = $script:LocalGatewayBinary
         # #108: the ledger and runtime log paths the local 8001 console reads.
         # Python wrote these two files by default; the Rust gateway keeps them
         # opt-in through --usage-log/--service-log so a missing flag would leave
@@ -150,7 +154,7 @@ $script:GatewayServiceDescriptors = [ordered]@{
             [pscustomobject]@{
                 ProcessName = 'um-gateway-candidate.exe'
                 CommandLinePattern = '(^|\s)um-gateway-candidate(\.exe)?(\s|$)'
-                InstanceScript = 'rust\target\release\um-gateway-candidate.exe'
+                InstanceScript = $script:LocalGatewayBinary
                 ForeignArgumentPatterns = @(
                     '--profile',
                     '--mode candidate',
@@ -220,7 +224,7 @@ $script:GatewayServiceDescriptors = [ordered]@{
         # reinstall or a port change. StartArguments/StartWorkingDirectory are
         # harmless for a batch launcher (the batch ignores them) so the rollback
         # stays a one-line change.
-        StartPath    = 'rust\target\release\um-console-candidate.exe'
+        StartPath    = $script:LocalConsoleBinary
         StartArguments = '--mode production --bind-port 8001 --report-port 8001 --role local --gateway-port 8000 --state-file data/console-state.sqlite3 --dist-dir web/dist --usage-log data/usage-chat2api.jsonl --service-log chat2api/chat2api.log'
         # Repository root keeps the Rust local role defaults identical to
         # Python: data/console-state.sqlite3, data/usage-chat2api.jsonl,
@@ -249,7 +253,7 @@ $script:GatewayServiceDescriptors = [ordered]@{
             [pscustomobject]@{
                 ProcessName = 'um-console-candidate.exe'
                 CommandLinePattern = '(^|\s)um-console-candidate(\.exe)?(\s|$)'
-                InstanceScript = 'rust\target\release\um-console-candidate.exe'
+                InstanceScript = $script:LocalConsoleBinary
                 ForeignArgumentPatterns = @(
                     '--mode candidate(\s|$)',
                     '--role cloud(\s|$)',

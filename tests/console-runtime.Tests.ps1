@@ -572,7 +572,7 @@ Assert-True (Test-Path $concurrentServed) 'concurrent holder completed its simul
         $script:entryServiceStarted = $true
         $script:entryTable = @($script:entryTable) + @(
             (New-EntryProcess -ProcessId $script:entryNewPid `
-                -CommandLine 'rust\target\release\um-console-candidate.exe --mode production --bind-port 8001 --role local' `
+                -CommandLine 'data\runtime\bin\um-console-candidate.exe --mode production --bind-port 8001 --role local' `
                 -CreationDate ([datetime]'2026-11-20T10:00:00')))
         $script:entryListeners = @([pscustomobject]@{
             LocalAddress = '127.0.0.1'; OwningProcess = $script:entryNewPid
@@ -584,7 +584,7 @@ Assert-True (Test-Path $concurrentServed) 'concurrent holder completed its simul
     New-Item -ItemType Directory -Path $reuseLock | Out-Null
     Reset-EntryScenario -Processes @(
         (New-EntryProcess -ProcessId 990201 `
-            -CommandLine 'rust\target\release\um-console-candidate.exe --mode production --bind-port 8001 --role local' `
+            -CommandLine 'data\runtime\bin\um-console-candidate.exe --mode production --bind-port 8001 --role local' `
             -CreationDate ([datetime]'2026-11-20T09:00:00'))
     )
     $reuse = Invoke-GatewayConsoleOpen -Key 'usage' -BaseUrl 'http://127.0.0.1:8001' `
@@ -649,7 +649,7 @@ Assert-True (Test-Path $concurrentServed) 'concurrent holder completed its simul
     # --- listening but unhealthy: keep every process, distinct reason ---
     Reset-EntryScenario -Processes @(
         (New-EntryProcess -ProcessId 990221 `
-            -CommandLine 'rust\target\release\um-console-candidate.exe --mode production --bind-port 8001 --role local' `
+            -CommandLine 'data\runtime\bin\um-console-candidate.exe --mode production --bind-port 8001 --role local' `
             -CreationDate ([datetime]'2026-11-20T09:30:00'))
     ) -Listeners @([pscustomobject]@{ LocalAddress = '127.0.0.1'; OwningProcess = 990221 })
     $degradedLock = Join-Path $entryScratch 'degraded-locks'
@@ -797,7 +797,7 @@ function Start-Process {
     $script:cliStarted = $true
     $script:cliTable = @($script:cliTable) + @(
         [pscustomobject]@{ ProcessId = 990262; Name = 'um-console-candidate.exe'
-                           CommandLine = 'rust\target\release\um-console-candidate.exe --mode production --bind-port 8001 --role local'
+                           CommandLine = 'data\runtime\bin\um-console-candidate.exe --mode production --bind-port 8001 --role local'
                            CreationDate = [datetime]'2026-11-20T10:40:00' })
     $script:cliListeners = @([pscustomobject]@{
         LocalAddress = '127.0.0.1'; OwningProcess = 990262

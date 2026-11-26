@@ -4,8 +4,6 @@
 # web/dist、准备 data/ 与控制令牌、启动 8000 与 8001、创建/修复桌面快捷方式，
 # 最后打开控制台。桌面快捷方式走独立的日常打开入口。
 #
-# 回滚点仍是 start_chat2api.bat / start_usage_service.bat：把
-# lib\gateway-runtime.ps1 的 StartPath 改回批处理即可，不需要重装。
 param(
     [switch]$SkipRustBuild,
     [switch]$SkipWebBuild,
@@ -21,11 +19,17 @@ $rustRoot = Join-Path $root 'rust'
 $webRoot = Join-Path $root 'web'
 $dataRoot = Join-Path $root 'data'
 $localEntry = Join-Path $root 'scripts\Open-GatewayConsole.ps1'
-$serviceCli = Join-Path $root 'invoke-gateway-service.ps1'
 $webDist = Join-Path $webRoot 'dist'
 $releaseRoot = Join-Path $webRoot 'release'
 $stagedWeb = Join-Path $releaseRoot 'staged-local'
-$receiptRoot = Join-Path $root 'tmp'
+$receiptRoot = Join-Path $dataRoot 'runtime\releases'
+$cargoTarget = Join-Path $rustRoot 'target\local-deploy-build'
+. (Join-Path $root 'lib\gateway-runtime.ps1')
+. (Join-Path $root 'lib\console-runtime-bridge.ps1')
+Enable-GatewayDesiredState
+foreach ($entry in Get-GatewayProxyEnvironment) {
+    Set-Item -LiteralPath "Env:$($entry.Name)" -Value $entry.Value
+}
 $revision = git -C $root rev-parse HEAD
 if ($LASTEXITCODE -ne 0 -or $revision -notmatch '^[0-9a-f]{40}$') { throw '无法读取发布源码提交。' }
 $dirty = @(git -C $root status --porcelain -- web rust).Count -gt 0
@@ -36,23 +40,74 @@ function Stop-Deploy {
     exit 1
 }
 
-function Test-Health {
-    param([string]$Url, [int]$Attempts = 30, [int]$IntervalMilliseconds = 500)
-    for ($i = 0; $i -lt $Attempts; $i++) {
-        try {
-            $response = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 3
-            if ($response.StatusCode -eq 200) { return $true }
-        } catch {
-            # 尚未就绪，继续有界等待。
+function Install-LocalBinary {
+    param([string]$Key, [string]$Destination, [string]$LegacyPath,
+        [string]$Staged, [string]$ExpectedHash)
+
+    $legacy = Join-Path $root $LegacyPath
+    $lock = Enter-ConsoleResourceLock -Resource ('service:' + $Key) -Owner 'local-deploy'
+    try {
+        $installed = Test-Path -LiteralPath $Destination -PathType Leaf
+        $legacyProcesses = @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($legacy)) -ErrorAction SilentlyContinue |
+            Where-Object Path -eq $legacy)
+        $replace = -not $installed -or (Get-FileHash -LiteralPath $Destination).Hash -ne $ExpectedHash
+        if ($replace -or $legacyProcesses.Count) {
+            $backup = Join-Path $receiptDir ('previous-' + [IO.Path]::GetFileName($Destination))
+            $previous = if ($installed) { $Destination } elseif (Test-Path -LiteralPath $legacy -PathType Leaf) { $legacy }
+            if ($previous) { [IO.File]::Copy($previous, $backup) }
+
+            # The old image is recognized only for this managed stop. The
+            # shortcut and watchdog always resolve the installed image.
+            $descriptor = (Get-GatewayServiceDescriptors)[$Key]
+            $identities = @(Get-GatewayStopIdentities -Descriptor $descriptor |
+                Where-Object InstanceScript -eq $descriptor.StartPath)
+            $runtimePath = $descriptor.StartPath
+            if ($legacyProcesses.Count) {
+                foreach ($identity in $identities) {
+                    $identity.InstanceScript = $LegacyPath
+                }
+            }
+            try {
+                $stop = Stop-GatewayService -Key $Key
+                if ($stop.Status -notin @('Stopped', 'AlreadyStopped')) {
+                    throw "$Key 停止失败：$($stop.Status) $($stop.Detail)"
+                }
+            } finally {
+                foreach ($identity in $identities) { $identity.InstanceScript = $runtimePath }
+            }
+
+            try {
+                [IO.File]::Move($Staged, $Destination, $true)
+                $start = Start-GatewayService -Key $Key
+                if ($start.Status -ne 'Started') { throw "$Key 启动失败：$($start.Status)" }
+            } catch {
+                $failure = $_
+                if (Test-Path -LiteralPath $backup -PathType Leaf) {
+                    $stop = Stop-GatewayService -Key $Key
+                    if ($stop.Status -notin @('Stopped', 'AlreadyStopped')) {
+                        throw "$Key 无法停止失败版本以恢复，备份位于 $backup。$failure"
+                    }
+                    $restore = Join-Path $receiptDir ('restore-' + [IO.Path]::GetFileName($Destination))
+                    [IO.File]::Copy($backup, $restore)
+                    [IO.File]::Move($restore, $Destination, $true)
+                    $start = Start-GatewayService -Key $Key
+                    if ($start.Status -ne 'Started') { throw "$Key 恢复启动失败，备份位于 $backup。$failure" }
+                    Write-Host "[部署] $Key 已恢复先前二进制。"
+                }
+                throw $failure
+            }
+        } else {
+            $start = Start-GatewayService -Key $Key
+            if ($start.Status -notin @('Started', 'AlreadyRunning')) { throw "$Key 启动失败：$($start.Status)" }
         }
-        Start-Sleep -Milliseconds $IntervalMilliseconds
+    } finally {
+        Exit-ConsoleResourceLock -Lock $lock
     }
-    return $false
 }
 
 function Assert-LocalWebPaths {
     # Directory moves and Vite's output cleanup must stay in this checkout.
-    foreach ($path in @($webRoot, $releaseRoot, $stagedWeb, $webDist, $receiptRoot)) {
+    foreach ($path in @($webRoot, $releaseRoot, $stagedWeb, $webDist)) {
         if ((Test-Path -LiteralPath $path) -and
                 ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             Stop-Deploy '本机前端托管或预检目录含重解析点，无法安全发布。'
@@ -90,35 +145,14 @@ if (-not $SkipWebBuild) {
     }
 }
 
-# 2) Rust 工具链与 release 二进制。
+# 2) 构建目录独立于已安装二进制，也避开迁移前仍在运行的旧 release。
 if (-not $SkipRustBuild) {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-        Stop-Deploy '未找到 cargo。先安装 Rust 工具链（https://rustup.rs），或加 -SkipRustBuild 复用已有二进制。'
+        Stop-Deploy '未找到 cargo。先安装 Rust 工具链（https://rustup.rs），或加 -SkipRustBuild 复用已安装的二进制。'
     }
-    Push-Location $rustRoot
-    try {
-        $global:LASTEXITCODE = 0
-        & cargo build --release -p um-gateway -p um-console
-        $buildFailed = $LASTEXITCODE -ne 0
-    } finally {
-        Pop-Location
-    }
-    if ($buildFailed) {
-        # Windows locks a running .exe, so a rebuild while 8000/8001 run fails
-        # with access denied. Stop the managed services once, rebuild, and let
-        # the start step below bring them back.
-        Write-Host '[部署] 构建被运行中的服务锁定，先停止 8000/8001 后重试…'
-        & $serviceCli -Key usage -Action Stop 2>$null
-        & $serviceCli -Key chat2api -Action Stop 2>$null
-        Push-Location $rustRoot
-        try {
-            $global:LASTEXITCODE = 0
-            & cargo build --release -p um-gateway -p um-console
-            if ($LASTEXITCODE -ne 0) { Stop-Deploy 'Rust release 构建失败。' }
-        } finally {
-            Pop-Location
-        }
-    }
+    & cargo build --locked --release --manifest-path (Join-Path $rustRoot 'Cargo.toml') `
+        --target-dir $cargoTarget -p um-gateway -p um-console
+    if ($LASTEXITCODE -ne 0) { Stop-Deploy 'Rust release 构建失败。' }
 }
 
 # 3) 运行数据目录与控制令牌。网关首次启动也会创建令牌；这里提前准备，
@@ -131,24 +165,14 @@ if (-not (Test-Path -LiteralPath $tokenPath)) {
     [IO.File]::WriteAllText($tokenPath, $token, [Text.UTF8Encoding]::new($false))
 }
 
-# 4) 显式启动 8000，复用健康进程并核对本次开机的运行意图，再就绪 8001。
-$global:LASTEXITCODE = 0
-& $serviceCli -Key chat2api -Action Start
-if ($LASTEXITCODE -ne 0) { Stop-Deploy 'chat2api（8000）启动失败。' }
-if (-not (Test-Health -Url 'http://127.0.0.1:8000/health')) {
-    Stop-Deploy 'chat2api（8000）未在等待上限内就绪。'
+# 4) 校验并暂存整批产物，随后逐项切换本机服务。
+foreach ($path in @($dataRoot, (Split-Path -Parent $receiptRoot), $receiptRoot,
+        (Split-Path -Parent (Resolve-GatewayStartPath -Key chat2api)))) {
+    if ((Test-Path -LiteralPath $path) -and
+            ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Stop-Deploy "本机部署目录含重解析点：$path"
+    }
 }
-
-if (-not (Test-Health -Url 'http://127.0.0.1:8001/health' -Attempts 2)) {
-    $global:LASTEXITCODE = 0
-    & $serviceCli -Key usage -Action Start
-    if ($LASTEXITCODE -ne 0) { Stop-Deploy '用量统计（8001）启动失败。' }
-}
-if (-not (Test-Health -Url 'http://127.0.0.1:8001/health')) {
-    Stop-Deploy '用量统计（8001）未在等待上限内就绪。'
-}
-
-# 5) 发布已通过浏览器验收的同一份前端，并核对运行中的产物。
 if ((git -C $root rev-parse HEAD) -ne $revision) { Stop-Deploy '构建期间源码提交发生变化。' }
 $sourceTree = if ($SkipWebBuild) { $webDist } else { $stagedWeb }
 $identity = Get-Content -LiteralPath (Join-Path $sourceTree 'candidate-build.json') -Raw | ConvertFrom-Json
@@ -160,14 +184,40 @@ $receiptDir = Join-Path $receiptRoot ('local-release-{0}-{1}' -f (Get-Date -Form
 [void][IO.Directory]::CreateDirectory($receiptDir)
 $expectedFile = Join-Path $receiptDir 'expected.json'
 $reportFile = Join-Path $receiptDir 'observed.json'
+$binaries = [ordered]@{}
+foreach ($key in @('chat2api', 'usage')) {
+    $destination = Resolve-GatewayStartPath -Key $key
+    $leaf = [IO.Path]::GetFileName($destination)
+    $legacy = 'rust\target\release\' + $leaf
+    $source = if (-not $SkipRustBuild) { Join-Path $cargoTarget ('release\' + $leaf) }
+        elseif (Test-Path -LiteralPath $destination -PathType Leaf) { $destination }
+        else { Join-Path $root $legacy }
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+        Stop-Deploy "缺少 $key 二进制：$source。请执行完整部署。"
+    }
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $destination))
+    $staged = Join-Path $receiptDir $leaf
+    [IO.File]::Copy($source, $staged)
+    $hash = (Get-FileHash -LiteralPath $source).Hash
+    if ((Get-FileHash -LiteralPath $staged).Hash -ne $hash) {
+        Stop-Deploy "$key 暂存二进制哈希不一致。"
+    }
+    $binaries[$key] = @{ Destination = $destination; LegacyPath = $legacy; Staged = $staged; ExpectedHash = $hash }
+}
 [ordered]@{
     schema = 1; checkout_commit = $revision; build_inputs_dirty = $dirty
     rust_built_this_run = -not $SkipRustBuild; web_built_this_run = -not $SkipWebBuild
-    gateway_sha256 = (Get-FileHash -LiteralPath (Join-Path $rustRoot 'target/release/um-gateway-candidate.exe')).Hash
-    console_sha256 = (Get-FileHash -LiteralPath (Join-Path $rustRoot 'target/release/um-console-candidate.exe')).Hash
+    gateway_sha256 = $binaries['chat2api'].ExpectedHash
+    console_sha256 = $binaries['usage'].ExpectedHash
     web_source_hash = $identity.sourceHash; web_git_head = $identity.gitHead
 } | ConvertTo-Json | Set-Content -LiteralPath $expectedFile -Encoding UTF8
 
+foreach ($key in $binaries.Keys) {
+    $binary = $binaries[$key]
+    Install-LocalBinary -Key $key @binary
+}
+
+# 5) 发布已通过浏览器验收的同一份前端，并核对运行中的产物。
 $backupWeb = $null
 if (-not $SkipWebBuild) {
     Assert-LocalWebPaths
