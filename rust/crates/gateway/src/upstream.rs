@@ -104,6 +104,26 @@ pub struct UpstreamBody {
     buffered: Vec<u8>,
     buffered_index: usize,
     framing: Framing,
+    has_framed_end: bool,
+    uses_tls: bool,
+    end: BodyEndEvidence,
+}
+
+/// Observations at the HTTP and transport boundaries. A consumer can stop
+/// at a terminal SSE event before either boundary has been read.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BodyEndEvidence {
+    pub http_body: &'static str,
+    pub transport_end: &'static str,
+}
+
+impl Default for BodyEndEvidence {
+    fn default() -> Self {
+        Self {
+            http_body: "unknown",
+            transport_end: "unknown",
+        }
+    }
 }
 
 enum Framing {
@@ -121,12 +141,14 @@ enum ChunkState {
 enum BodyStep {
     Byte(u8),
     Eof,
+    Complete,
     Continue,
     Error(UpstreamFailure),
 }
 
 impl UpstreamBody {
-    /// Read one decoded body byte; `Ok(None)` is a clean EOF.
+    /// Read one decoded body byte. End observations are tracked separately
+    /// from the existing EOF/error contract.
     pub fn read_byte(&mut self) -> Result<Option<u8>, UpstreamFailure> {
         if self.buffered_index < self.buffered.len() {
             let byte = self.buffered[self.buffered_index];
@@ -141,7 +163,7 @@ impl UpstreamBody {
             let step = match &mut framing {
                 Framing::Identity { remaining } => {
                     if *remaining == Some(0) {
-                        BodyStep::Eof
+                        BodyStep::Complete
                     } else {
                         match self.read_raw_byte()? {
                             Some(byte) => {
@@ -202,7 +224,7 @@ impl UpstreamBody {
                     }
                     ChunkState::Trailer => match self.read_raw_line()? {
                         None => BodyStep::Eof,
-                        Some(line) if line.is_empty() => BodyStep::Eof,
+                        Some(line) if line.is_empty() => BodyStep::Complete,
                         Some(_) => BodyStep::Continue,
                     },
                 },
@@ -211,6 +233,10 @@ impl UpstreamBody {
             match step {
                 BodyStep::Byte(byte) => return Ok(Some(byte)),
                 BodyStep::Eof => return Ok(None),
+                BodyStep::Complete => {
+                    self.end.http_body = "complete";
+                    return Ok(None);
+                }
                 BodyStep::Continue => continue,
                 BodyStep::Error(error) => return Err(error),
             }
@@ -245,14 +271,22 @@ impl UpstreamBody {
         let mut byte = [0u8; 1];
         loop {
             match self.stream.read(&mut byte) {
-                Ok(0) => return Ok(None),
+                Ok(0) => {
+                    self.note_transport_end(if self.uses_tls { "tls_eof" } else { "tcp_eof" });
+                    return Ok(None);
+                }
                 Ok(_) => return Ok(Some(byte[0])),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                // The upstream closes without a TLS close_notify after a
-                // complete response (envoy does); rustls reports that as
-                // UnexpectedEof. Python's requests treats it as a clean EOF,
-                // so the body is complete, never a connection failure.
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+                // Keep EOF compatibility while recording that the transport
+                // ended unexpectedly. HTTP completeness requires its own evidence.
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    self.note_transport_end(if self.uses_tls {
+                        "tls_unexpected_eof"
+                    } else {
+                        "unexpected_eof"
+                    });
+                    return Ok(None);
+                }
                 Err(error)
                     if error.kind() == io::ErrorKind::TimedOut
                         || error.kind() == io::ErrorKind::WouldBlock =>
@@ -261,6 +295,13 @@ impl UpstreamBody {
                 }
                 Err(_) => return Err(UpstreamFailure::ConnectionError),
             }
+        }
+    }
+
+    fn note_transport_end(&mut self, reason: &'static str) {
+        self.end.transport_end = reason;
+        if self.has_framed_end {
+            self.end.http_body = "truncated";
         }
     }
 
@@ -331,6 +372,7 @@ pub(crate) fn post_compat(
         .map_err(|_| UpstreamFailure::ConnectionError)?;
     let host_header = upstream_host_header(&config.upstream_base_url)
         .map_err(|_| UpstreamFailure::ConnectionError)?;
+    let uses_tls = upstream_uses_tls(&config.upstream_base_url);
     let (mut upstream, credential) = loop {
         dispatch.wait(deadline).map_err(PostError::Admission)?;
         let credential = dispatch.upstream_credential();
@@ -354,7 +396,7 @@ pub(crate) fn post_compat(
         };
         let _ = socket.set_read_timeout(Some(read_timeout.max(Duration::from_millis(1))));
         let _ = socket.set_write_timeout(Some(setup_timeout.max(Duration::from_millis(1))));
-        let mut upstream: UpstreamStream = if upstream_uses_tls(&config.upstream_base_url) {
+        let mut upstream: UpstreamStream = if uses_tls {
             let mut tls =
                 tls::wrap(socket, &host).map_err(|_| UpstreamFailure::ConnectionError)?;
             if dispatch.first_gated_send() {
@@ -418,6 +460,7 @@ pub(crate) fn post_compat(
     };
     let (status, headers, leftover) = read_head(&mut upstream)?;
     let framing = framing_from_headers(&headers);
+    let has_framed_end = !matches!(framing, Framing::Identity { remaining: None });
     Ok((UpstreamResponse {
         status,
         headers,
@@ -427,6 +470,9 @@ pub(crate) fn post_compat(
             buffered: leftover,
             buffered_index: 0,
             framing,
+            has_framed_end,
+            uses_tls,
+            end: BodyEndEvidence::default(),
         },
     }, credential))
 }
@@ -515,8 +561,14 @@ pub enum NextItem {
 pub struct StreamReader {
     receiver: Receiver<StreamItem>,
     finished: Arc<AtomicBool>,
-    error: Arc<Mutex<Option<StreamError>>>,
+    terminal: Arc<Mutex<StreamTerminal>>,
     cancel: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct StreamTerminal {
+    error: Option<StreamError>,
+    body: BodyEndEvidence,
 }
 
 impl StreamReader {
@@ -524,18 +576,18 @@ impl StreamReader {
     pub fn start(body: UpstreamBody) -> Self {
         let (sender, receiver) = sync_channel(UPSTREAM_QUEUE_MAX);
         let finished = Arc::new(AtomicBool::new(false));
-        let error = Arc::new(Mutex::new(None));
+        let terminal = Arc::new(Mutex::new(StreamTerminal::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_finished = Arc::clone(&finished);
-        let worker_error = Arc::clone(&error);
+        let worker_terminal = Arc::clone(&terminal);
         let worker_cancel = Arc::clone(&cancel);
         thread::spawn(move || {
-            produce(body, sender, worker_finished, worker_error, worker_cancel);
+            produce(body, sender, worker_finished, worker_terminal, worker_cancel);
         });
         Self {
             receiver,
             finished,
-            error,
+            terminal,
             cancel,
         }
     }
@@ -564,11 +616,16 @@ impl StreamReader {
     }
 
     fn finish(&self) -> NextItem {
-        if let Some(error) = self.error.lock().expect("stream error poisoned").clone() {
+        let terminal = self.terminal.lock().expect("stream terminal poisoned");
+        if let Some(error) = terminal.error.clone() {
             NextItem::Error(error)
         } else {
             NextItem::End
         }
+    }
+
+    pub(crate) fn body_end_evidence(&self) -> BodyEndEvidence {
+        self.terminal.lock().expect("stream terminal poisoned").body
     }
 
     /// Stop at the next byte; the producer closes the upstream socket itself.
@@ -599,46 +656,48 @@ fn produce(
     mut body: UpstreamBody,
     sender: SyncSender<StreamItem>,
     finished: Arc<AtomicBool>,
-    error: Arc<Mutex<Option<StreamError>>>,
+    terminal: Arc<Mutex<StreamTerminal>>,
     cancel: Arc<AtomicBool>,
 ) {
     let mut pending = Vec::new();
-    loop {
+    let error = loop {
         if cancel.load(Ordering::SeqCst) {
-            break;
+            break None;
         }
         match body.read_byte() {
             Ok(None) => {
                 if !pending.is_empty() {
                     let _ = sender.send(StreamItem::Line(std::mem::take(&mut pending)));
                 }
-                break;
+                break None;
             }
             Ok(Some(byte)) => {
                 pending.push(byte);
                 if pending.len() > MAX_UPSTREAM_LINE_BYTES {
-                    *error.lock().expect("stream error poisoned") = Some(StreamError {
+                    break Some(StreamError {
                         name: "ValueError",
                         timed_out: false,
                     });
-                    break;
                 }
                 if byte == b'\n' {
                     let line = std::mem::take(&mut pending);
                     if sender.send(StreamItem::Line(line)).is_err() {
-                        break;
+                        break None;
                     }
                 }
             }
             Err(failure) => {
-                *error.lock().expect("stream error poisoned") = Some(StreamError {
+                break Some(StreamError {
                     name: failure.name(),
                     timed_out: failure == UpstreamFailure::Timeout,
                 });
-                break;
             }
         }
-    }
+    };
+    *terminal.lock().expect("stream terminal poisoned") = StreamTerminal {
+        error,
+        body: body.end,
+    };
     finished.store(true, Ordering::SeqCst);
     drop(body);
 }
@@ -655,4 +714,50 @@ pub fn read_body(mut body: UpstreamBody) -> Result<Vec<u8>, UpstreamFailure> {
 /// Parse one JSON value from an upstream body.
 pub fn parse_json(body: &[u8]) -> Result<Value, serde_json::Error> {
     serde_json::from_slice(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TlsUnexpectedEof;
+
+    impl Read for TlsUnexpectedEof {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+        }
+    }
+
+    impl Write for TlsUnexpectedEof {
+        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+            unreachable!("response body fixture is read-only")
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            unreachable!("response body fixture is read-only")
+        }
+    }
+
+    impl tls::UpstreamIo for TlsUnexpectedEof {
+        fn set_nonblocking(&self, _enabled: bool) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn rustls_unexpected_eof_keeps_the_eof_contract_and_reports_transport_evidence() {
+        let reader = StreamReader::start(UpstreamBody {
+            stream: Box::new(TlsUnexpectedEof),
+            buffered: Vec::new(),
+            buffered_index: 0,
+            framing: Framing::Identity { remaining: Some(7) },
+            has_framed_end: true,
+            uses_tls: true,
+            end: BodyEndEvidence::default(),
+        });
+        assert!(matches!(reader.next_item(Duration::from_secs(1)), NextItem::End));
+        let evidence = reader.body_end_evidence();
+        assert_eq!(evidence.http_body, "truncated");
+        assert_eq!(evidence.transport_end, "tls_unexpected_eof");
+    }
 }

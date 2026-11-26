@@ -18,14 +18,17 @@ use sha2::{Digest, Sha256};
 
 use crate::body::{read_json_body, BodyPolicy};
 use crate::error::{ErrorProtocol, GatewayError};
-use crate::event_log::{AttemptStats, ChatAttemptEvidence, FinalFailure};
+use crate::event_log::{AttemptStats, ChatAttemptEvidence, ChatStreamEndEvidence, FinalFailure};
 use crate::gate::{Admission, ShareGate};
 use crate::http::{write_chunk, write_response_head, Request, Response};
 use crate::ledger::{estimate_tokens, merge_usage_snapshots, message_tokens, UsageRecord};
 use crate::reauth::{self, AuthWaitBudget, StatusAction};
 use crate::retry::{self, LastAttempt, RetryLimits, RetryOutcome, RetryState};
 use crate::server::{valid_chat_request, AppState};
-use crate::upstream::{PostError, NextItem, StreamReader, UpstreamBody, UpstreamFailure, UpstreamResponse};
+use crate::upstream::{
+    BodyEndEvidence, NextItem, PostError, StreamReader, UpstreamBody, UpstreamFailure,
+    UpstreamResponse,
+};
 
 /// SSE content type used after the 200 commit.
 pub const SSE_CONTENT_TYPE: &str = "text/event-stream; charset=utf-8";
@@ -597,7 +600,31 @@ fn forward_stream_inner(
                 }
             }
         }
+        let log_end = context.state.config.role == crate::config::Role::Local
+            && !context.state.config.desktop_instance
+            && context.state.event_log.enabled();
+        let upstream_id = if log_end {
+            upstream_request_id(&response).map(str::to_string)
+        } else {
+            None
+        };
         let outcome = consume_stream(context, stream, response.body);
+        if log_end
+            && !outcome.status.is_success()
+            && outcome.status != StreamStatus::ClientDisconnected
+        {
+            context.state.event_log.chat_stream_end(ChatStreamEndEvidence {
+                request_id: context.http_request_id,
+                upstream_request_id: upstream_id.as_deref(),
+                attempt: stats.physical_attempts,
+                outcome: outcome.status.reason(),
+                body: outcome.body_end,
+                finish_reason_seen: outcome.finish_reason_seen,
+                done_seen: outcome.done_seen,
+                first_output_ms: outcome.first_token_ms,
+                last_output_ms: outcome.last_output_ms,
+            });
+        }
         if outcome.status == StreamStatus::ClientDisconnected {
             record_stream_usage(context, &outcome);
             *recorded_final = true;
@@ -668,6 +695,7 @@ fn forward_stream_inner(
 struct SseState {
     committed: bool,
     first_token_ms: Option<u64>,
+    last_output_ms: Option<u64>,
     staged: Vec<u8>,
     event_raw: Vec<u8>,
     event_lines: Vec<String>,
@@ -687,6 +715,7 @@ impl SseState {
         Self {
             committed: false,
             first_token_ms: None,
+            last_output_ms: None,
             staged: Vec::new(),
             event_raw: Vec::new(),
             event_lines: Vec::new(),
@@ -706,6 +735,10 @@ impl SseState {
 struct StreamOutcome {
     committed: bool,
     first_token_ms: Option<u64>,
+    last_output_ms: Option<u64>,
+    body_end: BodyEndEvidence,
+    finish_reason_seen: bool,
+    done_seen: bool,
     status: StreamStatus,
     usage: Option<Value>,
     completion_chars: u64,
@@ -838,11 +871,16 @@ fn consume_stream(
             }
         }
     }
+    let body_end = reader.body_end_evidence();
     reader.cancel();
     drop(reader);
     StreamOutcome {
         committed: state.committed,
         first_token_ms: state.first_token_ms,
+        last_output_ms: state.last_output_ms,
+        body_end,
+        finish_reason_seen: state.saw_finish_reason,
+        done_seen: state.done_seen,
         status: state.status,
         usage: state.usage,
         completion_chars: state.completion_chars,
@@ -946,10 +984,10 @@ fn process_event(
     let raw = std::mem::take(&mut state.event_raw);
     let _ = had_separator;
     if payload == "[DONE]" {
+        state.done_seen = true;
         if !state.saw_finish_reason {
             return EventAction::Stop(StreamStatus::UpstreamMissingFinishReason);
         }
-        state.done_seen = true;
         if state.committed && write_chunk(stream, &raw).is_err() {
             return EventAction::Stop(StreamStatus::ClientDisconnected);
         }
@@ -963,7 +1001,9 @@ fn process_event(
             return EventAction::Stop(StreamStatus::ClientDisconnected);
         }
         if has_output {
-            crate::ledger::mark_first_token(context.started_at, &mut state.first_token_ms);
+            let elapsed = context.started_at.elapsed().as_millis() as u64;
+            state.first_token_ms.get_or_insert(elapsed);
+            state.last_output_ms = Some(elapsed);
         }
         return EventAction::Continue;
     }

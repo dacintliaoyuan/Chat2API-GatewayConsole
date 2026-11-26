@@ -8,6 +8,7 @@
 
 mod support;
 
+use std::fs;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -155,6 +156,94 @@ fn a_post_commit_eof_writes_one_in_band_error_and_no_done() {
         .map(|(_, value)| value.as_str())
         .expect("X-Request-Id header");
     assert_eq!(error["error"]["detail"]["request_id"], json!(header_id));
+}
+
+#[test]
+fn a_post_commit_eof_logs_the_http_body_boundary_without_changing_the_client_error() {
+    let upstream_id = "0427db96-4aac-407f-83f0-e575e496c116";
+    let mut payload = content_event();
+    payload.extend(content_event());
+    payload.extend(finish_event());
+    let mut truncated_chunked = format!("{:X}\r\n", payload.len()).into_bytes();
+    truncated_chunked.extend_from_slice(&payload);
+    truncated_chunked.extend_from_slice(b"\r\n");
+    let mut complete_chunked = truncated_chunked.clone();
+    complete_chunked.extend_from_slice(b"0\r\n\r\n");
+
+    for (framing, bytes, expected, transport) in [
+        (
+            format!("Content-Length: {}\r\n", payload.len()),
+            payload.clone(),
+            "complete",
+            "unknown",
+        ),
+        (
+            format!("Content-Length: {}\r\n", payload.len() + 64),
+            payload.clone(),
+            "truncated",
+            "tcp_eof",
+        ),
+        (String::new(), payload, "unknown", "tcp_eof"),
+        (
+            "Transfer-Encoding: chunked\r\n".to_string(),
+            truncated_chunked,
+            "truncated",
+            "tcp_eof",
+        ),
+        (
+            "Transfer-Encoding: chunked\r\n".to_string(),
+            complete_chunked,
+            "complete",
+            "unknown",
+        ),
+    ] {
+        let temp = TempDir::new("um-rust-chat-termination-");
+        let log = temp.path().join("service.log");
+        let stub = ChatStub::start();
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+             X-Request-Id: {upstream_id}\r\n{framing}Connection: close\r\n\r\n"
+        )
+        .into_bytes();
+        response.extend(bytes);
+        stub.push(ChatAttempt::RawResponse {
+            bytes: response,
+            hold: Duration::ZERO,
+        });
+        let gateway = start_chat_gateway(&stub, &temp, false, |config| {
+            config.role = um_gateway::config::Role::Local;
+            config.service_log = Some(log.clone());
+        });
+        let mut client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
+        let raw = client.read_all(Duration::from_secs(5)).expect("read response");
+        let (status, headers, body) = parse_raw_response(&raw);
+        assert_eq!(status, 200);
+        assert_eq!(
+            in_band_error(&body)["error"]["code"],
+            "upstream_eof_without_done"
+        );
+        assert_eq!(stub.seen().len(), 1);
+        let request_id = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-request-id"))
+            .expect("gateway request ID")
+            .1
+            .as_str();
+        let row: Value = fs::read_to_string(&log).expect("service log")
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|row| row["event"] == "upstream_chat_stream_end")
+            .expect("stream evidence");
+        assert_eq!(row["request_id"], request_id);
+        assert_eq!(row["upstream_request_id"], upstream_id);
+        assert_eq!(row["http_body"], expected, "{framing}");
+        assert_eq!(row["transport_end"], transport, "{framing}");
+        assert_eq!(row["finish_reason_seen"], true);
+        assert_eq!(row["done_seen"], false);
+        let first = row["first_output_ms"].as_u64().expect("first output timing");
+        assert!(row["last_output_ms"].as_u64().expect("last output timing") >= first);
+        assert!(!row.to_string().contains("partial"));
+    }
 }
 
 #[test]

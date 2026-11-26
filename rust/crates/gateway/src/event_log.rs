@@ -17,6 +17,7 @@ use chrono::{Local, SecondsFormat, Utc};
 use serde_json::{json, Number};
 
 use crate::login::VerifiedLogin;
+use crate::upstream::BodyEndEvidence;
 
 /// The retry counters of one logical request.
 ///
@@ -60,6 +61,19 @@ pub(crate) struct ChatAttemptEvidence<'a> {
     pub retry_without_stream_options: bool,
 }
 
+/// Termination evidence from one upstream Chat stream, without payloads.
+pub(crate) struct ChatStreamEndEvidence<'a> {
+    pub request_id: &'a str,
+    pub upstream_request_id: Option<&'a str>,
+    pub attempt: u32,
+    pub outcome: &'static str,
+    pub body: BodyEndEvidence,
+    pub finish_reason_seen: bool,
+    pub done_seen: bool,
+    pub first_output_ms: Option<u64>,
+    pub last_output_ms: Option<u64>,
+}
+
 /// Append-only runtime event log; a write failure never affects the response.
 pub struct EventLog {
     path: Option<PathBuf>,
@@ -93,6 +107,25 @@ impl EventLog {
             "error_body": evidence.error_body,
             "stream_options": evidence.stream_options,
             "retry_without_stream_options": evidence.retry_without_stream_options,
+        }));
+    }
+
+    pub(crate) fn chat_stream_end(&self, evidence: ChatStreamEndEvidence<'_>) {
+        self.append_event(json!({
+            "time": Local::now().to_rfc3339_opts(SecondsFormat::Millis, false),
+            "service": "chat2api",
+            "event": "upstream_chat_stream_end",
+            "protocol": "chat",
+            "request_id": evidence.request_id,
+            "upstream_request_id": evidence.upstream_request_id,
+            "attempt": evidence.attempt,
+            "outcome": evidence.outcome,
+            "http_body": evidence.body.http_body,
+            "transport_end": evidence.body.transport_end,
+            "finish_reason_seen": evidence.finish_reason_seen,
+            "done_seen": evidence.done_seen,
+            "first_output_ms": evidence.first_output_ms,
+            "last_output_ms": evidence.last_output_ms,
         }));
     }
 

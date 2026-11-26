@@ -994,6 +994,50 @@ fn request_logs_match_only_a_reliable_request_id() {
     assert!(error.0.contains("invalid_request_id"), "{error}");
 }
 
+#[test]
+fn runtime_logs_show_chat_stream_end_evidence_and_find_it_by_request_id() {
+    let temp = temp();
+    let service = temp.path().join("chat2api.log");
+    let request_id = "1103aa350e7549d49c6ff5e65a8319a2";
+    let evidence = json!({
+        "time": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        "event": "upstream_chat_stream_end",
+        "request_id": request_id,
+        "upstream_request_id": "0427db96-4aac-407f-83f0-e575e496c116",
+        "outcome": "upstream_eof_without_done",
+        "http_body": "truncated",
+        "transport_end": "tls_unexpected_eof",
+        "finish_reason_seen": false,
+        "done_seen": false,
+        "first_output_ms": 200,
+        "last_output_ms": 300,
+    });
+    fs::write(&service, format!("{evidence}\n")).expect("stream evidence log");
+    let console = start_console_with(&temp, stopped_runtime(), |config| {
+        config.role = um_console::Role::Local;
+        config.port = 8001;
+        config.service_log = service;
+        config.watch_dir = None;
+    });
+    let read = |path: &str| {
+        let response = client_request(console.addr, &ClientRequest::get(path)).expect("log request");
+        assert_eq!(response.status, 200);
+        response.json()
+    };
+    let runtime = read("/api/console/um/logs?range=24h&source=service");
+    let linked = read(&format!("/api/console/um/request-logs?request_id={request_id}"));
+    assert_eq!(runtime["lines"].as_array().map(Vec::len), Some(1));
+    assert_eq!(linked["lines"].as_array().map(Vec::len), Some(1));
+    assert_eq!(linked["lines"][0]["requestId"], request_id);
+    for payload in [runtime, linked] {
+        let text = payload["lines"][0]["text"].as_str().expect("display text");
+        assert_eq!(
+            serde_json::from_str::<Value>(text).expect("visible evidence"),
+            evidence
+        );
+    }
+}
+
 fn seed_operations(temp: &um_test_harness::TempDataDir) -> std::path::PathBuf {
     let path = temp.path().join("console.sqlite3");
     let connection = rusqlite::Connection::open(&path).expect("open operations db");
