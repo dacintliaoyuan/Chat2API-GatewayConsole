@@ -356,6 +356,7 @@ fn an_empty_finish_reason_is_not_a_finish_reason() {
 #[test]
 fn a_successful_stream_never_writes_an_error_event() {
     let temp = TempDir::new("um-rust-chat-errors-");
+    let log = temp.path().join("service.log");
     let stub = ChatStub::start();
     let content = content_event();
     stub.push(ChatAttempt::Sse {
@@ -366,14 +367,36 @@ fn a_successful_stream_never_writes_an_error_event() {
         ],
         hold: Duration::ZERO,
     });
-    let gateway = gateway(&stub, &temp, 0);
+    let gateway = start_chat_gateway(&stub, &temp, false, |config| {
+        config.role = um_gateway::config::Role::Local;
+        config.service_log = Some(log.clone());
+    });
     let mut client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
     let raw = client
         .read_all(Duration::from_secs(5))
         .expect("read stream");
-    let (status, _, body) = parse_raw_response(&raw);
+    let (status, headers, body) = parse_raw_response(&raw);
     assert_eq!(status, 200);
     assert!(!sse_payloads(&body)
         .iter()
         .any(|payload| payload.get("error").is_some()));
+    let request_id = &headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-request-id"))
+        .expect("gateway request ID")
+        .1;
+    let row: Value = fs::read_to_string(&log)
+        .expect("service log")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("JSON service event"))
+        .find(|row| row["event"] == "upstream_chat_stream_end")
+        .expect("stream evidence");
+    assert_eq!(row["request_id"], request_id.as_str());
+    assert_eq!(row["attempt"], 1);
+    assert_eq!(row["outcome"], "ok");
+    assert_eq!(row["upstream_protocol"], "chat");
+    assert_eq!(row["finish_reason_seen"], true);
+    assert_eq!(row["done_seen"], true);
+    assert!(row["first_output_ms"].is_u64());
+    assert_eq!(row["first_output_ms"], row["last_output_ms"]);
 }
