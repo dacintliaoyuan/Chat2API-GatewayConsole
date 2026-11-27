@@ -702,11 +702,18 @@ fn the_compact_request_page_folds_the_chart_and_keeps_the_list_in_view() {
     assert_eq!(
         window.get_request_kpi_count(),
         5,
-        "the compact KPI row keeps all five cards in 2+2+1 order"
+        "the compact KPI row keeps all five values visible"
+    );
+    assert!(window.get_request_kpi_scope_visible());
+    assert!(window.get_request_kpi_scope_height() > 0.0);
+    assert!(
+        window.get_request_kpi_scope_y() + window.get_request_kpi_scope_height()
+            <= window.get_request_kpi_first_card_y() + 0.5,
+        "the compact summary names the scope above the values"
     );
     assert!(
-        window.get_request_analytics_height() >= 110.0,
-        "the folded analytics card keeps the five KPI numbers in one summary row"
+        window.get_request_analytics_height() < 110.0,
+        "the folded analytics card leaves room for a complete request row"
     );
     assert!(
         window.get_request_analytics_y() + window.get_request_analytics_height()
@@ -745,9 +752,14 @@ fn the_compact_request_page_folds_the_chart_and_keeps_the_list_in_view() {
         "收起图表",
         "the compact toggle follows the disclosure it controls"
     );
+    let expanded_height = window.get_request_analytics_height();
     assert!(
-        window.get_request_analytics_height() > folded_height,
+        expanded_height > folded_height,
         "the expanded analytics card brings the chart back"
+    );
+    assert!(
+        expanded_height < 600.0,
+        "the compact chart and table must not also reserve the wide row: {expanded_height}"
     );
 }
 

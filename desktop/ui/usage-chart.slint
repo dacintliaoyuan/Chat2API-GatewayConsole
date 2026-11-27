@@ -246,7 +246,7 @@ export component RequestAnalytics inherits Panel {
     out property <string> empty-text: empty-hint.text;
     // The KPI row and the chart title both say 所选范围; the status row keeps
     // the 本页 count, so the two scopes never share one sentence.
-    out property <bool> kpi-scope-visible: !root.empty;
+    out property <bool> kpi-scope-visible: scope-caption.visible;
     out property <string> kpi-scope-text: scope-caption-text.text;
     out property <length> kpi-scope-y: scope-caption.absolute-position.y;
     out property <length> kpi-scope-height: scope-caption.height;
@@ -268,7 +268,7 @@ export component RequestAnalytics inherits Panel {
     out property <length> expanded-height: content.preferred-height
         + (root.expanded || root.empty ? 0px
             : header.preferred-height + 8px
-                + (root.compact ? 302px : 148px)
+                + (root.compact ? 302px + 4 * 8px - 6px : 148px)
                 + (root.has-data ? 36px + 8px : 0px));
     // The height the card takes at the current disclosure state, computed from
     // its content instead of the height the page layout assigns it. The request
@@ -388,7 +388,8 @@ export component RequestAnalytics inherits Panel {
 
     content := VerticalLayout {
         padding: 12px;
-        spacing: 8px;
+        // The folded compact card has only a caption and the KPI row.
+        spacing: root.compact && !root.expanded ? 0px : 8px;
 
         // An unfiltered empty window says why in one line instead of drawing
         // five 76 px cards of dashes and an empty chart.
@@ -399,14 +400,12 @@ export component RequestAnalytics inherits Panel {
             horizontal-alignment: center;
         }
 
-        // 所选范围 names the KPI row's scope; the status row keeps 本页 for
-        // the page count. The caption is its own row at wide width and a
-        // leading cell in the one-row compact summary, so the compact first
-        // screen keeps its request row.
+        // The caption distinguishes the full time-range metrics from 本页
+        // in the status above the card, including in the narrow window.
         scope-caption := HorizontalLayout {
-            visible: !root.empty && !root.compact;
+            visible: !root.empty;
             height: self.visible ? self.preferred-height : 0px;
-            spacing: 8px;
+            padding-bottom: root.compact && !root.expanded ? 6px : 0px;
             scope-caption-text := Hint {
                 text: "所选范围";
                 font-weight: 600;
@@ -516,30 +515,43 @@ export component RequestAnalytics inherits Panel {
             }
         }
 
-        header := HorizontalLayout {
+        header := Rectangle {
             visible: root.expanded && !root.empty;
-            height: root.expanded && !root.empty ? self.preferred-height : 0px;
-            spacing: 8px;
-            Heading { text: "请求趋势"; vertical-alignment: center; }
-            Hint { text: root.metric-unit-text; vertical-alignment: center; }
-            Rectangle { horizontal-stretch: 1; }
-            Segmented {
-                visible: root.expanded && !root.empty;
-                height: root.expanded && !root.empty ? self.preferred-height : 0px;
-                width: root.compact ? 160px : 196px;
-                options: [{ text: "Token" }, { text: "请求数" }, { text: "速度" }];
-                label: "请求指标";
-                current-index: root.metric;
-                selected(index) => { root.metric = index; }
+            height: self.visible ? self.preferred-height : 0px;
+            preferred-height: root.compact
+                ? chart-caption.preferred-height + 8px + Theme.control-height
+                : max(chart-caption.preferred-height, Theme.control-height);
+
+            chart-caption := HorizontalLayout {
+                x: 0px;
+                y: root.compact ? 0px : (parent.height - self.height) / 2;
+                width: root.compact ? parent.width : parent.width - chart-controls.width - 8px;
+                height: self.preferred-height;
+                spacing: 8px;
+                Heading { text: "请求趋势"; vertical-alignment: center; }
+                Hint { text: root.metric-unit-text; vertical-alignment: center; }
+                Rectangle { horizontal-stretch: 1; }
             }
-            Segmented {
-                visible: root.expanded && !root.empty;
-                height: root.expanded && !root.empty ? self.preferred-height : 0px;
-                width: root.compact ? 120px : 148px;
-                options: [{ text: "合计" }, { text: "按模型" }];
-                label: "拆分维度";
-                current-index: root.split-by-model ? 1 : 0;
-                selected(index) => { root.split-by-model = index == 1; }
+            chart-controls := HorizontalLayout {
+                x: root.compact ? 0px : parent.width - self.width;
+                y: root.compact ? chart-caption.height + 8px : (parent.height - self.height) / 2;
+                width: root.compact ? 288px : 352px;
+                height: Theme.control-height;
+                spacing: 8px;
+                Segmented {
+                    width: root.compact ? 160px : 196px;
+                    options: [{ text: "Token" }, { text: "请求数" }, { text: "速度" }];
+                    label: "请求指标";
+                    current-index: root.metric;
+                    selected(index) => { root.metric = index; }
+                }
+                Segmented {
+                    width: root.compact ? 120px : 148px;
+                    options: [{ text: "合计" }, { text: "按模型" }];
+                    label: "拆分维度";
+                    current-index: root.split-by-model ? 1 : 0;
+                    selected(index) => { root.split-by-model = index == 1; }
+                }
             }
         }
 
@@ -574,9 +586,9 @@ export component RequestAnalytics inherits Panel {
             }
         }
         wide-row := HorizontalLayout {
-            visible: root.expanded && !root.empty;
+            visible: !root.compact && root.expanded && !root.empty;
             spacing: 12px;
-            height: root.expanded && !root.empty ? 148px : 0px;
+            height: self.visible ? 148px : 0px;
             wide-plot := RequestTrendChart {
                 horizontal-stretch: 1;
                 height: parent.height;
