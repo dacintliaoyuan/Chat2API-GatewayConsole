@@ -75,6 +75,7 @@ pub(crate) struct ModelStreamEnd {
 pub(crate) enum ModelStreamProtocol {
     Chat,
     Messages,
+    Responses,
 }
 
 /// The adapters decide whether their own protocol markers were seen.
@@ -109,6 +110,7 @@ impl ModelStreamAttempt<'_> {
         let (protocol, event) = match evidence.protocol {
             ModelStreamProtocol::Chat => ("chat", "upstream_chat_stream_end"),
             ModelStreamProtocol::Messages => ("messages", "upstream_messages_stream_end"),
+            ModelStreamProtocol::Responses => ("responses", "upstream_responses_stream_end"),
         };
         let (upstream_protocol, finish_reason, done, message_stop) = match evidence.markers {
             StreamTerminalMarkers::Chat { finish_reason, done } => {

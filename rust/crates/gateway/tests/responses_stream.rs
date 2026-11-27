@@ -8,6 +8,7 @@
 
 mod support;
 
+use std::fs;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -160,6 +161,119 @@ fn chat_stream_events_follow_the_python_shape_and_order() {
         rows[0]["first_token_ms"].as_u64().is_some(),
         "a stream row records the first token time"
     );
+}
+
+#[test]
+fn local_responses_diagnostics_report_the_translated_streams_upstream_markers() {
+    let upstream_id = "0427db96-4aac-407f-83f0-e575e496c116";
+    for (via_messages, complete) in [(false, true), (false, false), (true, true), (true, false)] {
+        let temp = TempDir::new("um-rust-responses-termination-");
+        let log = temp.path().join("service.log");
+        let stub = ChatStub::start();
+        let mut events = if via_messages {
+            anthropic_events()
+        } else {
+            chat_events()
+        };
+        if !complete {
+            events.pop();
+            if !via_messages {
+                events.push(
+                    b"data: {\"choices\":[{\"index\":0,\"finish_reason\":\"\"}]}\n\n"
+                        .to_vec(),
+                );
+            }
+        } else if !via_messages {
+            // The Responses adapter accepts Chat [DONE] even without finish_reason.
+            events.remove(events.len() - 2);
+        }
+        let payload = events.concat();
+        let truncated = via_messages && !complete;
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+             X-Request-Id: {upstream_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len() + if truncated { 64 } else { 0 }
+        )
+        .into_bytes();
+        response.extend_from_slice(&payload);
+        stub.push(ChatAttempt::RawResponse {
+            bytes: response,
+            hold: Duration::ZERO,
+        });
+        let gateway = start_chat_gateway(&stub, &temp, false, |config| {
+            config.role = um_gateway::config::Role::Local;
+            config.service_log = Some(log.clone());
+            config.max_fast_retries = 1;
+        });
+        let request = if via_messages { image_request() } else { request() };
+        let mut client = StreamingClient::send(gateway.addr, &request).expect("stream request");
+        let raw = client.read_all(Duration::from_secs(5)).expect("read SSE");
+        let (status, headers, body) = parse_raw_response(&raw);
+        assert_eq!(status, 200);
+        let seen = stub.seen();
+        assert_eq!(seen.len(), 1);
+        let upstream_path = if via_messages {
+            "/api/v1/messages"
+        } else {
+            "/api/chat/completions"
+        };
+        assert_eq!(seen[0].path, upstream_path);
+        let request_id = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-request-id"))
+            .expect("gateway request ID")
+            .1
+            .as_str();
+        let log = fs::read_to_string(&log).expect("service log");
+        let row = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("JSON service event"))
+            .find(|row| row["event"] == "upstream_responses_stream_end")
+            .expect("stream evidence");
+        assert_eq!(row["protocol"], "responses");
+        assert_eq!(row["request_id"], request_id);
+        assert_eq!(row["upstream_request_id"], upstream_id);
+        assert_eq!(row["attempt"], 1);
+        if via_messages {
+            assert_eq!(row["upstream_protocol"], "messages");
+            assert_eq!(row["message_stop_seen"], complete);
+            assert!(row["done_seen"].is_null());
+            assert!(row["finish_reason_seen"].is_null());
+        } else {
+            assert_eq!(row["upstream_protocol"], "chat");
+            assert_eq!(row["done_seen"], complete);
+            assert_eq!(row["finish_reason_seen"], !complete);
+            assert!(row["message_stop_seen"].is_null());
+        }
+        let first = row["first_output_ms"].as_u64().expect("first output timing");
+        assert!(row["last_output_ms"].as_u64().expect("last output timing") >= first);
+        assert!(!log.contains("hello"));
+        let events = event_payloads(&body);
+        let (last_name, last_payload) = events.last().expect("terminal event");
+        if complete {
+            assert_eq!(last_name, "response.completed");
+            assert_eq!(row["outcome"], "ok");
+        } else {
+            let code = if via_messages {
+                "upstream_eof_without_message_stop"
+            } else {
+                "upstream_eof_without_done"
+            };
+            assert_eq!(last_name, "response.failed");
+            assert_eq!(last_payload["response"]["error"]["code"], code);
+            assert_eq!(
+                last_payload["response"]["error"]["detail"]["request_id"],
+                request_id
+            );
+            assert_eq!(row["outcome"], code);
+            if truncated {
+                assert_eq!(row["http_body"], "truncated");
+                assert_eq!(row["transport_end"], "tcp_eof");
+            } else {
+                assert_eq!(row["http_body"], "complete");
+            }
+        }
+    }
 }
 
 #[test]
