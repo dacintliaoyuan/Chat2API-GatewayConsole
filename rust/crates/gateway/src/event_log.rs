@@ -65,15 +65,22 @@ pub(crate) struct ChatAttemptEvidence<'a> {
 
 /// Safe, already interpreted evidence from one upstream model stream.
 pub(crate) struct ModelStreamEnd {
+    pub protocol: ModelStreamProtocol,
     pub outcome: &'static str,
     pub body: BodyEndEvidence,
     pub markers: StreamTerminalMarkers,
     pub output: StreamOutputTiming,
 }
 
+pub(crate) enum ModelStreamProtocol {
+    Chat,
+    Messages,
+}
+
 /// The adapters decide whether their own protocol markers were seen.
 pub(crate) enum StreamTerminalMarkers {
     Chat { finish_reason: bool, done: bool },
+    Messages { message_stop: bool },
 }
 
 #[derive(Clone, Copy, Default)]
@@ -99,13 +106,24 @@ pub(crate) struct ModelStreamAttempt<'a> {
 
 impl ModelStreamAttempt<'_> {
     pub(crate) fn record(self, evidence: ModelStreamEnd) {
-        let StreamTerminalMarkers::Chat { finish_reason, done } = evidence.markers;
+        let (protocol, event) = match evidence.protocol {
+            ModelStreamProtocol::Chat => ("chat", "upstream_chat_stream_end"),
+            ModelStreamProtocol::Messages => ("messages", "upstream_messages_stream_end"),
+        };
+        let (upstream_protocol, finish_reason, done, message_stop) = match evidence.markers {
+            StreamTerminalMarkers::Chat { finish_reason, done } => {
+                ("chat", Some(finish_reason), Some(done), None)
+            }
+            StreamTerminalMarkers::Messages { message_stop } => {
+                ("messages", None, None, Some(message_stop))
+            }
+        };
         self.log.append_event(json!({
             "time": Local::now().to_rfc3339_opts(SecondsFormat::Millis, false),
             "service": "chat2api",
-            "event": "upstream_chat_stream_end",
-            "protocol": "chat",
-            "upstream_protocol": "chat",
+            "event": event,
+            "protocol": protocol,
+            "upstream_protocol": upstream_protocol,
             "request_id": self.request_id,
             "upstream_request_id": self.upstream_request_id,
             "attempt": self.attempt,
@@ -114,6 +132,7 @@ impl ModelStreamAttempt<'_> {
             "transport_end": evidence.body.transport_end,
             "finish_reason_seen": finish_reason,
             "done_seen": done,
+            "message_stop_seen": message_stop,
             "first_output_ms": evidence.output.first_ms,
             "last_output_ms": evidence.output.last_ms,
         }));

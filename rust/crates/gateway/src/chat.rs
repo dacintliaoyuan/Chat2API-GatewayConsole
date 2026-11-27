@@ -19,8 +19,8 @@ use sha2::{Digest, Sha256};
 use crate::body::{read_json_body, BodyPolicy};
 use crate::error::{ErrorProtocol, GatewayError};
 use crate::event_log::{
-    AttemptStats, ChatAttemptEvidence, FinalFailure, ModelStreamEnd, StreamOutputTiming,
-    StreamTerminalMarkers,
+    AttemptStats, ChatAttemptEvidence, FinalFailure, ModelStreamEnd, ModelStreamProtocol,
+    StreamOutputTiming, StreamTerminalMarkers,
 };
 use crate::gate::{Admission, ShareGate};
 use crate::http::{write_chunk, write_response_head, Request, Response};
@@ -602,6 +602,7 @@ fn forward_stream_inner(
         let outcome = consume_stream(context, stream, response.body);
         if let Some(diagnostic) = diagnostic {
             diagnostic.record(ModelStreamEnd {
+                protocol: ModelStreamProtocol::Chat,
                 outcome: outcome.status.reason(),
                 body: outcome.body_end,
                 markers: StreamTerminalMarkers::Chat {
