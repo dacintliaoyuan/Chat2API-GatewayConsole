@@ -21,8 +21,10 @@ function New-ReleaseFixture {
     Get-ChildItem (Join-Path $root 'lib') -Filter '*local*release*.ps1' |
         Copy-Item -Destination (Join-Path $fixture 'lib')
     Copy-Item (Join-Path $PSScriptRoot 'fixtures/local-release/gateway-runtime.ps1') (Join-Path $fixture 'lib')
-    $live = @{ chat2api = 50; usage = 60; sequence = 100; upstream_outage = $false; fail_console_start = $false
-        fail_console_page = $false; auth_required = $false; incomplete_stream = $false }
+    $live = @{ chat2api = 50; worker = 100; usage = 60; sequence = 100; upstream_outage = $false; fail_console_start = $false
+        fail_console_page = $false; auth_required = $false; incomplete_stream = $false
+        intent = 'running'; intent_boot = 'fixture-boot'; watch_armed = $true
+        partial_gateway_stop = $false; stream_error_message = $null }
     foreach ($key in $Overrides.Keys) { $live[$key] = $Overrides[$key] }
     $live | ConvertTo-Json | Set-Content (Join-Path $fixture 'fixture/live.json')
     @('18000', '100') | Set-Content (Join-Path $fixture 'fixture/worker.port')
@@ -101,6 +103,51 @@ function Read-Installed {
     [IO.File]::ReadAllText((Join-Path $Fixture $Entry))
 }
 
+$fixture = New-ReleaseFixture 'crashed-gateway' @{ chat2api = 0; worker = 0; incomplete_stream = $true }
+Assert-Equal (Invoke-FixtureDeploy $fixture) 1 '候选流失败时恢复发布前网关'
+$receipt = Read-FixtureReceipt $fixture
+$live = Read-Installed $fixture 'fixture/live.json' | ConvertFrom-Json
+Assert-Equal $live.intent 'running' '进程意外退出后保留本次开机的运行意图'
+Assert-Equal $live.watch_armed $true '保留守护注册'
+Assert-Equal $receipt.observed.gateway.rollback.status 'restored' '恢复并核验正在运行的旧网关'
+Assert-Equal (Read-Installed $fixture 'data/runtime/bin/um-gateway-candidate.exe') 'gateway-previous' '恢复旧网关二进制'
+Write-Host 'PASS 进程意外退出后失败回滚保留运行意图和守护'
+
+foreach ($intent in @('stopped', 'prior-boot')) {
+    $overrides = @{ chat2api = 0; worker = 0; incomplete_stream = $true; watch_armed = $false }
+    if ($intent -eq 'stopped') { $overrides.intent = 'stopped' }
+    else { $overrides.intent_boot = 'old-fixture-boot' }
+    $fixture = New-ReleaseFixture $intent $overrides
+    Assert-Equal (Invoke-FixtureDeploy $fixture) 1 '候选流失败时恢复发布前网关'
+    $receipt = Read-FixtureReceipt $fixture
+    $live = Read-Installed $fixture 'fixture/live.json' | ConvertFrom-Json
+    Assert-Equal $receipt.observed.gateway.rollback.status 'restored_stopped' '无本次开机运行意图时恢复停止'
+    Assert-Equal $live.watch_armed $false '释放本批候选的守护注册'
+    Write-Host "PASS $intent 停止状态在失败后恢复"
+}
+
+$fixture = New-ReleaseFixture 'partial-stop' @{ partial_gateway_stop = $true }
+Assert-Equal (Invoke-FixtureDeploy $fixture) 1 '停止被拒，中止候选安装'
+$receipt = Read-FixtureReceipt $fixture
+Assert-Equal $receipt.observed.gateway.error 'chat2api 停止失败：StopRefused' '保留停止失败原因'
+Assert-Equal $receipt.observed.gateway.rollback.status 'restored' '恢复并核验停止了一部分的旧网关'
+Assert-Equal $receipt.observed.gateway.rollback.observation.worker.pid 100 '沿用尚存的受管 worker'
+Assert-Equal (Read-Installed $fixture 'data/runtime/bin/um-gateway-candidate.exe') 'gateway-previous' '沿用旧网关二进制'
+Assert-Equal $receipt.observed.console.status 'not_started' '不启动后续控制台发布'
+Write-Host 'PASS 停止一部分后被拒，恢复原网关服务'
+
+$fixture = New-ReleaseFixture 'sse-upstream-outage' @{ stream_error_message = 'no healthy upstream' }
+Assert-Equal (Invoke-FixtureDeploy $fixture) 2 '明确的 SSE 上游故障暂停发布'
+$receipt = Read-FixtureReceipt $fixture
+Assert-Equal $receipt.observed.status 'paused_um' '已暂停发布'
+Assert-Equal $receipt.observed.gateway.observation.completion.http_status 200 'HTTP 200 流内报错'
+Assert-Equal $receipt.observed.gateway.observation.completion.error_code 'upstream_stream_error' '记录流内错误码'
+Assert-Equal $receipt.observed.gateway.observation.completion.upstream_reason 'no_healthy_upstream' '记录明确的上游故障原因'
+Assert-Equal ($null -eq $receipt.observed.gateway.observation.http.PSObject.Properties['8000/ready']) $true '无需目录接口佐证'
+Assert-Equal $receipt.observed.console.status 'not_started' '控制台尚未安装'
+Assert-Equal (Read-Installed $fixture 'data/runtime/bin/um-gateway-candidate.exe') 'gateway-candidate' '保留候选网关'
+Write-Host 'PASS HTTP 200 的明确流内故障无需目录探测即可暂停发布'
+
 $fixture = New-ReleaseFixture 'upstream' @{ upstream_outage = $true }
 Assert-Equal (Invoke-FixtureDeploy $fixture) 2 '明确的 UM 暂时故障暂停'
 $receipt = Read-FixtureReceipt $fixture
@@ -152,8 +199,10 @@ foreach ($failure in @('fail_console_start', 'fail_console_page')) {
     Write-Host "PASS $failure 保留 8000，验证控制台恢复后重试"
 }
 
-foreach ($failure in @('auth_required', 'incomplete_stream')) {
-    $fixture = New-ReleaseFixture $failure @{ $failure = $true }
+foreach ($failure in @('auth_required', 'incomplete_stream', 'ordinary-sse-error')) {
+    $overrides = if ($failure -eq 'ordinary-sse-error') { @{ stream_error_message = 'upstream boom' } }
+        else { @{ $failure = $true } }
+    $fixture = New-ReleaseFixture $failure $overrides
     Assert-Equal (Invoke-FixtureDeploy $fixture) 1 '凭据或 SSE 失败需处理'
     $receipt = Read-FixtureReceipt $fixture
     Assert-Equal $receipt.observed.status 'gateway_failed' '请求失败记录为 8000 验收失败'

@@ -104,7 +104,8 @@ function Read-ReleaseCompletion {
     $result = [ordered]@{ status = 'failed'; http_status = $reply.status; model = $Model
         request_id = if ($requestId -cmatch '^[A-Za-z0-9_.:-]{1,128}$') { $requestId }
         content_received = $false
-        finish_reason = $null; terminal_received = $false; error_code = $null; upstream_status = $null; readiness_reason = $null }
+        finish_reason = $null; terminal_received = $false; error_code = $null; upstream_status = $null
+        upstream_reason = $null; readiness_reason = $null }
     if ($reply.status -ne 200) {
         if ($reply.timeout) { $result.error_code = 'release_probe_timeout' }
         if ($reply.body) {
@@ -155,7 +156,19 @@ function Read-ReleaseCompletion {
         }
         try {
             $event = $data | ConvertFrom-Json
-            if ($event.PSObject.Properties['error']) { return $result }
+            if ($event.PSObject.Properties['error']) {
+                $streamError = $event.error
+                $detail = if ($streamError -and $streamError.PSObject.Properties['detail']) { $streamError.detail }
+                # Rust 网关的流内错误保留上游原始原因；明确的上游故障无需再查目录。
+                if ($detail -and $detail.PSObject.Properties['upstream_message'] -and
+                        $streamError.PSObject.Properties['code'] -and $streamError.code -ceq 'upstream_stream_error' -and
+                        $detail.upstream_message -is [string] -and $detail.upstream_message -match '\bno healthy upstream\b') {
+                    $result.error_code = $streamError.code
+                    $result.upstream_reason = 'no_healthy_upstream'
+                    $result.status = 'pending_um'
+                }
+                return $result
+            }
             foreach ($choice in $event.choices) {
                 if ($choice.index -ne 0) { continue }
                 if ($choice.delta.PSObject.Properties['content'] -and -not [string]::IsNullOrWhiteSpace($choice.delta.content)) {

@@ -5,7 +5,11 @@ function Get-GatewayRoot { $fixtureRoot }
 function Enable-GatewayDesiredState { }
 function Get-GatewayProxyEnvironment { }
 function Get-GatewayBootIdentity { 'fixture-boot' }
-function Read-GatewayDesiredState { param($Key) [pscustomobject]@{ state = 'running'; boot_id = 'fixture-boot' } }
+function Read-GatewayDesiredState {
+    param($Key)
+    $state = Read-FixtureLive
+    if ($Key -eq 'chat2api') { [pscustomobject]@{ state = $state.intent; boot_id = $state.intent_boot } }
+}
 function Get-GatewayServiceDescriptors { @{ chat2api = @{ StartPath = 'gateway' }; usage = @{ StartPath = 'console' } } }
 function Get-GatewayWorkerPortFilePath { param($Descriptor) Join-Path $fixtureRoot 'fixture/worker.port' }
 function Get-GatewayStopIdentities { param($Descriptor) }
@@ -24,13 +28,22 @@ function Set-FixtureLive {
 
 function Get-GatewayServiceInspection {
     param($Key)
-    $state = if ((Read-FixtureLive)[$Key]) { 'Running' } else { 'Stopped' }
+    $live = Read-FixtureLive
+    $state = if ($Key -eq 'chat2api' -and [bool]$live.chat2api -ne [bool]$live.worker) { 'Degraded' }
+        elseif ($live[$Key]) { 'Running' }
+        else { 'Stopped' }
     @{ State = $state }
 }
 
 function Start-GatewayService {
     param($Key)
     $state = Read-FixtureLive
+    if ($Key -eq 'chat2api') {
+        $state.intent = 'running'
+        $state.intent_boot = Get-GatewayBootIdentity
+        $state.watch_armed = $true
+        Set-FixtureLive $state
+    }
     if ($state[$Key]) { return @{ Status = 'AlreadyRunning' } }
     $path = Resolve-GatewayStartPath $Key
     if ($Key -eq 'usage' -and $state.fail_console_start -and (Get-Content -LiteralPath $path -Raw) -eq 'console-candidate') {
@@ -38,15 +51,28 @@ function Start-GatewayService {
     }
     $state.sequence++
     $state[$Key] = $state.sequence
+    if ($Key -eq 'chat2api' -and -not $state.worker) { $state.worker = 2 * $state.chat2api }
     Set-FixtureLive $state
-    if ($Key -eq 'chat2api') { @('18000', (2 * $state.chat2api)) | Set-Content (Get-GatewayWorkerPortFilePath @{}) }
+    if ($Key -eq 'chat2api') { @('18000', $state.worker) | Set-Content (Get-GatewayWorkerPortFilePath @{}) }
     @{ Status = 'Started' }
 }
 
 function Stop-GatewayService {
     param($Key, [switch]$KeepDesiredState)
     $state = Read-FixtureLive
+    if ($Key -eq 'chat2api' -and -not $KeepDesiredState) {
+        $state.intent = 'stopped'
+        $state.intent_boot = Get-GatewayBootIdentity
+        $state.watch_armed = $false
+    }
     $state[$Key] = 0
+    if ($Key -eq 'chat2api') {
+        if ($state.partial_gateway_stop) {
+            Set-FixtureLive $state
+            return @{ Status = 'StopRefused' }
+        }
+        $state.worker = 0
+    }
     Set-FixtureLive $state
     @{ Status = 'Stopped' }
 }
@@ -58,7 +84,7 @@ function Get-NetTCPConnection {
     $running = Read-FixtureLive
     $owner = switch ($LocalPort) {
         8000 { $running.chat2api }
-        18000 { if ($running.chat2api) { 2 * $running.chat2api } }
+        18000 { $running.worker }
         8001 { $running.usage }
         default { throw 'Unexpected port' }
     }
@@ -93,6 +119,7 @@ function Invoke-WebRequest {
     $mime = 'application/json'
     $content = switch ("$($Uri.Port)$($Uri.AbsolutePath)") {
         '8000/health' { '{}' }
+        '8000/ready' { '{"status":"ready"}' }
         '8000/v1/chat/completions' {
             if ($Method -ne 'Post' -or -not (ConvertFrom-Json $Body).stream) { throw 'Expected a streamed model request' }
             if ($state.upstream_outage) {
@@ -107,7 +134,12 @@ function Invoke-WebRequest {
             }
             $mime = 'text/event-stream; charset=utf-8'
             $chunk = "data: {`"choices`":[{`"index`":0,`"delta`":{`"content`":`"OK`"},`"finish_reason`":null}]} `n`n"
-            if ($state.incomplete_stream) { $chunk }
+            if ($state.stream_error_message) {
+                $errorEvent = @{ error = @{ type = 'upstream_error'; code = 'upstream_stream_error'; detail = @{
+                    reason = 'upstream_stream_error'; upstream_message = $state.stream_error_message
+                } } } | ConvertTo-Json -Depth 4 -Compress
+                $chunk + "data: $errorEvent`n`n"
+            } elseif ($state.incomplete_stream) { $chunk }
             else { $chunk + "data: {`"choices`":[{`"index`":0,`"delta`":{},`"finish_reason`":`"stop`"}]}`n`ndata: [DONE]`n`n" }
         }
         '8001/health' { '{}' }

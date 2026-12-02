@@ -45,7 +45,7 @@ function Get-LocalReleaseBaseline {
         destination = $destination; name = $name; previous_path = $prior; backup = $backup
         sha256 = if ($prior) { (Get-FileHash -LiteralPath $backup).Hash }
         legacy = if ($legacyRunning) { $legacy }
-        state = $null; binary_changed = $false; state_changed = $false
+        state = $null; restore_running = $false; binary_changed = $false; service_transition_attempted = $false
         web_hash = $null; previous_web = (Join-Path $Attempt 'previous-web'); web_changed = $false; web_installed = $false
     }
     if ($Dist -and [IO.Directory]::Exists($Dist)) {
@@ -74,10 +74,17 @@ function Start-LocalReleaseCandidate {
     try {
         $Baseline.state = (Get-GatewayServiceInspection -Key $Key).State
         if ($Baseline.state -notin @('Running', 'Stopped', 'Residual', 'Degraded')) { throw "$Key 进程状态：$($Baseline.state)" }
+        $Baseline.restore_running = $Baseline.state -ne 'Stopped'
+        if (-not $Baseline.restore_running -and $Key -eq 'chat2api') {
+            $desired = Read-GatewayDesiredState -Key $Key
+            $boot = Get-GatewayBootIdentity
+            $Baseline.restore_running = $null -ne $desired -and $desired.state -eq 'running' -and $boot -and
+                $desired.PSObject.Properties['boot_id'] -and $desired.boot_id -eq $boot
+        }
         if ($replace -or $replaceWeb) {
             # 发布持有服务锁，临时停进程时保留维护者的运行意图。
+            $Baseline.service_transition_attempted = $true
             Assert-LocalReleaseServiceStopped -Key $Key -KeepDesiredState
-            $Baseline.state_changed = $true
         }
     } finally {
         foreach ($identity in $identities) { $identity.InstanceScript = $descriptor.StartPath }
@@ -104,7 +111,7 @@ function Start-LocalReleaseCandidate {
         $Baseline.web_installed = $true
     }
 
-    if ($Baseline.state -ne 'Running') { $Baseline.state_changed = $true }
+    if ($Baseline.state -ne 'Running') { $Baseline.service_transition_attempted = $true }
     $start = Start-GatewayService -Key $Key
     if ($start.Status -notin @('Started', 'AlreadyRunning')) { throw "$Key 启动失败：$($start.Status)" }
 }
@@ -115,8 +122,9 @@ function Restore-LocalReleaseBaseline {
         previous_web_sha256 = $Baseline.web_hash; previous_service_state = $Baseline.state
         installed_sha256 = $null; installed_web_sha256 = $null; observation = $null; error = $null }
     try {
-        if ($Baseline.state_changed -or $Baseline.binary_changed -or $Baseline.web_changed) {
-            Assert-LocalReleaseServiceStopped -Key $Key -KeepDesiredState:($Baseline.state -ne 'Stopped')
+        $artifactsChanged = $Baseline.binary_changed -or $Baseline.web_changed
+        if ($artifactsChanged -or ($Baseline.service_transition_attempted -and -not $Baseline.restore_running)) {
+            Assert-LocalReleaseServiceStopped -Key $Key -KeepDesiredState:$Baseline.restore_running
             if ($Baseline.web_changed) {
                 if ($Baseline.web_installed) { [IO.Directory]::Move($Dist, (Join-Path $Attempt 'failed-web')) }
                 if ($Baseline.web_hash) { [IO.Directory]::Move($Baseline.previous_web, $Dist) }
@@ -129,10 +137,11 @@ function Restore-LocalReleaseBaseline {
                     [IO.File]::Replace($swap, $Baseline.destination, $failed)
                 } else { [IO.File]::Move($Baseline.destination, $failed) }
             }
-            if ($Baseline.state -in @('Running', 'Residual', 'Degraded')) {
-                $start = Start-GatewayService -Key $Key
-                if ($start.Status -notin @('Started', 'AlreadyRunning')) { throw "$Key 恢复启动失败：$($start.Status)" }
-            }
+        }
+        # 停止失败也可能已停掉部分组件。产物未换时直接用旧产物补齐受管组件。
+        if ($Baseline.restore_running -and ($Baseline.service_transition_attempted -or $artifactsChanged)) {
+            $start = Start-GatewayService -Key $Key
+            if ($start.Status -notin @('Started', 'AlreadyRunning')) { throw "$Key 恢复启动失败：$($start.Status)" }
         }
 
         $result.installed_sha256 = if ([IO.File]::Exists($Baseline.destination)) { (Get-FileHash -LiteralPath $Baseline.destination).Hash }
@@ -141,7 +150,7 @@ function Restore-LocalReleaseBaseline {
         if ($Baseline.sha256 -ne $result.installed_sha256 -or $Baseline.web_hash -ne $result.installed_web_sha256) {
             throw "$Key 恢复的产物与发布前不一致"
         }
-        if ($Baseline.state -eq 'Stopped') {
+        if (-not $Baseline.restore_running) {
             if ((Get-GatewayServiceInspection -Key $Key).State -ne 'Stopped') { throw "$Key 未恢复停止状态" }
             $result.status = 'restored_stopped'
             return $result
