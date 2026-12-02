@@ -31,19 +31,32 @@ python scripts/local-gateway-timeline.py --since 2026-11-25T17:04:00 --until 202
 `lib/gateway-runtime.ps1` 读取这两个已部署路径。运行工作目录仍是仓库根。
 `rust/target` 可以清理，`data/runtime` 随本机运行数据保留。
 
-一键部署在 `rust/target/local-deploy-build` 构建 Rust，校验两份产物后才逐项启停并安装。
-首次迁移可用 `-SkipRustBuild` 导入旧 `rust/target/release` 二进制。已有安装时该参数复用
-`data/runtime/bin`。二进制未改变且服务健康时复用现有进程。每项安装的旧二进制备份在
-该次发布记录目录，启动失败时恢复旧二进制。
+在仓库根运行本机发布。脚本先在 `rust/target/local-deploy-build` 构建两个 Rust 产物，并在 `web/release/staged-local` 构建本机页面。页面预检在随机回环端口使用离线 API 夹具打开 `#requests/upstream`，检查接口读取、历史渲染和刷新。通过后把两份二进制及页面一起暂存到同一批发布记录。
 
-一键部署先构建本机生产前端到 `web/release/staged-local`，在随机回环端口用离线 API 夹具打开 `#requests/upstream`。浏览器须读到接口结果、渲染历史，再次点击刷新时须重新读取。验收通过后部署同一份产物。
+```powershell
+pwsh -NoProfile -File scripts/deploy-local-gateway.ps1
+```
 
-启动后，部署把预期值与实测结果写入 `data/runtime/releases/local-release-*/expected.json` 和 `observed.json`。核验失败时部署返回失败，恢复已备份的前端目录，并保留两份记录。要复查同一批发布，传入原来的预期清单。
+8000 先验收。脚本核对入口、worker 正在运行的二进制和当前开机的运行意图，再发一条短模型请求。SSE 需要返回文本、结束原因和 `[DONE]`。默认模型是 `DeepSeek-V4.1-Flash-1017`，可在首次发布时用 `-Model` 指定其他模型。通过后才安装 8001 和本机页面，核对控制台二进制、首页、入口脚本和上游故障接口。
+
+首次迁移可用 `-SkipRustBuild` 导入 `rust/target/release` 里的二进制。已有安装时该参数复用 `data/runtime/bin`。`-SkipWebBuild` 复用 `web/dist`。验收单元的产物未变且服务已运行时复用进程。
+
+- 明确的 UM 暂时故障返回退出码 `2`。`paused_um` 表示候选 8000 已运行、待模型验收，控制台发布暂停。
+- 8000 的启动或验收遇到其他故障时返回退出码 `1`。脚本尝试恢复发布前的网关并记录恢复结果。
+- 8000 通过以后，8001 启动或页面验收失败会一起恢复旧控制台和页面，再核对旧首页、入口脚本和诊断读取。成功恢复后记录为 `console_reverted`，8000 保留已验收版本。首次安装前服务已停止时，恢复原停止状态并记录 `restored_stopped`。
+
+从原 checkout 用现有发布入口显式继续。批次名由失败输出和发布记录给出。脚本核对暂存产物，确认 8000 正在运行同批候选并再次完成模型请求，然后只发布控制台和页面。
+
+```powershell
+pwsh -NoProfile -File scripts/deploy-local-gateway.ps1 -Resume local-release-20261127-120000-12345
+```
+
+`data/runtime/releases/local-release-*/expected.json` 保存原批次身份，`observed.json` 保存最近一次结果。每次尝试的记录和备份保存在各自的 `attempt-*` 目录。恢复失败或中途中断时，先从该目录检查实际状态。可以单独复查当前运行产物与健康接口。
 
 ```powershell
 pwsh -NoProfile -File scripts/verify-local-release.ps1 -Manifest $expectedFile
 ```
 
-`installed_observation` 只说明实际观察到的版本与 HTTP 结果。`checked_against_manifest` 还核对运行产物与清单。跳过某个构建时，清单记录为复用。源码有改动时，清单标记构建输入处于修改状态。核对模型业务时另取一次实际模型请求的结果或对应账本记录。
+`installed_observation` 记录实际版本与 HTTP 结果。`checked_against_manifest` 同时核对清单里的产物身份。单独运行复查默认只读取状态。部署时的模型证据在网关项的 `completion` 中。跳过某个构建时，清单记录为复用。源码有改动时，清单标记构建输入处于修改状态。
 
-隔离浏览器检查用法见[前端门禁](../../web/scripts/console-gate/README.md)。Windows CI 单独运行 `gateway-runtime.Tests.ps1` 和 `console-runtime.Tests.ps1`，覆盖显式停止、快捷方式重开和进程复用。
+隔离浏览器检查用法见[前端门禁](../../web/scripts/console-gate/README.md)。Windows CI 的 `local-release.Tests.ps1` 隔离验证暂停、重试及控制台恢复。`gateway-runtime.Tests.ps1` 和 `console-runtime.Tests.ps1` 覆盖显式停止、快捷方式重开和进程复用。
