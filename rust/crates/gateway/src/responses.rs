@@ -21,7 +21,10 @@ use crate::chat::{
     UPSTREAM_READ_ERROR, UPSTREAM_STREAM_ERROR,
 };
 use crate::error::{ErrorProtocol, GatewayError};
-use crate::event_log::{AttemptStats, FinalFailure};
+use crate::event_log::{
+    AttemptStats, FinalFailure, ModelStreamEnd, ModelStreamProtocol, StreamOutputTiming,
+    StreamTerminalMarkers,
+};
 use crate::gate::Admission;
 use crate::http::{write_chunk, write_response_head, Request, Response};
 use crate::ledger::{message_tokens, UsageRecord};
@@ -1929,6 +1932,12 @@ fn forward_stream_with_inner(
                 }
             }
         }
+        let diagnostic = context.state.event_log.local_model_stream(
+            &context.state.config,
+            context.http_request_id,
+            stats.physical_attempts,
+            &response.headers,
+        );
         let mut translator = ResponsesStreamTranslator::new(
             context.model.to_string(),
             response_id.clone(),
@@ -2033,8 +2042,18 @@ fn forward_stream_with_inner(
                 }
             }
         }
+        let body_end = reader.body_end_evidence();
         reader.cancel();
         drop(reader);
+        if let Some(diagnostic) = diagnostic {
+            diagnostic.record(ModelStreamEnd {
+                protocol: ModelStreamProtocol::Responses,
+                outcome: state.diagnostic_outcome(),
+                body: body_end,
+                markers: translator.terminal_markers(),
+                output: state.output,
+            });
+        }
         if state.status == "client_disconnected" {
             record_stream_usage(
                 context,
@@ -2166,6 +2185,7 @@ impl ResponsesStreamFailure {
 struct ResponsesStreamState {
     committed: bool,
     first_token_ms: Option<u64>,
+    output: StreamOutputTiming,
     prelude: Vec<u8>,
     status: String,
     usage: Value,
@@ -2180,6 +2200,7 @@ impl ResponsesStreamState {
         Self {
             committed: false,
             first_token_ms: None,
+            output: StreamOutputTiming::default(),
             prelude,
             status: "ok".to_string(),
             usage: Value::Object(Map::new()),
@@ -2188,6 +2209,28 @@ impl ResponsesStreamState {
             failure: None,
             failure_written: false,
         }
+    }
+
+    fn diagnostic_outcome(&self) -> &'static str {
+        // Status can be read from a translated JSON event; emit only known
+        // gateway outcomes, never diagnostic text from the upstream payload.
+        const OUTCOMES: &[&str] = &[
+            "ok",
+            "incomplete",
+            "client_disconnected",
+            "request_deadline_exceeded",
+            "upstream_first_byte_timeout",
+            "upstream_read_error",
+            "upstream_prelude_overflow",
+            "upstream_stream_error",
+            "upstream_eof_without_done",
+            "upstream_eof_without_message_stop",
+        ];
+        OUTCOMES
+            .iter()
+            .copied()
+            .find(|outcome| *outcome == self.status)
+            .unwrap_or("upstream_error")
     }
 }
 
@@ -2230,11 +2273,19 @@ fn handle_responses_stream_event(
         name,
         "response.output_text.delta" | "response.function_call_arguments.delta"
     );
+    let has_output = substantive
+        && payload
+            .get("delta")
+            .and_then(Value::as_str)
+            .is_some_and(|delta| !delta.is_empty());
     let event = encode_sse_event(name, payload);
     if state.committed {
         if write_chunk(stream, &event).is_err() {
             state.status = "client_disconnected".to_string();
             return false;
+        }
+        if has_output {
+            state.output.observe(context.started_at);
         }
         if name == "response.failed" {
             state.failure_written = true;
@@ -2255,6 +2306,9 @@ fn handle_responses_stream_event(
         if write_chunk(stream, &event).is_err() {
             state.status = "client_disconnected".to_string();
             return false;
+        }
+        if has_output {
+            state.output.observe(context.started_at);
         }
         state.terminal |= terminal;
         return true;
@@ -2536,6 +2590,7 @@ pub struct ResponsesStreamTranslator {
     output_items: BTreeMap<usize, Value>,
     usage: Value,
     done_seen: bool,
+    finish_reason_seen: bool,
     finish_reason: Option<String>,
     stop_reason: Option<String>,
     saw_message_stop: bool,
@@ -2571,11 +2626,24 @@ impl ResponsesStreamTranslator {
             output_items: BTreeMap::new(),
             usage: Value::Object(Map::new()),
             done_seen: false,
+            finish_reason_seen: false,
             finish_reason: None,
             stop_reason: None,
             saw_message_stop: false,
             event_name: None,
             terminal: false,
+        }
+    }
+
+    fn terminal_markers(&self) -> StreamTerminalMarkers {
+        match self.mode {
+            StreamMode::Chat => StreamTerminalMarkers::Chat {
+                finish_reason: self.finish_reason_seen,
+                done: self.done_seen,
+            },
+            StreamMode::Messages => StreamTerminalMarkers::Messages {
+                message_stop: self.saw_message_stop,
+            },
         }
     }
 
@@ -2672,6 +2740,7 @@ impl ResponsesStreamTranslator {
                     continue;
                 };
                 if let Some(finish) = choice.get("finish_reason").and_then(Value::as_str) {
+                    self.finish_reason_seen |= !finish.is_empty();
                     self.finish_reason = Some(finish.to_string());
                 }
                 let Some(delta) = choice.get("delta").and_then(Value::as_object) else {
