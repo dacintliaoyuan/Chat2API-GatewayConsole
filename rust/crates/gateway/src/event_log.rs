@@ -7,6 +7,7 @@
 //! candidate must not invent a production log path. The optional path comes from
 //! `CHAT2API_SERVICE_LOG`; without it the event is not written.
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{self, Cursor, Write};
 use std::path::PathBuf;
@@ -16,8 +17,9 @@ use std::time::{Instant, UNIX_EPOCH};
 use chrono::{Local, SecondsFormat, Utc};
 use serde_json::{json, Number};
 
+use crate::config::{GatewayConfig, Role};
 use crate::login::VerifiedLogin;
-use crate::upstream::BodyEndEvidence;
+use crate::upstream::{safe_upstream_request_id, BodyEndEvidence};
 
 /// The retry counters of one logical request.
 ///
@@ -61,17 +63,82 @@ pub(crate) struct ChatAttemptEvidence<'a> {
     pub retry_without_stream_options: bool,
 }
 
-/// Termination evidence from one upstream Chat stream, without payloads.
-pub(crate) struct ChatStreamEndEvidence<'a> {
-    pub request_id: &'a str,
-    pub upstream_request_id: Option<&'a str>,
-    pub attempt: u32,
+/// Safe, already interpreted evidence from one upstream model stream.
+pub(crate) struct ModelStreamEnd {
+    pub protocol: ModelStreamProtocol,
     pub outcome: &'static str,
     pub body: BodyEndEvidence,
-    pub finish_reason_seen: bool,
-    pub done_seen: bool,
-    pub first_output_ms: Option<u64>,
-    pub last_output_ms: Option<u64>,
+    pub markers: StreamTerminalMarkers,
+    pub output: StreamOutputTiming,
+}
+
+pub(crate) enum ModelStreamProtocol {
+    Chat,
+    Messages,
+    Responses,
+}
+
+/// The adapters decide whether their own protocol markers were seen.
+pub(crate) enum StreamTerminalMarkers {
+    Chat { finish_reason: bool, done: bool },
+    Messages { message_stop: bool },
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StreamOutputTiming {
+    pub first_ms: Option<u64>,
+    pub last_ms: Option<u64>,
+}
+
+impl StreamOutputTiming {
+    pub(crate) fn observe(&mut self, started_at: Instant) {
+        let elapsed = started_at.elapsed().as_millis() as u64;
+        self.first_ms.get_or_insert(elapsed);
+        self.last_ms = Some(elapsed);
+    }
+}
+
+pub(crate) struct ModelStreamAttempt<'a> {
+    log: &'a EventLog,
+    request_id: &'a str,
+    upstream_request_id: Option<&'a str>,
+    attempt: u32,
+}
+
+impl ModelStreamAttempt<'_> {
+    pub(crate) fn record(self, evidence: ModelStreamEnd) {
+        let (protocol, event) = match evidence.protocol {
+            ModelStreamProtocol::Chat => ("chat", "upstream_chat_stream_end"),
+            ModelStreamProtocol::Messages => ("messages", "upstream_messages_stream_end"),
+            ModelStreamProtocol::Responses => ("responses", "upstream_responses_stream_end"),
+        };
+        let (upstream_protocol, finish_reason, done, message_stop) = match evidence.markers {
+            StreamTerminalMarkers::Chat { finish_reason, done } => {
+                ("chat", Some(finish_reason), Some(done), None)
+            }
+            StreamTerminalMarkers::Messages { message_stop } => {
+                ("messages", None, None, Some(message_stop))
+            }
+        };
+        self.log.append_event(json!({
+            "time": Local::now().to_rfc3339_opts(SecondsFormat::Millis, false),
+            "service": "chat2api",
+            "event": event,
+            "protocol": protocol,
+            "upstream_protocol": upstream_protocol,
+            "request_id": self.request_id,
+            "upstream_request_id": self.upstream_request_id,
+            "attempt": self.attempt,
+            "outcome": evidence.outcome,
+            "http_body": evidence.body.http_body,
+            "transport_end": evidence.body.transport_end,
+            "finish_reason_seen": finish_reason,
+            "done_seen": done,
+            "message_stop_seen": message_stop,
+            "first_output_ms": evidence.output.first_ms,
+            "last_output_ms": evidence.output.last_ms,
+        }));
+    }
 }
 
 /// Append-only runtime event log; a write failure never affects the response.
@@ -110,23 +177,23 @@ impl EventLog {
         }));
     }
 
-    pub(crate) fn chat_stream_end(&self, evidence: ChatStreamEndEvidence<'_>) {
-        self.append_event(json!({
-            "time": Local::now().to_rfc3339_opts(SecondsFormat::Millis, false),
-            "service": "chat2api",
-            "event": "upstream_chat_stream_end",
-            "protocol": "chat",
-            "request_id": evidence.request_id,
-            "upstream_request_id": evidence.upstream_request_id,
-            "attempt": evidence.attempt,
-            "outcome": evidence.outcome,
-            "http_body": evidence.body.http_body,
-            "transport_end": evidence.body.transport_end,
-            "finish_reason_seen": evidence.finish_reason_seen,
-            "done_seen": evidence.done_seen,
-            "first_output_ms": evidence.first_output_ms,
-            "last_output_ms": evidence.last_output_ms,
-        }));
+    pub(crate) fn local_model_stream<'a>(
+        &'a self,
+        config: &GatewayConfig,
+        request_id: &'a str,
+        attempt: u32,
+        upstream_headers: &'a HashMap<String, String>,
+    ) -> Option<ModelStreamAttempt<'a>> {
+        // Non-desktop local mode corresponds to the 8000 worker in production.
+        if config.role != Role::Local || config.desktop_instance || !self.enabled() {
+            return None;
+        }
+        Some(ModelStreamAttempt {
+            log: self,
+            request_id,
+            upstream_request_id: safe_upstream_request_id(upstream_headers),
+            attempt,
+        })
     }
 
     pub(crate) fn credential_lifecycle(

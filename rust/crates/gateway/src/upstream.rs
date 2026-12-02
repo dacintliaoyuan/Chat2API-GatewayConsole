@@ -98,6 +98,22 @@ impl UpstreamResponse {
     }
 }
 
+/// Accept only the existing opaque UM ID formats. Arbitrary response header
+/// text, including values unfolded from multiple lines, stays out of the log.
+pub(crate) fn safe_upstream_request_id(headers: &HashMap<String, String>) -> Option<&str> {
+    let id = headers.get("x-request-id")?;
+    let bytes = id.as_bytes();
+    let is_uuid = bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        });
+    (is_uuid || (bytes.len() == 32 && bytes.iter().all(u8::is_ascii_hexdigit))).then_some(id)
+}
+
 /// The decoded body of one upstream response.
 pub struct UpstreamBody {
     stream: UpstreamStream,
