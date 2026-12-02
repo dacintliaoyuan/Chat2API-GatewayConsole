@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -192,12 +192,24 @@ pub struct SeenRequest {
     pub body: Vec<u8>,
 }
 
+pub struct CatalogCall {
+    pub authorization: Option<String>,
+    stream: TcpStream,
+}
+
+impl CatalogCall {
+    pub fn reply(self, status: u16, payload: Value) {
+        write_stub_response(self.stream, status, &payload).expect("write mock catalog response");
+    }
+}
+
 pub struct StubUpstream {
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     behaviour: Arc<Mutex<StubBehaviour>>,
     seen: Arc<Mutex<Vec<SeenRequest>>>,
+    catalog: Arc<Mutex<Option<mpsc::Sender<CatalogCall>>>>,
 }
 
 impl StubUpstream {
@@ -224,6 +236,8 @@ impl StubUpstream {
             probe_delay: Duration::ZERO,
         }));
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let catalog = Arc::new(Mutex::new(None));
+        let worker_catalog = Arc::clone(&catalog);
         let worker_shutdown = Arc::clone(&shutdown);
         let worker_behaviour = Arc::clone(&behaviour);
         let worker_seen = Arc::clone(&seen);
@@ -233,8 +247,9 @@ impl StubUpstream {
                     Ok((stream, _)) => {
                         let behaviour = Arc::clone(&worker_behaviour);
                         let seen = Arc::clone(&worker_seen);
+                        let catalog = Arc::clone(&worker_catalog);
                         thread::spawn(move || {
-                            let _ = serve_stub(stream, &behaviour, &seen);
+                            let _ = serve_stub(stream, &behaviour, &seen, &catalog);
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -250,7 +265,14 @@ impl StubUpstream {
             handle: Some(handle),
             behaviour,
             seen,
+            catalog,
         }
+    }
+
+    pub fn intercept_catalog(&self) -> mpsc::Receiver<CatalogCall> {
+        let (sender, receiver) = mpsc::channel();
+        *self.catalog.lock().expect("catalog observer poisoned") = Some(sender);
+        receiver
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -284,6 +306,7 @@ fn serve_stub(
     mut stream: TcpStream,
     behaviour: &Mutex<StubBehaviour>,
     seen: &Mutex<Vec<SeenRequest>>,
+    catalog: &Mutex<Option<mpsc::Sender<CatalogCall>>>,
 ) -> std::io::Result<()> {
     // Accepted sockets inherit the non-blocking listener on Windows; the stub
     // reads with a timeout, so restore blocking mode first.
@@ -309,6 +332,12 @@ fn serve_stub(
         models_header,
         body: request.body.clone(),
     });
+    if path == "/api/models" {
+        if let Some(sender) = catalog.lock().expect("catalog observer poisoned").as_ref() {
+            let _ = sender.send(CatalogCall { authorization, stream });
+            return Ok(());
+        }
+    }
     let behaviour = behaviour.lock().expect("stub behaviour").clone();
     if behaviour.drop_connection {
         // Close without a response: the client sees a network error, not a
@@ -386,7 +415,11 @@ fn serve_stub(
     } else {
         (404, json!({"detail": "not found"}))
     };
-    let raw = serde_json::to_vec(&payload).expect("stub json");
+    write_stub_response(stream, status, &payload)
+}
+
+fn write_stub_response(mut stream: TcpStream, status: u16, payload: &Value) -> std::io::Result<()> {
+    let raw = serde_json::to_vec(payload).expect("stub json");
     let head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n",
