@@ -436,6 +436,7 @@ fn spawn_auth_watch(state: Arc<AppState>, shutdown: Arc<AtomicBool>) -> JoinHand
             }
             let needs_login = state.proxy.observe_catalog(
                 crate::upstream_fault::FaultSource::BackgroundProbe,
+                shared_probe.is_some(),
                 |observation| {
                     let current_probe = state.login.as_ref().map_or(true, |login| {
                         login.note_watch_probe(

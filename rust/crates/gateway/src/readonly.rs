@@ -320,13 +320,26 @@ fn parse_upstream_response(raw: &[u8]) -> Result<UpstreamResponse, UpstreamFailu
             headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
         }
     }
-    let mut body = raw[header_end + 4..].to_vec();
-    if headers
+    let body = &raw[header_end + 4..];
+    let body = if headers
         .get("transfer-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
     {
-        body = decode_chunked(&body)?;
-    }
+        decode_chunked(body)?
+    } else if let Some(length) = headers
+        .get("content-length")
+        .filter(|_| !matches!(status, 100..=199 | 204 | 304))
+    {
+        let length = length
+            .parse::<usize>()
+            .map_err(|_| UpstreamFailure::ConnectionError)?;
+        // JSON can be parseable even though the declared body ended early.
+        body.get(..length)
+            .ok_or(UpstreamFailure::ConnectionError)?
+            .to_vec()
+    } else {
+        body.to_vec()
+    };
     Ok(UpstreamResponse {
         status,
         headers,
@@ -719,7 +732,7 @@ impl ProxyState {
                 }),
             )
         };
-        self.observe_catalog(source, render)
+        self.observe_catalog(source, false, render)
             .unwrap_or_else(|| render(&CredentialObservation::superseded()))
     }
 
@@ -728,6 +741,7 @@ impl ProxyState {
     pub(crate) fn observe_catalog<T>(
         &self,
         source: FaultSource,
+        shared_recheck: bool,
         apply: impl FnOnce(&CredentialObservation) -> T,
     ) -> Option<T> {
         self.with_catalog_probe(
@@ -743,9 +757,9 @@ impl ProxyState {
                     observation.reason,
                     observation.upstream_status,
                 );
-                if observation.summary.as_deref() == Some(NO_HEALTHY_UPSTREAM)
-                    && observation.verdict == "unknown"
-                {
+                // The shared recheck applies this fault when it completes its
+                // generation. Registering it here would replace that generation.
+                if !shared_recheck && observation.confirms_outage() {
                     self.observe_business_failure(observation.summary.as_deref());
                 }
                 self.record_catalog_fault(source, observation);
@@ -1448,14 +1462,23 @@ impl CredentialObservation {
         }
     }
 
+    fn confirms_outage(&self) -> bool {
+        self.verdict == "unknown" && self.summary.as_deref() == Some(NO_HEALTHY_UPSTREAM)
+    }
+
     pub(crate) fn recovery_evidence(&self) -> crate::upstream_recovery::ProbeEvidence {
         use crate::upstream_recovery::ProbeEvidence;
         match self.verdict {
             "valid" => ProbeEvidence::Valid,
-            "unknown" if matches!(
-                self.reason,
-                Some("upstream_5xx" | "timeout" | "network_error" | "invalid_catalog_shape")
-            ) => ProbeEvidence::Unavailable,
+            "unknown"
+                if self.confirms_outage()
+                    || matches!(
+                        self.reason,
+                        Some("upstream_5xx" | "timeout" | "network_error" | "invalid_catalog_shape")
+                    ) =>
+            {
+                ProbeEvidence::Unavailable
+            }
             _ => ProbeEvidence::Inconclusive,
         }
     }
