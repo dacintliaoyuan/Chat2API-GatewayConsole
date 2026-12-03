@@ -86,10 +86,14 @@ impl Fixture {
     }
 
     fn call(&self, path: &str) -> UpstreamCall {
+        self.call_before(path, WAIT)
+    }
+
+    fn call_before(&self, path: &str, timeout: Duration) -> UpstreamCall {
         let call = self
             .calls
-            .recv_timeout(WAIT)
-            .expect("fake UM did not receive request");
+            .recv_timeout(timeout)
+            .unwrap_or_else(|err| panic!("fake UM did not receive {path}: {err}"));
         assert_eq!(
             call.path, path,
             "unexpected request to UM, body = {}",
@@ -121,6 +125,7 @@ impl Drop for Fixture {
 
 struct UpstreamCall {
     path: String,
+    authorization: Option<String>,
     body: Value,
     stream: TcpStream,
 }
@@ -135,6 +140,7 @@ impl UpstreamCall {
         let target = line.split_whitespace().nth(1).expect("HTTP request target");
         let path = target.split('?').next().expect("HTTP path").to_owned();
         let mut length = 0;
+        let mut authorization = None;
         loop {
             line.clear();
             if stream.read_line(&mut line)? == 0 || line == "\r\n" {
@@ -143,6 +149,8 @@ impl UpstreamCall {
             let (name, value) = line.split_once(':').expect("HTTP request header");
             if name.eq_ignore_ascii_case("content-length") {
                 length = value.trim().parse().expect("HTTP content length");
+            } else if name.eq_ignore_ascii_case("authorization") {
+                authorization = Some(value.trim().to_owned());
             }
         }
         let mut body = vec![0; length];
@@ -154,6 +162,7 @@ impl UpstreamCall {
         };
         Ok(Self {
             path,
+            authorization,
             body,
             stream: stream.into_inner(),
         })
@@ -286,6 +295,47 @@ fn confirmed_outage_shares_a_probe_and_releases_only_one_request_until_a_success
     released.success();
     assert_eq!(response(&mut first).0, 200);
     assert_eq!(response(&mut second).0, 200);
+    upstream.assert_quiet();
+}
+
+#[test]
+fn recovery_rechecks_each_new_credential_before_allowing_a_trial() {
+    let directory = TempDir::new("um-upstream-recovery-credential-");
+    let upstream = Fixture::start();
+    let worker = upstream.start_worker(&directory, WAIT);
+    report_confirmed_outage(&upstream, worker.addr());
+
+    let mut probe = upstream.call(CATALOG_PATH);
+    assert_eq!(probe.authorization, Some(format!("Bearer {STUB_TOKEN}")));
+    let mut waiting = chat_client(worker.addr(), "waiting", false);
+    upstream.assert_quiet();
+
+    // Give the old requests four different results. Each result arrives after
+    // a newer credential has been published and must leave admission waiting.
+    for (token, result) in [
+        ("fixture-replacement-a", None),
+        ("fixture-replacement-b", Some(503)),
+        ("fixture-replacement-c", Some(200)),
+        ("fixture-replacement-d", Some(401)),
+    ] {
+        worker.state().proxy.set_bearer(token);
+        match result {
+            None => drop(probe),
+            Some(503) => probe.unavailable(),
+            Some(200) => probe.catalog(),
+            Some(status) => probe.json(status, json!({"detail": "rejected"})),
+        }
+        // A current network or 5xx failure would wait at least one second.
+        probe = upstream.call_before(CATALOG_PATH, Duration::from_millis(750));
+        assert_eq!(probe.authorization, Some(format!("Bearer {token}")));
+    }
+
+    probe.catalog();
+    let trial = upstream.call(CHAT_PATH);
+    assert_eq!(trial.marker(), "waiting");
+    assert_eq!(trial.authorization.as_deref(), Some("Bearer fixture-replacement-d"));
+    trial.success();
+    assert_eq!(response(&mut waiting).0, 200);
     upstream.assert_quiet();
 }
 

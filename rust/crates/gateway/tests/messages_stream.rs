@@ -9,6 +9,7 @@
 
 mod support;
 
+use std::fs;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -228,6 +229,81 @@ fn eof_before_message_stop_is_not_a_success() {
         .map(|(_, value)| value.as_str())
         .expect("X-Request-Id header");
     assert_eq!(error["error"]["detail"]["request_id"], json!(header_id));
+}
+
+#[test]
+fn local_stream_diagnostics_distinguish_a_real_message_stop_from_a_complete_http_body() {
+    let upstream_id = "0427db96-4aac-407f-83f0-e575e496c116";
+    for (with_message_stop, header) in [
+        (true, upstream_id),
+        (false, "forbidden\r\n folded-header-value"),
+    ] {
+        let temp = TempDir::new("um-rust-messages-termination-");
+        let log = temp.path().join("service.log");
+        let stub = ChatStub::start();
+        let mut events = official_events();
+        if !with_message_stop {
+            events.pop();
+        }
+        let payload = events.concat();
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+             X-Request-Id: {header}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(&payload);
+        stub.push(ChatAttempt::RawResponse {
+            bytes: response,
+            hold: Duration::ZERO,
+        });
+        let gateway = start_chat_gateway(&stub, &temp, false, |config| {
+            config.role = um_gateway::config::Role::Local;
+            config.service_log = Some(log.clone());
+            config.max_fast_retries = 1;
+        });
+        let raw = start_stream(&gateway);
+        let (status, headers, body) = parse_raw_response(&raw);
+        assert_eq!(status, 200);
+        assert_eq!(stub.seen().len(), 1);
+        let request_id = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-request-id"))
+            .expect("gateway request ID")
+            .1
+            .as_str();
+        let events = event_payloads(&body);
+        let (last_event, last_payload) = events.last().expect("terminal client event");
+
+        let log = fs::read_to_string(&log).expect("service log");
+        let row = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("JSON service event"))
+            .find(|row| row["event"] == "upstream_messages_stream_end")
+            .expect("stream evidence");
+        assert_eq!(row["request_id"], request_id);
+        assert_eq!(row["upstream_protocol"], "messages");
+        assert_eq!(row["attempt"], 1);
+        assert_eq!(row["message_stop_seen"], with_message_stop);
+        assert!(row["done_seen"].is_null());
+        let first = row["first_output_ms"].as_u64().expect("first output timing");
+        assert!(row["last_output_ms"].as_u64().expect("last output timing") >= first);
+        if with_message_stop {
+            assert_eq!(body, payload);
+            assert_eq!(last_event, "message_stop");
+            assert_eq!(row["upstream_request_id"], upstream_id);
+            assert_eq!(row["outcome"], "ok");
+        } else {
+            assert!(body.starts_with(&payload));
+            assert_eq!(last_event, "error");
+            assert_eq!(last_payload["error"]["code"], "upstream_eof_without_event");
+            assert_eq!(last_payload["error"]["detail"]["request_id"], request_id);
+            assert_eq!(row["outcome"], "upstream_eof_without_event");
+            assert_eq!(row["http_body"], "complete");
+            assert!(row["upstream_request_id"].is_null());
+            assert!(!log.contains("folded-header-value"));
+        }
+    }
 }
 
 #[test]

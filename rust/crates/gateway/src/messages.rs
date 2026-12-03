@@ -17,7 +17,10 @@ use sha2::{Digest, Sha256};
 use crate::body::{read_json_body, BodyPolicy};
 use crate::chat::{line_text, ChatResult, ClientWatcher, PRELUDE_MAX_BYTES, SSE_CONTENT_TYPE};
 use crate::error::{ErrorProtocol, GatewayError};
-use crate::event_log::{AttemptStats, FinalFailure};
+use crate::event_log::{
+    AttemptStats, FinalFailure, ModelStreamEnd, ModelStreamProtocol, StreamOutputTiming,
+    StreamTerminalMarkers,
+};
 use crate::gate::Admission;
 use crate::http::{write_chunk, write_response_head, Request, Response};
 use crate::ledger::{
@@ -27,7 +30,9 @@ use crate::ledger::{
 use crate::reauth::{self, AuthWaitBudget, StatusAction};
 use crate::retry::{self, LastAttempt, RetryLimits, RetryOutcome, RetryState};
 use crate::server::AppState;
-use crate::upstream::{post_compat, PostError, NextItem, StreamReader, UpstreamBody, UpstreamResponse};
+use crate::upstream::{
+    post_compat, BodyEndEvidence, NextItem, PostError, StreamReader, UpstreamBody, UpstreamResponse,
+};
 
 /// The frozen Anthropic Messages field whitelist.
 ///
@@ -480,14 +485,30 @@ fn forward_stream_inner(
                 }
             }
         }
-        let upstream_headers = response.headers.clone();
+        let diagnostic = context.state.event_log.local_model_stream(
+            &context.state.config,
+            context.http_request_id,
+            stats.physical_attempts,
+            &response.headers,
+        );
         let outcome = consume_stream(
             context,
             stream,
             response.body,
-            &upstream_headers,
+            &response.headers,
             attempt_started,
         );
+        if let Some(diagnostic) = diagnostic {
+            diagnostic.record(ModelStreamEnd {
+                protocol: ModelStreamProtocol::Messages,
+                outcome: outcome.status.reason(),
+                body: outcome.body_end,
+                markers: StreamTerminalMarkers::Messages {
+                    message_stop: outcome.message_stop_seen,
+                },
+                output: outcome.output,
+            });
+        }
         if outcome.status == MessagesStreamStatus::ClientDisconnected {
             record_stream_usage(context, &outcome);
             return ChatResult::Written {
@@ -565,9 +586,11 @@ fn record_stream_usage(context: &MessagesContext<'_, '_>, outcome: &MessagesStre
 struct MessagesSseState {
     committed: bool,
     first_token_ms: Option<u64>,
+    output: StreamOutputTiming,
     staged: Vec<u8>,
+    staged_has_output: bool,
     event_lines: Vec<String>,
-    saw_terminal: bool,
+    message_stop_seen: bool,
     status: MessagesStreamStatus,
     exception: Option<&'static str>,
     usage: AnthropicUsageAccumulator,
@@ -578,9 +601,11 @@ impl MessagesSseState {
         Self {
             committed: false,
             first_token_ms: None,
+            output: StreamOutputTiming::default(),
             staged: Vec::new(),
+            staged_has_output: false,
             event_lines: Vec::new(),
-            saw_terminal: false,
+            message_stop_seen: false,
             status: MessagesStreamStatus::Ok,
             exception: None,
             usage: AnthropicUsageAccumulator::default(),
@@ -642,6 +667,9 @@ impl AnthropicUsageAccumulator {
 struct MessagesStreamOutcome {
     committed: bool,
     first_token_ms: Option<u64>,
+    output: StreamOutputTiming,
+    body_end: BodyEndEvidence,
+    message_stop_seen: bool,
     status: MessagesStreamStatus,
     usage: Option<Value>,
     output_chars: u64,
@@ -721,7 +749,7 @@ fn consume_stream(
                         state.status = status;
                     }
                 }
-                if state.status == MessagesStreamStatus::Ok && !state.saw_terminal {
+                if state.status == MessagesStreamStatus::Ok && !state.message_stop_seen {
                     state.status = MessagesStreamStatus::UpstreamEofWithoutEvent;
                 }
                 break;
@@ -746,11 +774,15 @@ fn consume_stream(
             }
         }
     }
+    let body_end = reader.body_end_evidence();
     reader.cancel();
     drop(reader);
     MessagesStreamOutcome {
         committed: state.committed,
         first_token_ms: state.first_token_ms,
+        output: state.output,
+        body_end,
+        message_stop_seen: state.message_stop_seen,
         status: state.status,
         usage: state.usage.usage(),
         output_chars: state.usage.output_chars,
@@ -822,11 +854,10 @@ fn process_event(
         }
         let event_type = event.get("type").and_then(Value::as_str);
         terminal = matches!(event_type, Some("message_stop" | "error"));
-        if terminal {
-            state.saw_terminal = true;
-            if event_type == Some("error") {
-                state.status = MessagesStreamStatus::UpstreamStreamError;
-            }
+        if event_type == Some("message_stop") {
+            state.message_stop_seen = true;
+        } else if event_type == Some("error") {
+            state.status = MessagesStreamStatus::UpstreamStreamError;
         }
     }
     state.usage.observe_text(thinking_piece);
@@ -851,6 +882,9 @@ fn process_event(
         if write_chunk(stream, &wire).is_err() {
             return EventAction::Stop(MessagesStreamStatus::ClientDisconnected);
         }
+        if substantive {
+            state.output.observe(context.started_at);
+        }
         return if terminal {
             EventAction::Stop(state.status)
         } else {
@@ -864,6 +898,7 @@ fn process_event(
         return EventAction::Stop(state.status);
     }
     state.staged.extend_from_slice(&wire);
+    state.staged_has_output |= substantive;
     if state.staged.len() > PRELUDE_MAX_BYTES {
         if !flush_prelude(stream, context, state, upstream_headers) {
             return EventAction::Stop(MessagesStreamStatus::ClientDisconnected);
@@ -910,6 +945,9 @@ fn flush_prelude(
     let staged = std::mem::take(&mut state.staged);
     if write_chunk(stream, &staged).is_err() {
         return false;
+    }
+    if std::mem::take(&mut state.staged_has_output) {
+        state.output.observe(context.started_at);
     }
     true
 }

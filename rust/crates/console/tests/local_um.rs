@@ -995,24 +995,65 @@ fn request_logs_match_only_a_reliable_request_id() {
 }
 
 #[test]
-fn runtime_logs_show_chat_stream_end_evidence_and_find_it_by_request_id() {
+fn runtime_logs_show_model_stream_end_evidence_and_find_it_by_request_id() {
     let temp = temp();
     let service = temp.path().join("chat2api.log");
-    let request_id = "1103aa350e7549d49c6ff5e65a8319a2";
-    let evidence = json!({
-        "time": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-        "event": "upstream_chat_stream_end",
-        "request_id": request_id,
-        "upstream_request_id": "0427db96-4aac-407f-83f0-e575e496c116",
-        "outcome": "upstream_eof_without_done",
-        "http_body": "truncated",
-        "transport_end": "tls_unexpected_eof",
-        "finish_reason_seen": false,
-        "done_seen": false,
-        "first_output_ms": 200,
-        "last_output_ms": 300,
-    });
-    fs::write(&service, format!("{evidence}\n")).expect("stream evidence log");
+    let time = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let evidence = [
+        // The existing Chat event is still visible after the diagnostic is shared.
+        json!({
+            "time": time,
+            "event": "upstream_chat_stream_end",
+            "request_id": "1103aa350e7549d49c6ff5e65a8319a2",
+            "upstream_request_id": "0427db96-4aac-407f-83f0-e575e496c116",
+            "outcome": "upstream_eof_without_done",
+            "http_body": "truncated",
+            "transport_end": "tls_unexpected_eof",
+            "finish_reason_seen": false,
+            "done_seen": false,
+            "first_output_ms": 200,
+            "last_output_ms": 300,
+        }),
+        json!({
+            "time": time,
+            "event": "upstream_messages_stream_end",
+            "protocol": "messages",
+            "upstream_protocol": "messages",
+            "request_id": "2203aa350e7549d49c6ff5e65a8319a2",
+            "upstream_request_id": null,
+            "attempt": 1,
+            "outcome": "upstream_eof_without_event",
+            "http_body": "complete",
+            "transport_end": "unknown",
+            "finish_reason_seen": null,
+            "done_seen": null,
+            "message_stop_seen": false,
+            "first_output_ms": 200,
+            "last_output_ms": 300,
+        }),
+        json!({
+            "time": time,
+            "event": "upstream_responses_stream_end",
+            "protocol": "responses",
+            "upstream_protocol": "chat",
+            "request_id": "3303aa350e7549d49c6ff5e65a8319a2",
+            "upstream_request_id": "0537db96-4aac-407f-83f0-e575e496c116",
+            "attempt": 1,
+            "outcome": "ok",
+            "http_body": "complete",
+            "transport_end": "unknown",
+            "finish_reason_seen": false,
+            "done_seen": true,
+            "message_stop_seen": null,
+            "first_output_ms": 200,
+            "last_output_ms": 300,
+        }),
+    ];
+    let log_text = evidence
+        .iter()
+        .map(|row| format!("{row}\n"))
+        .collect::<String>();
+    fs::write(&service, log_text).expect("stream evidence log");
     let console = start_console_with(&temp, stopped_runtime(), |config| {
         config.role = um_console::Role::Local;
         config.port = 8001;
@@ -1024,17 +1065,22 @@ fn runtime_logs_show_chat_stream_end_evidence_and_find_it_by_request_id() {
         assert_eq!(response.status, 200);
         response.json()
     };
+    let parse = |line: &Value| {
+        let text = line["text"].as_str().expect("display text");
+        serde_json::from_str::<Value>(text).expect("visible evidence")
+    };
     let runtime = read("/api/console/um/logs?range=24h&source=service");
-    let linked = read(&format!("/api/console/um/request-logs?request_id={request_id}"));
-    assert_eq!(runtime["lines"].as_array().map(Vec::len), Some(1));
-    assert_eq!(linked["lines"].as_array().map(Vec::len), Some(1));
-    assert_eq!(linked["lines"][0]["requestId"], request_id);
-    for payload in [runtime, linked] {
-        let text = payload["lines"][0]["text"].as_str().expect("display text");
-        assert_eq!(
-            serde_json::from_str::<Value>(text).expect("visible evidence"),
-            evidence
-        );
+    let runtime_rows = runtime["lines"].as_array().expect("runtime lines");
+    assert_eq!(runtime_rows.len(), evidence.len());
+
+    for row in evidence {
+        let request_id = row["request_id"].as_str().expect("gateway request ID");
+        let linked = read(&format!("/api/console/um/request-logs?request_id={request_id}"));
+        let linked_rows = linked["lines"].as_array().expect("request lines");
+        assert_eq!(linked_rows.len(), 1);
+        assert_eq!(linked_rows[0]["requestId"], request_id);
+        assert_eq!(parse(&linked_rows[0]), row);
+        assert!(runtime_rows.iter().any(|line| parse(line) == row));
     }
 }
 
