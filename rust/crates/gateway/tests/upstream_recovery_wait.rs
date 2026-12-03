@@ -103,7 +103,11 @@ impl Fixture {
     }
 
     fn assert_quiet(&self) {
-        match self.calls.recv_timeout(QUIET) {
+        self.assert_quiet_for(QUIET);
+    }
+
+    fn assert_quiet_for(&self, duration: Duration) {
+        match self.calls.recv_timeout(duration) {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => panic!("fake UM stopped"),
             Ok(call) => panic!("unexpected request to UM: {} {}", call.path, call.body),
@@ -180,6 +184,10 @@ impl UpstreamCall {
 
     fn catalog(self) {
         self.json(200, json!({"data": [{"id": "fixture-model"}]}));
+    }
+
+    fn raw(mut self, response: &[u8]) {
+        self.stream.write_all(response).expect("write raw response");
     }
 
     fn success(self) {
@@ -299,6 +307,36 @@ fn confirmed_outage_shares_a_probe_and_releases_only_one_request_until_a_success
 }
 
 #[test]
+fn a_truncated_catalog_cannot_report_ready_or_release_a_trial() {
+    const TRUNCATED: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n{\"data\":[]}";
+    const CLOSE_DELIMITED: &[u8] =
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"data\":[{\"id\":\"fixture-model\"}]}";
+    let directory = TempDir::new("um-upstream-catalog-truncated-");
+    let upstream = Fixture::start();
+    let worker = upstream.start_worker(&directory, WAIT);
+    let address = worker.addr();
+    report_confirmed_outage(&upstream, address);
+
+    let recheck = upstream.call(CATALOG_PATH);
+    let mut waiting = chat_client(address, "waiting for a complete catalog", false);
+    let readiness = thread::spawn(move || client_request(address, &ClientRequest::get("/ready")));
+    upstream.call(CATALOG_PATH).raw(TRUNCATED);
+    let readiness = readiness
+        .join()
+        .expect("readiness thread")
+        .expect("readiness response");
+
+    recheck.raw(TRUNCATED);
+    upstream.assert_quiet();
+    upstream.call(CATALOG_PATH).raw(CLOSE_DELIMITED);
+    let trial = upstream.call(CHAT_PATH);
+    assert_eq!(trial.marker(), "waiting for a complete catalog");
+    trial.success();
+    assert_eq!(response(&mut waiting).0, 200);
+    assert_eq!(readiness.status, 503);
+}
+
+#[test]
 fn recovery_rechecks_each_new_credential_before_allowing_a_trial() {
     let directory = TempDir::new("um-upstream-recovery-credential-");
     let upstream = Fixture::start();
@@ -361,8 +399,10 @@ fn ordinary_5xx_requires_a_shared_failed_recheck_before_requests_wait() {
     upstream.assert_quiet();
     recheck.unavailable();
 
-    let recheck = upstream.call(CATALOG_PATH);
+    // The first failed shared recheck gates business and backs off for one second.
+    upstream.assert_quiet_for(Duration::from_millis(750));
     let mut waiting = chat_client(address, "after confirmation", false);
+    let recheck = upstream.call(CATALOG_PATH);
     upstream.assert_quiet();
     recheck.catalog();
     let trial = upstream.call(CHAT_PATH);
