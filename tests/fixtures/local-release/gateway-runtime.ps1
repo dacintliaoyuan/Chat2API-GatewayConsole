@@ -122,6 +122,11 @@ function Invoke-WebRequest {
         '8000/ready' { '{"status":"ready"}' }
         '8000/v1/chat/completions' {
             if ($Method -ne 'Post' -or -not (ConvertFrom-Json $Body).stream) { throw 'Expected a streamed model request' }
+            if ($state.chat_http_error_body) {
+                $status = 502
+                $state.chat_http_error_body
+                break
+            }
             if ($state.upstream_outage) {
                 $status = 503
                 '{"error":{"code":"upstream_unavailable","upstream_status":503}}'
