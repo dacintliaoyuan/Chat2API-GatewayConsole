@@ -620,6 +620,8 @@ component CopyChip inherits Rectangle {
     if !root.label.is-empty : Tooltip { text: @markdown("复制 \{root.label}"); }
 }
 
+export enum RequestQueryState { idle, pending, appending, failed }
+
 export component MainWindow inherits Window {
     title: "本机控制台";
     preferred-width: 1060px;
@@ -1302,12 +1304,26 @@ export component MainWindow inherits Window {
     in property <[RequestRow]> requests: [];
     in property <string> request-status: "等待从本实例读取请求记录…";
     in property <int> request-tone: 3;
-    // A pending keyword search has not landed yet, so the row keeps the old
-    // page count only as a previous result instead of presenting it as current.
+    in property <RequestQueryState> request-query-state: RequestQueryState.idle;
+    in property <string> request-query-error;
+    in property <bool> request-has-read;
+    private property <bool> request-has-previous:
+        root.request-has-read || root.requests.length > 0;
+    private property <bool> request-query-pending:
+        root.request-search-pending || root.request-query-state == RequestQueryState.pending;
+    private property <bool> request-navigation-ready:
+        !root.request-search-pending && root.request-query-state == RequestQueryState.idle;
+    private property <bool> request-query-failed:
+        !root.request-search-pending && root.request-query-state == RequestQueryState.failed;
     private property <string> request-status-label:
-        root.request-search-pending
-            ? "上次结果 · " + root.request-status
-            : root.request-status;
+        root.request-query-failed
+            ? (!root.request-has-previous ? "读取请求失败"
+                : root.request-compact ? "查询失败 · 旧结果" : "仍显示上次结果 · 读取失败")
+            : root.request-query-state == RequestQueryState.appending && !root.request-search-pending
+                ? "正在加载更早的记录…"
+            : root.request-query-pending
+                ? (root.request-has-previous ? "上次结果 · " + root.request-status : "")
+                : root.request-status;
     // 较新/较早 page navigation.
     in property <bool> older-requests;
     in property <bool> newer-requests;
@@ -1439,6 +1455,11 @@ export component MainWindow inherits Window {
     out property <string> request-fail-toggle-icon: request-fail-toggle.icon;
     out property <bool> request-search-pending: request-search-timer.running;
     out property <bool> request-search-pending-visible: request-pending-hint.visible;
+    out property <bool> request-retry-visible: request-retry.visible;
+    out property <length> request-retry-x: request-retry.absolute-position.x;
+    out property <length> request-retry-y: request-retry.absolute-position.y;
+    out property <length> request-retry-width: request-retry.width;
+    out property <length> request-retry-height: request-retry.height;
     out property <length> request-chart-toggle-x: request-chart-toggle.absolute-position.x;
     out property <length> request-chart-toggle-y: request-chart-toggle.absolute-position.y;
     out property <length> request-chart-toggle-width: request-chart-toggle.width;
@@ -2399,6 +2420,9 @@ export component MainWindow inherits Window {
     callback query-log-history();
     callback load-earlier-logs();
     callback query-requests(int);
+    callback defer-request-query();
+    callback retry-requests();
+    callback close-request-detail();
     callback open-request(string);
     callback usage-range-changed(int);
     callback copy-text(string);
@@ -2517,8 +2541,7 @@ export component MainWindow inherits Window {
         root.request-model-filter = "";
         root.request-model-index = 0;
         root.request-scroll-y = 0px;
-        request-search-timer.stop();
-        root.query-requests(0);
+        root.submit-request-query();
     }
     // The overview failure signal opens the request page on today's failed rows.
     public function show-request-failures() {
@@ -2529,29 +2552,36 @@ export component MainWindow inherits Window {
         root.request-model-filter = "";
         root.request-model-index = 0;
         root.request-scroll-y = 0px;
-        request-search-timer.stop();
-        root.query-requests(0);
+        root.submit-request-query();
     }
     // Alt+F and the status-row action both flip between 全部结果 and 失败.
     public function toggle-request-failures() {
-        request-search-timer.stop();
         root.request-result = root.request-result == 2 ? 0 : 2;
         root.request-scroll-y = 0px;
-        root.query-requests(0);
+        root.submit-request-query();
     }
     // 清除筛选 returns the request page to the time window it was showing.
     public function clear-request-filters() {
-        request-search-timer.stop();
         root.request-keyword = "";
-        // Clearing the keyword restarts the pause; the explicit query below
-        // already applies the clear, so cancel the timer it just started.
-        request-search-timer.stop();
         root.request-result = 0;
         root.request-model-filter = "";
         root.request-model-index = 0;
         root.request-scroll-y = 0px;
-        root.query-requests(0);
+        root.submit-request-query();
         root.settings-changed();
+    }
+    public function submit-request-query() {
+        request-search-timer.stop();
+        root.query-requests(0);
+    }
+    function defer-request-search() {
+        root.defer-request-query();
+        if (request-search-timer.running) { request-search-timer.restart(); }
+        else { request-search-timer.start(); }
+    }
+    function close-request() {
+        root.selected-request = "";
+        root.close-request-detail();
     }
     // Clear the previous result before asking the shell, so copying the same URL
     // twice still starts a fresh two-second feedback window.
@@ -2644,7 +2674,8 @@ export component MainWindow inherits Window {
     }
     public function refresh-current-page() {
         root.begin-manual-refresh();
-        root.refresh-page-data();
+        if (root.page == 1 && root.request-query-failed) { root.retry-requests(); }
+        else { root.refresh-page-data(); }
     }
     // The static help page answers Ctrl+R with the footer note instead of a
     // read that cannot happen.
@@ -2673,9 +2704,6 @@ export component MainWindow inherits Window {
             root.request-chart-collapsed =
                 root.request-list-available-height < 240px;
         }
-    }
-    changed request-keyword => {
-        request-search-timer.start();
     }
     // Every page's read time flows into the one footer label; the per-page
     // seams stay as data but are no longer drawn. The monotonic stamp decides
@@ -2823,7 +2851,7 @@ export component MainWindow inherits Window {
                     return accept;
                 }
                 if (root.page == 2 && root.account-form-visible) { root.close-account-form(); return accept; }
-                if (root.page == 1 && !root.selected-request.is-empty) { root.selected-request = ""; return accept; }
+                if (root.page == 1 && !root.selected-request.is-empty) { root.close-request(); return accept; }
                 if (root.page == 3 && !root.open-log-id.is-empty) { root.open-log-id = ""; return accept; }
                 return reject;
             }
@@ -3524,7 +3552,7 @@ export component MainWindow inherits Window {
                             options: [{ text: "今天" }, { text: "24 小时" }, { text: "7 天" }, { text: "30 天" }, { text: "全部" }];
                             current-index <=> root.request-period;
                             label: "请求日期范围";
-                            selected(_) => { root.query-requests(0); }
+                            selected(_) => { root.submit-request-query(); }
                         }
                         Rectangle { horizontal-stretch: 1; }
                     }
@@ -3545,7 +3573,7 @@ export component MainWindow inherits Window {
                                 root.request-model-filter = index > 0
                                     && index < root.request-model-options.length
                                     ? root.request-model-options[index] : "";
-                                root.query-requests(0);
+                                root.submit-request-query();
                             }
                         }
                         request-result-control := Dropdown {
@@ -3553,7 +3581,7 @@ export component MainWindow inherits Window {
                             options: root.request-result-options;
                             current-index <=> root.request-result;
                             label: "请求结果";
-                            selected(_) => { root.query-requests(0); }
+                            selected(_) => { root.submit-request-query(); }
                         }
                         request-search := MaterialField {
                             horizontal-stretch: 1;
@@ -3561,15 +3589,13 @@ export component MainWindow inherits Window {
                             placeholder: "请求 ID、模型或错误";
                             clearable: true;
                             text <=> root.request-keyword;
-                            edited(_) => { request-search-timer.start(); }
+                            edited(_) => { root.defer-request-search(); }
                             accepted => {
-                                request-search-timer.stop();
-                                root.query-requests(0);
+                                root.submit-request-query();
                                 root.settings-changed();
                             }
                             cleared => {
-                                request-search-timer.stop();
-                                root.query-requests(0);
+                                root.submit-request-query();
                                 root.settings-changed();
                             }
                         }
@@ -3582,8 +3608,7 @@ export component MainWindow inherits Window {
                             primary: true;
                             tooltip: "查询请求";
                             clicked => {
-                                request-search-timer.stop();
-                                root.query-requests(0);
+                                root.submit-request-query();
                                 root.settings-changed();
                             }
                         }
@@ -3598,7 +3623,7 @@ export component MainWindow inherits Window {
                     padding-right: root.request-compact ? 0px : 8px;
                     request-status-hint := Hint {
                         text: root.request-status-display;
-                        color: Theme.status_ink(root.request-tone);
+                        color: root.request-query-failed ? Theme.bad-text : Theme.status_ink(root.request-tone);
                         horizontal-stretch: 1;
                         vertical-alignment: center;
                         overflow: elide;
@@ -3609,14 +3634,26 @@ export component MainWindow inherits Window {
                     // The compact status row keeps 北京时间 · 本页 N 条 at full
                     // width: the five KPI cards name their own scope, so the
                     // separate 指标按所选范围 cell is not repeated here.
-                    // The paused keyword is still pending; name it instead of
-                    // showing a stale status as if the query had landed.
                     request-pending-hint := Hint {
-                        visible: root.request-search-pending;
-                        height: self.visible ? self.preferred-height : 0px;
+                        visible: root.request-query-pending;
+                        width: self.visible ? self.preferred-width : 0px;
+                        height: self.visible ? Theme.control-height : 0px;
                         text: "查询中…";
                         color: Theme.warn-text;
                         vertical-alignment: center;
+                        accessible-role: text;
+                        accessible-live-region: polite;
+                    }
+                    request-retry := ActionButton {
+                        visible: root.request-query-failed;
+                        width: self.visible ? self.preferred-width : 0px;
+                        height: self.visible ? Theme.control-height : 0px;
+                        enabled: self.visible;
+                        label: "重试";
+                        icon: "refresh";
+                        quiet: true;
+                        tooltip: root.request-query-error;
+                        clicked => { root.retry-requests(); }
                     }
                     request-fail-toggle := ActionButton {
                         // With no request at all the failure filter has nothing
@@ -3781,13 +3818,13 @@ export component MainWindow inherits Window {
                                     label: "加载更早";
                                     icon: "chevron-down";
                                     quiet: true;
-                                    enabled: root.has-earlier-records;
+                                    enabled: root.has-earlier-records && root.request-navigation-ready;
                                     // The disabled action already names the end
                                     // of history; a separate hint beside it
                                     // wrapped onto a second line and was
                                     // clipped at the 410 px detail width.
-                                    tooltip: root.has-earlier-records
-                                        ? "加载更早的请求" : "没有更早的请求了";
+                                    tooltip: !root.request-navigation-ready ? "等待请求读取完成"
+                                        : root.has-earlier-records ? "加载更早的请求" : "没有更早的请求了";
                                     clicked => { root.load-earlier-requests(); }
                                 }
                                 request-export := ActionButton {
@@ -3804,8 +3841,8 @@ export component MainWindow inherits Window {
                                     clicked => { root.export-requests(); }
                                 }
                                 Rectangle { horizontal-stretch: 1; }
-                                request-newer-page := ActionButton { label: "较新"; icon: "chevron-left"; quiet: true; enabled: root.newer-requests; tooltip: "较新的请求"; clicked => { root.request-scroll-y = 0px; root.query-requests(-1); } }
-                                request-older-page := ActionButton { label: "较早"; icon: "chevron-right"; quiet: true; enabled: root.older-requests; tooltip: "较早的请求"; clicked => { root.request-scroll-y = 0px; root.query-requests(1); } }
+                                request-newer-page := ActionButton { label: "较新"; icon: "chevron-left"; quiet: true; enabled: root.newer-requests && root.request-navigation-ready; tooltip: "较新的请求"; clicked => { root.request-scroll-y = 0px; root.query-requests(-1); } }
+                                request-older-page := ActionButton { label: "较早"; icon: "chevron-right"; quiet: true; enabled: root.older-requests && root.request-navigation-ready; tooltip: "较早的请求"; clicked => { root.request-scroll-y = 0px; root.query-requests(1); } }
                             }
                         }
                         // The last row can land half-visible at the viewport's
@@ -3826,7 +3863,7 @@ export component MainWindow inherits Window {
                         // still feeds this Slint layout's preferred height,
                         // and a stretched child never grew past its content.
                         request-empty := VerticalLayout {
-                            visible: root.requests.length == 0;
+                            visible: root.requests.length == 0 && root.request-navigation-ready;
                             x: 6px;
                             y: request-list-header.height + 10px;
                             width: parent.width - 24px;
@@ -3873,14 +3910,14 @@ export component MainWindow inherits Window {
                                     tooltip: "把请求日期范围切到全部";
                                     clicked => {
                                         root.request-period = 4;
-                                        root.query-requests(0);
+                                        root.submit-request-query();
                                     }
                                 }
                                 request-empty-refresh := ActionButton {
                                     label: "刷新";
                                     icon: "refresh";
                                     quiet: true;
-                                    clicked => { root.query-requests(0); }
+                                    clicked => { root.submit-request-query(); }
                                 }
                             }
                         }
@@ -3902,7 +3939,7 @@ export component MainWindow inherits Window {
                     log-note: root.request-log-note;
                     log-text: root.request-log-text;
                     copy-id => { root.copy-text(root.selected-request); }
-                    closed => { root.selected-request = ""; }
+                    closed => { root.close-request(); }
                 }
                 }
                 }

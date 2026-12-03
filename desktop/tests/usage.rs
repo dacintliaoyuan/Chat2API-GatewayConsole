@@ -5,9 +5,9 @@ use std::path::Path;
 use chrono::DateTime;
 use serde_json::{json, Value};
 use um_desktop::usage::{
-    export_requests_csv, export_usage_csv, keep_previous_on_failure, keep_previous_page_on_failure,
-    read_request_logs, read_requests, read_usage, request_detail, Coverage, Range, RequestNav,
-    RequestSummary,
+    export_requests_csv, export_usage_csv, keep_previous_on_failure, read_request_logs,
+    read_requests, read_usage, request_detail, Coverage, Range, RequestFilters, RequestNav,
+    RequestReadOutcome, RequestSummary,
 };
 
 const REQUEST: &str = "f314e7d8c7526367baec95ac155b6406";
@@ -217,62 +217,100 @@ fn request_page_keeps_summary_model_speeds_chart_and_first_token_across_the_page
     assert_eq!(page.rows[0].first_token, "100 ms");
 }
 
+fn request_filters(range: Range) -> RequestFilters {
+    RequestFilters {
+        range,
+        model: String::new(),
+        result: 0,
+        keyword: String::new(),
+    }
+}
+
+fn request_page_with_cursor(cursor: Option<&str>) -> um_desktop::usage::RequestPage {
+    um_desktop::usage::RequestPage {
+        rows: Vec::new(),
+        earlier: cursor.map(str::to_owned),
+        coverage: Coverage::Complete,
+        message: String::new(),
+        summary: RequestSummary::default(),
+        model_speeds: Vec::new(),
+        chart: Default::default(),
+        models: Vec::new(),
+    }
+}
+
 #[test]
 fn refreshing_the_first_request_page_still_issues_a_request() {
     let mut nav = RequestNav::default();
     assert!(
-        nav.refresh(1000, Range::Day).is_none(),
+        nav.refresh(1000).is_none(),
         "no page has been loaded, so there is nothing to refresh"
     );
-    assert_eq!(nav.query(1000), Some(None));
-    assert_eq!(nav.pages, [None]);
-    assert_eq!(
-        nav.refresh(2000, Range::Day),
-        Some(None),
-        "the first page has no cursor but is still a request"
-    );
-    assert_eq!(nav.now, 2000, "refresh moves the query snapshot forward");
-    assert_eq!(nav.pages, [None], "refresh never rewinds the page stack");
+    let first = nav.query(request_filters(Range::Day), 1000);
+    nav.finish(&first, request_page_with_cursor(None)).unwrap();
+    let refresh = nav.refresh(2000).unwrap();
+    assert_eq!(refresh.snapshot().cursor, None);
+    assert_eq!(refresh.snapshot().now, 2000);
+    assert_eq!(refresh.snapshot().filters, first.snapshot().filters);
+    nav.finish(&refresh, request_page_with_cursor(None))
+        .unwrap();
+    assert!(nav.page(-1).is_none());
 }
 
 #[test]
 fn paging_and_refresh_keep_the_page_stack_at_a_fresh_snapshot_time() {
     let mut nav = RequestNav::default();
-    nav.query(1000);
-    nav.earlier = Some("cursor-1".into());
-    assert_eq!(nav.page(1), Some(Some("cursor-1".into())));
-    assert_eq!(nav.pages, [None, Some("cursor-1".into())]);
-    nav.earlier = Some("cursor-2".into());
-    assert_eq!(nav.page(1), Some(Some("cursor-2".into())));
-    assert_eq!(
-        nav.pages,
-        [None, Some("cursor-1".into()), Some("cursor-2".into())]
-    );
+    let query = nav.query(request_filters(Range::All), 1000);
+    nav.finish(&query, request_page_with_cursor(Some("cursor-1")))
+        .unwrap();
+    let next = nav.page(1).unwrap();
+    assert_eq!(next.snapshot().cursor.as_deref(), Some("cursor-1"));
+    nav.finish(&next, request_page_with_cursor(Some("cursor-2")))
+        .unwrap();
+    let next = nav.page(1).unwrap();
+    assert_eq!(next.snapshot().cursor.as_deref(), Some("cursor-2"));
+    nav.finish(&next, request_page_with_cursor(None)).unwrap();
 
-    assert_eq!(nav.refresh(2000, Range::All), Some(Some("cursor-2".into())));
-    assert_eq!(nav.now, 2000, "refresh moves the query snapshot forward");
+    let refresh = nav.refresh(2000).unwrap();
+    assert_eq!(refresh.snapshot().cursor.as_deref(), Some("cursor-2"));
+    assert_eq!(refresh.snapshot().now, 2000);
+    nav.finish(&refresh, request_page_with_cursor(None))
+        .unwrap();
+    let previous = nav.page(-1).unwrap();
+    assert_eq!(previous.snapshot().cursor.as_deref(), Some("cursor-1"));
+    assert_eq!(previous.snapshot().now, 2000);
+    nav.finish(&previous, request_page_with_cursor(Some("cursor-2")))
+        .unwrap();
+    let previous = nav.page(-1).unwrap();
     assert_eq!(
-        nav.pages,
-        [None, Some("cursor-1".into()), Some("cursor-2".into())],
-        "refresh never rewinds the page stack"
+        previous.snapshot().cursor,
+        None,
+        "the first page has no cursor"
     );
-
-    assert_eq!(nav.page(-1), Some(Some("cursor-1".into())));
-    assert_eq!(nav.page(-1), Some(None), "the first page has no cursor");
-    assert_eq!(nav.page(-1), None, "the first page has no newer page");
+    nav.finish(&previous, request_page_with_cursor(Some("cursor-1")))
+        .unwrap();
+    assert!(nav.page(-1).is_none(), "the first page has no newer page");
 }
 
 #[test]
 fn refresh_today_across_beijing_midnight_uses_the_new_day() {
     let mut nav = RequestNav::default();
-    nav.query(time("2026-11-17T23:59:59+08:00"));
-    nav.earlier = Some("previous-day".into());
-    nav.page(1).unwrap();
+    let query = nav.query(
+        request_filters(Range::Today),
+        time("2026-11-17T23:59:59+08:00"),
+    );
+    nav.finish(&query, request_page_with_cursor(Some("previous-day")))
+        .unwrap();
+    let next = nav.page(1).unwrap();
+    nav.finish(&next, request_page_with_cursor(None)).unwrap();
 
     let midnight = time("2026-11-18T00:00:00+08:00");
-    assert_eq!(nav.refresh(midnight, Range::Today), Some(None));
-    assert_eq!(nav.now, midnight);
-    assert_eq!(nav.pages, [None]);
+    let refresh = nav.refresh(midnight).unwrap();
+    assert_eq!(refresh.snapshot().cursor, None);
+    assert_eq!(refresh.snapshot().now, midnight);
+    nav.finish(&refresh, request_page_with_cursor(None))
+        .unwrap();
+    assert!(nav.page(-1).is_none());
 }
 
 #[test]
@@ -741,18 +779,19 @@ fn refresh_failure_keeps_the_previous_usage_and_request_page() {
     assert_eq!(kept.request_total, previous.request_total);
     assert!(kept.message.starts_with("刷新失败："), "{}", kept.message);
 
-    let previous_page = read_requests(&ledger, Range::Today, None, 0, "", None, now);
+    let mut nav = RequestNav::default();
+    let first = nav.query(request_filters(Range::Today), now);
+    let previous_page = first.load(&ledger);
     assert_eq!(previous_page.rows.len(), 1);
-    let failed_page = read_requests(tmp.path(), Range::Today, None, 0, "", None, now);
+    nav.finish(&first, previous_page.clone()).unwrap();
+    let refresh = nav.refresh(now).unwrap();
+    let failed_page = refresh.load(tmp.path());
     assert_eq!(failed_page.coverage, Coverage::Unavailable);
-    let kept_page = keep_previous_page_on_failure(&previous_page, failed_page);
-    assert_eq!(kept_page.rows, previous_page.rows);
-    assert_eq!(kept_page.earlier, previous_page.earlier);
-    assert!(
-        kept_page.message.starts_with("刷新失败："),
-        "{}",
-        kept_page.message
-    );
+    assert!(matches!(
+        nav.finish(&refresh, failed_page),
+        Some(RequestReadOutcome::Failed(_))
+    ));
+    assert_eq!(nav.current_page(), Some(&previous_page));
 }
 
 #[test]

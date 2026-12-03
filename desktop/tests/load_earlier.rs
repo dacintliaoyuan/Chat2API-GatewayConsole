@@ -19,8 +19,8 @@ use serde_json::{json, Value};
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, ModelRc};
 use um_desktop::usage::{
-    read_requests, Coverage, EarlierLoad, EarlierOutcome, Range, ReadingView, RequestChart,
-    RequestNav, RequestPage, RequestRow, RequestSummary,
+    read_requests, Coverage, Range, ReadingView, RequestChart, RequestFilters, RequestNav,
+    RequestPage, RequestReadOutcome, RequestRow, RequestSummary,
 };
 
 mod main_ui {
@@ -185,6 +185,21 @@ fn first_page_and_older(ledger: &Path, now: i64) -> (RequestPage, RequestPage) {
     (first, older)
 }
 
+fn filters(needle: &str) -> RequestFilters {
+    RequestFilters {
+        range: Range::Today,
+        model: String::new(),
+        result: 0,
+        keyword: needle.into(),
+    }
+}
+
+fn load_page(nav: &mut RequestNav, page: RequestPage) {
+    let first = nav.query(filters(""), 1000);
+    assert_eq!(first.snapshot().cursor, None);
+    nav.finish(&first, page).expect("first response accepted");
+}
+
 #[test]
 fn loading_earlier_appends_older_rows_after_the_displayed_ones() {
     let tmp = common::TempDir::new("load-earlier-append");
@@ -199,172 +214,264 @@ fn loading_earlier_appends_older_rows_after_the_displayed_ones() {
         .collect::<Vec<_>>();
     write_rows(&ledger, &rows);
     let now = time("2026-11-20T19:00:00+08:00");
-    let (first, older) = first_page_and_older(&ledger, now);
+    let (first, mut older) = first_page_and_older(&ledger, now);
     assert_eq!(first.rows.len(), 60);
     assert_eq!(older.rows.len(), 5);
 
     let mut nav = RequestNav::default();
-    assert_eq!(nav.query(now), Some(None));
-    nav.rows = first.rows.clone();
-    nav.earlier = first.earlier.clone();
-    nav.append_cursor = first.earlier.clone();
-
-    let cursor = match nav.begin_earlier() {
-        EarlierLoad::Cursor(cursor) => cursor,
-        other => panic!("expected a cursor, got {other:?}"),
-    };
-    assert_eq!(Some(cursor.as_str()), first.earlier.as_deref());
-    let mut older = older;
-    // A moved ledger can return a row that is already on screen. It must not
-    // become a second copy.
-    older.rows.insert(0, first.rows.last().unwrap().clone());
-    let outcome = nav.finish_earlier(older);
-
-    assert_eq!(outcome, EarlierOutcome::Appended { added: 5 });
-    assert_eq!(
-        nav.rows.len(),
-        65,
-        "the older rows are appended, not paged in"
+    let initial = nav.query(filters(""), now);
+    nav.finish(&initial, first.clone()).unwrap();
+    let append = nav.append().unwrap();
+    assert_eq!(append.snapshot().now, initial.snapshot().now);
+    assert_eq!(append.snapshot().filters, initial.snapshot().filters);
+    assert_eq!(append.snapshot().cursor, first.earlier);
+    assert!(
+        nav.append().is_none(),
+        "a duplicate click must not start a new read"
     );
+    // A moved ledger can return a row that is already on screen.
+    older.rows.insert(0, first.rows.last().unwrap().clone());
+
+    assert_eq!(
+        nav.finish(&append, older),
+        Some(RequestReadOutcome::Appended { added: 5 }),
+    );
+    assert_eq!(nav.rows().len(), 65);
     let keys = nav
-        .rows
+        .rows()
         .iter()
-        .map(|row| row.key.clone())
+        .map(|row| &row.key)
         .collect::<HashSet<_>>();
     assert_eq!(keys.len(), 65, "the appended rows must not repeat");
-    assert!(
-        nav.rows.windows(2).all(|pair| pair[0].at >= pair[1].at),
-        "the list stays newest first: {:?}",
-        nav.rows.iter().map(|row| &row.at).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        nav.earlier, first.earlier,
-        "加载更早 never moves the 较早 page anchor"
-    );
-    assert_eq!(nav.append_cursor, None, "the history ended");
+    assert!(nav.rows().windows(2).all(|pair| pair[0].at >= pair[1].at));
+    assert!(nav.append().is_none(), "the history ended");
+    assert_eq!(nav.page(1).unwrap().snapshot().cursor, first.earlier);
 }
 
 #[test]
 fn an_empty_older_page_keeps_the_rows_and_reports_no_more() {
     let mut nav = RequestNav::default();
-    nav.query(1000);
-    nav.rows = vec![
+    let rows = vec![
         usage_row("key-a", "11-20 00:02:00"),
         usage_row("key-b", "11-20 00:01:00"),
     ];
-    nav.earlier = Some("page-cursor".into());
-    nav.append_cursor = Some("page-cursor".into());
+    load_page(
+        &mut nav,
+        page(rows.clone(), Some("page-cursor".into()), Coverage::Complete),
+    );
+    let append = nav.append().unwrap();
 
     assert_eq!(
-        nav.begin_earlier(),
-        EarlierLoad::Cursor("page-cursor".into())
+        nav.finish(&append, page(Vec::new(), None, Coverage::Empty)),
+        Some(RequestReadOutcome::HistoryEnd),
     );
-    let outcome = nav.finish_earlier(page(Vec::new(), None, Coverage::Empty));
-
-    assert_eq!(outcome, EarlierOutcome::NoMore);
+    assert_eq!(nav.rows(), rows);
+    assert!(nav.append().is_none(), "the history ended");
     assert_eq!(
-        nav.rows.len(),
-        2,
-        "no empty list replaces the displayed rows"
-    );
-    assert_eq!(
-        nav.earlier.as_deref(),
+        nav.page(1).unwrap().snapshot().cursor.as_deref(),
         Some("page-cursor"),
         "较早 keeps its own cursor"
     );
-    assert_eq!(nav.append_cursor, None, "the history ended");
 }
 
 #[test]
-fn a_new_query_restarts_loading_earlier_from_its_first_page() {
+fn a_new_filter_invalidates_late_append_and_holds_previous_results_until_retry_succeeds() {
     let mut nav = RequestNav::default();
-    nav.query(1000);
-    nav.rows = vec![usage_row("key-a", "11-20 00:01:00")];
-    nav.earlier = Some("page-cursor".into());
-    nav.append_cursor = Some("appended-cursor".into());
-
-    assert_eq!(
-        nav.begin_earlier(),
-        EarlierLoad::Cursor("appended-cursor".into())
+    let mut before = page(
+        vec![usage_row("key-a", "11-20 00:01:00")],
+        Some("old-cursor".into()),
+        Coverage::Complete,
     );
-    assert_eq!(nav.query(2000), Some(None));
+    before.summary.request_failed = "6".into();
+    before.chart.models.push("old-model".into());
+    load_page(&mut nav, before.clone());
+    let append = nav.append().unwrap();
+    let selected = nav.open_detail("key-a").unwrap();
 
-    assert_eq!(nav.append_cursor, None, "the new query starts over");
-    assert_eq!(nav.earlier, None, "the new query has no page anchor yet");
+    let mut changed_filters = filters("new");
+    changed_filters.range = Range::Week;
+    changed_filters.result = 2;
+    changed_filters.model = "beta".into();
+    nav.defer_query();
     assert_eq!(
-        nav.begin_earlier(),
-        EarlierLoad::NoMore,
-        "加载更早 waits for the new first page before continuing"
+        nav.finish(
+            &append,
+            page(
+                vec![usage_row("late", "11-19 00:01:00")],
+                Some("late-cursor".into()),
+                Coverage::Complete,
+            )
+        ),
+        None,
+        "a history response finishing during the debounce must be ignored"
     );
+    let query = nav.query(changed_filters.clone(), 2000);
+    assert_eq!(query.snapshot().cursor, None);
+    assert_eq!(nav.current_page(), Some(&before));
+    assert_eq!(nav.selected_request(), Some("key-a"));
+    assert!(nav.page(1).is_none());
+    assert!(nav.append().is_none());
+
+    let mut failure = page(Vec::new(), None, Coverage::Unavailable);
+    failure.message = "账本暂时无法读取".into();
+    assert_eq!(
+        nav.finish(&query, failure),
+        Some(RequestReadOutcome::Failed("账本暂时无法读取".into())),
+    );
+    assert_eq!(nav.current_page(), Some(&before));
+    assert!(nav.accepts_detail(&selected));
+    assert_eq!(nav.navigation(), (false, false, false));
+    assert!(nav.page(1).is_none());
+    assert!(nav.append().is_none());
+    assert!(
+        nav.refresh(3000).is_none(),
+        "auto refresh must leave retry available"
+    );
+
+    let retry = nav.retry().unwrap();
+    assert_eq!(retry.snapshot(), query.snapshot());
+    assert_eq!(
+        nav.finish(&query, before),
+        None,
+        "only the newer read may commit"
+    );
+    let mut replacement = page(
+        vec![
+            usage_row("key-a", "11-20 00:01:00"),
+            usage_row("new", "11-19 00:01:00"),
+        ],
+        Some("new-cursor".into()),
+        Coverage::Complete,
+    );
+    replacement.summary.request_failed = "2".into();
+    replacement.chart.models.push("beta".into());
+    assert_eq!(
+        nav.finish(&retry, replacement.clone()),
+        Some(RequestReadOutcome::Replaced {
+            reset_scroll: false
+        }),
+    );
+    assert_eq!(nav.current_page(), Some(&replacement));
+    assert!(nav.accepts_detail(&selected));
+    assert_eq!(nav.navigation(), (false, true, true));
+    let append = nav.append().unwrap();
+    assert_eq!(append.snapshot().filters, changed_filters);
+    assert_eq!(append.snapshot().now, 2000);
+    assert_eq!(append.snapshot().cursor.as_deref(), Some("new-cursor"));
 }
 
 #[test]
 fn a_page_read_restarts_loading_earlier_from_that_page() {
     let mut nav = RequestNav::default();
-    nav.query(1000);
-    nav.rows = vec![
-        usage_row("key-a", "11-20 00:02:00"),
-        usage_row("key-b", "11-20 00:01:00"),
-    ];
-    nav.append_cursor = Some("older-than-this-page".into());
-
-    nav.apply_page(
-        &page(
-            vec![usage_row("key-c", "11-20 00:00:00")],
-            Some("page-2".into()),
+    load_page(
+        &mut nav,
+        page(
+            vec![usage_row("key-a", "11-20 00:02:00")],
+            Some("page-1".into()),
             Coverage::Complete,
         ),
-        true,
     );
-
-    assert_eq!(nav.rows.len(), 1, "the page replaces the displayed rows");
-    assert_eq!(nav.earlier.as_deref(), Some("page-2"));
+    let next = nav.page(1).unwrap();
+    assert_eq!(next.snapshot().cursor.as_deref(), Some("page-1"));
+    assert_eq!(nav.rows()[0].key, "key-a");
     assert_eq!(
-        nav.append_cursor.as_deref(),
-        Some("page-2"),
-        "加载更早 restarts after the page that is now shown"
+        nav.finish(
+            &next,
+            page(
+                vec![usage_row("key-c", "11-20 00:00:00")],
+                Some("page-2".into()),
+                Coverage::Complete,
+            )
+        ),
+        Some(RequestReadOutcome::Replaced { reset_scroll: true }),
+    );
+    assert_eq!(nav.rows()[0].key, "key-c");
+    assert_eq!(
+        nav.append().unwrap().snapshot().cursor.as_deref(),
+        Some("page-2")
     );
 }
 
 #[test]
-fn loading_earlier_without_a_cursor_says_no_more_without_clearing_the_rows() {
+fn loading_earlier_without_a_cursor_keeps_the_rows() {
     let mut nav = RequestNav::default();
-    nav.query(1000);
-    nav.rows = vec![usage_row("key-a", "11-20 00:01:00")];
-
-    assert_eq!(nav.begin_earlier(), EarlierLoad::NoMore);
-    assert_eq!(nav.rows.len(), 1);
+    load_page(
+        &mut nav,
+        page(
+            vec![usage_row("key-a", "11-20 00:01:00")],
+            None,
+            Coverage::Complete,
+        ),
+    );
+    assert!(nav.append().is_none());
+    assert_eq!(nav.rows().len(), 1);
 }
 
 #[test]
 fn a_failed_earlier_read_keeps_the_rows_and_the_cursor_for_retry() {
     let mut nav = RequestNav::default();
-    nav.query(1000);
-    nav.rows = vec![usage_row("key-a", "11-20 00:02:00")];
-    nav.append_cursor = Some("next-page".into());
-    assert_eq!(nav.begin_earlier(), EarlierLoad::Cursor("next-page".into()));
+    let rows = vec![usage_row("key-a", "11-20 00:02:00")];
+    load_page(
+        &mut nav,
+        page(rows.clone(), Some("next-page".into()), Coverage::Complete),
+    );
+    let append = nav.append().unwrap();
+    let mut failed = page(Vec::new(), None, Coverage::Unavailable);
+    failed.message = "无法读取本实例账本".into();
+    assert_eq!(
+        nav.finish(&append, failed),
+        Some(RequestReadOutcome::Failed("无法读取本实例账本".into())),
+    );
+    assert_eq!(nav.rows(), rows);
+    let retry = nav.retry().unwrap();
+    assert_eq!(retry.snapshot(), append.snapshot());
+    assert_eq!(
+        nav.finish(
+            &retry,
+            page(
+                vec![usage_row("key-b", "11-20 00:01:00")],
+                None,
+                Coverage::Complete,
+            )
+        ),
+        Some(RequestReadOutcome::Appended { added: 1 }),
+    );
+    assert_eq!(
+        nav.rows()
+            .iter()
+            .map(|row| row.key.as_str())
+            .collect::<Vec<_>>(),
+        ["key-a", "key-b"]
+    );
+}
 
-    let failed = RequestPage {
-        rows: Vec::new(),
-        earlier: None,
-        coverage: Coverage::Unavailable,
-        message: "无法读取本实例账本".into(),
-        summary: RequestSummary::default(),
-        model_speeds: Vec::new(),
-        chart: RequestChart::default(),
-        models: Vec::new(),
-    };
-    assert_eq!(
-        nav.finish_earlier(failed),
-        EarlierOutcome::Failed("无法读取本实例账本".into())
+#[test]
+fn a_reopened_detail_rejects_an_older_read_for_the_same_key() {
+    let mut nav = RequestNav::default();
+    let before = page(
+        vec![usage_row("key-a", "11-20 00:01:00")],
+        None,
+        Coverage::Complete,
     );
-    assert_eq!(nav.rows.len(), 1, "a failed read must not clear the rows");
-    assert_eq!(
-        nav.append_cursor.as_deref(),
-        Some("next-page"),
-        "a failed read keeps the cursor so the user can retry"
+    load_page(&mut nav, before);
+    let original = nav.open_detail("key-a").unwrap();
+    nav.close_detail();
+    let reopened = nav.open_detail("key-a").unwrap();
+    assert!(!nav.accepts_detail(&original));
+    assert!(nav.accepts_detail(&reopened));
+    let excluded = nav.query(filters("other"), 2000);
+    assert!(
+        nav.accepts_detail(&reopened),
+        "a pending read keeps the detail"
     );
-    assert_eq!(nav.begin_earlier(), EarlierLoad::Cursor("next-page".into()));
+    nav.finish(&excluded, page(Vec::new(), None, Coverage::Empty))
+        .unwrap();
+    assert_eq!(nav.selected_request(), None);
+    assert!(!nav.accepts_detail(&reopened));
+    assert!(
+        nav.open_detail("key-a").is_none(),
+        "the accepted result no longer has the row"
+    );
 }
 
 #[test]

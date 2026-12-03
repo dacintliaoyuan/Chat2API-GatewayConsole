@@ -738,17 +738,17 @@ fn apply_request_rows(window: &MainWindow, rows: &[usage::RequestRow]) {
 fn apply_request_page(
     window: &MainWindow,
     page: &usage::RequestPage,
+    selected: &str,
     catalog: Option<&models::CatalogView>,
 ) {
     let mut options = vec![String::from("全部模型")];
     options.extend(models::request_model_options(&page.models, catalog));
-    let selected = window.get_request_model_filter().to_string();
     let model_index = if selected.is_empty() {
         0
     } else {
         options
             .iter()
-            .position(|model| model == &selected)
+            .position(|model| model == selected)
             .map_or(0, |index| index as i32)
     };
     let model_options = options
@@ -766,11 +766,8 @@ fn apply_request_page(
         window.set_request_status(format!("北京时间 · 本页 {count} 条").into());
     }
     window.set_request_tone(coverage_tone(page.coverage));
-    window.set_older_requests(page.earlier.is_some());
-    if page.coverage != Coverage::Unavailable {
-        window.set_request_updated_seq(next_page_read_seq());
-        window.set_request_updated_at(clock_now().into());
-    }
+    window.set_request_updated_seq(next_page_read_seq());
+    window.set_request_updated_at(clock_now().into());
 }
 
 fn apply_request_analytics(window: &MainWindow, page: &usage::RequestPage) {
@@ -839,12 +836,29 @@ fn apply_request_analytics(window: &MainWindow, page: &usage::RequestPage) {
     window.set_request_model_speeds(ModelRc::from(model_rows.as_slice()));
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum RequestLoad {
     Query,
-    Page,
+    Page(i32),
     Refresh,
     Earlier,
+    Retry,
+}
+
+fn request_filters(window: &MainWindow) -> usage::RequestFilters {
+    usage::RequestFilters {
+        range: Range::from_index(window.get_request_period()),
+        model: window.get_request_model_filter().into(),
+        result: window.get_request_result(),
+        keyword: window.get_request_keyword().into(),
+    }
+}
+
+fn apply_request_navigation(window: &MainWindow, nav: &usage::RequestNav) {
+    let (newer, older, earlier) = nav.navigation();
+    window.set_newer_requests(newer);
+    window.set_older_requests(older);
+    window.set_has_earlier_records(earlier);
 }
 
 fn load_requests(
@@ -852,174 +866,123 @@ fn load_requests(
     ledger: &Path,
     nav: &Arc<Mutex<usage::RequestNav>>,
     catalog: &Arc<Mutex<Option<models::CatalogView>>>,
-    direction: i32,
     mode: RequestLoad,
 ) {
-    let refresh = mode == RequestLoad::Refresh;
-    let earlier = mode == RequestLoad::Earlier;
-    let range = Range::from_index(window.get_request_period());
-    let current_time = chrono::Utc::now().timestamp_millis();
-    let (cursor, now, generation) = {
+    let read = {
         let mut nav = nav.lock().expect("request navigation poisoned");
-        let cursor = match mode {
-            RequestLoad::Refresh => nav.refresh(current_time, range),
-            RequestLoad::Query => nav.query(current_time),
-            RequestLoad::Page => nav.page(direction),
-            RequestLoad::Earlier => match nav.begin_earlier() {
-                usage::EarlierLoad::Cursor(cursor) => Some(Some(cursor)),
-                usage::EarlierLoad::NoMore => {
-                    drop(nav);
-                    window.set_request_status("没有更早记录".into());
-                    window.set_request_tone(3);
-                    window.set_has_earlier_records(false);
-                    return;
-                }
-                usage::EarlierLoad::Busy => return,
-            },
+        let now = chrono::Utc::now().timestamp_millis();
+        let read = match mode {
+            RequestLoad::Query => Some(nav.query(request_filters(window), now)),
+            RequestLoad::Page(direction) => nav.page(direction),
+            RequestLoad::Refresh => nav.refresh(now),
+            RequestLoad::Earlier => nav.append(),
+            RequestLoad::Retry => nav.retry(),
         };
-        let Some(cursor) = cursor else {
+        let Some(read) = read else {
             return;
         };
-        (cursor, nav.now, nav.generation)
+        apply_request_navigation(window, &nav);
+        window.set_request_query_state(if nav.loading_earlier() {
+            RequestQueryState::Appending
+        } else {
+            RequestQueryState::Pending
+        });
+        read
     };
-    let result = window.get_request_result();
-    let keyword = window.get_request_keyword().to_string();
-    let model = window.get_request_model_filter().to_string();
-    let scroll = window.get_request_scroll_y();
     let weak = window.as_weak();
     let ledger = ledger.to_path_buf();
     let nav = Arc::clone(nav);
-    let catalog = catalog
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    if earlier {
-        // Loading earlier appends history: the displayed rows, the selected
-        // detail and the scroll position stay where they are.
-        window.set_request_status("正在加载更早的记录…".into());
-        window.set_request_tone(3);
-    } else if !refresh {
-        window.set_selected_request("".into());
-        // Filter changes keep the reader where they were; only a page jump
-        // starts at the top of the new page.
-        if mode == RequestLoad::Page {
-            window.set_request_scroll_y(0.0);
-        }
-        window.set_request_status("正在读取请求记录…".into());
-        window.set_request_tone(3);
-        window.set_older_requests(false);
-        window.set_has_earlier_records(false);
-        window.set_newer_requests(false);
-    }
+    let catalog = Arc::clone(catalog);
     std::thread::spawn(move || {
-        let model = if model.is_empty() { None } else { Some(model) };
-        let page = usage::read_requests(
-            &ledger,
-            range,
-            model.as_deref(),
-            result,
-            &keyword,
-            cursor.as_deref(),
-            now,
-        );
+        let page = read.load(&ledger);
         let _ = slint::invoke_from_event_loop(move || {
             let Some(window) = weak.upgrade() else {
                 return;
             };
             let mut nav = nav.lock().expect("request navigation poisoned");
-            if nav.generation != generation {
+            let Some(outcome) = nav.finish(&read, page) else {
                 return;
-            }
-            if earlier {
-                match nav.finish_earlier(page) {
-                    usage::EarlierOutcome::Appended { added } => {
-                        apply_request_rows(&window, &nav.rows);
-                        // Appending changes the model; put the reader back at
-                        // the row they were reading.
-                        window.set_request_scroll_y(scroll);
-                        window.set_has_earlier_records(nav.append_cursor.is_some());
-                        window.set_older_requests(nav.earlier.is_some());
-                        window.set_request_status(
-                            format!("已加载更早的 {added} 条记录 · 共 {} 条", nav.rows.len())
-                                .into(),
-                        );
-                        window.set_request_tone(0);
-                        window.set_request_updated_seq(next_page_read_seq());
-                        window.set_request_updated_at(clock_now().into());
-                    }
-                    usage::EarlierOutcome::NoMore => {
-                        window.set_has_earlier_records(false);
-                        window.set_request_status("没有更早记录".into());
-                        window.set_request_tone(3);
-                    }
-                    usage::EarlierOutcome::Failed(message) => {
-                        window.set_has_earlier_records(nav.append_cursor.is_some());
-                        window.set_request_status(format!("加载更早失败：{message}").into());
-                        window.set_request_tone(2);
-                    }
-                }
-                return;
-            }
-            let page = if refresh {
-                let previous = usage::RequestPage {
-                    rows: nav.rows.clone(),
-                    earlier: nav.earlier.clone(),
-                    coverage: Coverage::Complete,
-                    message: String::new(),
-                    summary: nav.summary.clone(),
-                    model_speeds: nav.model_speeds.clone(),
-                    chart: nav.chart.clone(),
-                    models: nav.models.clone(),
-                };
-                usage::keep_previous_page_on_failure(&previous, page)
-            } else {
-                page
             };
-            apply_request_page(&window, &page, catalog.as_ref());
-            window.set_newer_requests(nav.pages.len() > 1);
-            // A failed refresh kept the appended rows and their 加载更早 cursor;
-            // a successful page read restarts 加载更早 from this page.
-            nav.apply_page(&page, !refresh || page.coverage != Coverage::Unavailable);
-            window.set_older_requests(nav.earlier.is_some());
-            window.set_has_earlier_records(nav.append_cursor.is_some());
-            if refresh {
-                // Replacing the list model can move the viewport; the refresh
-                // must leave the reader where they were.
-                window.set_request_scroll_y(scroll);
+            let scroll = window.get_request_scroll_y();
+            apply_request_navigation(&window, &nav);
+            match outcome {
+                usage::RequestReadOutcome::Replaced { reset_scroll } => {
+                    if nav.selected_request().is_none() {
+                        window.set_selected_request("".into());
+                    }
+                    let catalog = catalog
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    apply_request_page(
+                        &window,
+                        nav.current_page().expect("accepted page"),
+                        &read.snapshot().filters.model,
+                        catalog.as_ref(),
+                    );
+                    window.set_request_scroll_y(if reset_scroll { 0.0 } else { scroll });
+                    window.set_request_has_read(true);
+                    window.set_request_query_state(RequestQueryState::Idle);
+                }
+                usage::RequestReadOutcome::Appended { added } => {
+                    apply_request_rows(&window, nav.rows());
+                    window.set_request_scroll_y(scroll);
+                    window.set_request_status(
+                        format!("已加载更早的 {added} 条记录 · 共 {} 条", nav.rows().len()).into(),
+                    );
+                    window.set_request_tone(0);
+                    window.set_request_updated_seq(next_page_read_seq());
+                    window.set_request_updated_at(clock_now().into());
+                    window.set_request_query_state(RequestQueryState::Idle);
+                }
+                usage::RequestReadOutcome::HistoryEnd => {
+                    window.set_request_status("没有更早记录".into());
+                    window.set_request_tone(3);
+                    window.set_request_query_state(RequestQueryState::Idle);
+                }
+                usage::RequestReadOutcome::Failed(message) => {
+                    window.set_request_query_error(message.into());
+                    window.set_request_query_state(RequestQueryState::Failed);
+                }
             }
         });
     });
 }
 
-fn show_request(window: &MainWindow, log: &Path, nav: &Mutex<usage::RequestNav>, key: &str) {
-    let nav = nav.lock().expect("request navigation poisoned");
-    let Some(row) = nav.rows.iter().find(|row| row.key == key).cloned() else {
+fn apply_request_detail(window: &MainWindow, detail: usage::RequestDetail) {
+    window.set_request_detail(detail.body.into());
+    window.set_request_log_label(detail.log_label.into());
+    window.set_request_log_note(detail.log_note.into());
+    window.set_request_log_text(detail.log_text.into());
+}
+
+fn show_request(window: &MainWindow, log: &Path, nav: &Arc<Mutex<usage::RequestNav>>, key: &str) {
+    let Some(read) = nav
+        .lock()
+        .expect("request navigation poisoned")
+        .open_detail(key)
+    else {
         return;
     };
-    let key = row.key.clone();
     let weak = window.as_weak();
     let log = log.to_path_buf();
-    window.set_selected_request(key.clone().into());
+    let nav = Arc::clone(nav);
+    window.set_selected_request(read.row.key.clone().into());
     window.set_request_detail_title("请求详情".into());
-    let pending = usage::request_detail(&row, None);
-    window.set_request_detail(pending.body.into());
-    window.set_request_log_label(pending.log_label.into());
-    window.set_request_log_note(pending.log_note.into());
-    window.set_request_log_text(pending.log_text.into());
+    apply_request_detail(window, usage::request_detail(&read.row, None));
     std::thread::spawn(move || {
         let logs = usage::read_request_logs(
             &log,
-            row.request_id.as_deref(),
+            read.row.request_id.as_deref(),
             chrono::Utc::now().timestamp_millis(),
         );
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(window) = weak.upgrade() {
-                if window.get_selected_request().as_str() == key {
-                    let detail = usage::request_detail(&row, Some(&logs));
-                    window.set_request_detail(detail.body.into());
-                    window.set_request_log_label(detail.log_label.into());
-                    window.set_request_log_note(detail.log_note.into());
-                    window.set_request_log_text(detail.log_text.into());
+                if nav
+                    .lock()
+                    .expect("request navigation poisoned")
+                    .accepts_detail(&read)
+                {
+                    apply_request_detail(&window, usage::request_detail(&read.row, Some(&logs)));
                 }
             }
         });
@@ -2134,14 +2097,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mode = if direction == 0 {
                 RequestLoad::Query
             } else {
-                RequestLoad::Page
+                RequestLoad::Page(direction)
             };
             load_requests(
                 &window,
                 &request_ledger,
                 &request_page_nav,
                 &request_page_catalog,
-                direction,
                 mode,
             );
         }
@@ -2157,7 +2119,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &request_earlier_ledger,
                 &request_earlier_nav,
                 &request_earlier_catalog,
-                0,
                 RequestLoad::Earlier,
             );
         }
@@ -2173,10 +2134,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &request_refresh_ledger,
                 &request_refresh_nav,
                 &request_refresh_catalog,
-                0,
                 RequestLoad::Refresh,
             );
         }
+    });
+    let request_retry_ledger = ledger.clone();
+    let request_retry_nav = Arc::clone(&request_nav);
+    let request_retry_catalog = Arc::clone(&catalog_state);
+    let weak_request = window.as_weak();
+    window.on_retry_requests(move || {
+        if let Some(window) = weak_request.upgrade() {
+            load_requests(
+                &window,
+                &request_retry_ledger,
+                &request_retry_nav,
+                &request_retry_catalog,
+                RequestLoad::Retry,
+            );
+        }
+    });
+    let request_deferred_nav = Arc::clone(&request_nav);
+    let weak_request = window.as_weak();
+    window.on_defer_request_query(move || {
+        if let Some(window) = weak_request.upgrade() {
+            let mut nav = request_deferred_nav
+                .lock()
+                .expect("request navigation poisoned");
+            nav.defer_query();
+            apply_request_navigation(&window, &nav);
+        }
+    });
+    let request_close_nav = Arc::clone(&request_nav);
+    window.on_close_request_detail(move || {
+        request_close_nav
+            .lock()
+            .expect("request navigation poisoned")
+            .close_detail();
     });
     let request_log = service_log.clone();
     let export_requests_nav = Arc::clone(&request_nav);
@@ -2189,8 +2182,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let rows = export_requests_nav
             .lock()
             .expect("request navigation poisoned")
-            .rows
-            .clone();
+            .rows()
+            .to_vec();
         let path = export_requests_dir.join("exports").join("requests.csv");
         match usage::export_requests_csv(&rows, &path) {
             Ok(message) => {
@@ -2297,8 +2290,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ACCESS_REFRESH.fetch_add(1, Ordering::SeqCst);
             } else if page == 1 {
                 // Re-entering the request page re-reads the ledger; the
-                // generation guard in `load_requests` drops stale results.
-                window.invoke_query_requests(0);
+                // request navigation drops stale results.
+                window.invoke_submit_request_query();
             }
         }
     });
