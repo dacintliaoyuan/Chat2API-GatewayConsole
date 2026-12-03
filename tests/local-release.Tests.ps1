@@ -24,7 +24,7 @@ function New-ReleaseFixture {
     $live = @{ chat2api = 50; worker = 100; usage = 60; sequence = 100; upstream_outage = $false; fail_console_start = $false
         fail_console_page = $false; auth_required = $false; incomplete_stream = $false
         intent = 'running'; intent_boot = 'fixture-boot'; watch_armed = $true
-        partial_gateway_stop = $false; stream_error_message = $null }
+        partial_gateway_stop = $false; stream_error_message = $null; chat_http_error_body = $null }
     foreach ($key in $Overrides.Keys) { $live[$key] = $Overrides[$key] }
     $live | ConvertTo-Json | Set-Content (Join-Path $fixture 'fixture/live.json')
     @('18000', '100') | Set-Content (Join-Path $fixture 'fixture/worker.port')
@@ -148,6 +148,41 @@ Assert-Equal $receipt.observed.console.status 'not_started' '控制台尚未安�
 Assert-Equal (Read-Installed $fixture 'data/runtime/bin/um-gateway-candidate.exe') 'gateway-candidate' '保留候选网关'
 Write-Host 'PASS HTTP 200 的明确流内故障无需目录探测即可暂停发布'
 
+$jsonOutage = @'
+{
+  "error": {
+    "message": "Upstream reported an explicit stream error; the completion is incomplete.",
+    "type": "upstream_error",
+    "code": "upstream_stream_error",
+    "param": null,
+    "detail": {
+      "reason": "upstream_stream_error",
+      "events": 1,
+      "duration_s": 0.1,
+      "request_id": "fixture-request-id",
+      "upstream_message": "no healthy upstream"
+    }
+  }
+}
+'@
+$fixture = New-ReleaseFixture 'json-stream-upstream-outage' @{ chat_http_error_body = $jsonOutage }
+Assert-Equal (Invoke-FixtureDeploy $fixture) 2 '尚未输出时的明确上游故障暂停发布'
+$receipt = Read-FixtureReceipt $fixture
+$live = Read-Installed $fixture 'fixture/live.json' | ConvertFrom-Json
+Assert-Equal $receipt.observed.status 'paused_um' '发布记录标明等待 UM'
+Assert-Equal $receipt.observed.gateway.status 'pending_um' '8000 待验收'
+Assert-Equal $receipt.observed.gateway.observation.completion.http_status 502 '保留 HTTP 502 状态'
+Assert-Equal $receipt.observed.gateway.observation.completion.error_code 'upstream_stream_error' '保留错误码'
+Assert-Equal $receipt.observed.gateway.observation.completion.upstream_reason 'no_healthy_upstream' '记录明确的上游故障原因'
+Assert-Equal ($null -eq $receipt.observed.gateway.observation.http.PSObject.Properties['8000/ready']) $true '无需目录接口佐证'
+Assert-Equal $receipt.observed.gateway.observation.ingress.pid $live.chat2api '候选网关继续运行'
+Assert-Equal (Read-Installed $fixture 'data/runtime/bin/um-gateway-candidate.exe') 'gateway-candidate' '保留候选网关二进制'
+Assert-Equal $receipt.observed.console.status 'not_started' '8001 尚未安装'
+Assert-Equal $live.usage 60 '8001 沿用原进程'
+Assert-Equal (Read-Installed $fixture 'data/runtime/bin/um-console-candidate.exe') 'console-previous' '继续使用原控制台'
+Assert-Equal (Read-Installed $fixture 'web/dist/assets/previous.js') 'web-previous' '继续使用原页面'
+Write-Host 'PASS HTTP 502 的明确流前故障保留候选网关并暂停后续安装'
+
 $fixture = New-ReleaseFixture 'upstream' @{ upstream_outage = $true }
 Assert-Equal (Invoke-FixtureDeploy $fixture) 2 '明确的 UM 暂时故障暂停'
 $receipt = Read-FixtureReceipt $fixture
@@ -199,11 +234,17 @@ foreach ($failure in @('fail_console_start', 'fail_console_page')) {
     Write-Host "PASS $failure 保留 8000，验证控制台恢复后重试"
 }
 
-foreach ($failure in @('auth_required', 'incomplete_stream', 'ordinary-sse-error')) {
-    $overrides = if ($failure -eq 'ordinary-sse-error') { @{ stream_error_message = 'upstream boom' } }
-        else { @{ $failure = $true } }
-    $fixture = New-ReleaseFixture $failure $overrides
-    Assert-Equal (Invoke-FixtureDeploy $fixture) 1 '凭据或 SSE 失败需处理'
+$completionFailures = [ordered]@{
+    auth_required = @{ auth_required = $true }
+    incomplete_stream = @{ incomplete_stream = $true }
+    'ordinary-sse-error' = @{ stream_error_message = 'upstream boom' }
+    'ordinary-json-stream-error' = @{ chat_http_error_body = '{"error":{"code":"upstream_stream_error","detail":{"upstream_message":"upstream boom"}}}' }
+    'unrelated-json-error' = @{ chat_http_error_body = '{"error":{"code":"proxy_error","detail":{"upstream_message":"no healthy upstream"}}}' }
+    'unstructured-json-error' = @{ chat_http_error_body = '{"error":{"code":"upstream_stream_error","detail":"no healthy upstream"}}' }
+}
+foreach ($failure in $completionFailures.Keys) {
+    $fixture = New-ReleaseFixture $failure $completionFailures[$failure]
+    Assert-Equal (Invoke-FixtureDeploy $fixture) 1 '普通请求失败需处理'
     $receipt = Read-FixtureReceipt $fixture
     Assert-Equal $receipt.observed.status 'gateway_failed' '请求失败记录为 8000 验收失败'
     Assert-Equal $receipt.observed.resume_allowed $false '普通验收失败由新的部署处理'

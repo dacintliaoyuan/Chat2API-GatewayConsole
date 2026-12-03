@@ -90,6 +90,21 @@ function Confirm-ServedAsset {
     }
 }
 
+function Set-ReleaseUpstreamStreamOutage {
+    param($ErrorBody, $Result)
+    if ($ErrorBody -isnot [pscustomobject] -or -not $ErrorBody.PSObject.Properties['code'] -or
+            $ErrorBody.code -isnot [string] -or $ErrorBody.code -cne 'upstream_stream_error' -or
+            -not $ErrorBody.PSObject.Properties['detail']) { return }
+    $detail = $ErrorBody.detail
+    # Rust 网关在流前 JSON 和流内 SSE 错误中都保留上游原始原因。
+    if ($detail -is [pscustomobject] -and $detail.PSObject.Properties['upstream_message'] -and
+            $detail.upstream_message -is [string] -and $detail.upstream_message -match '\bno healthy upstream\b') {
+        $Result.error_code = $ErrorBody.code
+        $Result.upstream_reason = 'no_healthy_upstream'
+        $Result.status = 'pending_um'
+    }
+}
+
 function Read-ReleaseCompletion {
     param([string]$Model)
     $request = @{
@@ -110,10 +125,15 @@ function Read-ReleaseCompletion {
         if ($reply.timeout) { $result.error_code = 'release_probe_timeout' }
         if ($reply.body) {
             try { $errorBody = ($reply.body | ConvertFrom-Json).error } catch { $errorBody = $null }
-            if ($errorBody -and $errorBody.code -cmatch '^[a-z0-9_]{1,64}$') {
+            if ($errorBody -is [pscustomobject] -and $errorBody.PSObject.Properties['code'] -and
+                    $errorBody.code -is [string] -and $errorBody.code -cmatch '^[a-z0-9_]{1,64}$') {
                 $result.error_code = $errorBody.code
                 $statusProperty = $errorBody.PSObject.Properties['upstream_status']
                 if ($statusProperty -and $statusProperty.Value -match '^\d{3}$') { $result.upstream_status = [int]$statusProperty.Value }
+            }
+            if ($reply.status -eq 502) {
+                Set-ReleaseUpstreamStreamOutage -ErrorBody $errorBody -Result $result
+                if ($result.status -eq 'pending_um') { return $result }
             }
         }
         if ($result.upstream_status -ge 500 -and $result.upstream_status -le 599 -and
@@ -157,16 +177,7 @@ function Read-ReleaseCompletion {
         try {
             $event = $data | ConvertFrom-Json
             if ($event.PSObject.Properties['error']) {
-                $streamError = $event.error
-                $detail = if ($streamError -and $streamError.PSObject.Properties['detail']) { $streamError.detail }
-                # Rust 网关的流内错误保留上游原始原因；明确的上游故障无需再查目录。
-                if ($detail -and $detail.PSObject.Properties['upstream_message'] -and
-                        $streamError.PSObject.Properties['code'] -and $streamError.code -ceq 'upstream_stream_error' -and
-                        $detail.upstream_message -is [string] -and $detail.upstream_message -match '\bno healthy upstream\b') {
-                    $result.error_code = $streamError.code
-                    $result.upstream_reason = 'no_healthy_upstream'
-                    $result.status = 'pending_um'
-                }
+                Set-ReleaseUpstreamStreamOutage -ErrorBody $event.error -Result $result
                 return $result
             }
             foreach ($choice in $event.choices) {
