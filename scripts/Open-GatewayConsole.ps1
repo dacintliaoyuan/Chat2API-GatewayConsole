@@ -1,6 +1,6 @@
 ﻿# Desktop entry for the unified web console (deployed 2026-09-16).
 #
-# Reuse the installed services, recover a verified residual 8001 instance through
+# Reuse or start only 8001, recover a verified residual instance through
 # the same readiness boundary as the CLI, and exchange a fresh one-time bootstrap
 # code before opening the console.
 
@@ -13,19 +13,7 @@ $here = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 . (Join-Path $here 'lib\gateway-runtime.ps1')
 . (Join-Path $here 'lib\console-runtime-bridge.ps1')
 
-# Opening this shortcut explicitly starts the local gateway when needed.
-Enable-GatewayDesiredState
-
 $base = 'http://127.0.0.1:8001'
-
-try {
-    $gateway = Invoke-ConsoleServiceReady -Key 'chat2api'
-    if ($gateway.Status -notin @('AlreadyRunning', 'Started')) {
-        Write-Warning "UM 网关（8000）启动失败：$($gateway.Detail)。仍会尝试打开控制台。"
-    }
-} catch {
-    Write-Warning "UM 网关（8000）启动失败：$($_.Exception.Message)。仍会尝试打开控制台。"
-}
 
 try {
     $console = Invoke-ConsoleServiceReady -Key 'usage'

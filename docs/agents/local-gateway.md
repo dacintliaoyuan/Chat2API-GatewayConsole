@@ -27,8 +27,8 @@ python scripts/local-gateway-timeline.py --since 2026-11-25T17:04:00 --until 202
 ## 本机发布验收
 
 8000 入口和 worker 共用 `data/runtime/bin/um-gateway-candidate.exe`，8001 使用
-`data/runtime/bin/um-console-candidate.exe`。日常快捷方式、命令行启动和 8000 守护均从
-`lib/gateway-runtime.ps1` 读取这两个已部署路径。运行工作目录仍是仓库根。
+`data/runtime/bin/um-console-candidate.exe`。日常快捷方式只启动或复用 8001。命令行启动、
+快捷方式和 8000 守护都通过 `lib/gateway-runtime.ps1` 读取各自的部署路径。运行工作目录仍是仓库根。
 `rust/target` 可以清理，`data/runtime` 随本机运行数据保留。
 
 一键部署在 `rust/target/local-deploy-build` 构建 Rust，校验两份产物后才逐项启停并安装。
