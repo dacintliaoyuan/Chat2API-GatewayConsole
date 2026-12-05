@@ -7,6 +7,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::{Path, PathBuf};
@@ -169,24 +170,37 @@ fn peer_credentials_match_a_real_child_process() {
     let mut listener = UnixListener::bind(&path).expect("bind");
     let mut child = Command::new("python3")
         .arg("-c")
-        .arg(
-            "import socket, sys
-             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-             s.connect(sys.argv[1])
-             sys.stdin.read()
-",
-        )
+        .arg(concat!(
+            "import socket, sys\n",
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n",
+            "s.connect(sys.argv[1])\n",
+            "print('1', end='', flush=True)\n",
+            "sys.stdin.read()\n",
+        ))
         .arg(&path)
         .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()
         .expect("spawn a real client child");
+    let mut connected = [0];
+    let ready = child
+        .stdout
+        .take()
+        .expect("child stdout")
+        .read_exact(&mut connected);
+    if ready.is_err() || connected != *b"1" {
+        drop(child.stdin.take());
+        let status = child.wait().expect("wait for failed client child");
+        panic!("client child did not connect: {ready:?}, exit status: {status}");
+    }
     let connection = listener.accept().expect("accept");
     let credentials = connection.peer_credentials().expect("peer credentials");
-    assert_eq!(credentials.pid, child.id() as i32);
+    let child_pid = child.id() as i32;
+    drop(child.stdin.take());
+    assert!(child.wait().expect("wait for client child").success());
+    assert_eq!(credentials.pid, child_pid);
     assert_eq!(credentials.uid, unsafe { libc::getuid() });
     assert_eq!(credentials.gid, unsafe { libc::getgid() });
     drop(connection);
-    let _ = child.kill();
-    let _ = child.wait();
     listener.close().expect("close");
 }
