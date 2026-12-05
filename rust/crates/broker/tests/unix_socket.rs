@@ -20,6 +20,7 @@ use um_broker::transport::unix::{UnixConnection, UnixListener};
 fn temp() -> TempDir {
     tempfile::Builder::new()
         .prefix("um-broker-ac1-")
+        .permissions(fs::Permissions::from_mode(UNIX_SOCKET_DIRECTORY_MODE))
         .tempdir()
         .expect("temp dir")
 }
