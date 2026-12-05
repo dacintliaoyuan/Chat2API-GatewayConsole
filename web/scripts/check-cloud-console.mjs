@@ -3517,7 +3517,13 @@ const requestRowOf = (card, id) => {
   return card.slice(start, card.indexOf("</tr>", start));
 };
 
-test("requests: result/time filters, page-local counts and the deleted Key suffix", () => {
+test("requests: result/time filters, page-local counts and the deleted Key suffix", (t) => {
+  const previousTimezone = process.env.TZ;
+  process.env.TZ = "Asia/Shanghai";
+  t.after(() => {
+    if (previousTimezone === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTimezone;
+  });
   const card = requestsCardOf(
     overview.overviewHtml(
       overviewModel({
