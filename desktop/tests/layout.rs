@@ -3373,6 +3373,7 @@ fn the_request_page_uses_one_column_at_800px() {
 
 #[test]
 fn keyboard_focus_on_rows_chips_and_cards_uses_a_control_strength_edge() {
+    init_backend();
     let probe = RowStyleProbe::new().expect("create RowStyleProbe");
     probe.show().expect("show RowStyleProbe");
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(250));

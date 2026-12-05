@@ -661,14 +661,15 @@ fn the_maintenance_menu_right_edge_aligns_with_its_trigger() {
 
 #[test]
 fn the_small_maintenance_menu_is_a_sheet_under_the_title_row_with_the_first_action_visible() {
-    let window = window_at(540.0, 420.0);
+    // Keep the menu taller than the available sheet on both test backends.
+    let window = window_at(540.0, 390.0);
     let menu = maintenance::menu(&running_state());
     maintenance::apply_menu(&window, &menu);
     open_maintenance_menu(&window);
 
     assert!(
         window.get_maintenance_menu_sheet(),
-        "540×420 must open the maintenance menu as a sheet"
+        "the compact window must open the maintenance menu as a sheet"
     );
     assert!(
         window.get_maintenance_menu_y() <= window.get_overview_state_card_y() + 0.5,
@@ -682,13 +683,14 @@ fn the_small_maintenance_menu_is_a_sheet_under_the_title_row_with_the_first_acti
         window.get_maintenance_menu_height()
     );
     assert!(
-        window.get_maintenance_menu_height() <= 420.0 + 1.0,
+        window.get_maintenance_menu_height() <= window.get_window_height() + 1.0,
         "the menu never runs past the window bottom, actual {}",
         window.get_maintenance_menu_height()
     );
     assert!(
-        (window.get_maintenance_menu_y() + window.get_maintenance_menu_height() - 420.0).abs()
-            <= 1.0,
+        (window.get_maintenance_menu_y() + window.get_maintenance_menu_height()
+            - window.get_window_height())
+        .abs() <= 1.0,
         "the sheet reaches the bottom edge so the footer cannot show through: {}..{}",
         window.get_maintenance_menu_y(),
         window.get_maintenance_menu_y() + window.get_maintenance_menu_height()

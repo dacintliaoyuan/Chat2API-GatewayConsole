@@ -523,7 +523,7 @@ fn a_recovered_file_backfills_without_duplicating_the_kept_window() {
     let path = dir.path().join("service.log");
     append(&path, "a\n");
     let mut stream = LogStream::open(&path).expect("open log");
-    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(&path, path.with_extension("log.1")).expect("rotate old log");
     let error = stream.poll().expect_err("a vanished log has no window to read");
     assert_eq!(error, LogReadError::Missing);
     assert_eq!(texts(&stream), vec!["a"]);
