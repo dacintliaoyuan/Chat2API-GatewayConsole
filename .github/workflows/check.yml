@@ -60,8 +60,13 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Install virtual display for login regressions
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth
+
       - name: Rust workspace tests
-        run: bash scripts/check-rust.sh
+        run: xvfb-run -a bash scripts/check-rust.sh
 
   edge-regression:
     # The real-Edge tests are #[ignore]d: they drive an installed Edge on an

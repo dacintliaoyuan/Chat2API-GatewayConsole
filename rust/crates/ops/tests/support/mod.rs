@@ -97,7 +97,14 @@ pub fn replace_tmp(value: &Value, root: &std::path::Path) -> Value {
             Value::Array(items.iter().map(|item| replace_tmp(item, root)).collect())
         }
         Value::String(text) => {
-            Value::String(text.replace("<tmp>", root.to_string_lossy().as_ref()))
+            let root = root.to_string_lossy();
+            let path = text.replace("<tmp>", root.as_ref());
+            // The fixture may have been generated on a different OS.
+            if path.starts_with(root.as_ref()) {
+                Value::String(path.replace('\\', "/"))
+            } else {
+                Value::String(path)
+            }
         }
         other => other.clone(),
     }
