@@ -32,7 +32,7 @@ fn start_display_console(
     availability: Option<Value>,
 ) -> Console {
     let control = temp.path().join("control-token");
-    std::fs::write(&control, CONTROL_TOKEN).expect("control token");
+    write_private_fixture(&control, CONTROL_TOKEN).expect("control token");
     start_console_with_seams(
         temp,
         |config| config.control_token_file = Some(control.clone()),

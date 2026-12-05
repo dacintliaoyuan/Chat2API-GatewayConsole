@@ -24,7 +24,7 @@ fn fixture_key_file(temp: &um_test_harness::TempDataDir, fixture: &Value) -> Pat
         bytes.push((high * 16 + low) as u8);
     }
     let path = temp.path().join("share-secret.key");
-    std::fs::write(&path, bytes).expect("write fixture key");
+    write_private_fixture(&path, bytes).expect("write fixture key");
     path
 }
 

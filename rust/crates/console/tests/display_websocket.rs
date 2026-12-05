@@ -47,7 +47,7 @@ fn start_relay_console(
     max_connections: usize,
 ) -> Console {
     let control = temp.path().join("control-token");
-    std::fs::write(&control, "fixture-control-token").expect("control token");
+    write_private_fixture(&control, "fixture-control-token").expect("control token");
     start_console_with(temp, stopped_runtime(), |config| {
         let mut display = display_config(assets, vnc_port);
         display.max_connections = max_connections;

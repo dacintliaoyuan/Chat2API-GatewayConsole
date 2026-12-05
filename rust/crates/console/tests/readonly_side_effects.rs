@@ -179,7 +179,7 @@ fn share_read_faces_do_not_write_the_store_ledger_or_logs() {
     )
     .expect("ledger");
     let control = temp.path().join("control-token");
-    std::fs::write(&control, b"fixture-control-token").expect("control token");
+    write_private_fixture(&control, b"fixture-control-token").expect("control token");
     let security = temp.path().join("security.json");
     std::fs::write(
         &security,
@@ -196,7 +196,7 @@ fn share_read_faces_do_not_write_the_store_ledger_or_logs() {
         let low = (pair[1] as char).to_digit(16).expect("hex");
         bytes.push((high * 16 + low) as u8);
     }
-    std::fs::write(&key, bytes).expect("share secret key");
+    write_private_fixture(&key, bytes).expect("share secret key");
     let before = snapshot(temp.path());
     let mut seams = StaticShareSeams::new();
     seams.broker_snapshot = Some(serde_json::json!({

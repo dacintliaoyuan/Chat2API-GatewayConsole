@@ -5,7 +5,7 @@ pub mod write;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -57,6 +57,16 @@ pub fn stopped_runtime() -> Arc<dyn RuntimeFacts> {
 
 pub fn temp() -> TempDataDir {
     TempDataDir::new("um-rust-console-test-").expect("temp data dir")
+}
+
+pub fn write_private_fixture(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    std::fs::write(path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 pub fn base_config(temp: &TempDataDir) -> ConsoleConfig {

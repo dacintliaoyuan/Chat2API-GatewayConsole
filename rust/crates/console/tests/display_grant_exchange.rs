@@ -23,7 +23,7 @@ const CONTROL_TOKEN: &str = "fixture-control-token";
 
 fn start_display_console(temp: &TempDataDir, assets: &DisplayAssets) -> Console {
     let control = temp.path().join("control-token");
-    std::fs::write(&control, CONTROL_TOKEN).expect("control token");
+    write_private_fixture(&control, CONTROL_TOKEN).expect("control token");
     start_console_with(temp, stopped_runtime(), |config| {
         config.display = display_config(assets, 9);
         config.control_token_file = Some(control);

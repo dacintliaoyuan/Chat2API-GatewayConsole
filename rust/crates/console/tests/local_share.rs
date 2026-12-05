@@ -22,7 +22,7 @@ fn start_local_share(temp: &um_test_harness::TempDataDir) -> Console {
     let key_file = key_file(temp);
     let store = temp.path().join("share.db");
     let control = temp.path().join("control-token");
-    std::fs::write(&control, CONTROL_TOKEN).expect("control token");
+    write_private_fixture(&control, CONTROL_TOKEN).expect("control token");
     let backend = temp.path().join("share-backend");
     std::fs::create_dir_all(&backend).expect("backend dir");
     let key = um_store::secret::load_key_file(Some(&key_file)).expect("share key");

@@ -32,7 +32,7 @@ fn start_session_console(
 fn reissue_requires_the_control_token_and_publishes_the_code_file() {
     let temp = temp();
     let control = temp.path().join("control-token");
-    std::fs::write(&control, CONTROL_TOKEN).expect("control token");
+    write_private_fixture(&control, CONTROL_TOKEN).expect("control token");
     let code_file = temp.path().join("session-code");
     let console = start_session_console(&temp, &code_file, &control);
 
@@ -75,7 +75,7 @@ fn reissue_requires_the_control_token_and_publishes_the_code_file() {
 fn exchange_sets_a_twelve_hour_httponly_session_cookie_and_is_single_use() {
     let temp = temp();
     let control = temp.path().join("control-token");
-    std::fs::write(&control, CONTROL_TOKEN).expect("control token");
+    write_private_fixture(&control, CONTROL_TOKEN).expect("control token");
     let code_file = temp.path().join("session-code");
     let console = start_session_console(&temp, &code_file, &control);
 
@@ -133,7 +133,7 @@ fn exchange_sets_a_twelve_hour_httponly_session_cookie_and_is_single_use() {
 fn a_wrong_or_expired_code_never_issues_a_session() {
     let temp = temp();
     let control = temp.path().join("control-token");
-    std::fs::write(&control, CONTROL_TOKEN).expect("control token");
+    write_private_fixture(&control, CONTROL_TOKEN).expect("control token");
     let code_file = temp.path().join("session-code");
     let console = start_session_console(&temp, &code_file, &control);
 

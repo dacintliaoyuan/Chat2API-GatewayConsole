@@ -18,6 +18,6 @@ case "${1:-}" in
     cargo test -p um-gateway --test browser_persistence -- --ignored --nocapture --test-threads=1
     ;;
   *)
-    cargo test --workspace -- --test-threads=1
+    cargo test --workspace --no-fail-fast -- --test-threads=1
     ;;
 esac

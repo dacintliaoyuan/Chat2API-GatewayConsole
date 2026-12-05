@@ -212,7 +212,7 @@ fn fake_admin_config(temp: &TempDataDir, gateway: &FakeAdmin) -> um_console::con
     config.port = 8001;
     config.gateway_port = gateway.port();
     let control = temp.path().join("admin-control-token");
-    std::fs::write(&control, format!("{CONTROL_TOKEN}\n")).expect("control token");
+    write_private_fixture(&control, format!("{CONTROL_TOKEN}\n")).expect("control token");
     config.control_token_file = Some(control);
     // Any accidental sidecar launch must fail: this executable does not exist.
     config.repo_root = temp.path().to_path_buf();
@@ -1453,7 +1453,7 @@ fn um_status_maps_gateway_failures_without_folding_unknown_into_invalid() {
     denied.set_status(vec![json!({"state": "valid"})]);
     let mut config = fake_admin_config(&temp, &gateway);
     let control = temp.path().join("denied-token");
-    std::fs::write(&control, CONTROL_TOKEN).expect("control token");
+    write_private_fixture(&control, CONTROL_TOKEN).expect("control token");
     config.control_token_file = Some(control);
     config.gateway_port = 9;
     let unreachable = Console::from_server(

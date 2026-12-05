@@ -8,7 +8,10 @@ use serde_json::{json, Value};
 use um_console::share_write::{ShareWriteError, ShareWriteSeams, ShareWriteStore};
 use um_test_harness::TempDataDir;
 
-use super::{base_config, client_request, stopped_runtime, ClientRequest, ClientResponse, Console};
+use super::{
+    base_config, client_request, stopped_runtime, write_private_fixture, ClientRequest,
+    ClientResponse, Console,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Advance {
@@ -261,7 +264,7 @@ pub fn start_legacy_console_with_public_origin(
     let key_file = key_file(temp);
     let store_path = temp.path().join("share.db");
     let control = temp.path().join("control-token");
-    std::fs::write(&control, "fixture-control-token").expect("control token");
+    write_private_fixture(&control, "fixture-control-token").expect("control token");
     let mut config = base_config(temp);
     config.share_store_file = Some(store_path);
     config.share_secret_key_file = Some(key_file);
@@ -282,7 +285,7 @@ pub fn start_unwired_legacy_console(temp: &TempDataDir) -> Console {
     let key_file = key_file(temp);
     let store_path = temp.path().join("share.db");
     let control = temp.path().join("control-token");
-    std::fs::write(&control, "fixture-control-token").expect("control token");
+    write_private_fixture(&control, "fixture-control-token").expect("control token");
     let mut config = base_config(temp);
     config.share_store_file = Some(store_path);
     config.share_secret_key_file = Some(key_file);
