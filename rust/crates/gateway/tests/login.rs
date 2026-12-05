@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use um_gateway::config::{GatewayConfig, Role};
 use um_gateway::login::profile::acquire_profile_lock;
 use um_gateway::login::{
-    BrowserUnavailable, CredentialEvidence, CredentialField, CredentialProbe, CredentialSink,
+    BrowserUnavailable, ControlObservation, CredentialEvidence, CredentialField, CredentialProbe, CredentialSink,
     CredentialVerdict, HttpCredentialProbe, LaunchRequest, LoginBrowser, LoginBrowserFactory,
     LoginConfig, LoginFailure, LoginPage, LoginService, VisibleTarget,
 };
@@ -140,8 +140,11 @@ impl FakePage {
 }
 
 impl LoginPage for FakePage {
-    fn control_counts(&self, _selectors: &[&str]) -> Option<(u64, u64)> {
-        *self.control_counts.lock().expect("fake control counts")
+    fn observe_controls(&self, selectors: &[&str]) -> Option<ControlObservation> {
+        let target = self.one_visible(selectors);
+        let count = u64::from(target.is_some());
+        let (matched, visible) = self.control_counts.lock().unwrap().unwrap_or((count, count));
+        Some(ControlObservation { matched, visible, target })
     }
 
     fn url(&self) -> String {

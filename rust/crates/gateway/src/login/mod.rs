@@ -14,6 +14,7 @@ pub mod history;
 mod playwright;
 pub mod probe;
 pub mod profile;
+mod round_policy;
 pub mod token;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -31,10 +32,11 @@ use crate::reauth::{ReauthProviderResult, ReauthTrigger, ReauthenticationProvide
 use crate::watch::WatchStatus;
 
 use self::profile::{acquire_profile_lock, manual_display, visible_login_supported};
+use self::round_policy::OpenWebUiRetry;
 use self::token::TokenStore;
 
 pub use self::browser::{
-    BrowserUnavailable, CredentialField, LaunchRequest, LoginBrowser, LoginBrowserFactory,
+    BrowserUnavailable, ControlObservation, CredentialField, LaunchRequest, LoginBrowser, LoginBrowserFactory,
     LoginFailure, LoginPage, SystemBrowserFactory, VisibleTarget,
 };
 pub use self::probe::{CredentialProbe, CredentialVerdict, HttpCredentialProbe};
@@ -502,28 +504,6 @@ struct LoginWindow {
     deadline_epoch: f64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OpenWebUiRetry {
-    None,
-    AwaitingProbe,
-    Approved,
-    Used,
-}
-
-impl OpenWebUiRetry {
-    fn pending(self) -> bool {
-        matches!(self, Self::AwaitingProbe | Self::Approved)
-    }
-
-    fn persisted(self) -> Option<&'static str> {
-        match self {
-            Self::None => None,
-            Self::AwaitingProbe | Self::Approved => Some("awaiting_probe"),
-            Self::Used => Some("used"),
-        }
-    }
-}
-
 struct LoginState {
     auth_state: AuthState,
     error: Option<String>,
@@ -611,7 +591,7 @@ impl LoginService {
             ..Recovery::default()
         };
         let auth_state_file = AuthStateFile::open(config.auth_state_file.clone());
-        let mut openwebui_retry = OpenWebUiRetry::None;
+        let mut openwebui_retry = OpenWebUiRetry::default();
         let mut latest_verification = None;
         let mut error = None;
         let mut login = None;
@@ -620,18 +600,9 @@ impl LoginService {
             if let Some(previous) = previous.as_ref() {
                 latest_verification =
                     serde_json::from_value(previous["latest_verification"].clone()).ok();
-                openwebui_retry = match previous["openwebui_retry"].as_str() {
-                    Some("awaiting_probe") => OpenWebUiRetry::AwaitingProbe,
-                    Some("used") => OpenWebUiRetry::Used,
-                    _ => OpenWebUiRetry::None,
-                };
-                if openwebui_retry != OpenWebUiRetry::None {
-                    let reason = match previous["openwebui_retry_failure"].as_str() {
-                        _ if openwebui_retry.pending() => "idle_timeout",
-                        Some("idle_timeout") => "idle_timeout",
-                        Some("upstream_credential_rejected") => "upstream_credential_rejected",
-                        _ => "login_retry_used",
-                    };
+                let (retry, failure) = OpenWebUiRetry::restore(previous);
+                openwebui_retry = retry;
+                if let Some(reason) = failure {
                     auth_state = AuthState::Failed;
                     recovery.state = "exhausted".to_string();
                     recovery.pause_reason = Some(reason.to_string());
@@ -910,63 +881,7 @@ impl LoginService {
             source: Some("auth_watch".to_string()),
         };
         state.latest_verification = Some(state.evidence.clone());
-        if quota_check.is_some() || (verdict == "valid" && state.quota_recheck_at.is_some()) {
-            self.inner.clear_quota_recheck(&mut state);
-            state.error = None;
-            state.gate = None;
-            state.recovery.state = "idle".to_string();
-            state.recovery.next_attempt_epoch = None;
-        }
-        if state.session.is_none() {
-            if verdict == "valid" && state.openwebui_retry != OpenWebUiRetry::None {
-                state.openwebui_retry = OpenWebUiRetry::None;
-                state.login = None;
-                state.login_window = None;
-                state.recovery.last_failure_epoch = None;
-                state.recovery.last_failure_reason = None;
-                state.auth_state = AuthState::Valid;
-            } else if state.openwebui_retry.pending() {
-                state.openwebui_retry = if verdict == "rejected" && upstream_status == Some(401) {
-                    OpenWebUiRetry::Approved
-                } else {
-                    OpenWebUiRetry::AwaitingProbe
-                };
-                if state.quota_recheck_at.is_none() {
-                    state.auth_state = AuthState::Failed;
-                    state.error = Some("idle_timeout".to_string());
-                    state.recovery.state = "exhausted".to_string();
-                    state.recovery.pause_reason = Some("idle_timeout".to_string());
-                }
-            }
-        }
-        if state.quota_recheck_at.is_some() || active_round(&state)
-            || matches!(state.auth_state, AuthState::Failed | AuthState::Cancelled)
-        {
-            persist_auth_state_locked(&self.inner, &state);
-            return true;
-        }
-        match verdict {
-            "valid" => {
-                state.auth_state = AuthState::Valid;
-                state.error = None;
-                state.primary = None;
-                state.gate = None;
-                state.recovery.state = "idle".to_string();
-                state.recovery.next_attempt_epoch = None;
-                state.recovery.pause_reason = None;
-                state.recovery.retry_scheduled = false;
-            }
-            // Python only lets these two verdicts move the state to
-            // `needs_login`; an unknown probe only records evidence.
-            "needs_login" | "rejected" => {
-                state.auth_state = AuthState::NeedsLogin;
-                state.error = None;
-            }
-            "unknown" if quota_check.is_some() => {
-                state.auth_state = AuthState::Unknown;
-            }
-            _ => {}
-        }
+        round_policy::apply_watch_result(&self.inner, &mut state, verdict, upstream_status, quota_check);
         persist_auth_state_locked(&self.inner, &state);
         true
     }
@@ -1043,52 +958,8 @@ impl LoginService {
                     retry_after: None,
                 };
             }
-            if let Some(release) = state.quota_recheck_at.filter(|_| state.session.is_none()) {
-                return ReauthProviderResult::Unavailable {
-                    reason: if Instant::now() < release {
-                        "global_attempt_cap"
-                    } else {
-                        "recovery_in_progress"
-                    }
-                    .to_string(),
-                    retry_after: Some(quota_retry_after(release)),
-                };
-            }
-            if state.session.is_none()
-                && matches!(state.openwebui_retry, OpenWebUiRetry::AwaitingProbe | OpenWebUiRetry::Used)
-                && state.auth_state != AuthState::Valid
-            {
-                return ReauthProviderResult::Failed {
-                    reason: state.error.clone().unwrap_or_else(|| "login_failed".to_string()),
-                };
-            }
-            if (state.auth_state == AuthState::Failed || state.auth_state == AuthState::Cancelled)
-                && !(state.openwebui_retry == OpenWebUiRetry::Approved
-                    && state.auth_state == AuthState::Failed)
-            {
-                let retry_due = state.auth_state == AuthState::Failed
-                    && state.recovery.retry_scheduled
-                    && state
-                        .recovery
-                        .next_attempt_epoch
-                        .is_some_and(|next| profile::epoch_now() >= next);
-                if !retry_due {
-                    let reason = state
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "login_failed".to_string());
-                    return ReauthProviderResult::Failed { reason };
-                }
-                // A retryable exhausted round is due: the schedule already
-                // checked the daily bound; clear the terminal failure and fall
-                // through to the normal start gate.
-                state.auth_state = AuthState::NeedsLogin;
-                state.error = None;
-                state.primary = None;
-                state.login = None;
-                state.session = None;
-                state.recovery.retry_scheduled = false;
-                state.recovery.next_attempt_epoch = None;
+            if let Err(refusal) = round_policy::automatic_admission(&mut state, profile::epoch_now()) {
+                return refusal;
             }
             if let Some(session) = state.session.clone() {
                 session
@@ -1312,9 +1183,7 @@ fn begin_round_locked(
     trigger: Option<ReauthTrigger>,
 ) -> Arc<LoginSession> {
     inner.clear_quota_recheck(state);
-    if state.openwebui_retry.pending() {
-        state.openwebui_retry = OpenWebUiRetry::Used;
-    }
+    state.openwebui_retry.on_begin();
     let timeout = inner.config.login_timeout;
     let deadline = Instant::now() + timeout;
     let started_epoch = profile::epoch_now();
@@ -1399,12 +1268,7 @@ fn persist_auth_state_locked(inner: &LoginInner, state: &LoginState) {
         "last_valid_epoch": evidence.get("last_valid_epoch").cloned().unwrap_or(Value::Null),
         "latest_verification": state.latest_verification.as_ref().map(Evidence::as_json),
         "openwebui_retry": state.openwebui_retry.persisted(),
-        "openwebui_retry_failure": state.error.as_deref().filter(|reason| {
-            *reason == "upstream_credential_rejected"
-                || (*reason == "idle_timeout"
-                    && state.login.as_ref().and_then(|login| login.manual_reason.as_deref())
-                        == Some(OPENWEBUI_BUTTON_UNRECOGNIZED))
-        }),
+        "openwebui_retry_failure": round_policy::durable_failure(state),
         "trigger_epoch": recovery.trigger_epoch,
         "trigger_source": recovery.trigger_source,
         "round": recovery.round,
@@ -1781,6 +1645,7 @@ fn finish(inner: &Arc<LoginInner>, round: u64, session: &Arc<LoginSession>, outc
         state.recovery.last_form = last_form;
         state.recovery.last_submit_count = last_submit_count;
     }
+    round_policy::observe_round_outcome(&mut state, &inner.config, &outcome);
     match outcome {
         LoginOutcome::VerificationUnknown { reason } => {
             state.auth_state = AuthState::Unknown;
@@ -1807,7 +1672,6 @@ fn finish(inner: &Arc<LoginInner>, round: u64, session: &Arc<LoginSession>, outc
             };
         }
         LoginOutcome::Valid => {
-            state.openwebui_retry = OpenWebUiRetry::None;
             state.auth_state = AuthState::Valid;
             state.error = None;
             state.primary = None;
@@ -1838,17 +1702,6 @@ fn finish(inner: &Arc<LoginInner>, round: u64, session: &Arc<LoginSession>, outc
             // The round loop keeps waiting; this branch is not reached.
         }
         LoginOutcome::Manual { reason, .. } => {
-            if inner.config.role == Role::Local
-                && !inner.config.desktop_instance
-                && !state.recovery.visible
-                && state.openwebui_retry == OpenWebUiRetry::None
-                && reason == "idle_timeout"
-                && state.login.as_ref().and_then(|login| login.manual_reason.as_deref())
-                    == Some(OPENWEBUI_BUTTON_UNRECOGNIZED)
-                && matches!(state.recovery.trigger_source.as_deref(), Some("auth_watch" | "business_request"))
-            {
-                state.openwebui_retry = OpenWebUiRetry::AwaitingProbe;
-            }
             state.auth_state = AuthState::Failed;
             state.error = Some(reason.clone());
             state.primary = None;
@@ -1859,7 +1712,7 @@ fn finish(inner: &Arc<LoginInner>, round: u64, session: &Arc<LoginSession>, outc
             state.recovery.last_failure_reason = Some(reason.clone());
             state.recovery.pause_reason = Some(reason.clone());
             state.recovery.retry_scheduled = false;
-            if reason == "timeout" && state.openwebui_retry != OpenWebUiRetry::Used {
+            if reason == "timeout" && state.openwebui_retry.can_retry_exhausted_round() {
                 // A total-budget timeout is retryable inside the daily bound;
                 // a manual takeover reason is not.
                 schedule_recovery_retry(inner, &mut state, &reason);
@@ -1879,7 +1732,7 @@ fn finish(inner: &Arc<LoginInner>, round: u64, session: &Arc<LoginSession>, outc
             state.recovery.last_failure_reason = Some(reason.clone());
             state.recovery.pause_reason = Some(reason.clone());
             state.recovery.retry_scheduled = false;
-            if reason == "attempts_exhausted" && state.openwebui_retry != OpenWebUiRetry::Used {
+            if reason == "attempts_exhausted" && state.openwebui_retry.can_retry_exhausted_round() {
                 schedule_recovery_retry(inner, &mut state, &reason);
             }
         }
@@ -2402,6 +2255,9 @@ fn drive_login(
             // only keep polling for the token or a decisive verdict.
         } else if stage == "openwebui" {
             let count = clicks.entry(stage.clone()).or_insert(0);
+            let observation = (*count < inner.config.max_clicks_per_stage)
+                .then(|| page.observe_controls(&OPENWEBUI_SSO_BUTTON_SELECTORS))
+                .flatten();
             if *count >= inner.config.max_clicks_per_stage {
                 manual_reason = Some("openwebui_click_swallowed".to_string());
                 note_progress(
@@ -2412,9 +2268,9 @@ fn drive_login(
                     manual_reason.as_deref(),
                     None,
                 );
-            } else if let Some(target) = page.one_visible(&OPENWEBUI_SSO_BUTTON_SELECTORS) {
+            } else if let Some(target) = observation.as_ref().and_then(|sample| sample.target.as_ref()) {
                 *count += 1;
-                match click_and_observe(inner, session, page, &target, &url) {
+                match click_and_observe(inner, session, page, target, &url) {
                     ClickOutcome::Cancelled => {
                         return LoginOutcome::Cancelled {
                             reason: "cancelled".to_string(),
@@ -2430,7 +2286,7 @@ fn drive_login(
                 let settled = stage_seen.entry(stage.clone()).or_insert_with(Instant::now);
                 if settled.elapsed() >= inner.config.stage_settle_timeout {
                     manual_reason = Some(OPENWEBUI_BUTTON_UNRECOGNIZED.to_string());
-                    let counts = page.control_counts(&OPENWEBUI_SSO_BUTTON_SELECTORS);
+                    let counts = observation.map(|sample| (sample.matched, sample.visible));
                     let host = url_host(&url);
                     let detail = match counts {
                         Some((matched, visible)) => format!(

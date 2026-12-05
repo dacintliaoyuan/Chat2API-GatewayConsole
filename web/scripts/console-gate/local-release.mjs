@@ -10,6 +10,7 @@ assert.equal(identity.role, "local");
 assert.equal(identity.line, "production");
 
 const endpoint = "/api/console/um/upstream-faults";
+const authEndpoint = "/api/console/um/auth-status";
 const now = Math.floor(Date.now() / 1000);
 const { chromium } = await loadPlaywright();
 const channel = process.platform === "win32" ? "msedge" : "chrome";
@@ -19,6 +20,19 @@ try {
     build,
     overrides: {
       "/api/summary": { status: 200, body: { role: "local" } },
+      [authEndpoint]: { status: 200, body: {
+        state: "needs_login",
+        checked_epoch: now,
+        verification: {
+          source: "auth_watch", verdict: "rejected", upstream_status: 401,
+          checked_epoch: now - 10,
+        },
+      } },
+      "/api/console/operations?limit=100": { status: 200, body: { operations: [{
+        id: "manual-verify", target: "chat2api", action: "account.um_verify",
+        state: "succeeded", created_at: now - 25, finished_at: now - 5,
+        result: { verify: "valid", checked_epoch: now - 20 },
+      }] } },
       [endpoint]: {
         status: 200,
         body: {
@@ -44,8 +58,12 @@ try {
   });
   try {
     const page = await browser.newPage({ serviceWorkers: "block" });
+    const submitted = [];
     await page.route("**/*", (route) => {
       const request = route.request();
+      if (request.method() === "POST" && new URL(request.url()).pathname.endsWith("/operations")) {
+        submitted.push(request.url());
+      }
       return request.url().startsWith(server.url) && ["GET", "HEAD"].includes(request.method())
         ? route.continue()
         : route.abort();
@@ -66,6 +84,20 @@ try {
     await assertRead(() => page.getByRole("button", { name: "刷新", exact: true }).click());
     await panel.getByText("已恢复 · timeout", { exact: true }).waitFor();
     console.log("PASS 本机生产前端直达上游故障、渲染历史、刷新接口（隔离夹具）");
+
+    const authUrl = new URL(`/gw/usagesrv${authEndpoint}`, server.url).href;
+    const readAuth = async (action) => {
+      const [response] = await Promise.all([
+        page.waitForResponse((response) => response.url() === authUrl),
+        action(),
+      ]);
+      assert.equal(response.status(), 200);
+      await page.getByText("后台巡检 · HTTP 401", { exact: true }).waitFor();
+    };
+    await readAuth(() => page.goto(`${server.url}#overview`));
+    await readAuth(() => page.getByRole("button", { name: "刷新", exact: true }).click());
+    assert.deepEqual(submitted, []);
+    console.log("PASS 本机总览只读刷新、较新的后台 401 优先于较晚结束的手动操作（隔离夹具）");
   } finally {
     await server.close();
   }

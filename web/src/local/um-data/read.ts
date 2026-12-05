@@ -8,7 +8,7 @@ import type { UmRequestsReadQuery } from "../../console/backend/client";
 import type {
   ContextEvidence,
   GatewayConnection,
-  OperationResult,
+  JsonObject,
   ReadResult,
   UmServicesPayload,
   UmUpstreamFaultsPayload,
@@ -46,7 +46,7 @@ import {
   accessFrom,
   contextEntries,
   failureFrom,
-  loginFrom,
+  loginStatusFrom,
   maintenanceFrom,
   readingNumber,
   serviceFrom,
@@ -54,8 +54,8 @@ import {
   todayFrom,
   trendFrom,
   upstreamFaultsFrom,
-  verifyFrom,
 } from "./view-model";
+import { verifyFrom } from "./verification";
 
 /** The request-query identity used to decide whether a page answers the query
  *  the console asked for. */
@@ -245,23 +245,12 @@ export class UmDataReads extends UmDataState {
   }
 
   protected readLogin(): void {
-    void this.readSection<OperationResult, UmLogin>(
+    void this.readSection<JsonObject, UmLogin>(
       "um-login",
       () => this.state.overview.login,
       (load) => this.patchOverview({ login: load }),
-      (signal) =>
-        this.client.runAction(
-          "account.um_status",
-          "account",
-          {},
-          {
-            intent: "read",
-            signal,
-            timeoutMs: 30_000,
-            resourceKey: "um-account-status",
-          }
-        ),
-      (result) => loginFrom(result)
+      (signal) => this.client.readUmAuthStatus(signal),
+      loginStatusFrom
     );
   }
 

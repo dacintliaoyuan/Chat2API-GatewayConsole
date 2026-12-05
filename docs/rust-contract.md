@@ -730,6 +730,7 @@ Rust 8003 的登录执行器（#69）：默认 headless-first，不要求 `DISPL
 | `GET /api/console/um/requests` | `rows[]`、`nextCursor`、`truncated`、`coverage` |
 | `GET /api/console/um/logs`、`request-logs` | `rows[]`、`nextCursor`、`truncated`、`coverage` |
 | `GET /api/console/um/login-rounds` | `rounds[]`、`scope`、`truncated`、`coverage`；只读，不触发探测/登录/追加 |
+| `GET /api/console/um/auth-status` | 本机认证状态 `state`、`checked_epoch`、`recovery` 和可空的 `verification`；读 8000 内存状态，读取失败返回 503 |
 | `GET /api/console/stats` | `requests`、`input_tokens`、`output_tokens`、`cache`、`coverage`；云端角色 503 |
 | `GET /api/console/logs` | `rows[]`、`coverage`；云端角色 503 |
 | `GET /api/console/operations` | `operations[]`；每项 `id`、`action`、`status`、`result` |

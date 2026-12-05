@@ -1,6 +1,6 @@
 # 本机 UM 流程图
 
-从[本机网关运维](agents/local-gateway.md)进入。三张图按仓库里当前的本机 8000／8001 实现绘制。修改流程时同步更新对应的图和代码链接，相关规则以链接的 ADR 为准。
+从[本机网关运维](agents/local-gateway.md)进入。三张图对应仓库源码，运行产物以发布核验为准。修改流程时同步更新对应的图和代码链接，相关规则以链接的 ADR 为准。
 
 ## 8000／8001 总览
 
@@ -47,25 +47,21 @@ flowchart TD
     Retry -->|已补试| Continue
 ```
 
-限额、补试、Duo 和可见窗口的规则见 [ADR 0011](adr/0011-local-um-reauthentication-lifecycle.md)。排查从[后台巡检 `spawn_auth_watch`](../rust/crates/gateway/src/server.rs)和[登录轮次 `LoginService`](../rust/crates/gateway/src/login/mod.rs)查起。浏览器动作由[原生驱动](../rust/crates/gateway/src/login/browser.rs)或 [Playwright 驱动](../rust/crates/gateway/src/login/playwright.rs)执行。轮次记录在 8001 的「请求与诊断 → 运行日志」中查看。
+限额、补试、Duo 和可见窗口的规则见 [ADR 0011](adr/0011-local-um-reauthentication-lifecycle.md)。排查从[后台巡检](../rust/crates/gateway/src/server.rs)和[轮次状态规则](../rust/crates/gateway/src/login/round_policy.rs)查起。[原生驱动](../rust/crates/gateway/src/login/browser.rs)和 [Playwright 驱动](../rust/crates/gateway/src/login/playwright.rs)用同一次观察返回可选目标和匹配数。轮次记录在 8001 的「请求与诊断 → 运行日志」中查看。
 
 ## 「最近 UM 核验」从哪里取数
 
 ```mermaid
 flowchart TD
     Auto[8000 后台巡检或登录后核验] --> Snapshot[网关记录最新核验及检查时间]
-    Snapshot --> Read[8001 刷新提交 account.um_status]
-    Read --> Normalized[控制台读取认证状态和核验证据]
-    Read --> Operations[维护操作记录]
+    Snapshot --> Read[8001 只读认证状态和核验证据]
     Manual[本人点击重新核验] --> Probe[8000 向 UM 核验]
     Probe --> Verify[手动核验操作结果]
     Verify --> Operations
-    Normalized --> Compare{总览比较时间}
-    Verify -->|当前取操作结束或创建时间| Compare
+    Read --> Compare{选取实际核验时间最新的结果}
+    Verify -->|有可信核验时间的结果| Compare
     Compare --> Card[最近 UM 核验]
     Operations --> History[请求与诊断中的维护操作]
 ```
 
-刷新和手动操作从[总览读取逻辑](../web/src/local/um-data/read.ts)和[控制台认证动作](../rust/crates/console/src/local_um_auth.rs)查起。时间映射在[视图模型](../web/src/local/um-data/view-model.ts)，选取显示结果在[总览卡片](../web/src/local/um-ui/overview.ts)。当前手动核验先完成、操作记录晚结束时，旧结果可能盖住较新的后台结果。应按真实核验时间选取证据，见 [ADR 0011 的总览核验要求](adr/0011-local-um-reauthentication-lifecycle.md#总览显示最新核验结果)。
-
-已确认待实施的刷新规则与验收见 [ADR 0011 的只读刷新约定](adr/0011-local-um-reauthentication-lifecycle.md#总览显示最新核验结果)。
+认证状态读取和手动核验从[总览读取逻辑](../web/src/local/um-data/read.ts)和[控制台认证](../rust/crates/console/src/local_um_auth.rs)查起。时间和结果在[核验证据模块](../web/src/local/um-data/verification.ts)统一选择。刷新和核验的规则与验收见 [ADR 0011](adr/0011-local-um-reauthentication-lifecycle.md#总览显示最新核验结果)。

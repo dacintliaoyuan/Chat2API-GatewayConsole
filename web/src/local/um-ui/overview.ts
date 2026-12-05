@@ -1,3 +1,4 @@
+import { latestVerification } from "../um-data/verification";
 import type {
   ActionProgress,
   Load,
@@ -150,14 +151,7 @@ function statusCard(
 
 function statusRow(o: UmOverview): string {
   const service = loaded(o.service), login = loaded(o.login);
-  const manual = loaded(o.verify);
-  const recorded = login?.data.verification;
-  const verification: Load<UmVerify> =
-    login && recorded && recorded.at > (manual?.data?.at ?? 0)
-      ? login.stale
-        ? { state: "stale", data: recorded, at: recorded.at, failure: login.stale }
-        : { state: "ready", data: recorded, at: recorded.at, refreshing: login.refreshing }
-      : o.verify;
+  const verification = latestVerification(o.login, o.verify);
   const verify = loaded(verification);
   const checked = (at: number | null) =>
     at === null ? "核对时间未知" : `核对于 ${when(at)}`;

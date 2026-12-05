@@ -20,7 +20,6 @@ import type {
   OperationResult,
   ReadResult,
   UmMaintenancePagePayload,
-  UmOperationPayload,
   UmServicesPayload,
   UmTodayPayload,
   UmTrendPayload,
@@ -43,9 +42,9 @@ import type {
   UmToday,
   UmTrend,
   UmUpstreamFaults,
-  UmVerify,
 } from "../um-ui/contract";
 import { fullWhen } from "../um-ui/format";
+import { recordedVerification } from "./verification";
 
 /** chat2api on 8000: the only service the local UM console manages. */
 export const CHAT2API = "chat2api";
@@ -165,22 +164,6 @@ export function operationFailure(result: OperationResult, at: number): Failure {
   return { kind: "error", reason, at };
 }
 
-/** One operation record's own failure (the row's error), for reads whose
- *  operation record is the only evidence. */
-function failureFromOperationPayload(
-  op: UmOperationPayload,
-  at: number
-): Failure {
-  const error = op.error;
-  const code = error ? text(error.code) : null;
-  const message = error ? text(error.message) : null;
-  return {
-    kind: "error",
-    reason: [code, message].filter(Boolean).join("：") || "操作没有成功",
-    at,
-  };
-}
-
 export function operationNote(result: OperationResult): string {
   const error = result.operation?.error;
   const code = error ? text(error.code) : null;
@@ -241,80 +224,6 @@ export const TERMINAL = new Set([
   "interrupted",
 ]);
 
-export function verifyFrom(
-  operations: UmOperationPayload[],
-  at: number
-): Load<UmVerify> {
-  const op = operations.find(
-    (candidate) =>
-      candidate.action === "account.um_verify" && TERMINAL.has(candidate.state)
-  );
-  if (!op) return { state: "ready", data: null, at };
-  const result = op.result;
-  const verify = rowText(result, "verify");
-  const note = rowText(result, "note");
-  const reason = rowText(result, "reason");
-  const stamp = op.finishedAt ?? op.createdAt ?? at;
-  if (verify === "valid") {
-    return {
-      state: "ready",
-      at,
-      data: {
-        result: "passed",
-        word: "通过",
-        detail: note ?? "上游确认当前登录有效（未调用模型）",
-        at: stamp,
-      },
-    };
-  }
-  if (verify === "rejected" || verify === "needs_login") {
-    return {
-      state: "ready",
-      at,
-      data: {
-        result: "failed",
-        word: "未通过",
-        detail: reason ?? note ?? `上游核验结果：${verify}`,
-        at: stamp,
-      },
-    };
-  }
-  if (op.state === "failed") {
-    return {
-      state: "ready",
-      at,
-      data: {
-        result: "unknown",
-        word: "结果未知",
-        detail: failureFromOperationPayload(op, at).reason,
-        at: stamp,
-      },
-    };
-  }
-  if (op.state === "cancelled") {
-    return {
-      state: "ready",
-      at,
-      data: {
-        result: "unknown",
-        word: "已取消",
-        detail: "这次核验被取消，结果未知",
-        at: stamp,
-      },
-    };
-  }
-  return {
-    state: "ready",
-    at,
-    data: {
-      result: "unknown",
-      word: verify === null ? "结果未知" : `核验结果：${verify}`,
-      detail: note ?? reason ?? "核验没有给出可用结论",
-      at: stamp,
-    },
-  };
-}
-
 // ---------------------------------------------------------------- mapping
 
 export function serviceFrom(payload: UmServicesPayload): UmService {
@@ -334,36 +243,7 @@ export function serviceFrom(payload: UmServicesPayload): UmService {
   };
 }
 
-function recordedVerification(value: unknown): UmVerify {
-  const evidence = object(value);
-  const source = rowText(evidence, "source");
-  const verdict = rowText(evidence, "verdict");
-  const checked = rowNumber(evidence, "checked_epoch");
-  const status = rowNumber(evidence, "upstream_status");
-  if ((source !== "auth_watch" && source !== "login") || checked === null || checked <= 0)
-    return null;
-  const at = Math.round(checked * 1000);
-  const detail = [
-    source === "auth_watch" ? "后台巡检" : "登录后核验",
-    status === null ? null : `HTTP ${status}`,
-  ].filter(Boolean).join(" · ");
-  if (verdict === "valid") return { result: "passed", word: "通过", detail, at };
-  if (verdict === "rejected") return { result: "failed", word: "凭据被拒", detail, at };
-  if (verdict === "needs_login") return { result: "failed", word: "需要登录", detail, at };
-  if (verdict === "unknown") return { result: "unknown", word: "暂时无法核验", detail, at };
-  return null;
-}
-
-export function loginFrom(result: OperationResult): UmLogin {
-  if (result.state !== "succeeded" || !result.operation?.result) {
-    return {
-      state: "unknown",
-      word: "无法检查",
-      detail: `查询 UM 认证状态没有成功：${operationNote(result)}`,
-      checkedAt: null,
-    };
-  }
-  const raw = result.operation.result;
+export function loginStatusFrom(raw: JsonObject): UmLogin {
   const state = rowText(raw, "state");
   const error = rowText(raw, "error");
   const note = rowText(raw, "note");

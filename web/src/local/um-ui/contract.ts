@@ -79,7 +79,7 @@ export type UmService = {
   pid: number | null;
   checkedAt: number | null;
 };
-/** UM sign-in as the read-only status query reports it (account.um_status). */
+/** UM sign-in as the read-only authentication status reports it. */
 export type UmLogin = {
   state: "valid" | "needs_login" | "invalid" | "logging_in" | "unknown";
   word: string;
