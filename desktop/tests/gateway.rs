@@ -174,14 +174,24 @@ fn gateway_env_without_credentials_does_not_set_them() {
         .any(|(key, _)| key == "CHAT2API_UM_ACCOUNT" || key == "CHAT2API_UM_PASSWORD"));
 }
 
+fn write_executable_fixture(path: &Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).expect("write executable fixture");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("set fixture execute permission");
+    }
+}
+
 #[test]
 fn resolve_prefers_the_env_override() {
     let dir = TempDir::new("gateway-resolve-env");
     let app_dir = dir.path().join("app");
     let override_path = dir.path().join("custom-gateway.exe");
     std::fs::create_dir_all(&app_dir).unwrap();
-    std::fs::write(app_dir.join("um-gateway.exe"), b"app").unwrap();
-    std::fs::write(&override_path, b"override").unwrap();
+    write_executable_fixture(&app_dir.join("um-gateway.exe"), b"app");
+    write_executable_fixture(&override_path, b"override");
     let program =
         resolve_gateway_binary(Some(override_path.clone()), &app_dir).expect("env override wins");
     assert_eq!(program, GatewayProgram::plain(override_path));
@@ -192,7 +202,7 @@ fn resolve_reports_a_missing_env_override_instead_of_falling_back() {
     let dir = TempDir::new("gateway-resolve-missing-env");
     let app_dir = dir.path().join("app");
     std::fs::create_dir_all(&app_dir).unwrap();
-    std::fs::write(app_dir.join("um-gateway.exe"), b"app").unwrap();
+    write_executable_fixture(&app_dir.join("um-gateway.exe"), b"app");
     let override_path = dir.path().join("missing-gateway.exe");
     match resolve_gateway_binary(Some(override_path.clone()), &app_dir) {
         Err(BinaryError::Missing { source, path }) => {
@@ -215,13 +225,13 @@ fn resolve_prefers_the_app_directory_then_the_dev_fallback() {
         .join("um-gateway-candidate.exe");
     std::fs::create_dir_all(&app_dir).unwrap();
     std::fs::create_dir_all(dev_binary.parent().unwrap()).unwrap();
-    std::fs::write(&dev_binary, b"dev").unwrap();
+    write_executable_fixture(&dev_binary, b"dev");
 
     let program = resolve_gateway_binary(None, &app_dir).expect("dev fallback");
     assert_eq!(program, GatewayProgram::plain(dev_binary));
 
     let app_binary = app_dir.join("um-gateway.exe");
-    std::fs::write(&app_binary, b"app").unwrap();
+    write_executable_fixture(&app_binary, b"app");
     let program = resolve_gateway_binary(None, &app_dir).expect("app binary");
     assert_eq!(program, GatewayProgram::plain(app_binary));
 }
