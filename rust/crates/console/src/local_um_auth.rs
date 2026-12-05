@@ -179,6 +179,19 @@ fn normalize_status(
         "rejected_before_expiry_status": int_field(object.get("rejected_before_expiry_status")),
         "browser_catalog_valid": object.get("browser_catalog_valid").and_then(Value::as_bool).unwrap_or(false),
         "verification_reason": text_field(payload.pointer("/evidence/reason")),
+        "verification": payload.get("latest_verification").and_then(|evidence| {
+            let source = evidence.get("source")?.as_str()?;
+            if !matches!(source, "auth_watch" | "login") {
+                return None;
+            }
+            Some(json!({
+                "source": source,
+                "verdict": evidence.get("verdict")?.as_str()?,
+                "checked_epoch": number_field(evidence.get("checked_epoch"))?,
+                "upstream_status": int_field(evidence.get("upstream_status")),
+            }))
+        }),
+        "openwebui_retry_pending": object.get("openwebui_retry_pending").and_then(Value::as_bool).unwrap_or(false),
         "last_failure_reason": text_field(payload.pointer("/recovery/last_failure_reason")),
         "next_watch_epoch": number_field(payload.pointer("/watch/next_round_due")),
     }))

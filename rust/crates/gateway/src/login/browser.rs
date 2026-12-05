@@ -139,6 +139,10 @@ pub trait LoginPage: Send {
         Ok(None)
     }
     fn one_visible(&self, selectors: &[&str]) -> Option<VisibleTarget>;
+    /// Counts distinct matched elements and the visible subset.
+    fn control_counts(&self, _selectors: &[&str]) -> Option<(u64, u64)> {
+        None
+    }
     fn click(&self, target: &VisibleTarget) -> Result<(), String>;
     fn fill(&self, selectors: &[&str], value: &str) -> Result<(), String>;
     /// Positive page evidence that Duo waits for the account holder.
@@ -721,11 +725,16 @@ impl LoginPage for RealPage {
     }
 
     fn one_visible(&self, selectors: &[&str]) -> Option<VisibleTarget> {
-        let expression = one_visible_expression(selectors);
+        let expression = inspect_controls_expression(selectors, true);
         let value = self.evaluate(&expression).ok()?;
         let selector = value.get("selector")?.as_str()?.to_string();
         let index = value.get("index")?.as_u64()? as usize;
         Some(VisibleTarget { selector, index })
+    }
+
+    fn control_counts(&self, selectors: &[&str]) -> Option<(u64, u64)> {
+        let value = self.evaluate(&inspect_controls_expression(selectors, false)).ok()?;
+        Some((value.get("matched")?.as_u64()?, value.get("visible")?.as_u64()?))
     }
 
     fn click(&self, target: &VisibleTarget) -> Result<(), String> {
@@ -1009,7 +1018,7 @@ fn credential_value_expression(selectors: &[&str]) -> String {
     )
 }
 
-fn one_visible_expression(selectors: &[&str]) -> String {
+fn inspect_controls_expression(selectors: &[&str], mark_target: bool) -> String {
     let selectors = serde_json::to_string(selectors).unwrap_or_else(|_| "[]".to_string());
     format!(
         "(function(selectors){{var visible=function(el){{var r=el.getBoundingClientRect();\
@@ -1018,18 +1027,19 @@ fn one_visible_expression(selectors: &[&str]) -> String {
          var matches=function(sel){{if(sel.indexOf('text=')===0){{var text=sel.slice(5);\
          if(text[0]==='\"')text=text.slice(1,-1);\
          return Array.prototype.slice.call(document.querySelectorAll('*')).filter(function(el){{\
-         return visible(el)&&(el.textContent||'').trim()===text;}});}}\
+         return (el.textContent||'').trim()===text;}});}}\
          var marker=sel.indexOf(':has-text(\"');if(marker>=0){{var base=sel.slice(0,marker);\
          var text=sel.slice(marker+11);if(text[text.length-1]===')')text=text.slice(0,-1);\
          if(text[text.length-1]==='\"')text=text.slice(0,-1);\
          try{{return Array.prototype.slice.call(document.querySelectorAll(base)).filter(function(el){{\
-         return visible(el)&&(el.textContent||'').indexOf(text)>=0;}});}}catch(e){{return [];}}}}\
-         try{{return Array.prototype.slice.call(document.querySelectorAll(sel)).filter(visible);}}\
+         return (el.textContent||'').indexOf(text)>=0;}});}}catch(e){{return [];}}}}\
+         try{{return Array.prototype.slice.call(document.querySelectorAll(sel));}}\
          catch(e){{return [];}}}};var found=[];for(var i=0;i<selectors.length;i++){{\
          var items=matches(selectors[i]);for(var j=0;j<items.length;j++){{\
-         if(found.indexOf(items[j])<0)found.push(items[j]);}}}}if(found.length!==1)return null;\
+         if(found.indexOf(items[j])<0)found.push(items[j]);}}}}var controls=found.filter(visible);\
+         if(!{mark_target}||controls.length!==1)return {{matched:found.length,visible:controls.length}};\
          var marker='um-login-'+Math.random().toString(36).slice(2);\
-         found[0].setAttribute('data-um-login-target',marker);\
+         controls[0].setAttribute('data-um-login-target',marker);\
          return {{selector:'[data-um-login-target=\"'+marker+'\"]',index:0}};}})({selectors})"
     )
 }
@@ -1525,7 +1535,7 @@ mod tests {
     #[test]
     fn the_selector_expressions_are_valid_javascript_strings() {
         let expression =
-            one_visible_expression(&["button:has-text(\"Continue\")", "input[type=submit]"]);
+            inspect_controls_expression(&["button:has-text(\"Continue\")", "input[type=submit]"], true);
         assert!(expression.contains("data-um-login-target"));
         let expression = selector_count_expression(&["input[name*=\"otp\" i]"]);
         assert!(expression.contains("querySelectorAll"));

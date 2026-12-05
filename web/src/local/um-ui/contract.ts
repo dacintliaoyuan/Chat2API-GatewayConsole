@@ -93,8 +93,10 @@ export type UmLogin = {
   manualReason?: string | null;
   /** True while the gateway waits for the account holder's Duo approval. */
   takeover?: boolean;
+  verification?: UmVerify;
+  diagnosticCodes?: string[];
 };
-/** The most recent upstream verification (account.um_verify); null = never run. */
+/** One UM verification result. Null means there is no recorded result. */
 export type UmVerify = {
   result: "passed" | "failed" | "unknown";
   word: string;
@@ -305,6 +307,7 @@ export type UmLoginRound = {
   submitCount: number;
   outcome: string | null;
   reason: string | null;
+  detail?: string | null;
   upstreamStatus: number | null;
   evidenceVerdict: string | null;
   rejectedBeforeExpiryStatus?: number | null;

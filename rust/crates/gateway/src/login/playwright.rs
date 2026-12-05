@@ -290,6 +290,11 @@ impl LoginPage for PlaywrightPage {
         })
     }
 
+    fn control_counts(&self, selectors: &[&str]) -> Option<(u64, u64)> {
+        let value = self.call("control_counts", json!(selectors)).ok()?;
+        Some((value.get("matched")?.as_u64()?, value.get("visible")?.as_u64()?))
+    }
+
     fn click(&self, _target: &VisibleTarget) -> Result<(), String> {
         self.call("click", Value::Null).map(|_| ())
     }

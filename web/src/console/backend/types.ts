@@ -849,6 +849,7 @@ export interface UmLoginRoundPayload {
   submitCount: number;
   outcome: string | null;
   reason: string | null;
+  detail?: string | null;
   upstreamStatus: number | null;
   evidenceVerdict: string | null;
 }

@@ -1648,6 +1648,7 @@ export function normalizeUmLoginRoundsPage(
       submitCount: count(row.submitCount) ?? 0,
       outcome: text(row.outcome),
       reason: text(row.reason),
+      detail: text(row.detail),
       upstreamStatus: count(row.upstreamStatus),
       evidenceVerdict: text(row.evidenceVerdict),
     };

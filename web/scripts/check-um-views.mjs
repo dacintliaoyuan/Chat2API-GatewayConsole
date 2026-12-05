@@ -26,6 +26,7 @@ const code = buildSync({
       `export { unwiredState } from "./src/local/um-ui/contract.ts";`,
       `export { overviewHtml } from "./src/local/um-ui/overview.ts";`,
       `export { loginFrom } from "./src/local/um-data/view-model.ts";`,
+      `export { normalizeUmLoginRoundsPage } from "./src/console/backend/normalize.ts";`,
       `export { UmDataController } from "./src/local/um-data/um-data-controller.ts";`,
     ].join("\n"),
     resolveDir: fileURLToPath(new URL("..", import.meta.url)),
@@ -137,7 +138,8 @@ test("multi-day runtime logs show the Beijing date and time down to seconds", ()
 
 test("UM login rounds show the full Beijing time and bounded fields", () => {
   const state = um.unwiredState().requests;
-  state.loginRounds.page = ready({
+  state.loginRounds.page = ready(um.normalizeUmLoginRoundsPage({
+    status: "ok",
     rounds: [
       {
         key: `r"<1>`,
@@ -151,13 +153,14 @@ test("UM login rounds show the full Beijing time and bounded fields", () => {
         submitCount: 1,
         outcome: "verification_unknown",
         reason: "<b>ConnectionError</b>",
+        detail: "openwebui_button_unrecognized phase=openwebui host=fixture.test matched=2 visible=2",
         upstreamStatus: null,
         evidenceVerdict: "unknown",
       },
     ],
     scope: "<u>scope</u>",
     truncated: true,
-  });
+  }));
   const none = { records: null, logs: null, maintenance: null };
   const html = um.requestsHtml(state, {
     view: "logs",
@@ -172,6 +175,7 @@ test("UM login rounds show the full Beijing time and bounded fields", () => {
   assert.match(html, /核验未知/);
   assert.match(html, /业务请求/);
   assert.match(html, /data-um-lrround/);
+  assert.match(html, /host=fixture\.test matched=2 visible=2/);
   assert.match(html, /已达单页上限/);
   assert.doesNotMatch(html, /<b>|<u>|<script>/);
 });
@@ -944,6 +948,54 @@ test("the login card keeps on-demand login and adds the forced visible entry", (
   assert.match(needs, /data-um-act="login"/);
   assert.match(needs, /检查并按需登录/);
   assert.match(needs, /data-um-force-login/);
+});
+
+test("the latest UM verification follows the upstream check time", () => {
+  const overview = um.unwiredState().overview;
+  const before = Date.UTC(2026, 11, 5, 2, 15);
+  overview.verify = ready({ result: "passed", word: "通过", detail: "历史手动核验", at: before });
+  const render = (verdict, status, at) => {
+    overview.login = ready(um.loginFrom({
+      state: "succeeded",
+      operation: { result: {
+        state: verdict === "valid" ? "valid" : "needs_login",
+        checked_epoch: (before + 120_000) / 1000,
+        verification: {
+          source: "auth_watch", verdict, upstream_status: status, checked_epoch: at / 1000,
+        },
+      } },
+    }));
+    return um.overviewHtml(overview, { metric: "tokens", line: false }, {});
+  };
+  const rejected = render("rejected", 401, before + 60_000);
+  assert.match(rejected, /凭据被拒.*后台巡检 · HTTP 401/s);
+  assert.match(rejected, /核验于 (?:12\/5 )?10:16/);
+  assert.doesNotMatch(rejected, /历史手动核验/);
+  assert.match(render("valid", 200, before + 61_000), /通过.*后台巡检 · HTTP 200/s);
+  assert.match(render("rejected", 401, before - 1000), /历史手动核验/);
+});
+
+test("an OpenWebUI timeout describes the retry and offers manual continuation after it", () => {
+  const overview = um.unwiredState().overview;
+  overview.actions.login = open;
+  const render = (pending) => {
+    overview.login = ready(um.loginFrom({
+      state: "succeeded",
+      operation: { result: {
+        state: "failed", error: "idle_timeout", openwebui_retry_pending: pending,
+        login: { manual_reason: "openwebui_button_unrecognized" },
+        next_watch_epoch: Date.UTC(2026, 11, 5, 2, 16) / 1000,
+      } },
+    }));
+    return um.overviewHtml(overview, { metric: "tokens", line: false }, {});
+  };
+  assert.match(render(true), /下次后台复查：2026-12-05 10:16/);
+  assert.equal(overview.login.data.takeover, false);
+  const failed = render(false);
+  assert.match(failed, /登录超时/);
+  assert.match(failed, /未识别到「使用 UMPASS 继续」按钮/);
+  assert.match(failed, /<details[^>]*>.*<code>openwebui_button_unrecognized · idle_timeout<\/code>/s);
+  assert.match(failed, /data-um-force-login[^>]*>继续登录/);
 });
 
 test("a Duo confirmation wait shows the takeover status and opens a visible window", () => {

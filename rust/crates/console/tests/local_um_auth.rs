@@ -349,7 +349,11 @@ fn um_status_passes_through_recovery_and_verification_progress() {
         "primary": null,
         "rejected_before_expiry_status": 401,
         "browser_catalog_valid": true,
-        "evidence": {"reason": "ConnectionError"},
+        "evidence": {"reason": "ConnectionError", "checked_epoch": 3199.0},
+        "latest_verification": {
+            "reason": "ConnectionError", "source": "auth_watch", "verdict": "unknown",
+            "checked_epoch": 3100.5, "upstream_status": 503,
+        },
         "watch": {"next_round_due": 3200.0},
         "recovery": {
             "state": "waiting", "round": 3, "session_starts": 2,
@@ -369,6 +373,10 @@ fn um_status_passes_through_recovery_and_verification_progress() {
     assert_eq!(operation["state"], json!("succeeded"), "{operation}");
     let result = &operation["result"];
     assert_eq!(result["state"], json!("logging_in"));
+    assert_eq!(result["verification"], json!({
+        "source": "auth_watch", "verdict": "unknown", "checked_epoch": 3100.5,
+        "upstream_status": 503,
+    }));
     assert_eq!(result["label"], json!("正在核验登录结果"));
     assert_eq!(result["recovery"]["state"], json!("waiting"));
     assert_eq!(result["recovery"]["next_attempt_epoch"], json!(2800.0));

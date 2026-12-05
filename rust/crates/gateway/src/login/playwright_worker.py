@@ -86,6 +86,16 @@ class BrowserPage:
                 if any(locator.nth(index).is_visible() for index in range(locator.count())):
                     return True
             return False
+        if op == "control_counts":
+            locator = page.locator(args[0])
+            for selector in args[1:]:
+                locator = locator.or_(page.locator(selector))
+            controls = locator.element_handles()
+            try:
+                return {"matched": len(controls), "visible": sum(el.is_visible() for el in controls)}
+            finally:
+                for element in controls:
+                    element.dispose()
         if op == "target":
             if self.target is not None:
                 self.target.dispose()
