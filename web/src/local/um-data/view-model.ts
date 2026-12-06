@@ -20,7 +20,6 @@ import type {
   OperationResult,
   ReadResult,
   UmMaintenancePagePayload,
-  UmOperationPayload,
   UmServicesPayload,
   UmTodayPayload,
   UmTrendPayload,
@@ -43,9 +42,9 @@ import type {
   UmToday,
   UmTrend,
   UmUpstreamFaults,
-  UmVerify,
 } from "../um-ui/contract";
 import { fullWhen } from "../um-ui/format";
+import { recordedVerification } from "./verification";
 
 /** chat2api on 8000: the only service the local UM console manages. */
 export const CHAT2API = "chat2api";
@@ -84,11 +83,13 @@ const DUO_TAKEOVER_DETAIL =
   "Duo 需要本人确认；本轮仍在等待，可打开可见窗口完成确认";
 const RATE_LIMIT_ERROR = "reauth_refused:global_attempt_cap";
 const RATE_LIMIT_DETAIL = "15 分钟内已达到 3 次重登启动上限";
+const OPENWEBUI_REASON = "openwebui_button_unrecognized";
 const MANUAL_LOGIN_DETAILS: Readonly<Record<string, string>> = {
   umpass_autofill_protected: "Edge 已预填，浏览器会在你与页面交互前隐藏预填值，后台登录无法确认。请在 Edge 窗口中点击登录表单继续。",
   umpass_prefill_missing: "后台登录在 UMPASS 表单中未检测到可用的预填，请打开 Edge 继续登录。",
   umpass_mfa_required: "UMPASS 要求本人完成多重验证，请打开 Edge 继续登录。",
   unrecognized_page: "后台登录无法识别当前页面，请打开 Edge 继续登录。",
+  [OPENWEBUI_REASON]: "未识别到「使用 UMPASS 继续」按钮。",
 };
 
 export type TestEntry = {
@@ -163,22 +164,6 @@ export function operationFailure(result: OperationResult, at: number): Failure {
   return { kind: "error", reason, at };
 }
 
-/** One operation record's own failure (the row's error), for reads whose
- *  operation record is the only evidence. */
-function failureFromOperationPayload(
-  op: UmOperationPayload,
-  at: number
-): Failure {
-  const error = op.error;
-  const code = error ? text(error.code) : null;
-  const message = error ? text(error.message) : null;
-  return {
-    kind: "error",
-    reason: [code, message].filter(Boolean).join("：") || "操作没有成功",
-    at,
-  };
-}
-
 export function operationNote(result: OperationResult): string {
   const error = result.operation?.error;
   const code = error ? text(error.code) : null;
@@ -239,80 +224,6 @@ export const TERMINAL = new Set([
   "interrupted",
 ]);
 
-export function verifyFrom(
-  operations: UmOperationPayload[],
-  at: number
-): Load<UmVerify> {
-  const op = operations.find(
-    (candidate) =>
-      candidate.action === "account.um_verify" && TERMINAL.has(candidate.state)
-  );
-  if (!op) return { state: "ready", data: null, at };
-  const result = op.result;
-  const verify = rowText(result, "verify");
-  const note = rowText(result, "note");
-  const reason = rowText(result, "reason");
-  const stamp = op.finishedAt ?? op.createdAt ?? at;
-  if (verify === "valid") {
-    return {
-      state: "ready",
-      at,
-      data: {
-        result: "passed",
-        word: "通过",
-        detail: note ?? "上游确认当前登录有效（未调用模型）",
-        at: stamp,
-      },
-    };
-  }
-  if (verify === "rejected" || verify === "needs_login") {
-    return {
-      state: "ready",
-      at,
-      data: {
-        result: "failed",
-        word: "未通过",
-        detail: reason ?? note ?? `上游核验结果：${verify}`,
-        at: stamp,
-      },
-    };
-  }
-  if (op.state === "failed") {
-    return {
-      state: "ready",
-      at,
-      data: {
-        result: "unknown",
-        word: "结果未知",
-        detail: failureFromOperationPayload(op, at).reason,
-        at: stamp,
-      },
-    };
-  }
-  if (op.state === "cancelled") {
-    return {
-      state: "ready",
-      at,
-      data: {
-        result: "unknown",
-        word: "已取消",
-        detail: "这次核验被取消，结果未知",
-        at: stamp,
-      },
-    };
-  }
-  return {
-    state: "ready",
-    at,
-    data: {
-      result: "unknown",
-      word: verify === null ? "结果未知" : `核验结果：${verify}`,
-      detail: note ?? reason ?? "核验没有给出可用结论",
-      at: stamp,
-    },
-  };
-}
-
 // ---------------------------------------------------------------- mapping
 
 export function serviceFrom(payload: UmServicesPayload): UmService {
@@ -332,16 +243,7 @@ export function serviceFrom(payload: UmServicesPayload): UmService {
   };
 }
 
-export function loginFrom(result: OperationResult): UmLogin {
-  if (result.state !== "succeeded" || !result.operation?.result) {
-    return {
-      state: "unknown",
-      word: "无法检查",
-      detail: `查询 UM 认证状态没有成功：${operationNote(result)}`,
-      checkedAt: null,
-    };
-  }
-  const raw = result.operation.result;
+export function loginStatusFrom(raw: JsonObject): UmLogin {
   const state = rowText(raw, "state");
   const error = rowText(raw, "error");
   const note = rowText(raw, "note");
@@ -357,7 +259,15 @@ export function loginFrom(result: OperationResult): UmLogin {
   const takeoverDetail = manualReason && Object.hasOwn(MANUAL_LOGIN_DETAILS, manualReason)
     ? MANUAL_LOGIN_DETAILS[manualReason]
     : null;
-  const takeover = duoWaiting || takeoverDetail !== null;
+  const openWebUiTimeout = error === "idle_timeout" && manualReason === OPENWEBUI_REASON;
+  const retryPending = openWebUiTimeout && raw.openwebui_retry_pending === true;
+  const manualFailureDetail = error === "login_retry_used"
+    ? "本次故障已用过后台补试，请打开 Edge 继续登录。"
+    : error === "upstream_credential_rejected"
+      ? "UMPASS 拒绝了账号或密码，请打开 Edge 核对后继续登录。"
+      : null;
+  const takeover = duoWaiting || manualFailureDetail !== null
+    || (takeoverDetail !== null && !retryPending);
   const recovery = object(raw.recovery);
   const retryEpoch = rowNumber(recovery, "next_attempt_epoch");
   const rateLimited = error === RATE_LIMIT_ERROR;
@@ -400,11 +310,13 @@ export function loginFrom(result: OperationResult): UmLogin {
           ? DUO_AUTO_WORD
           : mapped === "valid"
             ? LOGIN_WORD.valid
-            : verifying
-              ? "正在核验登录结果"
-            : takeover
-              ? "需要本人继续登录"
-              : (label ?? LOGIN_WORD[mapped]),
+            : openWebUiTimeout
+              ? "登录超时"
+              : verifying
+                ? "正在核验登录结果"
+                : takeover
+                  ? "需要本人继续登录"
+                  : (label ?? LOGIN_WORD[mapped]),
     detail: rateLimited
       ? [
           RATE_LIMIT_DETAIL,
@@ -415,13 +327,21 @@ export function loginFrom(result: OperationResult): UmLogin {
         ? DUO_TAKEOVER_DETAIL
         : duoAuto
           ? DUO_AUTO_DETAIL
-          : takeoverDetail ??
-            [statusDetail, waitingForWatch ? nextWatchDetail : null].filter(Boolean).join(" · "),
+          : openWebUiTimeout
+            ? [takeoverDetail, retryPending
+              ? nextWatchDetail ?? "等待后台复查"
+              : "请打开 Edge 继续登录"].filter(Boolean).join(" · ")
+            : manualFailureDetail ?? takeoverDetail ??
+              [statusDetail, waitingForWatch ? nextWatchDetail : null].filter(Boolean).join(" · "),
     checkedAt: stamp,
     phase,
     origin,
     manualReason,
     takeover,
+    verification: recordedVerification(raw.verification),
+    diagnosticCodes: openWebUiTimeout
+      ? [OPENWEBUI_REASON, "idle_timeout"]
+      : manualFailureDetail && error ? [error] : undefined,
   };
 }
 

@@ -75,7 +75,7 @@ fn the_relay_dials_only_the_fake_x11vnc_listener() {
     assert_ne!(display.port(), 8097);
 
     let control = temp.path().join("control-token");
-    std::fs::write(&control, "fixture-control-token").expect("control token");
+    write_private_fixture(&control, "fixture-control-token").expect("control token");
     let vnc_port = display.port();
     let console = start_console_with(&temp, stopped_runtime(), |config| {
         let mut display = display_config(&assets, vnc_port);

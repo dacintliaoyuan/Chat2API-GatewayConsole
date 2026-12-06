@@ -1,3 +1,4 @@
+import { latestVerification } from "../um-data/verification";
 import type {
   ActionProgress,
   Load,
@@ -127,6 +128,7 @@ function statusCard(
         detail: string;
         time: string;
         handle: string;
+        diagnosticCodes?: string[];
       })
     | null,
   progress: string
@@ -142,14 +144,15 @@ function statusCard(
   return `<article class="um-status card" data-tone="${view.tone}">${head}
     <p class="um-status-word"><span class="dot" aria-hidden="true"></span>${esc(view.word)}</p>
     <p class="um-status-detail">${esc(view.detail)}</p>
+    ${view.diagnosticCodes?.length ? `<details class="um-status-diagnostics"><summary>错误详情</summary><code>${esc(view.diagnosticCodes.join(" · "))}</code></details>` : ""}
     <div class="um-status-foot">${fresh}${view.handle ? `<span class="um-status-actions">${view.handle}</span>` : ""}</div>
     ${progress}</article>`;
 }
 
 function statusRow(o: UmOverview): string {
-  const service = loaded(o.service),
-    login = loaded(o.login),
-    verify = loaded(o.verify);
+  const service = loaded(o.service), login = loaded(o.login);
+  const verification = latestVerification(o.login, o.verify);
+  const verify = loaded(verification);
   const checked = (at: number | null) =>
     at === null ? "核对时间未知" : `核对于 ${when(at)}`;
   const serviceCard = statusCard(
@@ -204,6 +207,7 @@ function statusRow(o: UmOverview): string {
             : wordOf(LOGIN_TONE, l.state, "neutral"),
           word: l.word,
           detail: l.detail,
+          diagnosticCodes: l.diagnosticCodes,
           time: checked(l.checkedAt),
           handle: [
             !takeover && ["needs_login", "invalid", "unknown"].includes(l.state)
@@ -219,7 +223,7 @@ function statusRow(o: UmOverview): string {
   );
   const verifyCard = statusCard(
     "最近 UM 核验",
-    o.verify,
+    verification,
     verify &&
       (() => {
         const v = verify.data;

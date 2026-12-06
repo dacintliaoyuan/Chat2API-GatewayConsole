@@ -146,7 +146,7 @@ fn a_failed_publication_leaves_the_store_python_readable() {
 fn the_session_code_file_keeps_pythons_plain_text_private_layout() {
     let temp = TempDataDir::new("um-console-session-file-").expect("temp dir");
     let control = temp.path().join("control-token");
-    std::fs::write(&control, CONTROL_TOKEN).expect("control token");
+    write_private_fixture(&control, CONTROL_TOKEN).expect("control token");
     let code_file = temp.path().join("nested").join("usage-session-code");
     let console = start_console_with(&temp, stopped_runtime(), |config| {
         config.control_token_file = Some(control.clone());

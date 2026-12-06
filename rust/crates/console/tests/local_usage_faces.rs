@@ -1132,7 +1132,7 @@ fn log_entries_detects_a_same_size_replacement_through_file_identity() {
     let old_key = first["file_key"].clone();
     assert!(old_key.is_string());
 
-    std::fs::remove_file(&path).expect("remove old log");
+    std::fs::rename(&path, path.with_extension("log.1")).expect("rotate old log");
     let new_bytes = fixed_size_log("B");
     assert_eq!(new_bytes.len(), old_bytes.len());
     std::fs::write(&path, &new_bytes).expect("write replacement log");

@@ -1186,6 +1186,18 @@ fn handle_local_um(state: &AppState, rest: &[&str], raw_target: &str) -> Respons
     let value = |name: &str| query.get(name).and_then(|values| values.first()).cloned();
     let now_ms = epoch_seconds() as f64 * 1000.0;
     let result = match rest[1] {
+        "auth-status" => {
+            return match crate::local_um_auth::read_um_auth_status(
+                state.config.gateway_port,
+                state.config.control_token_file.as_deref(),
+            ) {
+                Ok(status) => send_json(200, &status),
+                Err(failure) => ConsoleError::new(
+                    503,
+                    json!({"error": failure.code, "detail": failure.message}),
+                ).response(),
+            };
+        }
         "today" => Ok(local_um::um_today(&state.local_ledger, now_ms)),
         "trend" => local_um::um_trend(
             &state.local_ledger,

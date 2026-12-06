@@ -22,6 +22,7 @@ import sys
 import tempfile
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_RELATIVE = "share/store.py"
@@ -800,18 +801,19 @@ def _host_section(root):
 
 
 def generate():
-    root = tempfile.mkdtemp(prefix="rust-store-fixture-")
-    try:
-        schema = _schema_section(os.path.join(root, "fresh.db"))
-        migration = _migration_v1_section(root)
-        lifecycle = _lifecycle_section(root)
-        projection = _projection_section(root)
-        publish = _publish_section(root)
-        host = _host_section(root)
-        vectors = _secret_vectors()
-    finally:
-        import shutil
-        shutil.rmtree(root, ignore_errors=True)
+    with tempfile.TemporaryDirectory(prefix="rust-store-fixture-") as root:
+        key_path = Path(root) / "share-secret.key"
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as key_file:
+            key_file.write(os.urandom(32))
+        with patch.dict(os.environ, {"CHAT2API_SHARE_SECRET_KEY_FILE": str(key_path)}):
+            schema = _schema_section(os.path.join(root, "fresh.db"))
+            migration = _migration_v1_section(root)
+            lifecycle = _lifecycle_section(root)
+            projection = _projection_section(root)
+            publish = _publish_section(root)
+            host = _host_section(root)
+            vectors = _secret_vectors()
     return {
         "schema": schema,
         "migration": migration,

@@ -198,9 +198,9 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
     assert!(page.fill(&["#locked"], "changed").is_err());
     page.fill(&["#account"], "fixture-account").unwrap();
     page.fill(&["#password"], "fixture-password").unwrap();
-    let clicked = page
-        .one_visible(&["#submit"])
-        .expect("single submit button");
+    let observation = page.observe_controls(&["#submit", "[id=submit]"]).unwrap();
+    assert_eq!((observation.matched, observation.visible), (1, 1));
+    let clicked = observation.target.expect("single submit button");
     page.click(&clicked).unwrap();
     assert!(
         !page.any_visible(&["#invalid-input"]),
@@ -210,5 +210,8 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
         page.any_visible(&["#accepted"]),
         "the form did not accept exactly one submission"
     );
+    page.goto(&format!("data:text/html,{encoded}%20")).unwrap();
+    assert!(page.click(&clicked).is_err(), "replacement page has no selected target");
+    assert!(!page.any_visible(&["#accepted"]));
     browser.close().expect("close isolated browser");
 }

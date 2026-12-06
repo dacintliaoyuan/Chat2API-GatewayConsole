@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::browser::{
-    find_browser, BrowserUnavailable, CredentialField, LaunchRequest, LoginBrowser,
+    find_browser, BrowserUnavailable, ControlObservation, CredentialField, LaunchRequest, LoginBrowser,
     LoginBrowserFactory, LoginFailure, LoginPage, VisibleTarget, DUO_CONFIRMATION_SELECTORS,
 };
 use super::profile::cleanup_profile_browsers;
@@ -276,17 +276,21 @@ impl LoginPage for PlaywrightPage {
         }
     }
 
-    fn one_visible(&self, selectors: &[&str]) -> Option<VisibleTarget> {
+    fn observe_controls(&self, selectors: &[&str]) -> Option<ControlObservation> {
         let mut worker = self.worker.lock().expect("playwright worker poisoned");
         worker.next_marker += 1;
         let marker = worker.next_marker;
-        let found = worker.exchange(
+        let value = worker.exchange(
             &json!({"op": "target", "args": {"selectors": selectors, "marker": marker.to_string()}}),
             RPC_TIMEOUT,
-        );
-        (found == Ok(Value::Bool(true))).then(|| VisibleTarget {
-            selector: format!("[data-um-playwright-target=\"{marker}\"]"),
-            index: 0,
+        ).ok()?;
+        Some(ControlObservation {
+            matched: value.get("matched")?.as_u64()?,
+            visible: value.get("visible")?.as_u64()?,
+            target: value.get("target")?.as_bool()?.then(|| VisibleTarget {
+                selector: format!("[data-um-playwright-target=\"{marker}\"]"),
+                index: 0,
+            }),
         })
     }
 

@@ -18,7 +18,7 @@ const SESSION_SECRET: &str = "secret-usage-session";
 
 fn start_display_console(temp: &TempDataDir, assets: &DisplayAssets, vnc_port: u16) -> Console {
     let control = temp.path().join("control-token");
-    std::fs::write(&control, CONTROL_TOKEN).expect("control token");
+    write_private_fixture(&control, CONTROL_TOKEN).expect("control token");
     start_console_with(temp, stopped_runtime(), |config| {
         let mut display = display_config(assets, vnc_port);
         display.vnc_auth_file = temp.path().join("vnc.passwd").to_string_lossy().to_string();

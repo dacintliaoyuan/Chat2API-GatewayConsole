@@ -160,7 +160,7 @@ fn handle_gateway_connection(state: Arc<Mutex<FakeState>>, mut stream: TcpStream
 fn start_console_for(temp: &TempDataDir, gateway: &FakeGateway, token: Option<&[u8]>) -> Console {
     let control = temp.path().join("admin-control-token");
     if let Some(token) = token {
-        std::fs::write(&control, token).expect("control token");
+        write_private_fixture(&control, token).expect("control token");
     }
     start_console_with(temp, stopped_runtime(), |config| {
         config.role = Role::Cloud;
@@ -264,9 +264,11 @@ fn a_gateway_202_start_is_relayed_as_a_running_round() {
                 "primary": null,
             },
             "browser_catalog_valid": false,
+            "openwebui_retry_pending": false,
             "last_failure_reason": null,
             "next_watch_epoch": null,
             "rejected_before_expiry_status": null,
+            "verification": null,
             "verification_reason": null,
             "login_window_deadline_epoch": 1763540000.0,
             "login_window_s": 190.0,
@@ -397,7 +399,7 @@ fn an_unreachable_gateway_fails_closed() {
     let temp = temp();
     let port = closed_port();
     let control = temp.path().join("admin-control-token");
-    std::fs::write(&control, CONTROL_TOKEN).expect("control token");
+    write_private_fixture(&control, CONTROL_TOKEN).expect("control token");
     let console = start_console_with(&temp, stopped_runtime(), |config| {
         config.role = Role::Cloud;
         config.gateway_port = port;

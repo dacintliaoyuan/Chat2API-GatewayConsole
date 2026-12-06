@@ -1,5 +1,7 @@
 # 本机网关运维
 
+用[本机 UM 流程图](../local-um-flows.md)查看 8000／8001 总览、自动重登录和核验结果的来源。
+
 ## 8000 中断或 8001 显示 404
 
 在仓库根先读现用入口、worker、控制台的 PID、启动时间、模式、可执行文件 SHA-256 和静态构建标记。命令还验证 8001 实际返回的首页、入口脚本和上游故障接口。带 `-VerifyUm` 时额外读取 `/ready` 和 `/v1/models`，会发起 UM 只读核验。
@@ -27,8 +29,8 @@ python scripts/local-gateway-timeline.py --since 2026-11-25T17:04:00 --until 202
 ## 本机发布验收
 
 8000 入口和 worker 共用 `data/runtime/bin/um-gateway-candidate.exe`，8001 使用
-`data/runtime/bin/um-console-candidate.exe`。日常快捷方式、命令行启动和 8000 守护均从
-`lib/gateway-runtime.ps1` 读取这两个已部署路径。运行工作目录仍是仓库根。
+`data/runtime/bin/um-console-candidate.exe`。日常快捷方式只启动或复用 8001。命令行启动、
+快捷方式和 8000 守护都通过 `lib/gateway-runtime.ps1` 读取各自的部署路径。运行工作目录仍是仓库根。
 `rust/target` 可以清理，`data/runtime` 随本机运行数据保留。
 
 在仓库根运行本机发布。脚本先在 `rust/target/local-deploy-build` 构建两个 Rust 产物，并在 `web/release/staged-local` 构建本机页面。页面预检在随机回环端口使用离线 API 夹具打开 `#requests/upstream`，检查接口读取、历史渲染和刷新。通过后把两份二进制及页面一起暂存到同一批发布记录。

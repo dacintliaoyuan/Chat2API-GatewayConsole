@@ -11,23 +11,23 @@ def reply(value=None, error=None):
     print(json.dumps({"value": value, "error": error}), flush=True)
 
 
-def unique_control(page, selectors):
-    # As in the old gateway, several selectors can identify the same control.
-    first = None
-    for selector in selectors:
-        for element in page.locator(selector).element_handles():
-            if not element.is_visible():
-                element.dispose()
-                continue
-            if first is None:
-                first = element
-                continue
-            same = element.evaluate("(el, other) => el === other", first)
-            element.dispose()
-            if not same:
-                first.dispose()
-                return None
-    return first
+def observe_controls(page, selectors):
+    if not selectors:
+        return None, 0, 0
+    locator = page.locator(selectors[0])
+    for selector in selectors[1:]:
+        locator = locator.or_(page.locator(selector))
+    controls = locator.element_handles()
+    target = None
+    try:
+        visible = [control for control in controls if control.is_visible()]
+        if len(visible) == 1:
+            target = visible[0]
+        return target, len(controls), len(visible)
+    finally:
+        for control in controls:
+            if control is not target:
+                control.dispose()
 
 
 class BrowserPage:
@@ -89,14 +89,12 @@ class BrowserPage:
         if op == "target":
             if self.target is not None:
                 self.target.dispose()
-            selectors = args["selectors"]
-            marker = args["marker"]
-            self.target = unique_control(page, selectors)
+            self.target, matched, visible = observe_controls(page, args["selectors"])
             if self.target is not None:
                 self.target.evaluate(
-                    "(el, id) => el.setAttribute('data-um-playwright-target', id)", marker
+                    "(el, id) => el.setAttribute('data-um-playwright-target', id)", args["marker"]
                 )
-            return self.target is not None
+            return {"target": self.target is not None, "matched": matched, "visible": visible}
         if op == "click":
             target, self.target = self.target, None
             if target is None:
@@ -106,7 +104,7 @@ class BrowserPage:
             finally:
                 target.dispose()
         selectors = args["selectors"] if op == "fill" else args
-        field = unique_control(page, selectors)
+        field, _, _ = observe_controls(page, selectors)
         if field is None:
             if op == "field":
                 return "missing"

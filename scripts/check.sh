@@ -63,7 +63,8 @@ case "${1:-}" in
       tests.test_cloud_deploy_assembly \
       tests.test_cloud_rollback_release \
       tests.test_cloud_deploy_rust_release \
-      tests.test_manifest_stability \n      tests.test_manifest_rust_closure
+      tests.test_manifest_stability \
+      tests.test_manifest_rust_closure
     web_run npm run check:cloud-console
     ;;
   --desktop)
@@ -71,7 +72,7 @@ case "${1:-}" in
     ;;
   --full)
     run python -m unittest discover -s tests -p "test_*.py"
-    run bash scripts/check-desktop.sh
+    run bash scripts/check-desktop.sh --no-fail-fast
     ;;
 esac
 

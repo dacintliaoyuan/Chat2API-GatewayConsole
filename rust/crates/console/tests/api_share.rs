@@ -30,7 +30,7 @@ fn start_api_share_console_with(
     seams: std::sync::Arc<dyn um_console::ShareReadSeams>,
 ) -> Console {
     let control = temp.path().join("control-token");
-    std::fs::write(&control, CONTROL_TOKEN).expect("control token");
+    write_private_fixture(&control, CONTROL_TOKEN).expect("control token");
     let backend = temp.path().join("share-backend");
     std::fs::create_dir_all(&backend).expect("backend dir");
     std::fs::write(
@@ -48,7 +48,7 @@ fn start_api_share_console_with(
         let low = (pair[1] as char).to_digit(16).expect("hex");
         bytes.push((high * 16 + low) as u8);
     }
-    std::fs::write(&key, bytes).expect("write key");
+    write_private_fixture(&key, bytes).expect("write key");
     start_console_with_seams(
         temp,
         |config| {

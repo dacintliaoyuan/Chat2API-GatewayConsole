@@ -212,7 +212,7 @@ fn fake_admin_config(temp: &TempDataDir, gateway: &FakeAdmin) -> um_console::con
     config.port = 8001;
     config.gateway_port = gateway.port();
     let control = temp.path().join("admin-control-token");
-    std::fs::write(&control, format!("{CONTROL_TOKEN}\n")).expect("control token");
+    write_private_fixture(&control, format!("{CONTROL_TOKEN}\n")).expect("control token");
     config.control_token_file = Some(control);
     // Any accidental sidecar launch must fail: this executable does not exist.
     config.repo_root = temp.path().to_path_buf();
@@ -339,6 +339,35 @@ fn um_status_reads_the_gateway_round_and_reports_the_memory_state() {
 }
 
 #[test]
+fn overview_auth_status_reads_without_creating_operations_or_probing_um() {
+    let temp = temp();
+    let gateway = FakeAdmin::start();
+    gateway.set_verify(200, json!({"verify": "valid", "checked_epoch": 1726000000}));
+    let console = start_local(&temp, &gateway, stopped_runtime());
+    let verified = submit_and_wait(&console, "account.um_verify", json!({}));
+    for _ in 0..3 {
+        gateway.push_status(json!({
+            "state": "needs_login",
+            "latest_verification": {
+                "source": "auth_watch", "verdict": "rejected",
+                "checked_epoch": 1726000060, "upstream_status": 401,
+            },
+        }));
+        let response = request(&console, "GET", "/api/console/um/auth-status", None);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.json()["verification"]["upstream_status"], 401);
+    }
+    let operations = request(&console, "GET", "/api/console/operations", None).json();
+    assert_eq!(operations["operations"].as_array().unwrap().len(), 1);
+    assert_eq!(operations["operations"][0]["id"], verified["id"]);
+    let history = request(&console, "GET", "/api/console/um/maintenance", None).json();
+    assert_eq!(history["rows"][0]["action"], "account.um_verify");
+    let requests = gateway.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1..].iter().all(|request| request.path == "/admin/auth/status"));
+}
+
+#[test]
 fn um_status_passes_through_recovery_and_verification_progress() {
     let temp = temp();
     let gateway = FakeAdmin::start();
@@ -349,7 +378,11 @@ fn um_status_passes_through_recovery_and_verification_progress() {
         "primary": null,
         "rejected_before_expiry_status": 401,
         "browser_catalog_valid": true,
-        "evidence": {"reason": "ConnectionError"},
+        "evidence": {"reason": "ConnectionError", "checked_epoch": 3199.0},
+        "latest_verification": {
+            "reason": "ConnectionError", "source": "auth_watch", "verdict": "unknown",
+            "checked_epoch": 3100.5, "upstream_status": 503,
+        },
         "watch": {"next_round_due": 3200.0},
         "recovery": {
             "state": "waiting", "round": 3, "session_starts": 2,
@@ -369,6 +402,10 @@ fn um_status_passes_through_recovery_and_verification_progress() {
     assert_eq!(operation["state"], json!("succeeded"), "{operation}");
     let result = &operation["result"];
     assert_eq!(result["state"], json!("logging_in"));
+    assert_eq!(result["verification"], json!({
+        "source": "auth_watch", "verdict": "unknown", "checked_epoch": 3100.5,
+        "upstream_status": 503,
+    }));
     assert_eq!(result["label"], json!("正在核验登录结果"));
     assert_eq!(result["recovery"]["state"], json!("waiting"));
     assert_eq!(result["recovery"]["next_attempt_epoch"], json!(2800.0));
@@ -465,15 +502,9 @@ fn um_verify_maps_transport_and_schema_failures() {
         200,
         json!({"verify": "valid", "reason": null, "upstream_status": 200}),
     );
-    let before = epoch_seconds();
     let missing_clock = submit_and_wait(&console, "account.um_verify", json!({}));
     assert_eq!(missing_clock["state"], json!("succeeded"));
-    assert!(
-        missing_clock["result"]["checked_epoch"]
-            .as_i64()
-            .unwrap_or_default()
-            >= before
-    );
+    assert!(missing_clock["result"]["checked_epoch"].is_null());
     assert!(missing_clock["result"]["note"]
         .as_str()
         .unwrap_or_default()
@@ -487,13 +518,6 @@ fn um_verify_maps_transport_and_schema_failures() {
         .as_str()
         .unwrap_or_default()
         .contains("未知 ≠ 失效"));
-}
-
-fn epoch_seconds() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock after epoch")
-        .as_secs() as i64
 }
 
 fn running_runtime() -> Arc<dyn um_console::runtime::RuntimeFacts> {
@@ -1429,7 +1453,7 @@ fn um_status_maps_gateway_failures_without_folding_unknown_into_invalid() {
     denied.set_status(vec![json!({"state": "valid"})]);
     let mut config = fake_admin_config(&temp, &gateway);
     let control = temp.path().join("denied-token");
-    std::fs::write(&control, CONTROL_TOKEN).expect("control token");
+    write_private_fixture(&control, CONTROL_TOKEN).expect("control token");
     config.control_token_file = Some(control);
     config.gateway_port = 9;
     let unreachable = Console::from_server(

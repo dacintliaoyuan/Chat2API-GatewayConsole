@@ -323,6 +323,8 @@ function loginRoundsHtml(r: UmRequests, ui: RequestsUi): string {
         <td role="cell" data-label="结果">${outcome === null ? '<span class="um-absent">尚未结束</span>' : esc(outcome)}</td>
         <td role="cell" data-label="原因">${esc([
           row.reason,
+          row.detail?.startsWith("openwebui_button_unrecognized phase=openwebui ")
+            ? row.detail : null,
           row.rejectedBeforeExpiryStatus == null
             ? null
             : `旧凭据尚未到期，已被 UM 拒绝（HTTP ${row.rejectedBeforeExpiryStatus}）`,

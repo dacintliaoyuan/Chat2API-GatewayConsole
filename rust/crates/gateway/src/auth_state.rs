@@ -58,6 +58,11 @@ impl AuthStateFile {
         self.path.is_some()
     }
 
+    pub(crate) fn read(&self) -> Option<Value> {
+        let raw = fs::read(self.path.as_ref()?).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
     /// Write the document atomically; a failure only logs and never propagates.
     pub fn write(&self, document: &Value) {
         let Some(path) = &self.path else {

@@ -769,6 +769,14 @@ export class BackendClient {
   // retry and never turn a failed read into an empty list; `readJson` keeps the
   // failure kind (network / timeout / http / contract) for the controller.
 
+  async readUmAuthStatus(signal?: AbortSignal): Promise<JsonObject> {
+    const payload = object(await this.readJson("/um/auth-status", signal));
+    if (!payload || !text(payload.state)) {
+      throw new ContractError("UM 认证状态响应缺少 state");
+    }
+    return payload;
+  }
+
   async readUmToday(signal?: AbortSignal): Promise<UmTodayResponse> {
     return normalizeUmTodayResponse(await this.readJson("/um/today", signal));
   }

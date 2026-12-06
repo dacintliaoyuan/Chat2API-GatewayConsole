@@ -73,11 +73,8 @@ fn default_model_api_port_is_7999_on_loopback() {
 
 #[test]
 fn config_path_lives_under_local_app_data() {
-    let root = Path::new(r"C:\Users\someone\AppData\Local");
-    assert_eq!(
-        config_path(root),
-        Path::new(r"C:\Users\someone\AppData\Local\Chat2API\desktop.json")
-    );
+    let root = Path::new("AppData/Local");
+    assert_eq!(config_path(root), root.join("Chat2API/desktop.json"));
 }
 
 #[test]

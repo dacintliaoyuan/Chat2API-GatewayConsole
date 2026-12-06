@@ -151,6 +151,29 @@ impl AdminClient {
         }
         normalize_status(&response.body, status_schema_error)
     }
+
+    fn status_view(&self) -> Result<Value, ActionFailure> {
+        let token = self.control_token()?;
+        let status = self.read_status(&token, STATUS_TIMEOUT)?;
+        let mut result = status.as_object().cloned().unwrap_or_default();
+        let known = result.get("state").and_then(Value::as_str)
+            .is_some_and(|state| KNOWN_STATES.contains(&state));
+        result.insert("checked_epoch".to_string(), json!(epoch_seconds()));
+        result.insert("source".to_string(), json!("memory-state"));
+        result.insert("verified".to_string(), json!(false));
+        result.insert("state_known".to_string(), json!(known));
+        result.insert("note".to_string(), json!(STATE_NOTE));
+        Ok(Value::Object(result))
+    }
+}
+
+/// The local overview reads the same status as the legacy operation without
+/// submitting work to the operation manager or probing UM.
+pub(crate) fn read_um_auth_status(
+    gateway_port: u16,
+    control_token_file: Option<&Path>,
+) -> Result<Value, ActionFailure> {
+    AdminClient::new(gateway_port, control_token_file).status_view()
 }
 
 /// The round-status shape shared by the status read and the explicit login
@@ -179,6 +202,19 @@ fn normalize_status(
         "rejected_before_expiry_status": int_field(object.get("rejected_before_expiry_status")),
         "browser_catalog_valid": object.get("browser_catalog_valid").and_then(Value::as_bool).unwrap_or(false),
         "verification_reason": text_field(payload.pointer("/evidence/reason")),
+        "verification": payload.get("latest_verification").and_then(|evidence| {
+            let source = evidence.get("source")?.as_str()?;
+            if !matches!(source, "auth_watch" | "login") {
+                return None;
+            }
+            Some(json!({
+                "source": source,
+                "verdict": evidence.get("verdict")?.as_str()?,
+                "checked_epoch": number_field(evidence.get("checked_epoch"))?,
+                "upstream_status": int_field(evidence.get("upstream_status")),
+            }))
+        }),
+        "openwebui_retry_pending": object.get("openwebui_retry_pending").and_then(Value::as_bool).unwrap_or(false),
         "last_failure_reason": text_field(payload.pointer("/recovery/last_failure_reason")),
         "next_watch_epoch": number_field(payload.pointer("/watch/next_round_due")),
     }))
@@ -656,23 +692,7 @@ impl UmAuthExecutor {
     }
 
     fn status(&self) -> Result<Value, ActionFailure> {
-        let token = self.client.control_token()?;
-        let status = self.read_status(&token, STATUS_TIMEOUT)?;
-        let mut result = status.as_object().cloned().unwrap_or_default();
-        let state = result
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        result.insert("checked_epoch".to_string(), json!(epoch_seconds()));
-        result.insert("source".to_string(), json!("memory-state"));
-        result.insert("verified".to_string(), json!(false));
-        result.insert(
-            "state_known".to_string(),
-            json!(KNOWN_STATES.contains(&state.as_str())),
-        );
-        result.insert("note".to_string(), json!(STATE_NOTE));
-        Ok(Value::Object(result))
+        self.client.status_view()
     }
 
     /// One `/admin/auth/status` read with an already-read control token.
@@ -1429,13 +1449,10 @@ impl UmAuthExecutor {
             .filter(|value| VERIFY_STATES.contains(value))
             .ok_or_else(verify_schema_error)?;
         let mut note = VERIFY_NOTE.to_string();
-        let checked_epoch = match int_field(object.get("checked_epoch")) {
-            Some(value) => value,
-            None => {
-                note.push_str("；端点未带时间");
-                epoch_seconds()
-            }
-        };
+        let checked_epoch = int_field(object.get("checked_epoch")).filter(|value| *value > 0);
+        if checked_epoch.is_none() {
+            note.push_str("；端点未带时间");
+        }
         Ok(json!({
             "verify": verify,
             "reason": text_field(object.get("reason")),

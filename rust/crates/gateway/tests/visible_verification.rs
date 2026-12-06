@@ -19,6 +19,7 @@ use um_gateway::login::{
     LoginBrowser, LoginBrowserFactory, LoginConfig, LoginFailure, LoginPage, LoginService,
     SystemBrowserFactory,
 };
+use um_gateway::reauth::{ReauthTrigger, ReauthenticationProvider};
 
 struct CountingFactory {
     inner: SystemBrowserFactory,
@@ -141,6 +142,12 @@ impl CredentialSink for RecordingSink {
 }
 
 fn serve_token_page() -> (String, Arc<AtomicBool>) {
+    serve_page("<!doctype html><title>UM verification fixture</title><script>\
+                localStorage.setItem('token','pending-token')\
+                </script>")
+}
+
+fn serve_page(body: &'static str) -> (String, Arc<AtomicBool>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("loopback fixture");
     listener.set_nonblocking(true).expect("nonblocking fixture");
     let base = format!("http://{}", listener.local_addr().expect("fixture addr"));
@@ -170,11 +177,8 @@ fn serve_token_page() -> (String, Arc<AtomicBool>) {
                     break;
                 }
             }
-            let body = "<!doctype html><title>UM verification fixture</title><script>\
-                        localStorage.setItem('token','pending-token')\
-                        </script>";
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
                  Connection: close\r\n\r\n{body}",
                 body.len()
             );
@@ -184,9 +188,51 @@ fn serve_token_page() -> (String, Arc<AtomicBool>) {
     (base, stopped)
 }
 
+#[test]
+#[ignore = "uses real headless Edge with an isolated profile and a loopback fixture"]
+fn headless_edge_records_why_the_openwebui_control_was_not_unique() {
+    for (body, counts) in [
+        ("<!doctype html><p>Sign in</p>", "matched=0 visible=0"),
+        (
+            "<!doctype html><button hidden>Continue with UMPASS</button>",
+            "matched=1 visible=0",
+        ),
+        (
+            "<!doctype html><button>Continue with UMPASS</button><button>使用 UMPASS 继续</button>",
+            "matched=2 visible=2",
+        ),
+    ] {
+        let (base, stopped) = serve_page(body);
+        let temp = support::TempDir::new("um-edge-openwebui-controls-");
+        let mut config = login_config(base.clone(), &temp);
+        config.idle_timeout = Duration::from_secs(2);
+        let history_path = temp.path().join("login-history.jsonl");
+        config.login_history_file = Some(history_path.clone());
+        let sink = Arc::new(RecordingSink::default());
+        let service = LoginService::new(
+            config,
+            CountingFactory::new(),
+            ShortOutageProbe::new(Duration::ZERO),
+            sink.clone(),
+        );
+        service.note_probe("rejected", None, Some(401));
+        let _ = service.reauthenticate_for(
+            Instant::now() + Duration::from_secs(20),
+            ReauthTrigger::AuthWatch,
+        );
+        stopped.store(true, Ordering::SeqCst);
+        assert_eq!(service.status()["error"], "idle_timeout");
+        assert!(sink.tokens().is_empty());
+        let history = std::fs::read_to_string(history_path).expect("login round history");
+        assert!(history.contains(counts), "expected {counts} in {history}");
+        assert!(!history.contains(&base));
+    }
+}
+
 fn login_config(base_url: String, temp: &support::TempDir) -> LoginConfig {
     LoginConfig {
         role: um_gateway::config::Role::Local,
+        desktop_instance: false,
         base_url,
         token_file: temp.path().join("token.json"),
         profile_dir: temp.path().join("profile"),

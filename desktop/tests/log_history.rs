@@ -8,7 +8,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, TimeZone};
 use serde_json::json;
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, SharedString};
@@ -237,8 +237,14 @@ fn at(text: &str) -> DateTime<Local> {
 
 #[test]
 fn the_five_ranges_map_to_their_since_windows_and_all_has_no_since() {
-    let now = at("2026-11-23T12:00:00+08:00");
-    let midnight = at("2026-11-23T00:00:00+08:00");
+    let now = Local
+        .with_ymd_and_hms(2026, 11, 23, 12, 0, 0)
+        .single()
+        .expect("local noon");
+    let midnight = Local
+        .with_ymd_and_hms(2026, 11, 23, 0, 0, 0)
+        .single()
+        .expect("local midnight");
     assert_eq!(
         HistoryRange::Today.since(now),
         Some(midnight.timestamp_millis())

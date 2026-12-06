@@ -31,6 +31,7 @@
 | Colab 补充验证（Linux/长任务/网络视角） | [docs/agents/colab.md](docs/agents/colab.md) |
 | 当前前端 worktree 路径 | `git worktree list`；`integration/desktop-122` 在 `.worktrees/122-acceptance`（`.worktrees` 是旧目录，不要用） |
 | 提交前检查 | [scripts/check.sh](scripts/check.sh)；首次运行 `bash scripts/install-hooks.sh` |
+| GitHub 红叉、按 SHA 查 CI、合入门禁 | [CI 排障](docs/agents/ci.md) |
 | Review 判断规则 | [CODING_STANDARDS.md](CODING_STANDARDS.md) |
 | 操作 issue | [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md) |
 | 查标签含义 | [docs/agents/triage-labels.md](docs/agents/triage-labels.md) |

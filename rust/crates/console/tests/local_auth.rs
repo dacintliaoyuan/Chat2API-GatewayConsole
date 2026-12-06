@@ -34,7 +34,7 @@ fn start_local(
 fn console_faces_are_credential_free_and_ignore_the_session_cookie() {
     let temp = temp();
     let control = temp.path().join("control-token");
-    std::fs::write(&control, CONTROL_TOKEN).expect("control token");
+    write_private_fixture(&control, CONTROL_TOKEN).expect("control token");
     let code_file = temp.path().join("session-code");
     let console = start_local(&temp, &code_file, &control);
 
@@ -63,7 +63,7 @@ fn console_faces_are_credential_free_and_ignore_the_session_cookie() {
 fn share_management_requires_the_session_or_control_token() {
     let temp = temp();
     let control = temp.path().join("control-token");
-    std::fs::write(&control, CONTROL_TOKEN).expect("control token");
+    write_private_fixture(&control, CONTROL_TOKEN).expect("control token");
     let code_file = temp.path().join("session-code");
     let console = start_local(&temp, &code_file, &control);
 
@@ -113,7 +113,7 @@ fn share_management_requires_the_session_or_control_token() {
 fn local_rejects_non_loopback_host_and_cross_origin_requests() {
     let temp = temp();
     let control = temp.path().join("control-token");
-    std::fs::write(&control, CONTROL_TOKEN).expect("control token");
+    write_private_fixture(&control, CONTROL_TOKEN).expect("control token");
     let code_file = temp.path().join("session-code");
     let console = start_local(&temp, &code_file, &control);
 
@@ -145,7 +145,7 @@ fn local_rejects_non_loopback_host_and_cross_origin_requests() {
 fn local_rejects_proxy_metadata_even_with_a_loopback_host() {
     let temp = temp();
     let control = temp.path().join("control-token");
-    std::fs::write(&control, CONTROL_TOKEN).expect("control token");
+    write_private_fixture(&control, CONTROL_TOKEN).expect("control token");
     let code_file = temp.path().join("session-code");
     let console = start_local(&temp, &code_file, &control);
 
@@ -169,7 +169,7 @@ fn local_rejects_proxy_metadata_even_with_a_loopback_host() {
 fn session_reissue_needs_the_control_token() {
     let temp = temp();
     let control = temp.path().join("control-token");
-    std::fs::write(&control, CONTROL_TOKEN).expect("control token");
+    write_private_fixture(&control, CONTROL_TOKEN).expect("control token");
     let code_file = temp.path().join("session-code");
     let console = start_local(&temp, &code_file, &control);
 

@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use um_gateway::config::{GatewayConfig, Role};
 use um_gateway::login::profile::acquire_profile_lock;
 use um_gateway::login::{
-    BrowserUnavailable, CredentialEvidence, CredentialField, CredentialProbe, CredentialSink,
+    BrowserUnavailable, ControlObservation, CredentialEvidence, CredentialField, CredentialProbe, CredentialSink,
     CredentialVerdict, HttpCredentialProbe, LaunchRequest, LoginBrowser, LoginBrowserFactory,
     LoginConfig, LoginFailure, LoginPage, LoginService, VisibleTarget,
 };
@@ -35,6 +35,8 @@ use support::{
 };
 
 struct FakePage {
+    control_counts: Mutex<Option<(u64, u64)>>,
+    page_without_entry: Mutex<Option<String>>,
     url: Mutex<String>,
     token: Mutex<Option<String>>,
     reload_token: Mutex<Option<String>>,
@@ -71,6 +73,8 @@ impl FakePage {
             closed: AtomicBool::new(false),
             wait: Duration::from_millis(5),
             drop_calls: AtomicUsize::new(0),
+            control_counts: Mutex::new(None),
+            page_without_entry: Mutex::new(None),
             reload_calls: AtomicUsize::new(0),
             unfilled_polls: AtomicUsize::new(0),
             submit_visible: AtomicBool::new(false),
@@ -136,6 +140,13 @@ impl FakePage {
 }
 
 impl LoginPage for FakePage {
+    fn observe_controls(&self, selectors: &[&str]) -> Option<ControlObservation> {
+        let target = self.one_visible(selectors);
+        let count = u64::from(target.is_some());
+        let (matched, visible) = self.control_counts.lock().unwrap().unwrap_or((count, count));
+        Some(ControlObservation { matched, visible, target })
+    }
+
     fn url(&self) -> String {
         self.url.lock().expect("fake url").clone()
     }
@@ -242,15 +253,18 @@ impl LoginPage for FakePage {
     }
 
     fn one_visible(&self, _selectors: &[&str]) -> Option<VisibleTarget> {
-        if !self.submit_visible.load(Ordering::SeqCst) {
-            return None;
-        }
-        if self.submit_ambiguous.load(Ordering::SeqCst)
-            && self.url().starts_with("https://websso.um.edu.mo/")
+        let url = self.url();
+        if !self.submit_visible.load(Ordering::SeqCst)
+            || self.page_without_entry.lock().unwrap().as_deref() == Some(url.as_str())
         {
             return None;
         }
-        let selector = if self.url().starts_with("https://websso.um.edu.mo/") {
+        if self.submit_ambiguous.load(Ordering::SeqCst)
+            && url.starts_with("https://websso.um.edu.mo/")
+        {
+            return None;
+        }
+        let selector = if url.starts_with("https://websso.um.edu.mo/") {
             "input[type=\"submit\"]"
         } else {
             "button:has-text(\"使用 UMPASS 继续\")"
@@ -538,6 +552,7 @@ impl CredentialSink for FakeSink {
 fn login_config(temp: &TempDir) -> LoginConfig {
     LoginConfig {
         role: Role::Local,
+        desktop_instance: false,
         base_url: "http://127.0.0.1:9".to_string(),
         token_file: temp.path().join("token.json"),
         profile_dir: temp.path().join("profile"),
@@ -674,6 +689,142 @@ fn a_browser_credential_probe_timeout_is_not_manual_takeover() {
     assert_eq!(factory.requests().len(), 1);
     assert_eq!(factory.closes(), 1);
     assert!(sink.published().is_empty(), "未核验成功的凭据不得发布");
+}
+
+#[test]
+fn an_openwebui_idle_timeout_allows_one_reopen_only_after_the_watch_confirms_401() {
+    let temp = TempDir::new("um-openwebui-recheck-");
+    let page = FakePage::new("http://127.0.0.1:9", None);
+    let landing = "http://127.0.0.1:9/after-submit";
+    let login_steps = || vec![(trusted_umpass_url().to_string(), None), (landing.to_string(), None)];
+    *page.page_without_entry.lock().unwrap() = Some(landing.to_string());
+    *page.click_steps.lock().unwrap() = login_steps();
+    page.submit_visible.store(true, Ordering::SeqCst);
+    page.account_prefilled.store(true, Ordering::SeqCst);
+    page.password_prefilled.store(true, Ordering::SeqCst);
+    let (service, factory) = login_service_with(
+        &temp,
+        page.clone(),
+        ScriptedProbe::valid(),
+        Arc::new(FakeSink::default()),
+        |config| config.idle_timeout = Duration::from_millis(100),
+    );
+    let authenticate = |trigger| {
+        service.reauthenticate_for(Instant::now() + Duration::from_secs(2), trigger)
+    };
+    service.note_probe("rejected", Some("upstream_rejected"), Some(401));
+    authenticate(ReauthTrigger::AuthWatch);
+    assert_eq!(service.status()["error"], "idle_timeout");
+    assert_eq!(service.status()["recovery"]["last_submit_count"], 1);
+    assert_eq!(page.submit_clicks(), 1);
+    assert_eq!(
+        service.status()["login"]["manual_reason"],
+        "openwebui_button_unrecognized"
+    );
+    for reason in ["network_error", "timeout", "upstream_5xx"] {
+        service.note_probe("unknown", Some(reason), None);
+        authenticate(ReauthTrigger::BusinessRequest);
+        assert_eq!(factory.requests().len(), 1);
+    }
+    *page.click_steps.lock().unwrap() = login_steps();
+    page.closed.store(false, Ordering::SeqCst);
+    service.note_probe("rejected", Some("upstream_rejected"), Some(401));
+    thread::scope(|s| {
+        s.spawn(|| authenticate(ReauthTrigger::BusinessRequest));
+        authenticate(ReauthTrigger::AuthWatch);
+    });
+    assert_eq!(factory.requests().len(), 2);
+    assert_eq!(service.status()["recovery"]["last_submit_count"], 1);
+    assert_eq!(page.submit_clicks(), 2);
+    service.note_probe("rejected", Some("upstream_rejected"), Some(401));
+    authenticate(ReauthTrigger::AuthWatch);
+    assert_eq!(factory.requests().len(), 2);
+    service.note_probe("valid", None, Some(200));
+    assert_eq!(service.status()["state"], "valid");
+}
+
+#[test]
+fn an_openwebui_retry_survives_restart_until_a_valid_probe() {
+    let temp = TempDir::new("um-openwebui-restart-");
+    let start = || {
+        login_service_with(
+            &temp,
+            FakePage::new("http://127.0.0.1:9", None),
+            ScriptedProbe::valid(),
+            Arc::new(FakeSink::default()),
+            |config| {
+                config.idle_timeout = Duration::from_millis(100);
+                config.auth_state_file = Some(temp.path().join("auth-state.json"));
+            },
+        )
+    };
+    let watch = |service: &LoginService| {
+        service.reauthenticate_for(Instant::now() + Duration::from_secs(2), ReauthTrigger::AuthWatch)
+    };
+    let (service, factory) = start();
+    service.note_probe("rejected", None, Some(401));
+    watch(&service);
+    assert_eq!(factory.requests().len(), 1);
+    assert_eq!(service.status()["openwebui_retry_pending"], true);
+    let mut verification = service.status()["latest_verification"].clone();
+    assert_eq!(verification["upstream_status"], 401);
+    let checked_epoch = verification["checked_epoch"]
+        .take()
+        .as_f64()
+        .expect("verification timestamp");
+    drop(service);
+
+    let (service, factory) = start();
+    let mut restored = service.status()["latest_verification"].clone();
+    let restored_epoch = restored["checked_epoch"]
+        .take()
+        .as_f64()
+        .expect("restored verification timestamp");
+    assert_eq!(restored, verification);
+    // JSON decoding may round the epoch to the adjacent f64.
+    assert!(
+        (restored_epoch - checked_epoch).abs() < 1e-6,
+        "verification timestamp changed on restart: {checked_epoch} -> {restored_epoch}"
+    );
+    watch(&service);
+    assert_eq!(factory.requests().len(), 0);
+    service.note_probe("rejected", None, Some(401));
+    watch(&service);
+    assert_eq!(factory.requests().len(), 1);
+    drop(service);
+
+    let (service, factory) = start();
+    service.note_probe("rejected", None, Some(401));
+    watch(&service);
+    assert_eq!(factory.requests().len(), 0);
+    assert_eq!(service.status()["login"]["manual_reason"], "openwebui_button_unrecognized");
+    service.note_probe("valid", None, Some(200));
+    drop(service);
+
+    let (service, factory) = start();
+    service.note_probe("rejected", None, Some(401));
+    watch(&service);
+    assert_eq!(factory.requests().len(), 1);
+}
+
+#[test]
+fn openwebui_round_history_distinguishes_missing_hidden_and_ambiguous_controls() {
+    for (matched, visible) in [(0, 0), (1, 0), (2, 2)] {
+        let temp = TempDir::new("um-openwebui-controls-");
+        let page = FakePage::new("http://127.0.0.1:9", None);
+        *page.control_counts.lock().unwrap() = Some((matched, visible));
+        let (service, _) = login_service_with(
+            &temp, page, ScriptedProbe::valid(), Arc::new(FakeSink::default()),
+            |config| config.idle_timeout = Duration::from_millis(120),
+        );
+        service.start_explicit(false);
+        wait_for(&service, |status| status["state"] == "failed");
+        let history = fs::read_to_string(temp.path().join("login-history.jsonl")).unwrap();
+        assert!(history.contains(&format!(
+            "openwebui_button_unrecognized phase=openwebui host=127.0.0.1 matched={matched} visible={visible}"
+        )));
+        assert!(!history.contains("http://127.0.0.1:9"));
+    }
 }
 
 #[test]
@@ -3791,6 +3942,39 @@ fn an_expired_login_cap_backs_off_an_unknown_probe_without_logging_in() {
 #[test]
 fn an_expired_login_cap_backs_off_a_disconnected_probe_without_logging_in() {
     check_login_cap_release(200, true, "unknown", 1);
+}
+
+#[test]
+fn the_watch_rechecks_the_401_at_quota_release_before_an_openwebui_retry() {
+    let temp = TempDir::new("um-openwebui-quota-");
+    let stub = StubUpstream::start();
+    stub.set(StubBehaviour { models_status: 401, ..StubBehaviour::default() });
+    let page = FakePage::new("http://127.0.0.1:9", None);
+    let factory = FakeFactory::new(page.clone());
+    let mut config = reauth_gateway_config(&temp, &stub.url());
+    config.auth_watch_interval = Some(Duration::from_millis(150));
+    config.login_idle_timeout = Duration::from_millis(125);
+    config.reauth_attempt_window = Duration::from_secs(2);
+    config.reauth_max_attempts_per_window = 1;
+    let server = GatewayServer::start_with_login(config, factory.clone(), ScriptedProbe::valid())
+        .expect("start isolated gateway");
+
+    let limited = wait_for_status(&server, |status| {
+        status["error"] == "reauth_refused:global_attempt_cap"
+            && status["openwebui_retry_pending"] == true
+    });
+    assert_eq!(limited["recovery"]["round"], 1);
+    assert_eq!(factory.requests().len(), 1);
+    page.closed.store(false, Ordering::SeqCst);
+    let retried = wait_for_status(&server, |status| {
+        status["recovery"]["round"] == 2 && status["error"] == "idle_timeout"
+    });
+    let release = limited["recovery"]["next_attempt_epoch"].as_f64().unwrap();
+    assert!(retried["watch"]["last_round_epoch"].as_f64().unwrap() >= release - 0.05);
+    assert_eq!(retried["watch"]["last_round_outcome"], "rejected");
+    assert_eq!(retried["openwebui_retry_pending"], false);
+    assert_eq!(factory.requests().len(), 2);
+    assert!(factory.requests().iter().all(|request| !request.headful));
 }
 
 fn check_login_cap_release(

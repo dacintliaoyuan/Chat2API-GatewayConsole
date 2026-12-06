@@ -53,7 +53,7 @@ fn start_rfb_console(
     password: Option<&std::path::Path>,
 ) -> Console {
     let control = temp.path().join("control-token");
-    std::fs::write(&control, "fixture-control-token").expect("control token");
+    write_private_fixture(&control, "fixture-control-token").expect("control token");
     let password = password
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| password_file(temp));
