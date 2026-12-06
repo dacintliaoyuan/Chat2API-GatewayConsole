@@ -18,7 +18,10 @@ use sha2::{Digest, Sha256};
 
 use crate::body::{read_json_body, BodyPolicy};
 use crate::error::{ErrorProtocol, GatewayError};
-use crate::event_log::{AttemptStats, ChatAttemptEvidence, ChatStreamEndEvidence, FinalFailure};
+use crate::event_log::{
+    AttemptStats, ChatAttemptEvidence, FinalFailure, ModelStreamEnd, ModelStreamProtocol,
+    StreamOutputTiming, StreamTerminalMarkers,
+};
 use crate::gate::{Admission, ShareGate};
 use crate::http::{write_chunk, write_response_head, Request, Response};
 use crate::ledger::{estimate_tokens, merge_usage_snapshots, message_tokens, UsageRecord};
@@ -241,7 +244,10 @@ fn post_chat_attempt(
             request_id: context.http_request_id,
             attempt,
             upstream_status: status,
-            upstream_request_id: result.as_ref().ok().and_then(|(response, _)| upstream_request_id(response)),
+            upstream_request_id: result
+                .as_ref()
+                .ok()
+                .and_then(|(response, _)| crate::upstream::safe_upstream_request_id(&response.headers)),
             transport_error: match &result {
                 Err(PostError::Transport(error)) => Some(error.name()),
                 _ => None,
@@ -259,19 +265,6 @@ fn post_chat_attempt(
         });
     }
     (result.map(|(response, credential)| (response, credential, retry_without_stream_options)), elapsed)
-}
-
-fn upstream_request_id(response: &UpstreamResponse) -> Option<&str> {
-    let id = response.headers.get("x-request-id")?;
-    let bytes = id.as_bytes();
-    let is_uuid = bytes.len() == 36 && bytes.iter().enumerate().all(|(index, byte)| {
-        if matches!(index, 8 | 13 | 18 | 23) {
-            *byte == b'-'
-        } else {
-            byte.is_ascii_hexdigit()
-        }
-    });
-    (is_uuid || (bytes.len() == 32 && bytes.iter().all(u8::is_ascii_hexdigit))).then_some(id)
 }
 
 fn chat_error_evidence(
@@ -600,29 +593,23 @@ fn forward_stream_inner(
                 }
             }
         }
-        let log_end = context.state.config.role == crate::config::Role::Local
-            && !context.state.config.desktop_instance
-            && context.state.event_log.enabled();
-        let upstream_id = if log_end {
-            upstream_request_id(&response).map(str::to_string)
-        } else {
-            None
-        };
+        let diagnostic = context.state.event_log.local_model_stream(
+            &context.state.config,
+            context.http_request_id,
+            stats.physical_attempts,
+            &response.headers,
+        );
         let outcome = consume_stream(context, stream, response.body);
-        if log_end
-            && !outcome.status.is_success()
-            && outcome.status != StreamStatus::ClientDisconnected
-        {
-            context.state.event_log.chat_stream_end(ChatStreamEndEvidence {
-                request_id: context.http_request_id,
-                upstream_request_id: upstream_id.as_deref(),
-                attempt: stats.physical_attempts,
+        if let Some(diagnostic) = diagnostic {
+            diagnostic.record(ModelStreamEnd {
+                protocol: ModelStreamProtocol::Chat,
                 outcome: outcome.status.reason(),
                 body: outcome.body_end,
-                finish_reason_seen: outcome.finish_reason_seen,
-                done_seen: outcome.done_seen,
-                first_output_ms: outcome.first_token_ms,
-                last_output_ms: outcome.last_output_ms,
+                markers: StreamTerminalMarkers::Chat {
+                    finish_reason: outcome.finish_reason_seen,
+                    done: outcome.done_seen,
+                },
+                output: outcome.output,
             });
         }
         if outcome.status == StreamStatus::ClientDisconnected {
@@ -694,8 +681,7 @@ fn forward_stream_inner(
 
 struct SseState {
     committed: bool,
-    first_token_ms: Option<u64>,
-    last_output_ms: Option<u64>,
+    output: StreamOutputTiming,
     staged: Vec<u8>,
     event_raw: Vec<u8>,
     event_lines: Vec<String>,
@@ -714,8 +700,7 @@ impl SseState {
     fn new() -> Self {
         Self {
             committed: false,
-            first_token_ms: None,
-            last_output_ms: None,
+            output: StreamOutputTiming::default(),
             staged: Vec::new(),
             event_raw: Vec::new(),
             event_lines: Vec::new(),
@@ -734,8 +719,7 @@ impl SseState {
 
 struct StreamOutcome {
     committed: bool,
-    first_token_ms: Option<u64>,
-    last_output_ms: Option<u64>,
+    output: StreamOutputTiming,
     body_end: BodyEndEvidence,
     finish_reason_seen: bool,
     done_seen: bool,
@@ -876,8 +860,7 @@ fn consume_stream(
     drop(reader);
     StreamOutcome {
         committed: state.committed,
-        first_token_ms: state.first_token_ms,
-        last_output_ms: state.last_output_ms,
+        output: state.output,
         body_end,
         finish_reason_seen: state.saw_finish_reason,
         done_seen: state.done_seen,
@@ -1001,9 +984,7 @@ fn process_event(
             return EventAction::Stop(StreamStatus::ClientDisconnected);
         }
         if has_output {
-            let elapsed = context.started_at.elapsed().as_millis() as u64;
-            state.first_token_ms.get_or_insert(elapsed);
-            state.last_output_ms = Some(elapsed);
+            state.output.observe(context.started_at);
         }
         return EventAction::Continue;
     }
@@ -1089,7 +1070,7 @@ fn record_stream_usage(context: &ChatContext<'_, '_>, outcome: &StreamOutcome) {
             context.state.config.desktop_instance,
         ),
         attribution: context.attribution,
-        first_token_ms: outcome.first_token_ms,
+        first_token_ms: outcome.output.first_ms,
     });
 }
 

@@ -277,150 +277,301 @@ pub struct RequestPage {
     pub models: Vec<String>,
 }
 
-/// What a 加载更早 click should do.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EarlierLoad {
-    /// No older page is left; the page shows 没有更早记录.
-    NoMore,
-    /// A 加载更早 read is already in flight; the click is ignored.
-    Busy,
-    /// Read the page at this cursor and append it to the displayed rows.
-    Cursor(String),
+pub struct RequestFilters {
+    pub range: Range,
+    pub model: String,
+    pub result: i32,
+    pub keyword: String,
 }
 
-/// What appending an older page changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EarlierOutcome {
-    /// `added` older rows now follow the displayed ones.
+pub struct RequestSnapshot {
+    pub filters: RequestFilters,
+    pub now: i64,
+    pub cursor: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RequestRead {
+    snapshot: RequestSnapshot,
+    generation: u64,
+}
+
+impl RequestRead {
+    pub fn snapshot(&self) -> &RequestSnapshot {
+        &self.snapshot
+    }
+
+    pub fn load(&self, ledger: &Path) -> RequestPage {
+        let RequestSnapshot {
+            filters,
+            now,
+            cursor,
+        } = &self.snapshot;
+        read_requests(
+            ledger,
+            filters.range,
+            (!filters.model.is_empty()).then_some(filters.model.as_str()),
+            filters.result,
+            &filters.keyword,
+            cursor.as_deref(),
+            *now,
+        )
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RequestReadOutcome {
+    Replaced { reset_scroll: bool },
     Appended { added: usize },
-    /// No older rows remain; the displayed rows stay on screen.
-    NoMore,
-    /// The ledger could not be read; the displayed rows stay on screen.
+    HistoryEnd,
     Failed(String),
 }
 
-/// Page cursor stack and last good page for the request list. `pages` always
-/// holds the first page as `None`; a later page holds its cursor. Keeping the
-/// outer `Option` distinct from the inner cursor is what lets a refresh of the
-/// first page still issue a request.
+#[derive(Clone)]
+enum RequestChange {
+    Replace {
+        /// The first page has an empty stack. Its successors have anchors.
+        anchors: Vec<String>,
+        reset_scroll: bool,
+    },
+    Append,
+}
+
+struct PendingRequest {
+    read: RequestRead,
+    change: RequestChange,
+}
+
+#[derive(Default)]
+enum RequestReadState {
+    #[default]
+    Idle,
+    Debouncing,
+    Loading(PendingRequest),
+    Failed(PendingRequest),
+}
+
+struct DisplayedRequests {
+    filters: RequestFilters,
+    now: i64,
+    anchors: Vec<String>,
+    page: RequestPage,
+    append_cursor: Option<String>,
+}
+
+pub struct RequestDetailRead {
+    pub row: RequestRow,
+    generation: u64,
+}
+
+/// Owns the last accepted page, the next read, and the lifetime of open detail.
 #[derive(Default)]
 pub struct RequestNav {
-    pub pages: Vec<Option<String>>,
-    pub earlier: Option<String>,
-    /// The cursor for the next 加载更早 page. It starts at the page anchor's
-    /// cursor and advances independently of the 较新/较早 page stack, so loading
-    /// history never moves the current page.
-    pub append_cursor: Option<String>,
-    /// True while a 加载更早 read is in flight; a second click is ignored.
-    pub appending: bool,
-    pub rows: Vec<RequestRow>,
-    pub summary: RequestSummary,
-    pub model_speeds: Vec<ModelSpeed>,
-    pub chart: RequestChart,
-    pub models: Vec<String>,
-    pub now: i64,
-    pub generation: u64,
+    displayed: Option<DisplayedRequests>,
+    read: RequestReadState,
+    generation: u64,
+    selected: Option<(String, u64)>,
+    detail_generation: u64,
 }
 
 impl RequestNav {
-    /// Starts a new query at the first page and snapshots the current time.
-    pub fn query(&mut self, now: i64) -> Option<Option<String>> {
-        self.pages.clear();
-        self.pages.push(None);
-        self.earlier = None;
-        self.append_cursor = None;
-        self.appending = false;
-        self.now = now;
-        self.generation = self.generation.wrapping_add(1);
-        self.pages.last().cloned()
+    pub fn current_page(&self) -> Option<&RequestPage> {
+        self.displayed.as_ref().map(|displayed| &displayed.page)
     }
 
-    /// Moves one page older (`1`) or newer (`-1`). `None` means there is no
-    /// such page, so the caller must not issue a request.
-    pub fn page(&mut self, direction: i32) -> Option<Option<String>> {
+    pub fn rows(&self) -> &[RequestRow] {
+        self.current_page().map_or(&[], |page| page.rows.as_slice())
+    }
+
+    pub fn loading_earlier(&self) -> bool {
+        matches!(&self.read, RequestReadState::Loading(pending)
+            if matches!(pending.change, RequestChange::Append))
+    }
+
+    pub fn navigation(&self) -> (bool, bool, bool) {
+        match &self.displayed {
+            Some(displayed) if matches!(self.read, RequestReadState::Idle) => (
+                !displayed.anchors.is_empty(),
+                displayed.page.earlier.is_some(),
+                displayed.append_cursor.is_some(),
+            ),
+            _ => (false, false, false),
+        }
+    }
+
+    pub fn defer_query(&mut self) {
+        self.read = RequestReadState::Debouncing;
+    }
+
+    pub fn query(&mut self, filters: RequestFilters, now: i64) -> RequestRead {
+        self.replace(filters, now, Vec::new(), false)
+    }
+
+    pub fn page(&mut self, direction: i32) -> Option<RequestRead> {
+        let displayed = self.idle_page()?;
+        let mut anchors = displayed.anchors.clone();
         match direction {
-            1 => match self.earlier.take() {
-                Some(cursor) => self.pages.push(Some(cursor)),
-                None => return None,
-            },
-            -1 if self.pages.len() > 1 => {
-                self.pages.pop();
-                self.earlier = None;
+            1 => anchors.push(displayed.page.earlier.clone()?),
+            -1 => {
+                anchors.pop()?;
             }
-            -1 => return None,
             _ => return None,
         }
-        self.append_cursor = None;
-        self.appending = false;
-        self.generation = self.generation.wrapping_add(1);
-        self.pages.last().cloned()
+        Some(self.replace(displayed.filters.clone(), displayed.now, anchors, true))
     }
 
-    /// Refreshes the time window while keeping the page anchor. When Beijing
-    /// "today" changes, the previous day's anchors no longer apply.
-    pub fn refresh(&mut self, now: i64, range: Range) -> Option<Option<String>> {
-        let cursor = self.pages.last().cloned()?;
+    pub fn refresh(&mut self, now: i64) -> Option<RequestRead> {
+        let displayed = self.idle_page()?;
         let beijing_day = |ms: i64| ms.saturating_add(28_800_000).div_euclid(86_400_000);
-        if range == Range::Today && beijing_day(self.now) != beijing_day(now) {
-            return self.query(now);
-        }
-        self.appending = false;
-        self.now = now;
-        self.generation = self.generation.wrapping_add(1);
-        Some(cursor)
-    }
-
-    /// Records a page read at the current anchor. `restart_earlier` resets the
-    /// 加载更早 cursor from this page; a refresh that kept appended rows passes
-    /// `false` so the next 加载更早 continues after them.
-    pub fn apply_page(&mut self, page: &RequestPage, restart_earlier: bool) {
-        self.rows = page.rows.clone();
-        self.earlier = page.earlier.clone();
-        if restart_earlier {
-            self.append_cursor = page.earlier.clone();
-        }
-        self.appending = false;
-        self.summary = page.summary.clone();
-        self.model_speeds = page.model_speeds.clone();
-        self.chart = page.chart.clone();
-        self.models = page.models.clone();
-    }
-
-    /// Starts appending the next older page. The page stack and its anchor stay
-    /// put; only the 加载更早 cursor advances.
-    pub fn begin_earlier(&mut self) -> EarlierLoad {
-        if self.appending {
-            return EarlierLoad::Busy;
-        }
-        let Some(cursor) = self.append_cursor.clone() else {
-            return EarlierLoad::NoMore;
-        };
-        self.appending = true;
-        self.generation = self.generation.wrapping_add(1);
-        EarlierLoad::Cursor(cursor)
-    }
-
-    /// Appends an older page after the displayed rows. Duplicate keys from a
-    /// moved ledger are skipped; the rows already shown stay in place.
-    pub fn finish_earlier(&mut self, page: RequestPage) -> EarlierOutcome {
-        self.appending = false;
-        if page.coverage == Coverage::Unavailable {
-            return EarlierOutcome::Failed(page.message);
-        }
-        let mut seen: HashSet<String> = self.rows.iter().map(|row| row.key.clone()).collect();
-        let before = self.rows.len();
-        for row in page.rows {
-            if seen.insert(row.key.clone()) {
-                self.rows.push(row);
-            }
-        }
-        let added = self.rows.len() - before;
-        self.append_cursor = if added == 0 { None } else { page.earlier };
-        if added == 0 {
-            EarlierOutcome::NoMore
+        let anchors = if displayed.filters.range == Range::Today
+            && beijing_day(displayed.now) != beijing_day(now)
+        {
+            Vec::new()
         } else {
-            EarlierOutcome::Appended { added }
+            displayed.anchors.clone()
+        };
+        Some(self.replace(displayed.filters.clone(), now, anchors, false))
+    }
+
+    pub fn append(&mut self) -> Option<RequestRead> {
+        let displayed = self.idle_page()?;
+        let snapshot = RequestSnapshot {
+            filters: displayed.filters.clone(),
+            now: displayed.now,
+            cursor: Some(displayed.append_cursor.clone()?),
+        };
+        Some(self.start(snapshot, RequestChange::Append))
+    }
+
+    pub fn retry(&mut self) -> Option<RequestRead> {
+        let RequestReadState::Failed(pending) = &self.read else {
+            return None;
+        };
+        Some(self.start(pending.read.snapshot.clone(), pending.change.clone()))
+    }
+
+    pub fn finish(&mut self, read: &RequestRead, page: RequestPage) -> Option<RequestReadOutcome> {
+        let pending = match std::mem::take(&mut self.read) {
+            RequestReadState::Loading(pending) if pending.read.generation == read.generation => {
+                pending
+            }
+            state => {
+                self.read = state;
+                return None;
+            }
+        };
+        if page.coverage == Coverage::Unavailable {
+            self.read = RequestReadState::Failed(pending);
+            return Some(RequestReadOutcome::Failed(page.message));
         }
+        Some(match pending.change {
+            RequestChange::Replace {
+                anchors,
+                reset_scroll,
+            } => {
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|(key, _)| !page.rows.iter().any(|row| row.key == *key))
+                {
+                    self.close_detail();
+                }
+                self.displayed = Some(DisplayedRequests {
+                    filters: pending.read.snapshot.filters,
+                    now: pending.read.snapshot.now,
+                    anchors,
+                    append_cursor: page.earlier.clone(),
+                    page,
+                });
+                RequestReadOutcome::Replaced { reset_scroll }
+            }
+            RequestChange::Append => {
+                let displayed = self.displayed.as_mut().expect("append requires a page");
+                let rows = &mut displayed.page.rows;
+                let mut seen: HashSet<String> = rows.iter().map(|row| row.key.clone()).collect();
+                let before = rows.len();
+                rows.extend(
+                    page.rows
+                        .into_iter()
+                        .filter(|row| seen.insert(row.key.clone())),
+                );
+                let added = rows.len() - before;
+                displayed.append_cursor = page.earlier.filter(|_| added > 0);
+                if added > 0 {
+                    RequestReadOutcome::Appended { added }
+                } else {
+                    RequestReadOutcome::HistoryEnd
+                }
+            }
+        })
+    }
+
+    pub fn selected_request(&self) -> Option<&str> {
+        self.selected.as_ref().map(|(key, _)| key.as_str())
+    }
+
+    pub fn open_detail(&mut self, key: &str) -> Option<RequestDetailRead> {
+        let row = self.rows().iter().find(|row| row.key == key)?.clone();
+        self.detail_generation = self.detail_generation.wrapping_add(1);
+        self.selected = Some((row.key.clone(), self.detail_generation));
+        Some(RequestDetailRead {
+            row,
+            generation: self.detail_generation,
+        })
+    }
+
+    pub fn close_detail(&mut self) {
+        self.selected = None;
+    }
+
+    pub fn accepts_detail(&self, read: &RequestDetailRead) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|(_, generation)| *generation == read.generation)
+    }
+
+    fn idle_page(&self) -> Option<&DisplayedRequests> {
+        if matches!(self.read, RequestReadState::Idle) {
+            self.displayed.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn replace(
+        &mut self,
+        filters: RequestFilters,
+        now: i64,
+        anchors: Vec<String>,
+        reset_scroll: bool,
+    ) -> RequestRead {
+        let snapshot = RequestSnapshot {
+            filters,
+            now,
+            cursor: anchors.last().cloned(),
+        };
+        self.start(
+            snapshot,
+            RequestChange::Replace {
+                anchors,
+                reset_scroll,
+            },
+        )
+    }
+
+    fn start(&mut self, snapshot: RequestSnapshot, change: RequestChange) -> RequestRead {
+        self.generation = self.generation.wrapping_add(1);
+        let read = RequestRead {
+            snapshot,
+            generation: self.generation,
+        };
+        self.read = RequestReadState::Loading(PendingRequest {
+            read: read.clone(),
+            change,
+        });
+        read
     }
 }
 
@@ -938,24 +1089,6 @@ fn request_chart(value: &Value) -> RequestChart {
             .iter()
             .map(|model| text(model, ""))
             .collect(),
-    }
-}
-
-/// Keeps the current request page when a refresh cannot read the ledger. The
-/// filters, page cursor and scroll stay with the caller; only the status changes.
-pub fn keep_previous_page_on_failure(previous: &RequestPage, next: RequestPage) -> RequestPage {
-    if next.coverage != Coverage::Unavailable || previous.rows.is_empty() {
-        return next;
-    }
-    RequestPage {
-        rows: previous.rows.clone(),
-        earlier: previous.earlier.clone(),
-        coverage: Coverage::Unavailable,
-        message: format!("刷新失败：{}", next.message),
-        summary: previous.summary.clone(),
-        model_speeds: previous.model_speeds.clone(),
-        chart: previous.chart.clone(),
-        models: previous.models.clone(),
     }
 }
 

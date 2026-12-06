@@ -1038,9 +1038,16 @@ fn typing_in_the_request_search_filters_after_a_short_pause() {
         move || saves.set(saves.get() + 1)
     });
     window.set_request_status("北京时间 · 本页 14 条".into());
-    window.set_request_keyword("fixture".into());
-    // The changed handler runs on the next event-loop turn; process it before
-    // advancing the timer so the debounce has actually started.
+    let rows = vec![request_row(0)];
+    window.set_requests(ModelRc::from(rows.as_slice()));
+    window.set_older_requests(true);
+    window.set_has_earlier_records(true);
+    window.invoke_focus_page_search();
+    let search = window.window();
+    let key: SharedString = "x".into();
+    search.dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+    search.dispatch_event(WindowEvent::KeyReleased { text: key });
+    assert_eq!(window.get_request_keyword(), "x");
     i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
     assert!(
         window.get_request_search_pending(),
@@ -1055,11 +1062,24 @@ fn typing_in_the_request_search_filters_after_a_short_pause() {
         "上次结果 · 北京时间 · 本页 14 条",
         "the old page count must read as a previous result while the query is pending"
     );
+    assert_eq!(window.get_requests().row_count(), 1);
+    assert!(!window.get_request_older_page_enabled());
+    assert!(!window.get_request_load_earlier_enabled());
     assert_eq!(saves.get(), 0, "typing must not save on every key");
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(100));
     assert_eq!(queries.get(), 0, "the debounce waits for the pause");
     assert_eq!(saves.get(), 0, "the debounce waits to save");
+    let key: SharedString = "y".into();
+    search.dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+    search.dispatch_event(WindowEvent::KeyReleased { text: key });
+    assert_eq!(window.get_request_keyword(), "xy");
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+    assert_eq!(
+        queries.get(),
+        0,
+        "the pause is measured from the latest edit"
+    );
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
     assert_eq!(queries.get(), 1, "the paused search filters once");
     assert_eq!(saves.get(), 1, "one pause saves desktop.json once");
     assert_eq!(
@@ -1067,6 +1087,56 @@ fn typing_in_the_request_search_filters_after_a_short_pause() {
         "北京时间 · 本页 14 条",
         "the landed query drops the previous-result qualifier"
     );
+}
+
+#[test]
+fn failed_query_shows_retry_and_preserves_rows_while_navigation_is_disabled() {
+    let window = request_window();
+    let rows = [request_row(0)];
+    window.set_requests(ModelRc::from(rows.as_slice()));
+    window.set_request_status("北京时间 · 本页 1 条".into());
+    window.set_older_requests(true);
+    window.set_has_earlier_records(true);
+    window.set_request_query_state(main_ui::RequestQueryState::Pending);
+    assert!(window.get_request_search_pending_visible());
+    assert!(!window.get_request_older_page_enabled());
+    assert!(!window.get_request_load_earlier_enabled());
+    assert!(!window.get_request_retry_visible());
+
+    window.set_request_query_error("无法读取本实例请求账本".into());
+    window.set_request_query_state(main_ui::RequestQueryState::Failed);
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    assert!(window.get_request_status_text().contains("仍显示上次结果"));
+    assert_eq!(window.get_requests().row_count(), 1);
+    assert!(!window.get_request_search_pending_visible());
+    assert!(!window.get_request_older_page_enabled());
+    assert!(!window.get_request_load_earlier_enabled());
+    assert!(window.get_request_retry_visible());
+
+    window.window().set_size(LogicalSize::new(540.0, 420.0));
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    assert_eq!(window.get_request_status_text(), "查询失败 · 旧结果");
+    assert!(
+        window.get_request_status_hint_width() >= window.get_request_status_hint_preferred_width(),
+        "the compact status row must display the full failure and previous-result label"
+    );
+
+    let retries = std::rc::Rc::new(std::cell::Cell::new(0));
+    window.on_retry_requests({
+        let retries = retries.clone();
+        move || retries.set(retries.get() + 1)
+    });
+    click(
+        &window,
+        window.get_request_retry_x() + window.get_request_retry_width() / 2.0,
+        window.get_request_retry_y() + window.get_request_retry_height() / 2.0,
+    );
+    assert_eq!(retries.get(), 1);
+
+    window.set_request_query_state(main_ui::RequestQueryState::Idle);
+    assert!(!window.get_request_retry_visible());
+    assert!(window.get_request_older_page_enabled());
+    assert!(window.get_request_load_earlier_enabled());
 }
 
 #[test]

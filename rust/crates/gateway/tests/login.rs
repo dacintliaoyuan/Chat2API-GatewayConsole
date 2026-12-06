@@ -4046,6 +4046,76 @@ fn check_login_cap_release(
 }
 
 #[test]
+fn simultaneous_quota_and_recovery_checks_use_one_current_catalog() {
+    check_coincident_rechecks(None);
+}
+
+#[test]
+fn simultaneous_rechecks_keep_the_quota_reserved_until_the_new_catalog() {
+    check_coincident_rechecks(Some("fixture-replacement"));
+}
+
+fn check_coincident_rechecks(replacement: Option<&str>) {
+    let temp = TempDir::new("um-rust-coincident-watch-");
+    let stub = StubUpstream::start();
+    stub.set(StubBehaviour {
+        probe_status: 503,
+        probe_body: Some(json!({"detail": "no healthy upstream"})),
+        ..StubBehaviour::default()
+    });
+    let catalogs = stub.intercept_catalog();
+    let page = FakePage::new("http://127.0.0.1:9", Some(STUB_TOKEN));
+    let factory = FakeFactory::new(page);
+    let mut config = reauth_gateway_config(&temp, &stub.url());
+    config.run_mode = um_gateway::RunMode::Worker;
+    config.auth_watch_interval = Some(Duration::from_millis(600));
+    config.reauth_attempt_window = Duration::from_millis(2200);
+    config.reauth_max_attempts_per_window = 1;
+    config.max_fast_retries = 0;
+    config.max_slow_retries = 0;
+    let server = GatewayServer::start_with_login(config, factory.clone(), ScriptedProbe::valid())
+        .expect("start isolated worker");
+
+    start_background_round(&server);
+    wait_for_status(&server, |status| status["state"] == "valid");
+    let refused = start_background_round(&server);
+    assert_eq!(refused["error"], "reauth_refused:global_attempt_cap");
+    let release = refused["recovery"]["next_attempt_epoch"].as_f64().expect("quota release");
+
+    // Hold the periodic check until both the UM recovery and quota checks are due.
+    let periodic = catalogs.recv_timeout(Duration::from_secs(3)).expect("periodic check");
+    let outage = client_request(server.addr(), &chat_request()).expect("business outage");
+    assert_eq!(outage.status, 503);
+    let now = um_gateway::login::profile::epoch_now();
+    assert!(release > now, "must arrange the outage before quota is released");
+    thread::sleep(Duration::from_secs_f64(release - now) + Duration::from_millis(50));
+    periodic.reply(503, json!({"detail": "temporary catalog error"}));
+
+    let mut shared = catalogs.recv_timeout(Duration::from_secs(3)).expect("shared check");
+    assert_eq!(shared.authorization, Some(format!("Bearer {STUB_TOKEN}")));
+    if let Some(token) = replacement {
+        server.state().proxy.set_bearer(token);
+        drop(shared);
+        shared = catalogs.recv_timeout(Duration::from_millis(750)).expect("replacement check");
+        assert_eq!(shared.authorization, Some(format!("Bearer {token}")));
+        let pending = auth_status(&server);
+        assert_eq!(pending["state"], "needs_login", "{pending}");
+        assert_eq!(pending["watch"]["rounds"], 1, "{pending}");
+    }
+    shared.reply(200, json!({"data": [{"id": "fixture-model"}]}));
+    let healthy = wait_for_status(&server, |status| {
+        status["state"] == "valid" && status["watch"]["rounds"] == 2
+    });
+    assert_eq!(healthy["recovery"]["next_attempt_epoch"], Value::Null);
+    assert_eq!(healthy["watch"]["last_round_outcome"], "valid");
+    assert_eq!(factory.requests().len(), 1);
+    assert!(matches!(
+        catalogs.recv_timeout(Duration::from_millis(250)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ), "the due checks must share one catalog request");
+}
+
+#[test]
 fn a_background_manual_takeover_keeps_the_reason_and_opens_no_edge_until_the_visible_action() {
     let temp = TempDir::new("um-rust-reauth-round-manual-");
     let stub = ChatStub::start();

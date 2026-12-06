@@ -434,54 +434,50 @@ fn spawn_auth_watch(state: Arc<AppState>, shutdown: Arc<AtomicBool>) -> JoinHand
             if shutdown.load(Ordering::SeqCst) {
                 break;
             }
-            let (_ready, snapshot) = state
-                .proxy
-                .readiness_snapshot_from(crate::upstream_fault::FaultSource::BackgroundProbe);
-            let verdict = snapshot
-                .get("authentication")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let reason = snapshot.get("reason").and_then(Value::as_str);
-            let upstream_status = snapshot
-                .get("upstream_status")
-                .and_then(Value::as_u64)
-                .map(|value| value as u16);
-            let current_probe = state.login.as_ref().map_or(true, |login| {
-                login.note_watch_probe(verdict, reason, upstream_status, quota_check)
-            });
-            if let Some((gate, generation)) = recovery.zip(shared_probe) {
-                gate.finish_probe(
-                    generation,
-                    verdict == "valid",
-                    reason == Some("credential_changed"),
-                    verdict == "unknown"
-                        && matches!(
-                            reason,
-                            Some("upstream_5xx" | "timeout" | "network_error" | "invalid_catalog_shape")
-                        ),
-                );
-            }
-            if shared_probe.is_none() || quota_check.is_some() || Instant::now() >= next_probe {
-                let next_interval = if verdict == "valid" {
-                    base_interval
-                } else {
-                    (interval * 2).min(AUTH_WATCH_MAX_INTERVAL)
-                };
-                watch.record_round(verdict, next_interval);
-                state.proxy.record_next_check_after(next_interval);
-                // 本机巡检可能先等待认证恢复，复查仍按已公布的时间执行。
-                next_probe = Instant::now() + next_interval;
-                interval = next_interval;
-            }
-            if !current_probe || verdict == "valid" {
+            let needs_login = state.proxy.observe_catalog(
+                crate::upstream_fault::FaultSource::BackgroundProbe,
+                shared_probe.is_some(),
+                |observation| {
+                    let current_probe = state.login.as_ref().map_or(true, |login| {
+                        login.note_watch_probe(
+                            observation.verdict,
+                            observation.reason,
+                            observation.upstream_status,
+                            quota_check,
+                        )
+                    });
+                    if let Some((gate, generation)) = recovery.zip(shared_probe) {
+                        gate.finish_probe(generation, observation.recovery_evidence());
+                    }
+                    if shared_probe.is_none() || quota_check.is_some() || Instant::now() >= next_probe {
+                        let next_interval = if observation.is_valid() {
+                            base_interval
+                        } else {
+                            (interval * 2).min(AUTH_WATCH_MAX_INTERVAL)
+                        };
+                        watch.record_round(observation.verdict, next_interval);
+                        state.proxy.record_next_check_after(next_interval);
+                        // 本机巡检可能先等待认证恢复，复查仍按已公布的时间执行。
+                        next_probe = Instant::now() + next_interval;
+                        interval = next_interval;
+                    }
+                    current_probe && observation.needs_login()
+                },
+            );
+            let Some(needs_login) = needs_login else {
+                // Preserve the authentication deadline and the recovery backoff.
+                // The next iteration can take both due checks with the new credential.
+                if let Some((gate, generation)) = recovery.zip(shared_probe) {
+                    gate.finish_probe(
+                        generation,
+                        crate::upstream_recovery::ProbeEvidence::Superseded,
+                    );
+                }
                 continue;
-            }
-            if verdict != "rejected" && verdict != "needs_login" {
-                // 补偿上游目录响应慢或临时不可达：稍后重新核验，不能重开登录。
-                // `browser_disabled` 同样走退避，不能每轮都以基准间隔重试。
-                continue;
-            }
-            if state.config.browser_disabled {
+            };
+            // Unavailable or malformed catalogs follow the existing recheck
+            // schedule. Only current missing or explicitly rejected credentials log in.
+            if !needs_login || state.config.browser_disabled {
                 continue;
             }
             let budget_limit = state

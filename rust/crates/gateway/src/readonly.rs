@@ -320,13 +320,26 @@ fn parse_upstream_response(raw: &[u8]) -> Result<UpstreamResponse, UpstreamFailu
             headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
         }
     }
-    let mut body = raw[header_end + 4..].to_vec();
-    if headers
+    let body = &raw[header_end + 4..];
+    let body = if headers
         .get("transfer-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
     {
-        body = decode_chunked(&body)?;
-    }
+        decode_chunked(body)?
+    } else if let Some(length) = headers
+        .get("content-length")
+        .filter(|_| !matches!(status, 100..=199 | 204 | 304))
+    {
+        let length = length
+            .parse::<usize>()
+            .map_err(|_| UpstreamFailure::ConnectionError)?;
+        // JSON can be parseable even though the declared body ended early.
+        body.get(..length)
+            .ok_or(UpstreamFailure::ConnectionError)?
+            .to_vec()
+    } else {
+        body.to_vec()
+    };
     Ok(UpstreamResponse {
         status,
         headers,
@@ -406,6 +419,8 @@ struct BearerRejection {
 pub struct ProxyState {
     pub base_url: String,
     bearer: Arc<Mutex<String>>,
+    // Serializes credential publication with committing a catalog observation.
+    credential_revision: Mutex<u64>,
     local_recovery: bool,
     bearer_rejection: Mutex<Option<BearerRejection>>,
     verified_bearers: Mutex<VecDeque<VerifiedBearer>>,
@@ -450,6 +465,7 @@ impl ProxyState {
         Ok(Self {
             base_url: config.upstream_base_url.clone(),
             bearer,
+            credential_revision: Mutex::new(0),
             local_recovery: config.role == Role::Local,
             bearer_rejection: Mutex::new(None),
             verified_bearers: Mutex::new(VecDeque::new()),
@@ -702,89 +718,126 @@ impl ProxyState {
     /// upstream fault record is updated here, and the response shape stays the
     /// frozen readiness contract.
     pub fn readiness_snapshot_from(&self, source: FaultSource) -> (bool, Value) {
-        let observation = self.classify_credential(matches!(source, FaultSource::BackgroundProbe));
-        let (verdict, reason, upstream_status) = (
-            observation.verdict,
-            observation.reason,
-            observation.upstream_status,
-        );
-        let reachability = match reason {
-            Some("timeout") | Some("network_error") => "unreachable",
-            _ if verdict == "needs_login" => "unknown",
-            _ if upstream_status.is_some() => "ok",
-            _ => "unknown",
+        let render = |observation: &CredentialObservation| {
+            let ready = observation.is_valid();
+            (
+                ready,
+                json!({
+                    "status": if ready { "ready" } else { "not_ready" },
+                    "authentication": observation.verdict,
+                    "reason": observation.reason,
+                    "upstream_status": observation.upstream_status,
+                    "upstream": self.config_summary(),
+                    "upstream_reachability": self.upstream_snapshot(),
+                }),
+            )
         };
-        self.record_reachability(reachability, reason, upstream_status);
-        if verdict == "unknown" && observation.summary.as_deref() == Some(NO_HEALTHY_UPSTREAM) {
-            self.observe_business_failure(observation.summary.as_deref());
-        }
-        self.faults.record_probe(
-            source,
-            observation.result_label(),
-            upstream_status,
-            observation.summary,
-            None,
-        );
-        let ready = verdict == "valid";
-        (
-            ready,
-            json!({
-                "status": if ready { "ready" } else { "not_ready" },
-                "authentication": verdict,
-                "reason": reason,
-                "upstream_status": upstream_status,
-                "upstream": self.config_summary(),
-                "upstream_reachability": self.upstream_snapshot(),
-            }),
+        self.observe_catalog(source, false, render)
+            .unwrap_or_else(|| render(&CredentialObservation::superseded()))
+    }
+
+    /// Apply a current catalog observation to each consumer while credential
+    /// publication is excluded. The upstream I/O runs outside this boundary.
+    pub(crate) fn observe_catalog<T>(
+        &self,
+        source: FaultSource,
+        shared_recheck: bool,
+        apply: impl FnOnce(&CredentialObservation) -> T,
+    ) -> Option<T> {
+        self.with_catalog_probe(
+            source == FaultSource::BackgroundProbe,
+            |observation| {
+                let reachability = match observation.reason {
+                    Some("timeout" | "network_error") => "unreachable",
+                    _ if observation.upstream_status.is_some() => "ok",
+                    _ => "unknown",
+                };
+                self.record_reachability(
+                    reachability,
+                    observation.reason,
+                    observation.upstream_status,
+                );
+                // The shared recheck applies this fault when it completes its
+                // generation. Registering it here would replace that generation.
+                if !shared_recheck && observation.confirms_outage() {
+                    self.observe_business_failure(observation.summary.as_deref());
+                }
+                self.record_catalog_fault(source, observation);
+                apply(observation)
+            },
         )
     }
 
-    fn classify_credential(&self, remember_rejection: bool) -> CredentialObservation {
-        let credential = self.upstream_credential();
-        if credential.value.is_empty() {
-            return self.record_credential_observation(CredentialObservation {
+    fn record_catalog_fault(&self, source: FaultSource, observation: &CredentialObservation) {
+        self.faults.record_probe(
+            source,
+            observation.result_label(),
+            observation.upstream_status,
+            observation.summary.clone(),
+            None,
+        );
+    }
+
+    fn with_catalog_probe<T>(
+        &self,
+        remember_rejection: bool,
+        apply: impl FnOnce(&CredentialObservation) -> T,
+    ) -> Option<T> {
+        let (mut revision, mut credential) = {
+            let revision = self.credential_revision.lock().expect("credential revision");
+            (*revision, self.upstream_credential())
+        };
+        let mut observation = self.probe_credential(&credential.value);
+        if credential.api_key && observation.verdict == "rejected" {
+            // Preserve API key fallback, while allowing only the current key
+            // to change the preferred credential.
+            let mut current = self.credential_revision.lock().expect("credential revision");
+            if *current != revision || self.upstream_credential() != credential {
+                return None;
+            }
+            self.reject_api_key(&mut current);
+            if let Some(summary) = observation.summary.clone() {
+                self.record_auth_rejection(observation.upstream_status.unwrap_or(0), Some(summary));
+            }
+            revision = *current;
+            credential = self.upstream_credential();
+            drop(current);
+            if !credential.value.is_empty() {
+                observation = self.probe_credential(&credential.value);
+            }
+        }
+        let current = self.credential_revision.lock().expect("credential revision");
+        let stale = self.local_recovery
+            && (*current != revision || self.upstream_credential() != credential);
+        if !credential.api_key && observation.verdict == "rejected" {
+            if let Some(status) = observation.upstream_status {
+                // Keep the old bearer's lifecycle log even when its result
+                // cannot be applied to the active credential.
+                if !self.observe_bearer_rejection(
+                    &credential.value,
+                    status,
+                    remember_rejection && !stale,
+                ) {
+                    return None;
+                }
+            }
+        }
+        if stale {
+            return None;
+        }
+        self.record_credential_observation(&observation);
+        Some(apply(&observation))
+    }
+
+    fn probe_credential(&self, credential: &str) -> CredentialObservation {
+        if credential.is_empty() {
+            return CredentialObservation {
                 verdict: "needs_login",
                 reason: Some("no_local_credential"),
                 upstream_status: None,
                 summary: None,
-            });
-        }
-        let mut observation = self.probe_credential(&credential.value);
-        let mut used_credential = credential;
-        if used_credential.api_key && observation.verdict == "rejected" {
-            // An operator-saved API key may be stale. It must never wedge the
-            // gateway: mark it rejected for evidence, then let the JWT bearer
-            // try the same probe once.
-            self.mark_api_key_rejected();
-            if let Some(summary) = observation.summary.clone() {
-                self.record_auth_rejection(observation.upstream_status.unwrap_or(0), Some(summary));
-            }
-            let bearer = self.bearer();
-            if !bearer.is_empty() {
-                observation = self.probe_credential(&bearer);
-                used_credential = UpstreamCredential { value: bearer, api_key: false };
-            }
-        }
-        let stale_success = self.recovery.is_some()
-            && observation.verdict == "valid"
-            && self.upstream_credential() != used_credential;
-        let stale_rejection = !used_credential.api_key
-            && observation.verdict == "rejected"
-            && observation.upstream_status.is_some_and(|status| {
-                !self.observe_bearer_rejection(&used_credential.value, status, remember_rejection)
-            });
-        if stale_success || stale_rejection {
-            return CredentialObservation {
-                verdict: "unknown",
-                reason: Some("credential_changed"),
-                upstream_status: None,
-                summary: None,
             };
         }
-        self.record_credential_observation(observation)
-    }
-
-    fn probe_credential(&self, credential: &str) -> CredentialObservation {
         match self.upstream.request(
             "GET",
             "/api/models",
@@ -857,12 +910,9 @@ impl ProxyState {
         }
     }
 
-    fn record_credential_observation(
-        &self,
-        observation: CredentialObservation,
-    ) -> CredentialObservation {
+    fn record_credential_observation(&self, observation: &CredentialObservation) {
         let now = epoch_now();
-        if observation.verdict == "valid" {
+        if observation.is_valid() {
             *self.last_valid_epoch.lock().expect("last valid poisoned") = Some(now);
         }
         *self
@@ -875,7 +925,6 @@ impl ProxyState {
             upstream_status: observation.upstream_status,
             summary: observation.summary.clone(),
         });
-        observation
     }
 
     pub fn version(&self) -> Result<Value, GatewayError> {
@@ -1062,7 +1111,8 @@ impl ProxyState {
 
     /// Whether the current bearer is accepted right now.
     pub fn credential_valid(&self) -> bool {
-        self.classify_credential(false).verdict == "valid"
+        self.with_catalog_probe(false, |observation| observation.is_valid())
+            .unwrap_or(false)
     }
 
     /// Publish the next periodic check as an interval from now.
@@ -1209,13 +1259,25 @@ impl ProxyState {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
-        *self.api_key.lock().expect("api key poisoned") = normalized;
-        self.api_key_rejected.store(false, Ordering::SeqCst);
+        let mut revision = self.credential_revision.lock().expect("credential revision");
+        let mut stored = self.api_key.lock().expect("api key poisoned");
+        let was_rejected = self.api_key_rejected.swap(false, Ordering::SeqCst);
+        if *stored != normalized || was_rejected {
+            *revision = revision.wrapping_add(1);
+        }
+        *stored = normalized;
     }
 
     /// Mark the operator-saved API key as rejected by the upstream.
     pub fn mark_api_key_rejected(&self) {
-        self.api_key_rejected.store(true, Ordering::SeqCst);
+        let mut revision = self.credential_revision.lock().expect("credential revision");
+        self.reject_api_key(&mut revision);
+    }
+
+    fn reject_api_key(&self, revision: &mut u64) {
+        if !self.api_key_rejected.swap(true, Ordering::SeqCst) {
+            *revision = revision.wrapping_add(1);
+        }
     }
 
     /// Whether an operator-saved API key exists (never its value).
@@ -1280,13 +1342,15 @@ impl ProxyState {
 
     /// Publish a newly committed credential into the running process.
     pub fn set_bearer(&self, token: &str) {
+        let mut revision = self.credential_revision.lock().expect("credential revision");
         let mut bearer = self.bearer.lock().expect("bearer poisoned");
-        self.replace_bearer(&mut bearer, token);
+        self.replace_bearer(&mut bearer, token, &mut revision);
     }
 
-    fn replace_bearer(&self, bearer: &mut String, token: &str) {
+    fn replace_bearer(&self, bearer: &mut String, token: &str, revision: &mut u64) {
         if bearer.as_str() != token {
             *bearer = token.to_string();
+            *revision = revision.wrapping_add(1);
             *self.bearer_rejection.lock().expect("bearer rejection poisoned") = None;
         }
     }
@@ -1298,21 +1362,20 @@ impl ProxyState {
 
     /// The `/admin/auth/verify` single-shot observation.
     pub fn verify_snapshot(&self) -> Value {
-        let observation = self.classify_credential(false);
-        self.faults.record_probe(
-            FaultSource::ActiveProbe,
-            observation.result_label(),
-            observation.upstream_status,
-            observation.summary,
-            None,
-        );
-        json!({
-            "verify": observation.verdict,
-            "reason": observation.reason,
-            "upstream_status": observation.upstream_status,
-            "checked_epoch": epoch_now() as u64,
-            "note": "single-shot upstream /api/models probe; auth state and model cache untouched",
+        let render = |observation: &CredentialObservation| {
+            json!({
+                "verify": observation.verdict,
+                "reason": observation.reason,
+                "upstream_status": observation.upstream_status,
+                "checked_epoch": epoch_now() as u64,
+                "note": "single-shot upstream /api/models probe; auth state and model cache untouched",
+            })
+        };
+        self.with_catalog_probe(false, |observation| {
+            self.record_catalog_fault(FaultSource::ActiveProbe, observation);
+            render(observation)
         })
+        .unwrap_or_else(|| render(&CredentialObservation::superseded()))
     }
 
     /// One billed context-probe request against the upstream chat endpoint.
@@ -1374,14 +1437,52 @@ impl ProxyState {
     }
 }
 
-struct CredentialObservation {
-    verdict: &'static str,
-    reason: Option<&'static str>,
-    upstream_status: Option<u16>,
+pub(crate) struct CredentialObservation {
+    pub(crate) verdict: &'static str,
+    pub(crate) reason: Option<&'static str>,
+    pub(crate) upstream_status: Option<u16>,
     summary: Option<String>,
 }
 
 impl CredentialObservation {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.verdict == "valid"
+    }
+
+    pub(crate) fn needs_login(&self) -> bool {
+        matches!(self.verdict, "rejected" | "needs_login")
+    }
+
+    fn superseded() -> Self {
+        Self {
+            verdict: "unknown",
+            reason: Some("credential_changed"),
+            upstream_status: None,
+            summary: None,
+        }
+    }
+
+    fn confirms_outage(&self) -> bool {
+        self.verdict == "unknown" && self.summary.as_deref() == Some(NO_HEALTHY_UPSTREAM)
+    }
+
+    pub(crate) fn recovery_evidence(&self) -> crate::upstream_recovery::ProbeEvidence {
+        use crate::upstream_recovery::ProbeEvidence;
+        match self.verdict {
+            "valid" => ProbeEvidence::Valid,
+            "unknown"
+                if self.confirms_outage()
+                    || matches!(
+                        self.reason,
+                        Some("upstream_5xx" | "timeout" | "network_error" | "invalid_catalog_shape")
+                    ) =>
+            {
+                ProbeEvidence::Unavailable
+            }
+            _ => ProbeEvidence::Inconclusive,
+        }
+    }
+
     fn result_label(&self) -> &'static str {
         if self.verdict == "valid" {
             "valid"
@@ -1403,14 +1504,19 @@ fn explicit_outage_summary(text: &str) -> Option<String> {
 
 impl CredentialSink for ProxyState {
     fn publish_credential(&self, token: &str, api_key: Option<&str>) {
-        self.set_bearer(token);
-        self.publish_login_api_key(api_key);
+        let mut revision = self.credential_revision.lock().expect("credential revision");
+        {
+            let mut bearer = self.bearer.lock().expect("bearer poisoned");
+            self.replace_bearer(&mut bearer, token, &mut revision);
+        }
+        self.publish_login_api_key(api_key, &mut revision);
     }
 
     fn publish_verified_credential(&self, token: &str, api_key: Option<&str>, login: VerifiedLogin) {
+        let mut revision = self.credential_revision.lock().expect("credential revision");
         {
             let mut bearer = self.bearer.lock().expect("bearer poisoned");
-            self.replace_bearer(&mut bearer, token);
+            self.replace_bearer(&mut bearer, token, &mut revision);
             if self.local_recovery && self.event_log.enabled() {
                 let issued_epoch = crate::auth_state::jwt_payload(token)
                     .and_then(|claims| claims.get("iat").and_then(Value::as_number).cloned());
@@ -1431,7 +1537,7 @@ impl CredentialSink for ProxyState {
                 }
             }
         }
-        self.publish_login_api_key(api_key);
+        self.publish_login_api_key(api_key, &mut revision);
     }
 
     fn credential_evidence(&self) -> CredentialEvidence {
@@ -1452,15 +1558,15 @@ impl CredentialSink for ProxyState {
 }
 
 impl ProxyState {
-    fn publish_login_api_key(&self, api_key: Option<&str>) {
+    fn publish_login_api_key(&self, api_key: Option<&str>, revision: &mut u64) {
         if let Some(api_key) = api_key {
             let api_key = api_key.trim();
             let mut stored = self.api_key.lock().expect("api key poisoned");
             let changed = stored.as_deref() != (!api_key.is_empty()).then_some(api_key);
             *stored = (!api_key.is_empty()).then(|| api_key.to_string());
-            drop(stored);
             if changed {
                 self.api_key_rejected.store(false, Ordering::SeqCst);
+                *revision = revision.wrapping_add(1);
             }
         }
         self.invalidate_models();

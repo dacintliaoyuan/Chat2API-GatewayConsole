@@ -86,10 +86,14 @@ impl Fixture {
     }
 
     fn call(&self, path: &str) -> UpstreamCall {
+        self.call_before(path, WAIT)
+    }
+
+    fn call_before(&self, path: &str, timeout: Duration) -> UpstreamCall {
         let call = self
             .calls
-            .recv_timeout(WAIT)
-            .expect("fake UM did not receive request");
+            .recv_timeout(timeout)
+            .unwrap_or_else(|err| panic!("fake UM did not receive {path}: {err}"));
         assert_eq!(
             call.path, path,
             "unexpected request to UM, body = {}",
@@ -99,7 +103,11 @@ impl Fixture {
     }
 
     fn assert_quiet(&self) {
-        match self.calls.recv_timeout(QUIET) {
+        self.assert_quiet_for(QUIET);
+    }
+
+    fn assert_quiet_for(&self, duration: Duration) {
+        match self.calls.recv_timeout(duration) {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => panic!("fake UM stopped"),
             Ok(call) => panic!("unexpected request to UM: {} {}", call.path, call.body),
@@ -121,6 +129,7 @@ impl Drop for Fixture {
 
 struct UpstreamCall {
     path: String,
+    authorization: Option<String>,
     body: Value,
     stream: TcpStream,
 }
@@ -135,6 +144,7 @@ impl UpstreamCall {
         let target = line.split_whitespace().nth(1).expect("HTTP request target");
         let path = target.split('?').next().expect("HTTP path").to_owned();
         let mut length = 0;
+        let mut authorization = None;
         loop {
             line.clear();
             if stream.read_line(&mut line)? == 0 || line == "\r\n" {
@@ -143,6 +153,8 @@ impl UpstreamCall {
             let (name, value) = line.split_once(':').expect("HTTP request header");
             if name.eq_ignore_ascii_case("content-length") {
                 length = value.trim().parse().expect("HTTP content length");
+            } else if name.eq_ignore_ascii_case("authorization") {
+                authorization = Some(value.trim().to_owned());
             }
         }
         let mut body = vec![0; length];
@@ -154,6 +166,7 @@ impl UpstreamCall {
         };
         Ok(Self {
             path,
+            authorization,
             body,
             stream: stream.into_inner(),
         })
@@ -171,6 +184,10 @@ impl UpstreamCall {
 
     fn catalog(self) {
         self.json(200, json!({"data": [{"id": "fixture-model"}]}));
+    }
+
+    fn raw(mut self, response: &[u8]) {
+        self.stream.write_all(response).expect("write raw response");
     }
 
     fn success(self) {
@@ -290,6 +307,77 @@ fn confirmed_outage_shares_a_probe_and_releases_only_one_request_until_a_success
 }
 
 #[test]
+fn a_truncated_catalog_cannot_report_ready_or_release_a_trial() {
+    const TRUNCATED: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n{\"data\":[]}";
+    const CLOSE_DELIMITED: &[u8] =
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"data\":[{\"id\":\"fixture-model\"}]}";
+    let directory = TempDir::new("um-upstream-catalog-truncated-");
+    let upstream = Fixture::start();
+    let worker = upstream.start_worker(&directory, WAIT);
+    let address = worker.addr();
+    report_confirmed_outage(&upstream, address);
+
+    let recheck = upstream.call(CATALOG_PATH);
+    let mut waiting = chat_client(address, "waiting for a complete catalog", false);
+    let readiness = thread::spawn(move || client_request(address, &ClientRequest::get("/ready")));
+    upstream.call(CATALOG_PATH).raw(TRUNCATED);
+    let readiness = readiness
+        .join()
+        .expect("readiness thread")
+        .expect("readiness response");
+
+    recheck.raw(TRUNCATED);
+    upstream.assert_quiet();
+    upstream.call(CATALOG_PATH).raw(CLOSE_DELIMITED);
+    let trial = upstream.call(CHAT_PATH);
+    assert_eq!(trial.marker(), "waiting for a complete catalog");
+    trial.success();
+    assert_eq!(response(&mut waiting).0, 200);
+    assert_eq!(readiness.status, 503);
+}
+
+#[test]
+fn recovery_rechecks_each_new_credential_before_allowing_a_trial() {
+    let directory = TempDir::new("um-upstream-recovery-credential-");
+    let upstream = Fixture::start();
+    let worker = upstream.start_worker(&directory, WAIT);
+    report_confirmed_outage(&upstream, worker.addr());
+
+    let mut probe = upstream.call(CATALOG_PATH);
+    assert_eq!(probe.authorization, Some(format!("Bearer {STUB_TOKEN}")));
+    let mut waiting = chat_client(worker.addr(), "waiting", false);
+    upstream.assert_quiet();
+
+    // Give the old requests four different results. Each result arrives after
+    // a newer credential has been published and must leave admission waiting.
+    for (token, result) in [
+        ("fixture-replacement-a", None),
+        ("fixture-replacement-b", Some(503)),
+        ("fixture-replacement-c", Some(200)),
+        ("fixture-replacement-d", Some(401)),
+    ] {
+        worker.state().proxy.set_bearer(token);
+        match result {
+            None => drop(probe),
+            Some(503) => probe.unavailable(),
+            Some(200) => probe.catalog(),
+            Some(status) => probe.json(status, json!({"detail": "rejected"})),
+        }
+        // A current network or 5xx failure would wait at least one second.
+        probe = upstream.call_before(CATALOG_PATH, Duration::from_millis(750));
+        assert_eq!(probe.authorization, Some(format!("Bearer {token}")));
+    }
+
+    probe.catalog();
+    let trial = upstream.call(CHAT_PATH);
+    assert_eq!(trial.marker(), "waiting");
+    assert_eq!(trial.authorization.as_deref(), Some("Bearer fixture-replacement-d"));
+    trial.success();
+    assert_eq!(response(&mut waiting).0, 200);
+    upstream.assert_quiet();
+}
+
+#[test]
 fn ordinary_5xx_requires_a_shared_failed_recheck_before_requests_wait() {
     let directory = TempDir::new("um-upstream-recheck-");
     let upstream = Fixture::start();
@@ -311,8 +399,10 @@ fn ordinary_5xx_requires_a_shared_failed_recheck_before_requests_wait() {
     upstream.assert_quiet();
     recheck.unavailable();
 
-    let recheck = upstream.call(CATALOG_PATH);
+    // The first failed shared recheck gates business and backs off for one second.
+    upstream.assert_quiet_for(Duration::from_millis(750));
     let mut waiting = chat_client(address, "after confirmation", false);
+    let recheck = upstream.call(CATALOG_PATH);
     upstream.assert_quiet();
     recheck.catalog();
     let trial = upstream.call(CHAT_PATH);

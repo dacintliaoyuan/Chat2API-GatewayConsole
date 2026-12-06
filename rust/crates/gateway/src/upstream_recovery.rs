@@ -38,6 +38,13 @@ pub(crate) struct Recovery {
     changed: Condvar,
 }
 
+pub(crate) enum ProbeEvidence {
+    Valid,
+    Unavailable,
+    Inconclusive,
+    Superseded,
+}
+
 pub(crate) enum AdmissionError {
     Timeout,
     QueueFull,
@@ -100,36 +107,33 @@ impl Recovery {
         None
     }
 
-    pub(crate) fn finish_probe(
-        &self,
-        generation: u64,
-        valid: bool,
-        stale_credential: bool,
-        unavailable: bool,
-    ) {
+    pub(crate) fn finish_probe(&self, generation: u64, evidence: ProbeEvidence) {
         let mut state = self.state.lock().expect("upstream recovery state");
         state.probing = false;
         if state.generation != generation {
             return;
         }
-        if stale_credential {
-            state.next_probe = Some(Instant::now());
-        } else if valid {
-            state.phase = match state.phase {
-                Phase::Checking => Phase::Open,
-                Phase::Releasing => Phase::Releasing,
-                _ => Phase::Trial,
-            };
-            state.next_probe = None;
-            state.backoff = FIRST_RECHECK;
-        } else if unavailable || state.phase != Phase::Checking {
-            state.phase = Phase::Waiting;
-            state.generation = state.generation.wrapping_add(1);
-            state.next_probe = Some(Instant::now() + state.backoff);
-            state.backoff = (state.backoff * 2).min(MAX_RECHECK);
-        } else {
-            // Authentication evidence alone does not establish an outage.
-            state.phase = Phase::Open;
+        match evidence {
+            ProbeEvidence::Superseded => state.next_probe = Some(Instant::now()),
+            ProbeEvidence::Valid => {
+                state.phase = match state.phase {
+                    Phase::Checking => Phase::Open,
+                    Phase::Releasing => Phase::Releasing,
+                    _ => Phase::Trial,
+                };
+                state.next_probe = None;
+                state.backoff = FIRST_RECHECK;
+            }
+            ProbeEvidence::Inconclusive if state.phase == Phase::Checking => {
+                // Authentication evidence alone does not establish an outage.
+                state.phase = Phase::Open;
+            }
+            ProbeEvidence::Unavailable | ProbeEvidence::Inconclusive => {
+                state.phase = Phase::Waiting;
+                state.generation = state.generation.wrapping_add(1);
+                state.next_probe = Some(Instant::now() + state.backoff);
+                state.backoff = (state.backoff * 2).min(MAX_RECHECK);
+            }
         }
         self.changed.notify_all();
     }
