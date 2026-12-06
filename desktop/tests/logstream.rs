@@ -528,17 +528,19 @@ fn a_recovered_file_backfills_without_duplicating_the_kept_window() {
     assert_eq!(error, LogReadError::Missing);
     assert_eq!(texts(&stream), vec!["a"]);
 
-    append(&path, "a\nb\n");
+    // A changed prefix signals rotation even without a platform file ID.
+    append(&path, "b\na\n");
     let outcome = stream.poll().expect("poll recovered log");
+    assert!(outcome.reset);
     assert_eq!(
         outcome
             .appended
             .iter()
             .map(|line| line.entry.text.as_str())
             .collect::<Vec<_>>(),
-        vec!["a", "b"]
+        vec!["b", "a"]
     );
-    assert_eq!(texts(&stream), vec!["a", "b"]);
+    assert_eq!(texts(&stream), vec!["b", "a"]);
 }
 
 #[test]
