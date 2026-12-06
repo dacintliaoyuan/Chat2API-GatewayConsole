@@ -4126,13 +4126,15 @@ test("primary action: clicking 启动 turns the same button into 启动中…（
   });
   const state = { running: false, operations: [], posts: [] };
   const stepNote = "服务启动已受理，等待运行确认";
-  await context.route("**/*", (route) => {
+  const startReply = Promise.withResolvers();
+  await context.route("**/*", async (route) => {
     const req = route.request();
     const url = new URL(req.url());
     if (url.origin !== ORIGIN) return route.abort();
     if (req.method() !== "GET" && req.method() !== "HEAD") {
       const body = JSON.parse(req.postData() || "{}");
       state.posts.push(body);
+      await startReply.promise;
       return route.fulfill({
         status: 200,
         contentType: "application/json",
@@ -4164,10 +4166,10 @@ test("primary action: clicking 启动 turns the same button into 启动中…（
             id: "op-start",
             action: "service.start",
             target: "share",
-            state: "succeeded",
+            state: state.running ? "succeeded" : "running",
             created_at: Math.floor(Date.now() / 1000),
-            finished_at: Math.floor(Date.now() / 1000),
-            result: { state: "running" },
+            finished_at: state.running ? Math.floor(Date.now() / 1000) : null,
+            result: state.running ? { state: "running" } : null,
             steps: [{ at: Math.floor(Date.now() / 1000), note: stepNote }],
           },
         }),
@@ -4277,6 +4279,9 @@ test("primary action: clicking 启动 turns the same button into 启动中…（
     );
     const stage = page.locator("[data-cloud-primary-stage]");
     await stage.waitFor({ timeout: 10000 });
+    assert.equal((await stage.innerText()).trim(), "已提交，等待后端受理");
+    startReply.resolve();
+    await stage.filter({ hasText: stepNote }).waitFor({ timeout: 10000 });
     assert.match(await stage.innerText(), new RegExp(stepNote));
     assert.equal(
       await page.locator('[data-cloud-primary="stop"]').count(),
@@ -4316,6 +4321,7 @@ test("primary action: clicking 启动 turns the same button into 启动中…（
       "完成后的停止按钮仍带启动阶段说明"
     );
   } finally {
+    startReply.resolve();
     await browser.close();
   }
 });
