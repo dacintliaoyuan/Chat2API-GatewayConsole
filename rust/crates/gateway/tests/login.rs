@@ -766,13 +766,26 @@ fn an_openwebui_retry_survives_restart_until_a_valid_probe() {
     watch(&service);
     assert_eq!(factory.requests().len(), 1);
     assert_eq!(service.status()["openwebui_retry_pending"], true);
-    let verification = service.status()["latest_verification"].clone();
+    let mut verification = service.status()["latest_verification"].clone();
     assert_eq!(verification["upstream_status"], 401);
-    assert!(verification["checked_epoch"].is_number());
+    let checked_epoch = verification["checked_epoch"]
+        .take()
+        .as_f64()
+        .expect("verification timestamp");
     drop(service);
 
     let (service, factory) = start();
-    assert_eq!(service.status()["latest_verification"], verification);
+    let mut restored = service.status()["latest_verification"].clone();
+    let restored_epoch = restored["checked_epoch"]
+        .take()
+        .as_f64()
+        .expect("restored verification timestamp");
+    assert_eq!(restored, verification);
+    // JSON decoding may round the epoch to the adjacent f64.
+    assert!(
+        (restored_epoch - checked_epoch).abs() < 1e-6,
+        "verification timestamp changed on restart: {checked_epoch} -> {restored_epoch}"
+    );
     watch(&service);
     assert_eq!(factory.requests().len(), 0);
     service.note_probe("rejected", None, Some(401));
