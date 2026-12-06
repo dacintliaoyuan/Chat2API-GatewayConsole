@@ -7,43 +7,68 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+        id: source
 
       - uses: actions/setup-python@v5
+        id: python
         with:
           python-version: "3.14"
 
       - uses: actions/setup-node@v4
+        id: node
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: web/package-lock.json
 
       - name: Install Python dependencies
+        id: python-deps
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
         run: python -m pip install --upgrade pip requests ruff cryptography PyYAML
 
+      - name: Install web dependencies
+        id: web-deps
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        working-directory: web
+        run: npm ci
+
+      - name: Fast checks and frontend contracts
+        if: ${{ !cancelled() && steps.python-deps.outcome == 'success' && steps.web-deps.outcome == 'success' }}
+        run: bash scripts/check.sh
+
+      - name: Full Python suite
+        if: ${{ !cancelled() && steps.python-deps.outcome == 'success' && steps.web-deps.outcome == 'success' }}
+        run: python -m unittest discover -s tests -p "test_*.py"
+
       - name: Install Linux desktop build dependencies
+        id: desktop-deps
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libfontconfig-dev
 
-      - name: Install web dependencies
-        working-directory: web
-        run: npm ci
-
-      - name: Fast checks, frontend gates and the full Python suite
-        run: bash scripts/check.sh --full
+      - name: Desktop tests
+        if: ${{ !cancelled() && steps.desktop-deps.outcome == 'success' }}
+        timeout-minutes: 25
+        run: bash scripts/check-desktop.sh --no-fail-fast
 
       - name: Cloud console gate
+        if: ${{ !cancelled() && steps.web-deps.outcome == 'success' }}
         working-directory: web
         run: npm run check:cloud-console
 
       - name: Install Chromium for production console gate
+        id: chromium
+        if: ${{ !cancelled() && steps.web-deps.outcome == 'success' }}
         working-directory: web
         run: npx playwright install --with-deps --only-shell chromium
 
       - name: Local production console direct-link gate
+        if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
         working-directory: web
         env:
           CONSOLE_PRODUCTION_BUILD: '1'
@@ -55,6 +80,7 @@ jobs:
 
   rust:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
