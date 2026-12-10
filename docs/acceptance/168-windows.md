@@ -218,3 +218,5 @@ Method: design review only (detector not applicable, native platform)
 | `bash scripts/check-rust.sh` | **1058 passed / 1 failed / 9 ignored**；失败为 `um-console::the_real_powershell_entry_covers_running_stopped_repeated_and_conflict`，原因 `进程归属无法确认（PID 26756,56764）`：这两个 `pwsh` 是验收脚本遗留、当前 shell 无权限终止；`rust/` 自 `5cbfc94` 起未改动，既有 `check-rust.sh` 在 `7ac11af` 曾 1059 passed / 0 failed |
 
 环境阻塞：需关闭上述两个遗留 `pwsh` 进程（或重启）后重跑 `bash scripts/check-rust.sh`；这不涉及本次代码改动。
+
+补充（无沙箱复跑）：在关闭沙箱的 `bash scripts/check-rust.sh` 中，该测试仍报同一 `进程归属无法确认（PID 26756,56764）`。这两个 `pwsh` 的父进程是 `svchost.exe`（PID 4140），属于本机系统/验收脚本残留，`taskkill` 与 `Stop-Process` 均返回「拒绝访问」；它们命令行不可读，被运行时脚本按 fail-closed 归为 Unconfirmed。最小解除条件：由有权限的会话关闭这两个进程或重启后重跑 `bash scripts/check-rust.sh`，预期 1059 passed / 0 failed。
