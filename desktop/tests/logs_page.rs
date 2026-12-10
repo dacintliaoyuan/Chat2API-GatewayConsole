@@ -1,0 +1,516 @@
+//! Window-level tests for the run-log page (#172).
+//!
+//! The page owns three sub-tabs: the live tail, the gateway history read and the
+//! read-only UM login rounds. The live tab polls a temporary service log; the other
+//! two read through injected fake clients so a test never needs a live gateway.
+
+mod common;
+
+use std::collections::{HashSet, VecDeque};
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    px, size, AnyWindowHandle, AppContext, Entity, TestAppContext, VisualTestContext, Window,
+};
+use serde_json::{json, Value};
+
+use um_desktop::account::LoadOutcome;
+use um_desktop::app::pages::logs::{LogSources, LogsPage, LogsTab};
+use um_desktop::app::services::Services;
+use um_desktop::config::{self, DesktopConfig};
+use um_desktop::gateway::{ControlToken, GatewayState, GatewayStatus, InstancePaths};
+use um_desktop::log_history::{HistoryClient, HistoryQuery};
+use um_desktop::login_rounds::{LoginRoundsApi, LoginRoundsQuery, LoginRoundsView};
+
+use common::TempDir;
+
+fn services(dir: &TempDir) -> Arc<Services> {
+    let paths = InstancePaths::under(dir.path());
+    paths.ensure_dirs().expect("instance dirs");
+    fs::write(&paths.control_token, format!("{}\n", "a".repeat(64))).expect("control token");
+    let status = GatewayStatus {
+        state: GatewayState::Stopped,
+        port: 7999,
+        base_url: paths.base_url(7999),
+        supervision_log: paths.supervision_log.clone(),
+    };
+    Arc::new(Services::new(
+        paths,
+        None,
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+        Arc::new(Mutex::new(status)),
+        Arc::new(Mutex::new(None)),
+    ))
+}
+
+fn open_logs_window(
+    cx: &mut TestAppContext,
+    services: Arc<Services>,
+    sources: LogSources,
+) -> (VisualTestContext, Entity<LogsPage>) {
+    let mut content = None;
+    let build = |window: &mut Window, cx: &mut gpui_kit::Context<Root>| {
+        let page = cx.new(|cx| LogsPage::new_with_sources(cx, services.clone(), sources.clone()));
+        content = Some(page.clone());
+        Root::new(page, window, cx)
+    };
+    let window = cx.open_window(size(px(1060.), px(720.)), build);
+    let handle: AnyWindowHandle = window.into();
+    (
+        VisualTestContext::from_window(handle, cx),
+        content.expect("the page builder ran"),
+    )
+}
+
+fn with_page<R>(
+    cx: &mut TestAppContext,
+    page: &Entity<LogsPage>,
+    f: impl FnOnce(&LogsPage) -> R,
+) -> R {
+    cx.update(|app| f(page.read(app)))
+}
+
+fn append(path: &Path, text: &str) {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("open log for append");
+    file.write_all(text.as_bytes()).expect("append log");
+}
+
+struct FakeHistory {
+    responses: Mutex<VecDeque<Result<Value, String>>>,
+    calls: Mutex<Vec<HistoryQuery>>,
+}
+
+impl FakeHistory {
+    fn new(responses: Vec<Result<Value, String>>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into()),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<HistoryQuery> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl HistoryClient for FakeHistory {
+    fn read_history(
+        &self,
+        _base_url: &str,
+        _token: &ControlToken,
+        query: &HistoryQuery,
+    ) -> Result<Value, String> {
+        self.calls.lock().unwrap().push(query.clone());
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Err("fake history exhausted".to_string()))
+    }
+}
+
+struct FakeRounds {
+    responses: Mutex<VecDeque<Result<Value, String>>>,
+    urls: Mutex<Vec<String>>,
+}
+
+impl FakeRounds {
+    fn new(responses: Vec<Result<Value, String>>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into()),
+            urls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl LoginRoundsApi for FakeRounds {
+    fn get_json(&self, url: &str, _token: &str) -> Result<Value, String> {
+        self.urls.lock().unwrap().push(url.to_string());
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Err("fake rounds exhausted".to_string()))
+    }
+}
+
+fn history_line(key: &str, level: &str, text: &str) -> Value {
+    json!({
+        "key": key,
+        "at": 1_765_000_000_000i64,
+        "level": level,
+        "source": "chat2api",
+        "text": text,
+    })
+}
+
+fn history_page(lines: Vec<Value>, earlier: Value) -> Value {
+    json!({
+        "status": "ok",
+        "lines": lines,
+        "sources": ["chat2api", "gateway"],
+        "earlier": earlier,
+    })
+}
+
+fn round(key: &str, round: u64) -> Value {
+    json!({
+        "key": key,
+        "runId": key,
+        "round": round,
+        "state": "completed",
+        "triggerSource": "auth_watch",
+        "driver": "native",
+        "visible": false,
+        "startedAt": 1_765_000_000_000i64,
+        "endedAt": 1_765_000_060_000i64,
+        "submitCount": 1,
+        "outcome": "restored",
+        "reason": "duo_approved",
+        "detail": "openwebui_login_button",
+        "upstreamStatus": 200,
+        "evidenceVerdict": "valid",
+        "rejectedBeforeExpiryStatus": null,
+    })
+}
+
+fn rounds_payload(rounds: Vec<Value>) -> Value {
+    json!({
+        "status": "ok",
+        "rounds": rounds,
+        "truncated": false,
+        "scope": "本机实例 UM 登录轮次历史（最近 7 天 / 4 MiB）· 只读，不触发探测或登录",
+    })
+}
+
+fn sources(history: Arc<FakeHistory>, rounds: Arc<FakeRounds>) -> LogSources {
+    LogSources {
+        history,
+        login_rounds: rounds,
+    }
+}
+
+#[gpui_kit::test]
+fn live_stream_backfills_incrementally_without_duplicates(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-live-incremental");
+    let services = services(&dir);
+    let log = services.paths.service_log.clone();
+    fs::create_dir_all(log.parent().unwrap()).expect("log dir");
+    fs::write(&log, "line-1\nline-2\n").expect("seed log");
+    let (mut window, page) = open_logs_window(
+        cx,
+        services.clone(),
+        sources(
+            Arc::new(FakeHistory::new(Vec::new())),
+            Arc::new(FakeRounds::new(Vec::new())),
+        ),
+    );
+    window.update(|window, cx| window.render_frame(cx));
+
+    page.update(cx, |page, cx| page.refresh_now(cx));
+    assert_eq!(with_page(cx, &page, |page| page.live_rows().len()), 2);
+    assert!(with_page(cx, &page, |page| page.follow()));
+
+    page.update(cx, |page, cx| page.refresh_now(cx));
+    assert_eq!(
+        with_page(cx, &page, |page| page.live_rows().len()),
+        2,
+        "a poll without new bytes must not duplicate rows"
+    );
+
+    append(&log, "line-3\n");
+    page.update(cx, |page, cx| page.refresh_now(cx));
+    let rows = with_page(cx, &page, |page| page.live_rows().to_vec());
+    assert_eq!(rows.len(), 3);
+    let ids: Vec<_> = rows.iter().map(|line| line.id).collect();
+    let unique: HashSet<_> = ids.iter().copied().collect();
+    assert_eq!(ids.len(), unique.len(), "line ids must stay unique");
+
+    services.set_paused(true);
+    append(&log, "line-4\n");
+    page.update(cx, |page, cx| page.refresh_now(cx));
+    assert_eq!(
+        with_page(cx, &page, |page| page.live_rows().len()),
+        3,
+        "a hidden window must pause live polling"
+    );
+
+    services.set_paused(false);
+    page.update(cx, |page, cx| page.refresh_now(cx));
+    assert_eq!(
+        with_page(cx, &page, |page| page.live_rows().len()),
+        4,
+        "restoring the window must backfill from the last offset"
+    );
+}
+
+#[gpui_kit::test]
+fn scrolling_up_pauses_follow_and_the_new_log_button_resumes_it(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-live-follow");
+    let services = services(&dir);
+    let log = services.paths.service_log.clone();
+    fs::create_dir_all(log.parent().unwrap()).expect("log dir");
+    let mut text = String::new();
+    for index in 0..60 {
+        text.push_str(&format!("line-{index}\n"));
+    }
+    fs::write(&log, text).expect("seed log");
+    let (mut window, page) = open_logs_window(
+        cx,
+        services,
+        sources(
+            Arc::new(FakeHistory::new(Vec::new())),
+            Arc::new(FakeRounds::new(Vec::new())),
+        ),
+    );
+    window.update(|window, cx| window.render_frame(cx));
+    page.update(cx, |page, cx| page.refresh_now(cx));
+    window.update(|window, cx| window.render_frame(cx));
+    assert!(with_page(cx, &page, |page| page.follow()));
+
+    page.update(cx, |page, cx| page.pause_follow(cx));
+    assert!(
+        !with_page(cx, &page, |page| page.follow()),
+        "scrolling up must pause following the tail"
+    );
+
+    append(&log, "new-1\nnew-2\n");
+    page.update(cx, |page, cx| page.refresh_now(cx));
+    window.update(|window, cx| window.render_frame(cx));
+    assert_eq!(with_page(cx, &page, |page| page.new_count()), 2);
+
+    let (visible, label) = window.update(|window, _cx| {
+        let follow = window.find("logs-live-follow");
+        (
+            follow.visible(),
+            follow.label().unwrap_or_default().to_string(),
+        )
+    });
+    assert!(visible);
+    assert!(
+        label.contains("有新日志"),
+        "the floating button must name the new lines"
+    );
+    window.update(|window, cx| window.click("logs-live-follow-button", cx));
+    assert!(with_page(cx, &page, |page| page.follow()));
+    assert_eq!(with_page(cx, &page, |page| page.new_count()), 0);
+}
+
+#[gpui_kit::test]
+fn history_filters_pages_and_retries_without_losing_rows(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-history");
+    let services = services(&dir);
+    let history = Arc::new(FakeHistory::new(vec![
+        Ok(history_page(
+            vec![
+                history_line("1", "error", "upstream timeout one"),
+                history_line("2", "info", "request ok"),
+            ],
+            json!("10"),
+        )),
+        Ok(history_page(
+            vec![history_line("1", "error", "upstream timeout one")],
+            json!("5"),
+        )),
+        Ok(history_page(
+            vec![history_line("3", "warn", "slow response three")],
+            Value::Null,
+        )),
+        Err("连接被拒绝".to_string()),
+        Ok(history_page(
+            vec![
+                history_line("1", "error", "upstream timeout one"),
+                history_line("2", "info", "request ok"),
+            ],
+            Value::Null,
+        )),
+    ]));
+    let (mut window, page) = open_logs_window(
+        cx,
+        services,
+        sources(history.clone(), Arc::new(FakeRounds::new(Vec::new()))),
+    );
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, cx| window.click("logs-tab-history", cx));
+    window.cx.run_until_parked();
+    assert_eq!(with_page(cx, &page, |page| page.history_rows().len()), 2);
+    window.update(|window, _cx| {
+        assert!(window.find("logs-history-earlier").visible());
+    });
+
+    window.update(|window, cx| window.click("logs-history-level-error", cx));
+    window.cx.run_until_parked();
+    assert_eq!(with_page(cx, &page, |page| page.history_rows().len()), 1);
+
+    window.update(|window, cx| window.click("logs-history-earlier", cx));
+    window.cx.run_until_parked();
+    assert_eq!(
+        with_page(cx, &page, |page| page.history_rows().len()),
+        2,
+        "an older page appends without duplicating rows"
+    );
+
+    window.update(|window, cx| window.click("logs-history-refresh", cx));
+    window.cx.run_until_parked();
+    let view = with_page(cx, &page, |page| page.history_view().cloned()).expect("history view");
+    assert!(view.status.contains("读取失败"), "{}", view.status);
+    assert_eq!(
+        with_page(cx, &page, |page| page.history_rows().len()),
+        2,
+        "a failed read keeps the previous rows"
+    );
+
+    window.update(|window, cx| window.click("logs-history-retry", cx));
+    window.cx.run_until_parked();
+    assert_eq!(with_page(cx, &page, |page| page.history_rows().len()), 2);
+
+    window.update(|window, cx| window.click("logs-history-keyword", cx));
+    window.update(|window, cx| window.input("timeout", cx));
+    assert_eq!(
+        with_page(cx, &page, |page| page.history_rows().len()),
+        1,
+        "the keyword filters the page rows on the client"
+    );
+
+    let calls = history.calls();
+    assert_eq!(calls.len(), 5);
+    assert!(calls[0].cursor.is_none());
+    assert_eq!(calls[1].levels.mask(), config::LogLevels::ERROR);
+    assert_eq!(calls[2].cursor.as_deref(), Some("5"));
+    assert!(calls[3].cursor.is_none());
+}
+
+#[gpui_kit::test]
+fn login_rounds_load_empty_and_retry_with_reasons(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-rounds");
+    let services = services(&dir);
+    let rounds = Arc::new(FakeRounds::new(vec![
+        Ok(rounds_payload(vec![
+            round("run-1:1", 1),
+            round("run-2:2", 2),
+        ])),
+        Ok(rounds_payload(Vec::new())),
+        Ok(json!({
+            "status": "unconfigured",
+            "error": "login_history_unconfigured",
+        })),
+        Err("连接被拒绝".to_string()),
+        Ok(rounds_payload(vec![round("run-1:1", 1)])),
+    ]));
+    let (mut window, page) = open_logs_window(
+        cx,
+        services,
+        sources(Arc::new(FakeHistory::new(Vec::new())), rounds.clone()),
+    );
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, cx| window.click("logs-tab-rounds", cx));
+    window.cx.run_until_parked();
+    assert_eq!(with_page(cx, &page, |page| page.rounds_rows().len()), 2);
+
+    page.update(cx, |page, cx| {
+        page.set_rounds_query(
+            LoginRoundsQuery {
+                round: "9".to_string(),
+                q: String::new(),
+            },
+            cx,
+        );
+    });
+    window.cx.run_until_parked();
+    assert!(with_page(cx, &page, |page| page.rounds_rows().is_empty()));
+    with_page(cx, &page, |page| match page.rounds_view() {
+        Some(LoginRoundsView::Loaded(loaded)) => {
+            assert_eq!(loaded.empty_text, "没有符合条件的登录轮次");
+        }
+        other => panic!("an empty page must stay loaded, got {other:?}"),
+    });
+
+    page.update(cx, |page, cx| {
+        page.set_rounds_query(LoginRoundsQuery::default(), cx);
+    });
+    window.cx.run_until_parked();
+    with_page(cx, &page, |page| match page.rounds_view() {
+        Some(LoginRoundsView::Unavailable { reason }) => {
+            assert!(reason.contains("未配置登录历史路径"), "{reason}");
+        }
+        other => panic!("an unconfigured history must stay unavailable, got {other:?}"),
+    });
+
+    page.update(cx, |page, cx| page.retry_rounds(cx));
+    window.cx.run_until_parked();
+    with_page(cx, &page, |page| match page.rounds_view() {
+        Some(LoginRoundsView::Failed(reason)) => {
+            assert!(reason.contains("连接被拒绝"), "{reason}");
+        }
+        other => panic!("a read error must stay failed, got {other:?}"),
+    });
+
+    window.update(|window, cx| window.click("logs-rounds-retry", cx));
+    window.cx.run_until_parked();
+    assert_eq!(with_page(cx, &page, |page| page.rounds_rows().len()), 1);
+}
+
+#[gpui_kit::test]
+fn the_three_sub_tabs_switch_and_the_title_has_no_address_chip(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-tabs");
+    let services = services(&dir);
+    let (mut window, page) = open_logs_window(
+        cx,
+        services,
+        sources(
+            Arc::new(FakeHistory::new(vec![Ok(history_page(
+                Vec::new(),
+                Value::Null,
+            ))])),
+            Arc::new(FakeRounds::new(vec![Ok(rounds_payload(Vec::new()))])),
+        ),
+    );
+    window.update(|window, cx| window.render_frame(cx));
+    assert_eq!(with_page(cx, &page, |page| page.tab()), LogsTab::Live);
+    window.update(|window, _cx| {
+        assert!(window.find("page-logs-live").visible());
+        assert!(
+            window.try_find("logs-address").is_none(),
+            "the run-log page must not show the overview address chip"
+        );
+    });
+
+    window.update(|window, cx| window.click("logs-tab-history", cx));
+    window.cx.run_until_parked();
+    assert_eq!(with_page(cx, &page, |page| page.tab()), LogsTab::History);
+    window.update(|window, _cx| {
+        assert!(window.find("page-logs-history").visible());
+        assert!(window.find("logs-history-keyword").visible());
+    });
+
+    window.update(|window, cx| window.click("logs-tab-rounds", cx));
+    window.cx.run_until_parked();
+    assert_eq!(
+        with_page(cx, &page, |page| page.tab()),
+        LogsTab::LoginRounds
+    );
+    window.update(|window, _cx| {
+        assert!(window.find("page-logs-rounds").visible());
+    });
+
+    window.update(|window, cx| window.click("logs-tab-live", cx));
+    assert_eq!(with_page(cx, &page, |page| page.tab()), LogsTab::Live);
+    window.update(|window, _cx| {
+        assert!(window.find("page-logs-live").visible());
+    });
+}
