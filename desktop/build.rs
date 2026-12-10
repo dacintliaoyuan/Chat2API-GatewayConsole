@@ -1,10 +1,7 @@
-use std::collections::HashMap;
-
 fn main() {
-    // Slint's generated layout code for the six-page shell recurses deep enough to
-    // exhaust the 1 MB default main-thread stack while `MainWindow::new()` builds
-    // the component tree. Reserve 32 MB for the app binary; the commit stays at
-    // the default so the reservation is only address space.
+    // GPUI's layout tree can recurse deeply while the first frame builds; the
+    // 32 MB reservation is address space only, so the committed stack stays at
+    // the default. Keep it for the app binary.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rustc-link-arg-bins=/STACK:33554432,1048576");
     }
@@ -15,9 +12,4 @@ fn main() {
     embed_resource::compile("assets/app.rc", embed_resource::NONE)
         .manifest_required()
         .expect("compile the Windows app icon");
-
-    let config = slint_build::CompilerConfiguration::new().with_library_paths(HashMap::from([
-        ("slintplot".to_string(), slintplot::library_path()),
-    ]));
-    slint_build::compile_with_config("ui/main.slint", config).expect("compile the desktop shell UI");
 }
