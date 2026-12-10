@@ -9,7 +9,6 @@ pub mod theme;
 
 use std::sync::Arc;
 
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
@@ -125,6 +124,7 @@ impl ConsoleApp {
             if let Some(this) = weak.upgrade() {
                 this.update(cx, |this, _| {
                     this.shell_action(ShellEvent::CloseRequested);
+                    this.services.set_paused(true);
                 });
             }
             cx.hide();
@@ -211,6 +211,15 @@ impl ConsoleApp {
         &self.shell
     }
 
+    /// Applies the page-refresh pause that belongs to one shell action.
+    pub fn apply_shell_pause(&mut self, action: ShellAction) {
+        match action {
+            ShellAction::HideWindow => self.services.set_paused(true),
+            ShellAction::ShowWindow => self.services.set_paused(false),
+            ShellAction::Quit => {}
+        }
+    }
+
     pub fn settings_focus(&self, cx: &App) -> SettingsFocus {
         self.settings.read(cx).focus()
     }
@@ -219,10 +228,11 @@ impl ConsoleApp {
     pub fn handle_shell_event(
         &mut self,
         event: ShellEvent,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ShellAction {
         let action = self.shell_action(event);
+        self.apply_shell_pause(action);
         match action {
             ShellAction::HideWindow => {
                 cx.hide();
@@ -231,7 +241,6 @@ impl ConsoleApp {
             ShellAction::ShowWindow => {
                 cx.activate(true);
                 native_window_visibility(true);
-                window.activate_window();
             }
             ShellAction::Quit => self.request_quit(cx),
         }
@@ -307,6 +316,7 @@ impl ConsoleApp {
                     window.activate_window();
                     this.update(cx, |this, _| {
                         this.shell_action(ShellEvent::TrayShow);
+                        this.services.set_paused(false);
                     });
                 }
                 crate::tray::QUIT => {
@@ -354,6 +364,8 @@ fn native_window_visibility(_visible: bool) {}
 impl Render for ConsoleApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let collapsed = self.effective_collapsed(window);
+        let config = self.services.config_snapshot();
+        let surface = theme::shell_surface(&config, cx);
         let weak = cx.entity().downgrade();
         let on_toggle = move |_window: &mut Window, cx: &mut App| {
             if let Some(this) = weak.upgrade() {
@@ -373,20 +385,23 @@ impl Render for ConsoleApp {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .bg(cx.theme().background)
-            .child(shell::render_title_bar(collapsed, on_toggle))
+            .bg(surface)
+            .child(shell::render_title_bar(collapsed, surface, on_toggle))
             .child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .items_stretch()
-                    .child(Sidebar::new(self.page, collapsed).on_select(on_select))
+                    .child(
+                        Sidebar::new(self.page, collapsed, surface).on_select(on_select),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
+                            .bg(surface)
                             .child(self.pages[self.page.index()].clone()),
                     ),
             )

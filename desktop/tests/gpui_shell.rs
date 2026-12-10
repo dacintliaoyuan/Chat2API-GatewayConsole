@@ -16,9 +16,9 @@ use gpui_kit::{
 use um_desktop::account::LoadOutcome;
 use um_desktop::app::pages::Page;
 use um_desktop::app::services::Services;
-use um_desktop::app::theme::{self, window_background};
+use um_desktop::app::theme::{self, shell_background, window_background};
 use um_desktop::app::{ConsoleApp, SettingsFocus};
-use um_desktop::config::{DesktopConfig, ThemeMode};
+use um_desktop::config::{DesktopConfig, Settings, ThemeMode};
 use um_desktop::gateway::{GatewayState, GatewayStatus, InstancePaths};
 use um_desktop::shell::{ShellAction, ShellEvent};
 
@@ -183,6 +183,23 @@ fn reduced_transparency_uses_opaque_and_default_uses_mica() {
         window_background(false),
         WindowBackgroundAppearance::MicaBackdrop
     );
+
+    assert!(
+        shell_background(&DesktopConfig::default()).a < 1.0,
+        "默认壳表面必须半透明，让 Mica 透出"
+    );
+    let reduced = DesktopConfig {
+        settings: Settings {
+            reduce_transparency: true,
+            ..Settings::default()
+        },
+        ..DesktopConfig::default()
+    };
+    assert_eq!(
+        shell_background(&reduced).a,
+        1.0,
+        "降低透明度必须回到不透明主题背景"
+    );
 }
 
 #[gpui_kit::test]
@@ -226,6 +243,19 @@ fn closing_hides_to_the_tray_and_tray_events_map_to_actions(cx: &mut TestAppCont
             ShellAction::ShowWindow
         );
         assert!(app.read(cx).shell_state().visible());
+        assert!(!app.read(cx).services().paused());
+        let close = app.update(cx, |app, _| app.shell_action(ShellEvent::CloseRequested));
+        app.update(cx, |app, _| app.apply_shell_pause(close));
+        assert!(
+            app.read(cx).services().paused(),
+            "隐藏到托盘必须暂停页面刷新"
+        );
+        let show = app.update(cx, |app, _| app.shell_action(ShellEvent::TrayShow));
+        app.update(cx, |app, _| app.apply_shell_pause(show));
+        assert!(
+            !app.read(cx).services().paused(),
+            "托盘恢复必须重新允许页面刷新"
+        );
         assert_eq!(
             app.update(cx, |app, _| app.shell_action(ShellEvent::TrayQuit)),
             ShellAction::Quit

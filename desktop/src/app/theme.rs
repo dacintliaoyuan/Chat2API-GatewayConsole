@@ -1,8 +1,8 @@
 //! Console appearance: system-following theme, Mica or opaque fallback, and the
 //! saved sidebar/auto-refresh defaults.
 
-use gpui_kit::component::{Theme, ThemeMode as ComponentThemeMode};
-use gpui_kit::{App, Window, WindowBackgroundAppearance};
+use gpui_kit::component::{Theme, ThemeColor, ThemeMode as ComponentThemeMode};
+use gpui_kit::{App, Hsla, Window, WindowBackgroundAppearance};
 
 use crate::config::{AutoRefresh, DesktopConfig, MotionPreference, SidebarMode, ThemeMode};
 
@@ -45,6 +45,33 @@ pub fn window_background(reduced: bool) -> WindowBackgroundAppearance {
         WindowBackgroundAppearance::Opaque
     } else {
         WindowBackgroundAppearance::MicaBackdrop
+    }
+}
+
+/// The shell surface color: opaque when transparency is reduced, otherwise a
+/// translucent theme background that lets the Mica backdrop show through.
+///
+/// The test asserts the alpha only; [`shell_surface`] keeps the actual color in
+/// step with the current light/dark theme while reusing the same alpha policy.
+pub fn shell_background(config: &DesktopConfig) -> Hsla {
+    let base = match config.theme {
+        ThemeMode::Dark => ThemeColor::dark().background,
+        ThemeMode::Light | ThemeMode::System => ThemeColor::light().background,
+    };
+    if config.settings.reduce_transparency {
+        base
+    } else {
+        base.opacity(0.45)
+    }
+}
+
+/// The current-theme surface used by the title bar, sidebar and content root.
+pub fn shell_surface(config: &DesktopConfig, cx: &App) -> Hsla {
+    let base = Theme::global(cx).background;
+    if config.settings.reduce_transparency {
+        base
+    } else {
+        base.opacity(0.45)
     }
 }
 
