@@ -1,80 +1,1233 @@
-//! Overview placeholder (#170 owns the real cards and live pulse strip).
+//! The overview page (#170): three status cards, the live pulse strip, the usage
+//! trend chart and the recent issues.
 //!
-//! #169 keeps the first-open path visible: a legal missing credentials file
-//! shows 「尚未登录」 and the 「配置账号」 entry without opening a login.
+//! Reads go through [`OverviewSources`] so the GPUI window test injects fake
+//! clients. Every failed read keeps its own reason; the first read shows skeletons
+//! instead of a full-page spinner. The restart confirmation runs on the test
+//! scheduler's clock; the background restart reuses `GatewaySupervisor::restart`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::v_flex;
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _};
+use gpui_kit::base::StyledExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, Context, EventEmitter, IntoElement, ParentElement, Render, Styled, Window};
+use gpui_kit::{
+    div, px, relative, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Hsla,
+    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, Styled, Window,
+};
+use serde_json::Value;
 
-use crate::account::LoadOutcome;
+use crate::account::{AuthAdmin, HttpAuthAdmin, LoadOutcome};
 use crate::app::components::{
-    page_header::PageHeader, section_card::SectionCard, status_dot::StatusDot,
+    address_chip::AddressChip,
+    copy_button::CopyButton,
+    page_header::PageHeader,
+    section_card::SectionCard,
+    status_card::StatusCard,
+    status_dot::{StatusDot, StatusTone},
+    usage_chart::{self, ChartMetric, ChartMode, UsageChart},
 };
 use crate::app::services::Services;
+use crate::app::RequestPreset;
+use crate::gateway::{GatewayState, StopReason};
+use crate::maintenance::{action_result, read_records, Action, MenuState, RecordsView};
+use crate::overview::{
+    read_fault_history, read_overview, status_line, FaultHistory, Overview, Probe, Tone,
+};
+use crate::recent_issues::{
+    read_login_rounds, read_recent_issues, HttpLoginRoundsReader, LoginRounds,
+    LoginRoundsReader, RecentIssues,
+};
+use crate::um_service::ServiceView;
+use crate::usage::{read_requests, read_usage, Coverage, Range, RequestSummary, UsageView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageEvent {
     /// The first-open 「配置账号」 entry asks the shell for the settings page.
     ConfigureAccount,
+    /// The recent-issues 「查看证据」 entry asks for the request page.
+    OpenRequests(RequestPreset),
 }
 
 impl EventEmitter<PageEvent> for OverviewPage {}
 
+#[derive(Clone)]
+pub struct OverviewSources {
+    pub probe: Arc<dyn Probe + Send + Sync>,
+    pub auth: Arc<dyn AuthAdmin>,
+    pub login_rounds: Arc<dyn LoginRoundsReader>,
+}
+
+struct CapturingProbe {
+    inner: Arc<dyn Probe + Send + Sync>,
+    last: Mutex<Option<Result<Value, String>>>,
+}
+
+impl CapturingProbe {
+    fn new(inner: Arc<dyn Probe + Send + Sync>) -> Self {
+        Self {
+            inner,
+            last: Mutex::new(None),
+        }
+    }
+
+    fn last(&self) -> Option<Value> {
+        self.last
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(|result| result.clone().ok())
+    }
+}
+
+impl Probe for CapturingProbe {
+    fn get_json(&self, url: &str) -> Result<Value, String> {
+        let result = self.inner.get_json(url);
+        *self
+            .last
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result.clone());
+        result
+    }
+}
+
+struct OverviewRead {
+    now: i64,
+    overview: Overview,
+    health: Option<Value>,
+    usage: UsageView,
+    summary: RequestSummary,
+    issues: RecentIssues,
+    faults: FaultHistory,
+}
+
+enum RestartState {
+    Idle,
+    Confirming { remaining: u8 },
+    Restarting,
+    Failed(String),
+}
+
 pub struct OverviewPage {
     services: Arc<Services>,
+    sources: OverviewSources,
+    started: bool,
+    reading: bool,
+    pending: bool,
+    loaded_once: bool,
+    overview: Option<Overview>,
+    health: Option<Value>,
+    usage: Option<UsageView>,
+    summary: Option<RequestSummary>,
+    issues: Option<RecentIssues>,
+    faults: Option<FaultHistory>,
+    range: Range,
+    metric: ChartMetric,
+    mode: ChartMode,
+    hovered: Option<usize>,
+    pinned: Option<usize>,
+    chart_focus: FocusHandle,
+    restart: RestartState,
+    copy_base: Entity<CopyButton>,
+    copy_v1: Entity<CopyButton>,
+    maintenance_open: bool,
+    maintenance_confirm: Option<i32>,
+    maintenance_result: Option<String>,
+    records_open: bool,
+    records: Option<RecordsView>,
 }
 
 impl OverviewPage {
-    pub fn new(_cx: &mut Context<Self>, services: Arc<Services>) -> Self {
-        Self { services }
+    pub fn new(cx: &mut Context<Self>, services: Arc<Services>) -> Self {
+        let sources = OverviewSources {
+            probe: Arc::new(crate::overview::HttpProbe::new()),
+            auth: Arc::new(HttpAuthAdmin::new()),
+            login_rounds: Arc::new(HttpLoginRoundsReader::new()),
+        };
+        Self::new_with_sources(cx, services, sources)
     }
 
-    /// Starts any refresh loop. The placeholder has no read source yet, so it
-    /// intentionally does not spawn a loop that would keep tests awake.
-    pub fn start(&mut self, _cx: &mut Context<Self>) {}
-
-    pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
-        cx.notify();
+    pub fn new_with_sources(
+        cx: &mut Context<Self>,
+        services: Arc<Services>,
+        sources: OverviewSources,
+    ) -> Self {
+        let base = services.base_url();
+        let v1 = format!("{base}/v1");
+        let copy_base = cx.new(|cx| CopyButton::new("overview-address-base-copy", base, cx));
+        let copy_v1 = cx.new(|cx| CopyButton::new("overview-address-v1-copy", v1, cx));
+        let chart_focus = cx.focus_handle();
+        Self {
+            services,
+            sources,
+            started: false,
+            reading: false,
+            pending: false,
+            loaded_once: false,
+            overview: None,
+            health: None,
+            usage: None,
+            summary: None,
+            issues: None,
+            faults: None,
+            range: Range::Today,
+            metric: ChartMetric::Tokens,
+            mode: ChartMode::Bar,
+            hovered: None,
+            pinned: None,
+            chart_focus,
+            restart: RestartState::Idle,
+            copy_base,
+            copy_v1,
+            maintenance_open: false,
+            maintenance_confirm: None,
+            maintenance_result: None,
+            records_open: false,
+            records: None,
+        }
     }
 
     pub fn services(&self) -> Arc<Services> {
         Arc::clone(&self.services)
     }
+
+    /// Starts the refresh loop. `ConsoleApp` calls this once; the constructor
+    /// never spawns a loop that would keep tests awake.
+    pub fn start(&mut self, cx: &mut Context<Self>) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        self.refresh_now(cx);
+
+        let services = Arc::clone(&self.services);
+        cx.spawn(async move |this, cx| {
+            let mut ticks: u32 = 0;
+            let mut last_epoch = None;
+            let mut was_paused = false;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let Some(entity) = this.upgrade() else {
+                    break;
+                };
+                if services.is_paused() {
+                    was_paused = true;
+                    ticks = 0;
+                    continue;
+                }
+                let epoch = services.refresh_epoch();
+                let epoch_changed = last_epoch != Some(epoch);
+                last_epoch = Some(epoch);
+                let seconds = services.config_snapshot().settings.auto_refresh.seconds();
+                let due = was_paused || epoch_changed || (seconds > 0 && ticks >= seconds as u32 * 5);
+                if due {
+                    was_paused = false;
+                    ticks = 0;
+                    entity.update(cx, |page, cx| page.refresh_now(cx));
+                } else {
+                    ticks = ticks.saturating_add(1);
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Reads once immediately with the current clock. Tests that need a fixed
+    /// Beijing noon call [`Self::refresh_at`] instead.
+    pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
+        self.refresh_at(chrono::Utc::now().timestamp_millis(), cx);
+    }
+
+    /// Reads once at the given epoch. The usage trend and the recent issues
+    /// share the same `now`, so a page read cannot straddle Beijing midnight.
+    pub fn refresh_at(&mut self, now: i64, cx: &mut Context<Self>) {
+        let base = self.services.base_url();
+        self.copy_base.update(cx, |button, cx| {
+            button.set_text(base.clone(), cx);
+        });
+        self.copy_v1.update(cx, |button, cx| {
+            button.set_text(format!("{base}/v1"), cx);
+        });
+        if self.reading {
+            self.pending = true;
+            return;
+        }
+        self.begin_read(now, cx);
+    }
+
+    fn begin_read(&mut self, now: i64, cx: &mut Context<Self>) {
+        self.reading = true;
+        self.pending = false;
+        let services = Arc::clone(&self.services);
+        let sources = self.sources.clone();
+        let base = services.base_url();
+        let token = services.control_token();
+        let ledger = services.paths.usage_log.clone();
+        let faults_path = services.paths.upstream_faults.clone();
+        let range = Range::from_index(services.config_snapshot().settings.usage_range.index());
+        self.range = range;
+        let supervision = services
+            .gateway
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .card();
+
+        cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_spawn(async move {
+                    let probe = CapturingProbe::new(sources.probe.clone());
+                    let overview = read_overview(&probe, &base, supervision);
+                    let health = probe.last();
+                    let usage = read_usage(&ledger, range, now);
+                    let summary =
+                        read_requests(&ledger, Range::Today, None, 0, "", None, now).summary;
+                    let login = match &token {
+                        Ok(token) => {
+                            read_login_rounds(&*sources.login_rounds, &base, token.expose())
+                        }
+                        Err(reason) => LoginRounds::Unavailable(reason.clone()),
+                    };
+                    let service = service_view(&overview);
+                    let issues =
+                        read_recent_issues(&ledger, now, &login, Some(&service), None, None);
+                    let faults = read_fault_history(&faults_path);
+                    OverviewRead {
+                        now,
+                        overview,
+                        health,
+                        usage,
+                        summary,
+                        issues,
+                        faults,
+                    }
+                })
+                .await;
+            this.update(cx, |page, cx| page.finish_read(read, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn finish_read(&mut self, read: OverviewRead, cx: &mut Context<Self>) {
+        self.overview = Some(read.overview);
+        self.health = read.health;
+        self.usage = Some(read.usage);
+        self.summary = Some(read.summary);
+        self.issues = Some(read.issues);
+        self.faults = Some(read.faults);
+        self.loaded_once = true;
+        self.reading = false;
+        if self.pending {
+            self.pending = false;
+            self.begin_read(read.now, cx);
+        }
+        cx.notify();
+    }
+
+    fn restart_gateway(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.restart, RestartState::Confirming { .. }) {
+            self.begin_restart(cx);
+            return;
+        }
+        if matches!(self.restart, RestartState::Restarting) {
+            return;
+        }
+        self.restart = RestartState::Confirming { remaining: 3 };
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            for remaining in (0..=2).rev() {
+                cx.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                let keep = weak
+                    .update(cx, |page, cx| {
+                        if !matches!(page.restart, RestartState::Confirming { .. }) {
+                            return false;
+                        }
+                        page.restart = if remaining == 0 {
+                            RestartState::Idle
+                        } else {
+                            RestartState::Confirming { remaining }
+                        };
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn cancel_restart(&mut self, cx: &mut Context<Self>) {
+        self.restart = RestartState::Idle;
+        cx.notify();
+    }
+
+    fn begin_restart(&mut self, cx: &mut Context<Self>) {
+        self.restart = RestartState::Restarting;
+        cx.notify();
+        let services = Arc::clone(&self.services);
+        cx.spawn(async move |this, cx| {
+            let supervisor = Arc::clone(&services.supervisor);
+            let gateway = Arc::clone(&services.gateway);
+            let status = cx
+                .background_spawn(async move {
+                    let mut guard = supervisor
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard
+                        .as_mut()
+                        .map(|supervisor| supervisor.restart(StopReason::UserRequested))
+                })
+                .await;
+            let next = match status {
+                None => RestartState::Failed("网关监督不可用，无法重启本机网关".to_string()),
+                Some(status) => {
+                    *gateway
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
+                    if matches!(status.state, GatewayState::Running { .. }) {
+                        RestartState::Idle
+                    } else {
+                        RestartState::Failed(format!("重启失败：{}", status.state.detail()))
+                    }
+                }
+            };
+            this.update(cx, |page, cx| {
+                page.restart = next;
+                page.refresh_now(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_maintenance(&mut self, cx: &mut Context<Self>) {
+        self.maintenance_open = !self.maintenance_open;
+        self.maintenance_confirm = None;
+        cx.notify();
+    }
+
+    fn choose_maintenance(&mut self, action: Action, cx: &mut Context<Self>) {
+        if action.danger() {
+            self.maintenance_confirm = Some(action.index());
+            cx.notify();
+            return;
+        }
+        self.execute_maintenance(action, cx);
+    }
+
+    fn cancel_maintenance(&mut self, cx: &mut Context<Self>) {
+        self.maintenance_confirm = None;
+        cx.notify();
+    }
+
+    fn execute_maintenance(&mut self, action: Action, cx: &mut Context<Self>) {
+        self.maintenance_confirm = None;
+        self.maintenance_result = Some(format!("{}：正在执行…", action.label()));
+        let services = Arc::clone(&self.services);
+        let auth = Arc::clone(&self.sources.auth);
+        let token = services.control_token();
+        let base = services.base_url();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    match action {
+                        Action::Verify => match token {
+                            Ok(token) => auth.verify(&base, &token).map(|report| {
+                                report
+                                    .reason_label()
+                                    .unwrap_or_else(|| "核验完成".to_string())
+                            }),
+                            Err(error) => Err(error),
+                        },
+                        Action::Login => match token {
+                            Ok(token) => auth
+                                .start_visible_login(&base, &token)
+                                .map(|status| status.label),
+                            Err(error) => Err(error),
+                        },
+                        Action::Start | Action::Stop | Action::Restart => {
+                            let supervisor = Arc::clone(&services.supervisor);
+                            let gateway = Arc::clone(&services.gateway);
+                            let mut guard = supervisor
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let Some(supervisor) = guard.as_mut() else {
+                                return Err("网关监督不可用".to_string());
+                            };
+                            let status = match action {
+                                Action::Start => supervisor.start_or_attach(),
+                                Action::Stop => supervisor.stop(StopReason::UserRequested),
+                                _ => supervisor.restart(StopReason::UserRequested),
+                            };
+                            *gateway
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                status.clone();
+                            let succeeded = match action {
+                                Action::Start | Action::Restart => {
+                                    matches!(status.state, GatewayState::Running { .. })
+                                }
+                                Action::Stop => matches!(status.state, GatewayState::Stopped),
+                                _ => false,
+                            };
+                            if succeeded {
+                                Ok(status.state.value().to_string())
+                            } else {
+                                Err(status.state.detail())
+                            }
+                        }
+                    }
+                })
+                .await;
+            this.update(cx, |page, cx| {
+                page.maintenance_result = Some(action_result(action, outcome).status);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn toggle_records(&mut self, cx: &mut Context<Self>) {
+        self.records_open = !self.records_open;
+        if self.records_open && self.records.is_none() {
+            self.read_maintenance_records(cx);
+        }
+        cx.notify();
+    }
+
+    fn read_maintenance_records(&mut self, cx: &mut Context<Self>) {
+        let base = self.services.base_url();
+        let records_api = Arc::new(crate::maintenance::HttpRecordsApi::new());
+        let token = self.services.control_token();
+        self.records = Some(crate::maintenance::records());
+        cx.spawn(async move |this, cx| {
+            let view = cx
+                .background_spawn(async move {
+                    match token {
+                        Ok(token) => read_records(&*records_api, &base, token.expose()),
+                        Err(error) => RecordsView::failure(error),
+                    }
+                })
+                .await;
+            this.update(cx, |page, cx| {
+                page.records = Some(view);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn evidence_preset(&self, index: usize) -> Option<RequestPreset> {
+        let evidence = self.issues.as_ref()?.rows.get(index)?.evidence?;
+        Some(RequestPreset {
+            result: evidence.result,
+            range: evidence.window,
+        })
+    }
+}
+
+fn service_view(overview: &Overview) -> ServiceView {
+    let gateway = &overview.gateway;
+    ServiceView {
+        state: gateway.value.clone(),
+        detail: gateway.detail.clone(),
+        tone: gateway.tone,
+        checked_at: "最近刷新".to_string(),
+        gateway_missing: gateway.value == "不可用",
+        gateway_detail: if gateway.value == "不可用" {
+            gateway.detail.clone()
+        } else {
+            String::new()
+        },
+        can_start_gateway: false,
+    }
+}
+
+fn tone_color(tone: Tone, cx: &App) -> Hsla {
+    match tone {
+        Tone::Good => cx.theme().success,
+        Tone::Warn => cx.theme().warning,
+        Tone::Bad => cx.theme().danger,
+        Tone::Neutral => cx.theme().muted_foreground,
+    }
+}
+
+fn recovery_label(state: Option<&str>) -> String {
+    match state {
+        None => "暂无".to_string(),
+        Some("idle") => "空闲".to_string(),
+        Some("running") => "自动重登中".to_string(),
+        Some("waiting") => "等待自动重登".to_string(),
+        Some("exhausted") => "自动重登已用尽".to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn auth_label(state: Option<&str>) -> String {
+    match state {
+        None => "暂无".to_string(),
+        Some("valid") => "已登录".to_string(),
+        Some("expired") | Some("needs_login") => "需要登录".to_string(),
+        Some("missing") | Some("unconfigured") => "尚未登录".to_string(),
+        Some("logging_in") => "登录中".to_string(),
+        Some("failed") => "登录失败".to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn health_field<'a>(health: Option<&'a Value>, path: &[&str]) -> Option<&'a Value> {
+    let mut value = health?;
+    for key in path {
+        value = value.get(*key)?;
+    }
+    Some(value)
+}
+
+fn pulse_metric(
+    id: &'static str,
+    label: &'static str,
+    value: String,
+    note: String,
+    mono: SharedString,
+    cx: &App,
+) -> impl IntoElement {
+    v_flex()
+        .id(id)
+        .test_support()
+        .aria_label(value.clone())
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .child(
+            div()
+                .font_family(mono)
+                .text_lg()
+                .font_semibold()
+                .child(value),
+        )
+        .child(
+            div()
+                .id(format!("{id}-note"))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(note),
+        )
+}
+
+fn chart_toggle(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    cx: &mut Context<OverviewPage>,
+    on_click: impl Fn(&mut OverviewPage, &mut Context<OverviewPage>) + 'static,
+) -> impl IntoElement {
+    let mut button = Button::new(format!("{id}-button")).compact().label(label);
+    if selected {
+        button = button.primary();
+    } else {
+        button = button.ghost();
+    }
+    div()
+        .id(id)
+        .test_support()
+        .aria_label(label)
+        .child(button.on_click(cx.listener(move |this, _, _, cx| on_click(this, cx))))
+}
+
+fn restart_controls(state: &RestartState, cx: &mut Context<OverviewPage>) -> AnyElement {
+    match state {
+        RestartState::Idle => div()
+            .id("overview-restart-gateway")
+            .test_support()
+            .aria_label("重启网关")
+            .child(
+                Button::new("overview-restart-gateway-button")
+                    .danger()
+                    .compact()
+                    .label("重启网关")
+                    .on_click(cx.listener(|this, _, _, cx| this.restart_gateway(cx))),
+            )
+            .into_any_element(),
+        RestartState::Confirming { remaining } => v_flex()
+            .id("overview-restart-confirm")
+            .test_support()
+            .aria_label("确认重启")
+            .gap_1()
+            .child(
+                div()
+                    .id("overview-restart-countdown")
+                    .test_support()
+                    .aria_label(format!("{remaining} 秒内再次点击确认"))
+                    .text_xs()
+                    .text_color(cx.theme().warning)
+                    .child(format!("{remaining} 秒内再次点击确认")),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("overview-restart-confirm-button")
+                            .danger()
+                            .compact()
+                            .label("确认重启")
+                            .on_click(cx.listener(|this, _, _, cx| this.restart_gateway(cx))),
+                    )
+                    .child(
+                        Button::new("overview-restart-cancel-button")
+                            .ghost()
+                            .compact()
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_restart(cx))),
+                    ),
+            )
+            .into_any_element(),
+        RestartState::Restarting => div()
+            .id("overview-restart-status")
+            .test_support()
+            .aria_label("正在重启…")
+            .text_sm()
+            .text_color(cx.theme().warning)
+            .child("正在重启…")
+            .into_any_element(),
+        RestartState::Failed(reason) => v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .id("overview-restart-failed")
+                    .test_support()
+                    .aria_label(format!("重启失败：{reason}"))
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(format!("重启失败：{reason}")),
+            )
+            .child(
+                div()
+                    .id("overview-restart-gateway")
+                    .test_support()
+                    .aria_label("重启网关")
+                    .child(
+                        Button::new("overview-restart-gateway-button")
+                            .danger()
+                            .compact()
+                            .label("重启网关")
+                            .on_click(cx.listener(|this, _, _, cx| this.restart_gateway(cx))),
+                    ),
+            )
+            .into_any_element(),
+    }
+}
+
+fn issue_row(
+    index: usize,
+    row: &crate::recent_issues::IssueRow,
+    cx: &mut Context<OverviewPage>,
+) -> AnyElement {
+    let has_evidence = row.evidence.is_some();
+    let mut card = v_flex()
+        .id(format!("overview-issue-row-{index}"))
+        .test_support()
+        .aria_label(row.title.clone())
+        .gap_1()
+        .rounded_md()
+        .border_1()
+        .border_color(cx.theme().border)
+        .p_2()
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(StatusDot::new(
+                    format!("overview-issue-dot-{index}"),
+                    StatusTone::from(row.tone),
+                )
+                .label(row.title.clone()))
+                .child(
+                    div()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_sm()
+                        .child(row.count.clone()),
+                ),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(row.detail.clone()),
+        );
+    if has_evidence {
+        card = card.child(
+            div()
+                .id(format!("overview-issue-evidence-{index}"))
+                .test_support()
+                .aria_label("查看证据")
+                .child(
+                    Button::new(format!("overview-issue-evidence-{index}-button"))
+                        .compact()
+                        .label("查看证据")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(preset) = this.evidence_preset(index) {
+                                cx.emit(PageEvent::OpenRequests(preset));
+                            }
+                        })),
+                ),
+        );
+    } else if !row.evidence_note.is_empty() {
+        card = card.child(
+            div()
+                .id(format!("overview-issue-evidence-note-{index}"))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(row.evidence_note.clone()),
+        );
+    }
+    card.into_any_element()
 }
 
 impl Render for OverviewPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let base = self.services.base_url();
+        let loading = !self.loaded_once;
         let credentials = self
             .services
             .credentials
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let (tone, label, detail) = match &credentials {
-            LoadOutcome::Missing => (
-                crate::app::components::status_dot::StatusTone::Warn,
-                "尚未登录",
-                "首次启动已跳过登录；配置 UM 账号后由本机网关自动登录。".to_string(),
+        let gateway_status = self
+            .services
+            .gateway
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let menu_state = MenuState::new(&gateway_status.state, None, None);
+        let menu = crate::maintenance::menu(&menu_state);
+        let confirm = self.maintenance_confirm.and_then(|index| {
+            menu.items
+                .iter()
+                .find(|item| item.action.index() == index)
+                .map(|item| {
+                    (
+                        index,
+                        item.confirm.title.clone(),
+                        item.confirm.body.clone(),
+                        item.confirm.label.clone(),
+                        item.action,
+                    )
+                })
+        });
+        let menu_open = self.maintenance_open;
+
+        let (gateway_value, gateway_detail, gateway_tone) = match &self.overview {
+            Some(overview) => (
+                overview.gateway.value.clone(),
+                format!(
+                    "{} · 监督：{}（{}）",
+                    overview.gateway.detail,
+                    overview.supervision.value,
+                    overview.supervision.detail
+                ),
+                overview.gateway.tone,
             ),
-            LoadOutcome::Loaded(_) => (
-                crate::app::components::status_dot::StatusTone::Good,
-                "已配置账号",
-                "凭据保存在本机，密码不会显示在界面上。".to_string(),
-            ),
-            LoadOutcome::Unusable(reason) => (
-                crate::app::components::status_dot::StatusTone::Bad,
-                "已保存的账号信息无法读取",
-                reason.clone(),
-            ),
+            None => (String::new(), String::new(), Tone::Neutral),
         };
-        let configured = matches!(credentials, LoadOutcome::Loaded(_));
-        let port = self.services.config_snapshot().model_api_port;
+
+        let auth_card = match &self.overview {
+            Some(overview) => {
+                let mut value = overview.auth.value.clone();
+                let detail = overview.auth.detail.clone();
+                if matches!(credentials, LoadOutcome::Missing) && value == "未知" {
+                    value = "尚未登录".to_string();
+                }
+                (value, detail, overview.auth.tone)
+            }
+            None if matches!(credentials, LoadOutcome::Missing) => (
+                "尚未登录".to_string(),
+                "首次启动已跳过登录；配置 UM 账号后由本机网关自动登录。".to_string(),
+                Tone::Warn,
+            ),
+            None => (String::new(), String::new(), Tone::Neutral),
+        };
+
+        let (upstream_value, upstream_detail, upstream_tone) = match &self.overview {
+            Some(overview) => (
+                overview.upstream.value.clone(),
+                overview.upstream.detail.clone(),
+                overview.upstream.tone,
+            ),
+            None => (String::new(), String::new(), Tone::Neutral),
+        };
+
+        let show_configure = matches!(credentials, LoadOutcome::Missing)
+            && auth_card.0 == "尚未登录";
+
+        let refresh_failure = self
+            .overview
+            .as_ref()
+            .map(status_line)
+            .unwrap_or_else(|| "正在读取本机网关状态…".to_string());
+        let refresh_failed = self
+            .overview
+            .as_ref()
+            .is_some_and(|overview| !overview.failures.is_empty());
+
+        let pulse_inflight = "未知".to_string();
+        let pulse_first_token = self
+            .summary
+            .as_ref()
+            .map(|summary| summary.first_token.clone())
+            .filter(|value| value != "—")
+            .unwrap_or_else(|| "暂无".to_string());
+        let pulse_speed = self
+            .summary
+            .as_ref()
+            .map(|summary| summary.speed.clone())
+            .filter(|value| value != "—")
+            .map(|speed| format!("{speed} Token/秒"))
+            .unwrap_or_else(|| "暂无".to_string());
+        let recovery_state = health_field(self.health.as_ref(), &["recovery", "state"])
+            .and_then(Value::as_str);
+        let recovery = recovery_label(recovery_state);
+        let rounds = health_field(self.health.as_ref(), &["watch", "rounds"])
+            .and_then(Value::as_u64);
+        let watch = rounds
+            .map(|rounds| format!("{rounds} 轮"))
+            .unwrap_or_else(|| "暂无".to_string());
+        let auth_state = health_field(self.health.as_ref(), &["authentication", "state"])
+            .and_then(Value::as_str);
+        let pulse_auth = auth_label(auth_state);
+
+        let usage_buckets = self
+            .usage
+            .as_ref()
+            .map(|usage| usage.buckets.clone())
+            .unwrap_or_default();
+        let chart_readout = if let Some(index) = self.pinned.or(self.hovered) {
+            usage_buckets
+                .get(index)
+                .map(|bucket| usage_chart::readout(bucket, self.metric, self.pinned.is_some()))
+                .unwrap_or_else(|| usage_chart::placeholder(self.metric))
+        } else {
+            usage_chart::placeholder(self.metric)
+        };
+        let pinned_readout = self.pinned.and_then(|index| {
+            usage_buckets
+                .get(index)
+                .map(|bucket| usage_chart::readout(bucket, self.metric, true))
+        });
+
+        let issues = self.issues.as_ref();
+        let faults = self.faults.as_ref();
+        let records = self.records.as_ref();
+
+        let mono = cx.theme().mono_font_family.clone();
+        let border = cx.theme().border;
+        let secondary = cx.theme().secondary;
+        let muted = cx.theme().muted_foreground;
+
+        let maintenance_button = div()
+            .id("overview-maintenance")
+            .test_support()
+            .aria_label("维护")
+            .child(
+                Button::new("overview-maintenance-toggle-button")
+                    .label("维护")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_maintenance(cx))),
+            );
+
+        let maintenance_panel = v_flex()
+            .id("overview-maintenance-menu")
+            .test_support()
+            .aria_label("维护菜单")
+            .absolute()
+            .top(px(36.))
+            .right(px(0.))
+            .w(px(340.))
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(border)
+            .bg(secondary)
+            .p_3()
+            .occlude()
+            .children(menu.items.iter().map(|item| {
+                let index = item.action.index();
+                let action = item.action;
+                let mut button = Button::new(format!(
+                    "overview-maintenance-action-{index}-button"
+                ))
+                .compact()
+                .label(item.label.clone())
+                .disabled(!item.enabled);
+                if action.danger() {
+                    button = button.danger();
+                }
+                v_flex()
+                    .id(format!("overview-maintenance-action-{index}"))
+                    .test_support()
+                    .aria_label(item.label.clone())
+                    .gap_1()
+                    .child(
+                        button.on_click(cx.listener(move |this, _, _, cx| {
+                            this.choose_maintenance(action, cx)
+                        })),
+                    )
+                    .when(!item.enabled, |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(item.reason.clone()),
+                        )
+                    })
+            }))
+            .when_some(confirm, |this, (index, title, body, label, action)| {
+                this.child(
+                    v_flex()
+                        .id(format!("overview-maintenance-confirm-{index}"))
+                        .test_support()
+                        .aria_label(title.clone())
+                        .gap_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(border)
+                        .p_2()
+                        .child(div().font_semibold().child(title))
+                        .child(div().text_sm().text_color(muted).child(body))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new(format!(
+                                        "overview-maintenance-confirm-{index}-button"
+                                    ))
+                                    .danger()
+                                    .compact()
+                                    .label(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.execute_maintenance(action, cx)
+                                    })),
+                                )
+                                .child(
+                                    Button::new(format!(
+                                        "overview-maintenance-cancel-{index}-button"
+                                    ))
+                                    .ghost()
+                                    .compact()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_maintenance(cx)
+                                    })),
+                                ),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("overview-maintenance-records")
+                    .test_support()
+                    .aria_label("维护记录")
+                    .child(
+                        Button::new("overview-maintenance-records-button")
+                            .ghost()
+                            .compact()
+                            .label("维护记录")
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_records(cx))),
+                    ),
+            )
+            .when(self.records_open, |this| {
+                let status = records
+                    .map(|records| records.status.clone())
+                    .unwrap_or_else(|| "正在读取维护记录…".to_string());
+                this.child(
+                    v_flex()
+                        .id("overview-maintenance-records-panel")
+                        .test_support()
+                        .aria_label(status.clone())
+                        .gap_1()
+                        .child(div().text_xs().text_color(muted).child(status))
+                        .children(records.into_iter().flat_map(|records| {
+                            records.rows.iter().enumerate().map(|(index, row)| {
+                                v_flex()
+                                    .id(format!("overview-maintenance-record-{index}"))
+                                    .test_support()
+                                    .aria_label(row.action.clone())
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(mono.clone())
+                                            .child(format!(
+                                                "{} · {} · {}",
+                                                row.at, row.action, row.state
+                                            )),
+                                    )
+                                    .child(div().text_xs().child(row.result.clone()))
+                            })
+                        })),
+                )
+            })
+            .when_some(self.maintenance_result.clone(), |this, result| {
+                this.child(
+                    div()
+                        .id("overview-maintenance-result")
+                        .test_support()
+                        .aria_label(result.clone())
+                        .text_xs()
+                        .text_color(muted)
+                        .child(result),
+                )
+            });
+
+        let header_actions = h_flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .max_w(relative(0.62))
+            .flex_wrap()
+            .child(AddressChip::new(
+                "overview-address-base",
+                base.clone(),
+                self.copy_base.clone(),
+            ))
+            .child(AddressChip::new(
+                "overview-address-v1",
+                format!("{base}/v1"),
+                self.copy_v1.clone(),
+            ))
+            .child(
+                div()
+                    .relative()
+                    .child(maintenance_button)
+                    .when(menu_open, |this| this.child(maintenance_panel)),
+            )
+            .child(
+                div()
+                    .id("overview-refresh")
+                    .test_support()
+                    .aria_label("刷新")
+                    .child(
+                        Button::new("overview-refresh-button")
+                            .ghost()
+                            .label("刷新")
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx))),
+                    ),
+            );
+
+        let restart_action = if gateway_tone == Tone::Bad {
+            Some(restart_controls(&self.restart, cx))
+        } else {
+            None
+        };
+
+        let chart_controls = h_flex()
+            .gap_1()
+            .items_center()
+            .child(chart_toggle(
+                "overview-chart-mode-bar",
+                "柱状",
+                self.mode == ChartMode::Bar,
+                cx,
+                |this, cx| {
+                    this.mode = ChartMode::Bar;
+                    cx.notify();
+                },
+            ))
+            .child(chart_toggle(
+                "overview-chart-mode-line",
+                "折线",
+                self.mode == ChartMode::Line,
+                cx,
+                |this, cx| {
+                    this.mode = ChartMode::Line;
+                    cx.notify();
+                },
+            ))
+            .child(div().w(px(8.)))
+            .child(chart_toggle(
+                "overview-chart-metric-tokens",
+                "Token",
+                self.metric == ChartMetric::Tokens,
+                cx,
+                |this, cx| {
+                    this.metric = ChartMetric::Tokens;
+                    cx.notify();
+                },
+            ))
+            .child(chart_toggle(
+                "overview-chart-metric-requests",
+                "请求",
+                self.metric == ChartMetric::Requests,
+                cx,
+                |this, cx| {
+                    this.metric = ChartMetric::Requests;
+                    cx.notify();
+                },
+            ));
+
+        let chart = UsageChart::new(
+            "overview-chart",
+            usage_buckets.clone(),
+            self.metric,
+            self.mode,
+            self.pinned,
+            self.hovered,
+            self.chart_focus.clone(),
+        )
+        .on_hover(cx.listener(|this, hovered: &Option<usize>, _, cx| {
+            this.hovered = *hovered;
+            cx.notify();
+        }))
+        .on_select(cx.listener(|this, index: &usize, _, cx| {
+            this.pinned = Some(*index);
+            this.hovered = Some(*index);
+            cx.notify();
+        }))
+        .on_key(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            let Some(usage) = &this.usage else {
+                return;
+            };
+            if usage.buckets.is_empty() {
+                return;
+            }
+            let delta = match event.keystroke.key.as_str() {
+                "left" | "arrowleft" => -1isize,
+                "right" | "arrowright" => 1isize,
+                _ => return,
+            };
+            let current = this.pinned.unwrap_or(0) as isize;
+            let next = (current + delta).clamp(0, usage.buckets.len() as isize - 1) as usize;
+            this.pinned = Some(next);
+            this.hovered = Some(next);
+            cx.notify();
+        }));
+
+        let usage_message = self
+            .usage
+            .as_ref()
+            .filter(|usage| usage.coverage == Coverage::Unavailable)
+            .map(|usage| usage.message.clone());
 
         v_flex()
             .id("page-overview")
@@ -83,11 +1236,12 @@ impl Render for OverviewPage {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .gap_4()
-            .p_6()
             .child(
-                PageHeader::new("page-overview-header", "总览")
-                    .description("本机网关的当前状态与用量入口。"),
+                div().px_6().pt_6().pb_4().child(
+                    PageHeader::new("page-overview-header", "总览")
+                        .description("本机网关的当前状态、实时脉搏与用量趋势。")
+                        .actions(header_actions),
+                ),
             )
             .child(
                 div()
@@ -102,48 +1256,310 @@ impl Render for OverviewPage {
                     .flex_col()
                     .gap_4()
                     .child(
-                        SectionCard::new("overview-login-card", "登录状态")
-                            .child(StatusDot::new("overview-login-dot", tone).label(label))
+                        h_flex()
+                            .items_stretch()
+                            .gap_3()
                             .child(
-                                div()
-                                    .id("overview-login-detail")
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(detail),
+                                StatusCard::new(
+                                    "overview-status-gateway",
+                                    "服务状态",
+                                    StatusTone::from(gateway_tone),
+                                )
+                                .value(gateway_value)
+                                .detail(gateway_detail)
+                                .loading(loading)
+                                .when_some(restart_action, |this, action| this.actions(action)),
                             )
-                            .when(!configured, |this| {
+                            .child(
+                                StatusCard::new(
+                                    "overview-status-auth",
+                                    "上游认证状态",
+                                    StatusTone::from(auth_card.2),
+                                )
+                                .dot_id("overview-login-dot")
+                                .value(auth_card.0)
+                                .detail(auth_card.1)
+                                .loading(loading)
+                                .when(show_configure, |this| {
+                                    this.actions(
+                                        div()
+                                            .id("overview-configure-account")
+                                            .test_support()
+                                            .aria_label("配置账号")
+                                            .child(
+                                                Button::new("overview-configure-account-button")
+                                                    .primary()
+                                                    .label("配置账号")
+                                                    .on_click(cx.listener(|_, _, _, cx| {
+                                                        cx.emit(PageEvent::ConfigureAccount);
+                                                    })),
+                                            ),
+                                    )
+                                }),
+                            )
+                            .child(
+                                StatusCard::new(
+                                    "overview-status-upstream",
+                                    "上游可用性",
+                                    StatusTone::from(upstream_tone),
+                                )
+                                .value(upstream_value)
+                                .detail(upstream_detail)
+                                .loading(loading),
+                            ),
+                    )
+                    .child(
+                        SectionCard::new("overview-pulse-card", "实时脉搏")
+                            .description("当前网关活跃状态；缺失读数如实标为未知或暂无。")
+                            .when(loading, |this| {
                                 this.child(
                                     div()
-                                        .id("overview-configure-account")
+                                        .id("overview-pulse-skeleton")
                                         .test_support()
-                                        .aria_label("配置账号")
-                                        .child(
-                                            Button::new("overview-configure-account-button")
-                                                .primary()
-                                                .label("配置账号")
-                                                .on_click(cx.listener(|_, _, _, cx| {
-                                                    cx.emit(PageEvent::ConfigureAccount);
-                                                })),
-                                        ),
+                                        .aria_label("正在读取…")
+                                        .text_sm()
+                                        .text_color(muted)
+                                        .child("正在读取实时脉搏…"),
+                                )
+                            })
+                            .when(!loading, |this| {
+                                this.child(
+                                    h_flex()
+                                        .gap_4()
+                                        .items_start()
+                                        .child(pulse_metric(
+                                            "overview-pulse-inflight",
+                                            "在途并发",
+                                            pulse_inflight,
+                                            "网关未提供实时在途计数".to_string(),
+                                            mono.clone(),
+                                            cx,
+                                        ))
+                                        .child(pulse_metric(
+                                            "overview-pulse-first-token",
+                                            "最近首字耗时",
+                                            pulse_first_token,
+                                            "请求开始到首个输出".to_string(),
+                                            mono.clone(),
+                                            cx,
+                                        ))
+                                        .child(pulse_metric(
+                                            "overview-pulse-speed",
+                                            "整次平均输出速率",
+                                            pulse_speed,
+                                            "整次平均，含首字等待".to_string(),
+                                            mono.clone(),
+                                            cx,
+                                        ))
+                                        .child(pulse_metric(
+                                            "overview-pulse-recovery",
+                                            "自动重登",
+                                            recovery,
+                                            format!("认证：{pulse_auth}"),
+                                            mono.clone(),
+                                            cx,
+                                        ))
+                                        .child(pulse_metric(
+                                            "overview-pulse-watch",
+                                            "自动重登检查",
+                                            watch,
+                                            "已完成轮次".to_string(),
+                                            mono.clone(),
+                                            cx,
+                                        ))
+                                        .child(pulse_metric(
+                                            "overview-pulse-queue",
+                                            "排队等待",
+                                            "暂无".to_string(),
+                                            "网关未提供排队计数".to_string(),
+                                            mono.clone(),
+                                            cx,
+                                        )),
+                                )
+                            })
+                            .when(refresh_failed, |this| {
+                                this.child(
+                                    div()
+                                        .id("overview-refresh-status")
+                                        .test_support()
+                                        .aria_label(refresh_failure.clone())
+                                        .text_sm()
+                                        .text_color(cx.theme().danger)
+                                        .child(refresh_failure),
                                 )
                             }),
                     )
                     .child(
-                        SectionCard::new("overview-gateway-card", "本机网关")
-                            .description("本票只验证底座，详细状态与实时脉搏区由 #170 接入。")
-                            .child(
-                                div()
-                                    .id("overview-address")
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_sm()
-                                    .child(format!("http://127.0.0.1:{port}")),
-                            )
-                            .child(
-                                div()
-                                    .id("overview-gateway-placeholder")
-                                    .text_sm()
-                                    .child("网关监督状态、实时脉搏区与用量趋势将在后续票中显示。"),
-                            ),
+                        SectionCard::new("overview-usage-card", "用量趋势")
+                            .description(format!(
+                                "{} · {} · {}",
+                                self.range.label(),
+                                self.metric.label(),
+                                self.mode.label()
+                            ))
+                            .child(chart_controls)
+                            .when(loading, |this| {
+                                this.child(
+                                    div()
+                                        .id("overview-chart-skeleton")
+                                        .test_support()
+                                        .aria_label("正在读取…")
+                                        .text_sm()
+                                        .text_color(muted)
+                                        .child("正在读取用量…"),
+                                )
+                            })
+                            .when(!loading, |this| {
+                                this.child(chart)
+                                    .child(
+                                        div()
+                                            .id("overview-chart-readout")
+                                            .test_support()
+                                            .aria_label(chart_readout.clone())
+                                            .font_family(mono.clone())
+                                            .text_sm()
+                                            .text_color(muted)
+                                            .child(chart_readout),
+                                    )
+                                    .when_some(pinned_readout, |this, pinned| {
+                                        this.child(
+                                            div()
+                                                .id("overview-chart-pinned")
+                                                .test_support()
+                                                .aria_label(pinned.clone())
+                                                .font_family(mono.clone())
+                                                .text_xs()
+                                                .text_color(cx.theme().primary)
+                                                .child(pinned),
+                                        )
+                                    })
+                            })
+                            .when_some(usage_message, |this, message| {
+                                this.child(
+                                    div()
+                                        .id("overview-usage-message")
+                                        .test_support()
+                                        .aria_label(message.clone())
+                                        .text_sm()
+                                        .text_color(cx.theme().warning)
+                                        .child(message),
+                                )
+                            }),
+                    )
+                    .child(
+                        SectionCard::new("overview-issues-card", "近期问题")
+                            .description("请求失败、登录轮次与目录/测试问题；可跳转的条目带「查看证据」。")
+                            .when(loading, |this| {
+                                this.child(
+                                    div()
+                                        .id("overview-issues-skeleton")
+                                        .test_support()
+                                        .aria_label("正在读取…")
+                                        .text_sm()
+                                        .text_color(muted)
+                                        .child("正在读取近期问题…"),
+                                )
+                            })
+                            .when(!loading, |this| {
+                                let mut card = this;
+                                if let Some(issues) = issues {
+                                    card = card
+                                        .child(
+                                            div()
+                                                .id("overview-issues-status")
+                                                .test_support()
+                                                .aria_label(issues.status.clone())
+                                                .text_sm()
+                                                .text_color(tone_color(issues.tone, cx))
+                                                .child(issues.status.clone()),
+                                        )
+                                        .children(issues.rows.iter().enumerate().map(
+                                            |(index, row)| issue_row(index, row, cx),
+                                        ));
+                                }
+                                card
+                            }),
+                    )
+                    .child(
+                        SectionCard::new("overview-faults-card", "上游故障")
+                            .description("本机网关记录的上游故障与恢复证据。")
+                            .when(loading, |this| {
+                                this.child(
+                                    div()
+                                        .id("overview-faults-skeleton")
+                                        .test_support()
+                                        .aria_label("正在读取…")
+                                        .text_sm()
+                                        .text_color(muted)
+                                        .child("正在读取上游故障记录…"),
+                                )
+                            })
+                            .when_some(faults, |this, faults| {
+                                this.child(
+                                    div()
+                                        .id("overview-fault-status")
+                                        .test_support()
+                                        .aria_label(faults.status.clone())
+                                        .text_sm()
+                                        .text_color(tone_color(faults.tone, cx))
+                                        .child(faults.status.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .id("overview-fault-check")
+                                        .test_support()
+                                        .aria_label(faults.check.clone())
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(faults.check.clone()),
+                                )
+                                .when_some(faults.active.clone(), |this, active| {
+                                    this.child(
+                                        v_flex()
+                                            .id("overview-fault-active")
+                                            .test_support()
+                                            .aria_label(active.title.clone())
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .font_semibold()
+                                                    .child(active.title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(muted)
+                                                    .child(active.detail),
+                                            ),
+                                    )
+                                })
+                                .children(faults.history.iter().enumerate().map(
+                                    |(index, row)| {
+                                        v_flex()
+                                            .id(format!("overview-fault-row-{index}"))
+                                            .test_support()
+                                            .aria_label(row.title.clone())
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .font_semibold()
+                                                    .child(row.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(muted)
+                                                    .child(row.detail.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(row.evidence.clone()),
+                                            )
+                                    },
+                                ))
+                            }),
                     ),
             )
     }
