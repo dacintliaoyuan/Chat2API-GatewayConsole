@@ -11,7 +11,7 @@ use gpui_kit::component::{
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, px, App, IntoElement, ParentElement, Pixels, RenderOnce, Styled, Window};
+use gpui_kit::{div, px, App, Hsla, IntoElement, ParentElement, Pixels, RenderOnce, Styled, Window};
 
 use crate::app::pages::{NavGroup, Page};
 
@@ -36,6 +36,7 @@ pub fn sidebar_width(collapsed: bool) -> Pixels {
 /// minimize/maximize/close controls.
 pub fn render_title_bar(
     collapsed: bool,
+    surface: Hsla,
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let label = if collapsed {
@@ -43,7 +44,7 @@ pub fn render_title_bar(
     } else {
         "收起侧栏"
     };
-    TitleBar::new().child(
+    TitleBar::new().bg(surface).child(
         h_flex()
             .id("title-bar-app")
             .aria_label("AI 网关控制台")
@@ -69,14 +70,16 @@ pub fn render_title_bar(
 pub struct Sidebar {
     page: Page,
     collapsed: bool,
+    surface: Hsla,
     on_select: Option<Rc<dyn Fn(Page, &mut Window, &mut App)>>,
 }
 
 impl Sidebar {
-    pub fn new(page: Page, collapsed: bool) -> Self {
+    pub fn new(page: Page, collapsed: bool, surface: Hsla) -> Self {
         Self {
             page,
             collapsed,
+            surface,
             on_select: None,
         }
     }
@@ -135,7 +138,7 @@ impl RenderOnce for Sidebar {
             .h_full()
             .gap_1()
             .p(px(8.))
-            .bg(cx.theme().sidebar)
+            .bg(self.surface)
             .border_r_1()
             .border_color(cx.theme().sidebar_border)
             .child(nav_group(

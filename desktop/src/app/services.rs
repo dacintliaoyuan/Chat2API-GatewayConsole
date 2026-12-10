@@ -5,7 +5,7 @@
 //! constructed with `Services` in tests without a live gateway.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::access_info::HttpAccessInfoReader;
@@ -68,6 +68,7 @@ pub struct Services {
     pub credentials: Arc<Mutex<LoadOutcome>>,
     pub clients: HttpClients,
     refresh_epoch: AtomicU64,
+    paused: AtomicBool,
 }
 
 impl Services {
@@ -90,6 +91,7 @@ impl Services {
             credentials: Arc::new(Mutex::new(credentials)),
             clients: HttpClients::new(),
             refresh_epoch: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
         }
     }
 
@@ -141,5 +143,18 @@ impl Services {
 
     pub fn set_port(&self, port: u16) {
         self.port.store(port, Ordering::SeqCst);
+    }
+
+    /// Marks the shell as hidden or restored so page refresh loops pause.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused()
     }
 }
