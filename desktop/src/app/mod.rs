@@ -93,8 +93,13 @@ impl ConsoleApp {
         let configure = cx.subscribe_in(
             &overview,
             window,
-            |this, _, _: &pages::overview::PageEvent, window, cx| {
-                this.navigate_to_settings(SettingsFocus::Account, window, cx);
+            |this, _, event: &pages::overview::PageEvent, window, cx| match event {
+                pages::overview::PageEvent::ConfigureAccount => {
+                    this.navigate_to_settings(SettingsFocus::Account, window, cx);
+                }
+                pages::overview::PageEvent::OpenRequests(preset) => {
+                    this.navigate_to_requests(Some(*preset), window, cx);
+                }
             },
         );
         app._subscriptions.push(configure);
@@ -155,6 +160,10 @@ impl ConsoleApp {
 
     pub fn navigate(&mut self, page: Page, _window: &mut Window, cx: &mut Context<Self>) {
         self.set_page_inner(page, cx);
+    }
+
+    pub fn requests_preset(&self, cx: &App) -> Option<RequestPreset> {
+        self.requests.read(cx).preset()
     }
 
     pub fn navigate_to_requests(
