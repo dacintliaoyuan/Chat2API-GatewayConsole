@@ -9,10 +9,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{h_flex, v_flex};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _};
-use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -40,8 +40,8 @@ use crate::overview::{
     read_fault_history, read_overview, status_line, FaultHistory, Overview, Probe, Tone,
 };
 use crate::recent_issues::{
-    read_login_rounds, read_recent_issues, HttpLoginRoundsReader, LoginRounds,
-    LoginRoundsReader, RecentIssues,
+    read_login_rounds, read_recent_issues, HttpLoginRoundsReader, LoginRounds, LoginRoundsReader,
+    RecentIssues,
 };
 use crate::um_service::ServiceView;
 use crate::usage::{read_requests, read_usage, Coverage, Range, RequestSummary, UsageView};
@@ -231,7 +231,8 @@ impl OverviewPage {
                 let epoch_changed = last_epoch != Some(epoch);
                 last_epoch = Some(epoch);
                 let seconds = services.config_snapshot().settings.auto_refresh.seconds();
-                let due = was_paused || epoch_changed || (seconds > 0 && ticks >= seconds as u32 * 5);
+                let due =
+                    was_paused || epoch_changed || (seconds > 0 && ticks >= seconds as u32 * 5);
                 if due {
                     was_paused = false;
                     ticks = 0;
@@ -314,8 +315,7 @@ impl OverviewPage {
                     }
                 })
                 .await;
-            this.update(cx, |page, cx| page.finish_read(read, cx))
-                .ok();
+            this.update(cx, |page, cx| page.finish_read(read, cx)).ok();
         })
         .detach();
     }
@@ -348,9 +348,7 @@ impl OverviewPage {
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             for remaining in (0..=2).rev() {
-                cx.background_executor()
-                    .timer(Duration::from_secs(1))
-                    .await;
+                cx.background_executor().timer(Duration::from_secs(1)).await;
                 let keep = weak
                     .update(cx, |page, cx| {
                         if !matches!(page.restart, RestartState::Confirming { .. }) {
@@ -419,9 +417,171 @@ impl OverviewPage {
         .detach();
     }
 
-    fn toggle_maintenance(&mut self, cx: &mut Context<Self>) {
-        self.maintenance_open = !self.maintenance_open;
-        self.maintenance_confirm = None;
+    fn toggle_maintenance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.maintenance_open {
+            self.maintenance_open = false;
+            self.maintenance_confirm = None;
+            window.close_dialog(cx);
+            cx.notify();
+            return;
+        }
+        self.maintenance_open = true;
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let Some(this) = weak.upgrade() else {
+                return dialog.title("维护");
+            };
+            let page = this.read(cx);
+            let state = page
+                .services
+                .gateway
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .state
+                .clone();
+            let menu = crate::maintenance::menu(&MenuState::new(&state, None, None));
+            let confirm = page.maintenance_confirm.and_then(|index| {
+                menu.items
+                    .iter()
+                    .find(|item| item.action.index() == index)
+                    .map(|item| {
+                        (
+                            index,
+                            item.confirm.title.clone(),
+                            item.confirm.body.clone(),
+                            item.confirm.label.clone(),
+                            item.action,
+                        )
+                    })
+            });
+            let mut body = v_flex()
+                .id("overview-maintenance-menu")
+                .test_support()
+                .aria_label("维护菜单")
+                .gap_2();
+            for item in &menu.items {
+                let action = item.action;
+                let index = action.index();
+                let mut button = Button::new(format!("overview-maintenance-action-{index}-button"))
+                    .compact()
+                    .label(item.label.clone())
+                    .disabled(!item.enabled);
+                if action.danger() {
+                    button = button.danger();
+                }
+                let weak = weak.clone();
+                body = body.child(v_flex().gap_1().child(button.on_click(move |_, _, cx| {
+                    if let Some(this) = weak.upgrade() {
+                        this.update(cx, |page, cx| page.choose_maintenance(action, cx));
+                    }
+                })));
+            }
+            if let Some((index, title, body_text, label, action)) = confirm {
+                let weak_confirm = weak.clone();
+                let weak_cancel = weak.clone();
+                body = body.child(
+                    v_flex()
+                        .id(format!("overview-maintenance-confirm-{index}"))
+                        .test_support()
+                        .aria_label(title.clone())
+                        .gap_2()
+                        .rounded_md()
+                        .border_1()
+                        .p_2()
+                        .child(div().font_semibold().child(title))
+                        .child(div().text_sm().child(body_text))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new(format!(
+                                        "overview-maintenance-confirm-{index}-button"
+                                    ))
+                                    .danger()
+                                    .compact()
+                                    .label(label)
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            if let Some(this) = weak_confirm.upgrade() {
+                                                this.update(cx, |page, cx| {
+                                                    page.execute_maintenance(action, cx)
+                                                });
+                                            }
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    Button::new(format!(
+                                        "overview-maintenance-cancel-{index}-button"
+                                    ))
+                                    .ghost()
+                                    .compact()
+                                    .label("取消")
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            if let Some(this) = weak_cancel.upgrade() {
+                                                this.update(cx, |page, cx| {
+                                                    page.cancel_maintenance(cx)
+                                                });
+                                            }
+                                        },
+                                    ),
+                                ),
+                        ),
+                );
+            }
+            let weak_records = weak.clone();
+            body = body.child(
+                Button::new("overview-maintenance-records-button")
+                    .ghost()
+                    .compact()
+                    .label("维护记录")
+                    .on_click(move |_, _, cx| {
+                        if let Some(this) = weak_records.upgrade() {
+                            this.update(cx, |page, cx| page.toggle_records(cx));
+                        }
+                    }),
+            );
+            if let Some(result) = page.maintenance_result.clone() {
+                body = body.child(div().text_xs().child(result));
+            }
+            if page.records_open {
+                let status = page
+                    .records
+                    .as_ref()
+                    .map(|records| records.status.clone())
+                    .unwrap_or_else(|| "正在读取维护记录…".to_string());
+                let mut panel = v_flex()
+                    .id("overview-maintenance-records-panel")
+                    .test_support()
+                    .aria_label(status.clone())
+                    .gap_1()
+                    .child(div().text_xs().child(status));
+                if let Some(records) = page.records.as_ref() {
+                    for (index, row) in records.rows.iter().enumerate() {
+                        panel = panel.child(
+                            v_flex()
+                                .id(format!("overview-maintenance-record-{index}"))
+                                .test_support()
+                                .aria_label(row.action.clone())
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .child(format!(
+                                            "{} · {} · {}",
+                                            row.at, row.action, row.state
+                                        )),
+                                )
+                                .child(div().text_xs().child(row.result.clone())),
+                        );
+                    }
+                }
+                body = body.child(panel);
+            }
+            dialog.title("维护").width(px(420.)).child(body)
+        });
         cx.notify();
     }
 
@@ -480,8 +640,7 @@ impl OverviewPage {
                             };
                             *gateway
                                 .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                                status.clone();
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
                             let succeeded = match action {
                                 Action::Start | Action::Restart => {
                                     matches!(status.state, GatewayState::Running { .. })
@@ -618,7 +777,7 @@ fn pulse_metric(
         .test_support()
         .aria_label(value.clone())
         .flex_1()
-        .min_w_0()
+        .min_w(px(120.))
         .gap_1()
         .child(
             div()
@@ -764,11 +923,13 @@ fn issue_row(
             h_flex()
                 .justify_between()
                 .items_center()
-                .child(StatusDot::new(
-                    format!("overview-issue-dot-{index}"),
-                    StatusTone::from(row.tone),
+                .child(
+                    StatusDot::new(
+                        format!("overview-issue-dot-{index}"),
+                        StatusTone::from(row.tone),
+                    )
+                    .label(row.title.clone()),
                 )
-                .label(row.title.clone()))
                 .child(
                     div()
                         .font_family(cx.theme().mono_font_family.clone())
@@ -812,8 +973,9 @@ fn issue_row(
 }
 
 impl Render for OverviewPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let base = self.services.base_url();
+        let narrow = window.viewport_size().width < px(800.);
         let loading = !self.loaded_once;
         let credentials = self
             .services
@@ -821,30 +983,6 @@ impl Render for OverviewPage {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let gateway_status = self
-            .services
-            .gateway
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let menu_state = MenuState::new(&gateway_status.state, None, None);
-        let menu = crate::maintenance::menu(&menu_state);
-        let confirm = self.maintenance_confirm.and_then(|index| {
-            menu.items
-                .iter()
-                .find(|item| item.action.index() == index)
-                .map(|item| {
-                    (
-                        index,
-                        item.confirm.title.clone(),
-                        item.confirm.body.clone(),
-                        item.confirm.label.clone(),
-                        item.action,
-                    )
-                })
-        });
-        let menu_open = self.maintenance_open;
-
         let (gateway_value, gateway_detail, gateway_tone) = match &self.overview {
             Some(overview) => (
                 overview.gateway.value.clone(),
@@ -885,8 +1023,8 @@ impl Render for OverviewPage {
             None => (String::new(), String::new(), Tone::Neutral),
         };
 
-        let show_configure = matches!(credentials, LoadOutcome::Missing)
-            && auth_card.0 == "尚未登录";
+        let show_configure =
+            matches!(credentials, LoadOutcome::Missing) && auth_card.0 == "尚未登录";
 
         let refresh_failure = self
             .overview
@@ -912,11 +1050,11 @@ impl Render for OverviewPage {
             .filter(|value| value != "—")
             .map(|speed| format!("{speed} Token/秒"))
             .unwrap_or_else(|| "暂无".to_string());
-        let recovery_state = health_field(self.health.as_ref(), &["recovery", "state"])
-            .and_then(Value::as_str);
+        let recovery_state =
+            health_field(self.health.as_ref(), &["recovery", "state"]).and_then(Value::as_str);
         let recovery = recovery_label(recovery_state);
-        let rounds = health_field(self.health.as_ref(), &["watch", "rounds"])
-            .and_then(Value::as_u64);
+        let rounds =
+            health_field(self.health.as_ref(), &["watch", "rounds"]).and_then(Value::as_u64);
         let watch = rounds
             .map(|rounds| format!("{rounds} 轮"))
             .unwrap_or_else(|| "暂无".to_string());
@@ -945,11 +1083,8 @@ impl Render for OverviewPage {
 
         let issues = self.issues.as_ref();
         let faults = self.faults.as_ref();
-        let records = self.records.as_ref();
 
         let mono = cx.theme().mono_font_family.clone();
-        let border = cx.theme().border;
-        let secondary = cx.theme().secondary;
         let muted = cx.theme().muted_foreground;
 
         let maintenance_button = div()
@@ -959,152 +1094,10 @@ impl Render for OverviewPage {
             .child(
                 Button::new("overview-maintenance-toggle-button")
                     .label("维护")
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_maintenance(cx))),
-            );
-
-        let maintenance_panel = v_flex()
-            .id("overview-maintenance-menu")
-            .test_support()
-            .aria_label("维护菜单")
-            .absolute()
-            .top(px(36.))
-            .right(px(0.))
-            .w(px(340.))
-            .gap_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(border)
-            .bg(secondary)
-            .p_3()
-            .occlude()
-            .children(menu.items.iter().map(|item| {
-                let index = item.action.index();
-                let action = item.action;
-                let mut button = Button::new(format!(
-                    "overview-maintenance-action-{index}-button"
-                ))
-                .compact()
-                .label(item.label.clone())
-                .disabled(!item.enabled);
-                if action.danger() {
-                    button = button.danger();
-                }
-                v_flex()
-                    .id(format!("overview-maintenance-action-{index}"))
-                    .test_support()
-                    .aria_label(item.label.clone())
-                    .gap_1()
-                    .child(
-                        button.on_click(cx.listener(move |this, _, _, cx| {
-                            this.choose_maintenance(action, cx)
-                        })),
-                    )
-                    .when(!item.enabled, |this| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(item.reason.clone()),
-                        )
-                    })
-            }))
-            .when_some(confirm, |this, (index, title, body, label, action)| {
-                this.child(
-                    v_flex()
-                        .id(format!("overview-maintenance-confirm-{index}"))
-                        .test_support()
-                        .aria_label(title.clone())
-                        .gap_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(border)
-                        .p_2()
-                        .child(div().font_semibold().child(title))
-                        .child(div().text_sm().text_color(muted).child(body))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new(format!(
-                                        "overview-maintenance-confirm-{index}-button"
-                                    ))
-                                    .danger()
-                                    .compact()
-                                    .label(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.execute_maintenance(action, cx)
-                                    })),
-                                )
-                                .child(
-                                    Button::new(format!(
-                                        "overview-maintenance-cancel-{index}-button"
-                                    ))
-                                    .ghost()
-                                    .compact()
-                                    .label("取消")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_maintenance(cx)
-                                    })),
-                                ),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .id("overview-maintenance-records")
-                    .test_support()
-                    .aria_label("维护记录")
-                    .child(
-                        Button::new("overview-maintenance-records-button")
-                            .ghost()
-                            .compact()
-                            .label("维护记录")
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_records(cx))),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.toggle_maintenance(window, cx)),
                     ),
-            )
-            .when(self.records_open, |this| {
-                let status = records
-                    .map(|records| records.status.clone())
-                    .unwrap_or_else(|| "正在读取维护记录…".to_string());
-                this.child(
-                    v_flex()
-                        .id("overview-maintenance-records-panel")
-                        .test_support()
-                        .aria_label(status.clone())
-                        .gap_1()
-                        .child(div().text_xs().text_color(muted).child(status))
-                        .children(records.into_iter().flat_map(|records| {
-                            records.rows.iter().enumerate().map(|(index, row)| {
-                                v_flex()
-                                    .id(format!("overview-maintenance-record-{index}"))
-                                    .test_support()
-                                    .aria_label(row.action.clone())
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_family(mono.clone())
-                                            .child(format!(
-                                                "{} · {} · {}",
-                                                row.at, row.action, row.state
-                                            )),
-                                    )
-                                    .child(div().text_xs().child(row.result.clone()))
-                            })
-                        })),
-                )
-            })
-            .when_some(self.maintenance_result.clone(), |this, result| {
-                this.child(
-                    div()
-                        .id("overview-maintenance-result")
-                        .test_support()
-                        .aria_label(result.clone())
-                        .text_xs()
-                        .text_color(muted)
-                        .child(result),
-                )
-            });
+            );
 
         let header_actions = h_flex()
             .items_center()
@@ -1137,12 +1130,7 @@ impl Render for OverviewPage {
                             })),
                     ),
             )
-            .child(
-                div()
-                    .relative()
-                    .child(maintenance_button)
-                    .when(menu_open, |this| this.child(maintenance_panel)),
-            )
+            .child(maintenance_button)
             .child(
                 div()
                     .id("overview-refresh")
@@ -1268,6 +1256,7 @@ impl Render for OverviewPage {
                 div()
                     .id("page-overview-scroll")
                     .test_support()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -1277,9 +1266,13 @@ impl Render for OverviewPage {
                     .flex_col()
                     .gap_4()
                     .child(
-                        h_flex()
+                        div()
+                            .id("overview-status-cards")
+                            .flex()
                             .items_stretch()
                             .gap_3()
+                            .when(narrow, |this| this.flex_col())
+                            .when(!narrow, |this| this.flex_row())
                             .child(
                                 StatusCard::new(
                                     "overview-status-gateway",
@@ -1348,6 +1341,7 @@ impl Render for OverviewPage {
                                     h_flex()
                                         .gap_4()
                                         .items_start()
+                                        .flex_wrap()
                                         .child(pulse_metric(
                                             "overview-pulse-inflight",
                                             "在途并发",
@@ -1469,7 +1463,9 @@ impl Render for OverviewPage {
                     )
                     .child(
                         SectionCard::new("overview-issues-card", "近期问题")
-                            .description("请求失败、登录轮次与目录/测试问题；可跳转的条目带「查看证据」。")
+                            .description(
+                                "请求失败、登录轮次与目录/测试问题；可跳转的条目带「查看证据」。",
+                            )
                             .when(loading, |this| {
                                 this.child(
                                     div()
@@ -1494,9 +1490,13 @@ impl Render for OverviewPage {
                                                 .text_color(tone_color(issues.tone, cx))
                                                 .child(issues.status.clone()),
                                         )
-                                        .children(issues.rows.iter().enumerate().map(
-                                            |(index, row)| issue_row(index, row, cx),
-                                        ));
+                                        .children(
+                                            issues
+                                                .rows
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(index, row)| issue_row(index, row, cx)),
+                                        );
                                 }
                                 card
                             }),
@@ -1541,11 +1541,7 @@ impl Render for OverviewPage {
                                             .test_support()
                                             .aria_label(active.title.clone())
                                             .gap_1()
-                                            .child(
-                                                div()
-                                                    .font_semibold()
-                                                    .child(active.title),
-                                            )
+                                            .child(div().font_semibold().child(active.title))
                                             .child(
                                                 div()
                                                     .text_sm()
@@ -1554,18 +1550,14 @@ impl Render for OverviewPage {
                                             ),
                                     )
                                 })
-                                .children(faults.history.iter().enumerate().map(
-                                    |(index, row)| {
+                                .children(
+                                    faults.history.iter().enumerate().map(|(index, row)| {
                                         v_flex()
                                             .id(format!("overview-fault-row-{index}"))
                                             .test_support()
                                             .aria_label(row.title.clone())
                                             .gap_1()
-                                            .child(
-                                                div()
-                                                    .font_semibold()
-                                                    .child(row.title.clone()),
-                                            )
+                                            .child(div().font_semibold().child(row.title.clone()))
                                             .child(
                                                 div()
                                                     .text_sm()
@@ -1578,8 +1570,8 @@ impl Render for OverviewPage {
                                                     .text_color(muted)
                                                     .child(row.evidence.clone()),
                                             )
-                                    },
-                                ))
+                                    }),
+                                )
                             }),
                     ),
             )

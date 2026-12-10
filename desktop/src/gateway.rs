@@ -749,11 +749,15 @@ impl GatewayStatus {
         let detail = if matches!(self.state, GatewayState::Stopped) {
             self.state.detail()
         } else {
-            format!(
-                "{} · 日志 {}",
-                self.state.detail(),
-                self.supervision_log.display()
-            )
+            // The status card stays one compact line. The full supervision log
+            // path is shown on the settings page's data card; here the file name
+            // is enough to identify it without wrapping the whole card.
+            let log = self
+                .supervision_log
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.supervision_log.display().to_string());
+            format!("{} · 日志 {log}", self.state.detail())
         };
         crate::overview::Card {
             label: "网关监督",
