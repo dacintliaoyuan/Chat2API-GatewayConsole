@@ -456,6 +456,14 @@ pub struct Settings {
     pub sidebar: SidebarMode,
     pub reduced_motion: MotionPreference,
     pub reduce_transparency: bool,
+    /// The primary accent color: the theme's restrained default, or the Windows
+    /// accent color when the platform provides one.
+    pub accent: AccentMode,
+    /// Whether the app is registered to start with Windows.
+    pub launch_at_login: bool,
+    /// Where the usage CSV export is written. `None` means
+    /// `<instance_dir>/exports/usage.csv`.
+    pub export_dir: Option<PathBuf>,
     /// The request page's manual chart disclosure choice. `None` means no
     /// explicit choice yet, so the window follows its viewport height and the
     /// failure filter.
@@ -488,6 +496,32 @@ impl ThemeMode {
             Self::System => "system",
             Self::Light => "light",
             Self::Dark => "dark",
+        }
+    }
+}
+
+/// The primary accent choice. `Unified` keeps the theme's restrained accent;
+/// `System` follows the Windows accent color.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AccentMode {
+    #[default]
+    Unified,
+    System,
+}
+
+impl AccentMode {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Unified => "unified",
+            Self::System => "system",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "unified" => Some(Self::Unified),
+            "system" => Some(Self::System),
+            _ => None,
         }
     }
 }
@@ -701,6 +735,28 @@ fn parse_settings(body: &Value) -> (Settings, Vec<String>) {
             None => warnings.push(invalid_setting("reduce_transparency", "布尔值", "false")),
         }
     }
+    if let Some(value) = body.get("accent") {
+        match value.as_str().and_then(AccentMode::parse) {
+            Some(parsed) => settings.accent = parsed,
+            None => warnings.push(invalid_setting("accent", "unified 或 system", "unified")),
+        }
+    }
+    if let Some(value) = body.get("launch_at_login") {
+        match value.as_bool() {
+            Some(parsed) => settings.launch_at_login = parsed,
+            None => warnings.push(invalid_setting("launch_at_login", "布尔值", "false")),
+        }
+    }
+    if let Some(value) = body.get("export_dir") {
+        match value.as_str().filter(|text| !text.trim().is_empty()) {
+            Some(text) => settings.export_dir = Some(PathBuf::from(text)),
+            None => warnings.push(invalid_setting(
+                "export_dir",
+                "非空路径字符串",
+                "默认导出目录",
+            )),
+        }
+    }
     if let Some(value) = body.get("request_chart_collapsed") {
         match value.as_bool() {
             Some(parsed) => settings.request_chart_collapsed = Some(parsed),
@@ -771,7 +827,12 @@ pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
         "sidebar": settings.sidebar.key(),
         "reduced_motion": settings.reduced_motion.key(),
         "reduce_transparency": settings.reduce_transparency,
+        "accent": settings.accent.key(),
+        "launch_at_login": settings.launch_at_login,
     });
+    if let Some(dir) = &settings.export_dir {
+        body["export_dir"] = json!(dir.to_string_lossy());
+    }
     // An absent key means the window still follows its height; writing false
     // would turn an auto default into a manual choice.
     if let Some(collapsed) = settings.request_chart_collapsed {
@@ -835,6 +896,46 @@ pub fn apply_reduce_transparency(
 ) -> Result<(), String> {
     config.settings.reduce_transparency = reduce;
     persist(path, config, "外观设置已更新")
+}
+
+/// Applies an accent choice to the in-memory config first, then persists it.
+pub fn apply_accent(
+    path: Option<&Path>,
+    config: &mut DesktopConfig,
+    accent: AccentMode,
+) -> Result<(), String> {
+    config.settings.accent = accent;
+    persist(path, config, "强调色已切换")
+}
+
+/// Applies the Windows-login autostart choice to the in-memory config first,
+/// then persists it.
+pub fn apply_launch_at_login(
+    path: Option<&Path>,
+    config: &mut DesktopConfig,
+    enabled: bool,
+) -> Result<(), String> {
+    config.settings.launch_at_login = enabled;
+    persist(path, config, "开机自启设置已更新")
+}
+
+/// Applies the export directory to the in-memory config first, then persists it.
+pub fn apply_export_dir(
+    path: Option<&Path>,
+    config: &mut DesktopConfig,
+    export_dir: Option<PathBuf>,
+) -> Result<(), String> {
+    config.settings.export_dir = export_dir;
+    persist(path, config, "导出目录已更新")
+}
+
+/// The CSV export path: the configured directory, or
+/// `<instance_dir>/exports/usage.csv`.
+pub fn usage_export_path(config: &DesktopConfig, instance_dir: &Path) -> PathBuf {
+    match &config.settings.export_dir {
+        Some(dir) => dir.join("usage.csv"),
+        None => instance_dir.join("exports").join("usage.csv"),
+    }
 }
 
 fn persist(path: Option<&Path>, config: &DesktopConfig, applied: &str) -> Result<(), String> {
