@@ -9,7 +9,7 @@ mod common;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use chrono::{FixedOffset, TimeZone, Utc};
+use chrono::{FixedOffset, TimeZone};
 use common::TempDir;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
@@ -134,13 +134,19 @@ fn log_row(at: &str, request_id: &str, event: &str) -> Value {
     })
 }
 
-fn now_ms() -> i64 {
-    Utc::now().timestamp_millis()
+fn noon_ms() -> i64 {
+    FixedOffset::east_opt(8 * 3600)
+        .expect("Beijing offset")
+        .with_ymd_and_hms(2026, 12, 10, 12, 0, 0)
+        .single()
+        .expect("valid noon")
+        .timestamp_millis()
 }
 
 fn refresh(window: &mut VisualTestContext, page: &Entity<RequestsPage>) {
+    let noon = noon_ms();
     window.update(|_, cx| {
-        page.update(cx, |page, cx| page.refresh_now(cx));
+        page.update(cx, |page, cx| page.refresh_at(noon, cx));
     });
     render(window);
 }
@@ -157,7 +163,7 @@ fn an_interleaved_filter_keeps_the_old_list_and_pauses_paging(cx: &mut TestAppCo
     let services = services(&dir);
     let sources = sources(&dir);
     let ledger = sources.ledger.clone();
-    let now = now_ms();
+    let now = noon_ms();
     let rows = (0..65)
         .map(|index| {
             ledger_row(
@@ -213,7 +219,7 @@ fn a_failed_read_keeps_the_last_result_and_retry_recovers(cx: &mut TestAppContex
     let services = services(&dir);
     let sources = sources(&dir);
     let ledger = sources.ledger.clone();
-    let now = now_ms();
+    let now = noon_ms();
     write_rows(
         &ledger,
         &[ledger_row(
@@ -275,7 +281,7 @@ fn reopening_details_drops_late_logs_for_an_earlier_request(cx: &mut TestAppCont
     let sources = sources(&dir);
     let ledger = sources.ledger.clone();
     let log = sources.history_log.clone();
-    let now = now_ms();
+    let now = noon_ms();
     write_rows(
         &ledger,
         &[
@@ -357,7 +363,7 @@ fn the_status_line_counts_only_this_page_and_empty_hides_paging(cx: &mut TestApp
         assert!(!window.find("requests-pagination").visible());
     });
 
-    let now = now_ms();
+    let now = noon_ms();
     write_rows(
         &ledger,
         &[ledger_row(
@@ -393,7 +399,7 @@ fn keyword_filters_the_same_page_snapshot(cx: &mut TestAppContext) {
     let services = services(&dir);
     let sources = sources(&dir);
     let ledger = sources.ledger.clone();
-    let now = now_ms();
+    let now = noon_ms();
     write_rows(
         &ledger,
         &[
@@ -433,7 +439,7 @@ fn kpis_mark_failures_in_the_error_tone_and_the_chart_collapses(cx: &mut TestApp
     let services = services(&dir);
     let sources = sources(&dir);
     let ledger = sources.ledger.clone();
-    let now = now_ms();
+    let now = noon_ms();
     write_rows(
         &ledger,
         &[
