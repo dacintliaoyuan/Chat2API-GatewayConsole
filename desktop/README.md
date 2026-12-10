@@ -1,27 +1,30 @@
 # um-desktop
 
-本机控制台的独立 Slint crate（二进制 `um-desktop`），不在 `rust/` workspace 内，也不由 8000/8001 启动器拉起。
+本机控制台的独立 GPUI Kit crate（二进制 `um-desktop`），不在 `rust/` workspace 内，也不由 8000/8001 启动器拉起。
 
-## 开发与验证
+## 构建与测试
 
 ```bash
-cargo test --manifest-path desktop/Cargo.toml
+cd desktop
+CARGO_INCREMENTAL=0 cargo build --manifest-path Cargo.toml
+CARGO_INCREMENTAL=0 cargo test -j 2 --manifest-path Cargo.toml --lib --tests
 ```
 
-`desktop/tests/layout.rs` 和 `desktop/tests/usage_ui.rs` 用 `i-slint-backend-testing` 的 headless 后端检查布局、键盘和图表交互。
+窗口级测试在 `desktop/tests/gpui_shell.rs`，用 `#[gpui_kit::test]` 的 headless 窗口检查六页导航、侧栏收起、540×420 + 150% 缩放、主题切换、关闭收起托盘与首启「尚未登录」。
 
-## UI 迭代
+## 外观
 
-- 优先用 `output/impeccable-ui-review` 的预览 crate；把 `desktop/ui/*.slint` 同步到它的 `ui/` 后构建，渲染截图。
-- 要构建真实 App 时用独立 target，避免锁住运行中的 `desktop/target/debug/um-desktop.exe`：
+- 自定义标题栏由 `gpui_component::TitleBar` 提供，拖动、最小化、最大化、关闭走 Windows 原生窗口控制。
+- 启动时请求 Mica（`WindowBackgroundAppearance::MicaBackdrop`）；Windows 11 旧版本或失败时由 GPUI 自动保持纯色。设置「降低透明」后切到 `Opaque`。
+- 主题默认跟随系统浅/深色；`app/theme.rs` 的 `window_background(reduced)` 是纯函数，测试直接断言 Mica/Opaque。
+- 侧栏展开 196px、仅图标 84px；窗口窄于 800px（含 540×420）自动收起，但用户偏好仍保留。
+- 关闭主窗用 `cx.hide()` 收起到托盘；托盘「显示主窗口」恢复，托盘「退出并停止网关」先停本实例网关再 `cx.quit()`。
 
-  ```bash
-  CARGO_TARGET_DIR=desktop/target/preview cargo build --manifest-path desktop/Cargo.toml
-  desktop/target/preview/debug/um-desktop.exe
-  ```
+## 已知真机验证项
 
-- 需要停 App 时只停本轮记录的 App PID，以及它的子网关；不要按进程名停 `um-gateway-candidate`。详见 [docs/agents/desktop-preview.md](../docs/agents/desktop-preview.md)。
+- 真实 Mica 视觉、Windows 150% DPI 下的文字与滚动、中文 IME 候选框位置需要在真实 Windows 桌面复核（#176）。
+- 托盘图标外观、系统通知外观和冷启动/驻留内存基线同样需要真机记录。
 
 ## 图标
 
-图标来自第三方 Lucide v0.468.0（ISC），SVG 在 `ui/icons/`，许可证在 `ui/icons/LICENSE`。`ui/icons.slint` 只做 kind 到 SVG 的映射和着色。
+图标来自 GPUI Kit 内置的 Lucide 资产（ISC），许可证随 `gpui-kit-assets` crate 提供；本地不再保存 SVG 副本。

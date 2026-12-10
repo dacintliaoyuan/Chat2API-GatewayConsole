@@ -1,6 +1,6 @@
-//! Desktop shell core logic for issues #123/#124.
+//! Desktop shell core logic for issues #123/#124 and the GPUI Kit console (#169).
 //!
-//! The crate is intentionally Windows-first: the Slint window, the Win32 tray,
+//! The crate is intentionally Windows-first: the GPUI window, the Win32 tray,
 //! the named-mutex single instance, the gateway process supervision and the ACL
 //! hardening of the saved settings live behind `#[cfg(windows)]`, while the read
 //! seams and the state machines stay platform independent so `cargo test` can
@@ -8,6 +8,7 @@
 
 pub mod access_info;
 pub mod account;
+pub mod app;
 pub mod clipboard;
 pub mod config;
 pub mod dwm;
@@ -23,6 +24,7 @@ pub mod overview;
 pub mod recent_issues;
 pub mod shell;
 pub mod tail;
-pub mod ui;
+pub mod tray;
 pub mod um_service;
 pub mod usage;
+pub mod window_icon;

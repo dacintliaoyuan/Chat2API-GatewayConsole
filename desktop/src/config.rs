@@ -7,8 +7,6 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::ui::MainWindow;
-
 pub const DEFAULT_MODEL_API_PORT: u16 = 7999;
 pub const MODEL_API_HOST: &str = "127.0.0.1";
 pub const CONFIG_VERSION: i64 = 2;
@@ -779,8 +777,8 @@ pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
     if let Some(collapsed) = settings.request_chart_collapsed {
         body["request_chart_collapsed"] = json!(collapsed);
     }
-    let text = serde_json::to_string_pretty(&body)
-        .map_err(|error| format!("序列化配置失败：{error}"))?;
+    let text =
+        serde_json::to_string_pretty(&body).map_err(|error| format!("序列化配置失败：{error}"))?;
     let temp = parent.join(format!(".desktop.json.{}.tmp", std::process::id()));
     std::fs::write(&temp, format!("{text}\n"))
         .map_err(|error| format!("写入临时配置失败：{error}"))?;
@@ -837,86 +835,6 @@ pub fn apply_reduce_transparency(
 ) -> Result<(), String> {
     config.settings.reduce_transparency = reduce;
     persist(path, config, "外观设置已更新")
-}
-
-/// Pushes every saved page setting into the window. The window's own `changed`
-/// handlers keep the derived indices and timers in step with these values.
-pub fn apply_settings(window: &MainWindow, config: &DesktopConfig, system_allows_motion: bool) {
-    let settings = &config.settings;
-    window.set_auto_refresh(settings.auto_refresh.seconds());
-    window.set_auto_refresh_index(settings.auto_refresh.index());
-    window.set_usage_period(settings.usage_range.index());
-    window.set_request_period(settings.request_range.index());
-    window.set_request_result(settings.request_result.index());
-    window.set_request_keyword(settings.request_search.clone().into());
-    window.set_log_period(settings.log_range.index());
-    let (error, warn, info, debug) = settings.log_level.flags();
-    window.set_log_level_error(error);
-    window.set_log_level_warn(warn);
-    window.set_log_level_info(info);
-    window.set_log_level_debug(debug);
-    window.set_log_filter_keyword(settings.log_keyword.clone().into());
-    window.set_sidebar_mode(settings.sidebar.index());
-    window.set_motion_mode(settings.reduced_motion.index());
-    window.set_system_allows_motion(system_allows_motion);
-    window.set_reduce_transparency(settings.reduce_transparency);
-    match settings.request_chart_collapsed {
-        Some(collapsed) => {
-            window.set_request_chart_collapsed_explicit(true);
-            window.set_request_chart_collapsed(collapsed);
-        }
-        None => window.invoke_apply_auto_chart_collapse(),
-    }
-}
-
-/// Reads the page settings that have a window control. Appearance choices that
-/// are not controlled from the window yet keep their saved value.
-pub fn settings_from_window(window: &MainWindow) -> Settings {
-    Settings {
-        auto_refresh: AutoRefresh::from_seconds(window.get_auto_refresh()).unwrap_or_default(),
-        usage_range: TimeRange::from_index(window.get_usage_period()),
-        request_range: TimeRange::from_index(window.get_request_period()),
-        request_result: RequestResult::from_index(window.get_request_result()),
-        request_search: window.get_request_keyword().to_string(),
-        log_range: LogRange::from_index(window.get_log_period()),
-        log_level: LogLevels::from_flags(
-            window.get_log_level_error(),
-            window.get_log_level_warn(),
-            window.get_log_level_info(),
-            window.get_log_level_debug(),
-        ),
-        log_keyword: window.get_log_filter_keyword().to_string(),
-        request_chart_collapsed: if window.get_request_chart_collapsed_explicit() {
-            Some(window.get_request_chart_collapsed())
-        } else {
-            None
-        },
-        ..Settings::default()
-    }
-}
-
-/// Captures the window's page settings and persists them. A failed write keeps
-/// the captured values in memory and returns the status-row reason.
-pub fn save_window_settings(
-    path: Option<&Path>,
-    config: &mut DesktopConfig,
-    window: &MainWindow,
-) -> Result<(), String> {
-    let captured = settings_from_window(window);
-    config.settings.auto_refresh = captured.auto_refresh;
-    config.settings.usage_range = captured.usage_range;
-    config.settings.request_range = captured.request_range;
-    config.settings.request_result = captured.request_result;
-    config.settings.request_search = captured.request_search;
-    config.settings.log_range = captured.log_range;
-    config.settings.log_level = captured.log_level;
-    config.settings.log_keyword = captured.log_keyword;
-    // Only a manual chart choice replaces the saved one; an untouched window
-    // still follows its height and must not erase the previous choice.
-    if captured.request_chart_collapsed.is_some() {
-        config.settings.request_chart_collapsed = captured.request_chart_collapsed;
-    }
-    persist(path, config, "设置已更新")
 }
 
 fn persist(path: Option<&Path>, config: &DesktopConfig, applied: &str) -> Result<(), String> {

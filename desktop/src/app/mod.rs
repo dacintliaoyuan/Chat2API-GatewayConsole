@@ -1,0 +1,394 @@
+//! The GPUI console shell: six pages, the two-group sidebar and the app-wide
+//! services. Later tickets replace the placeholder page bodies only.
+
+pub mod components;
+pub mod pages;
+pub mod services;
+pub mod shell;
+pub mod theme;
+
+use std::sync::Arc;
+
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::{
+    div, AnyView, AnyWindowHandle, App, Context, IntoElement, ParentElement, Render, Styled,
+    Subscription, Window,
+};
+
+use crate::config::{RequestResult, TimeRange};
+use crate::gateway::StopReason;
+use crate::shell::{ShellAction, ShellEvent, ShellState};
+use pages::{HelpPage, LogsPage, ModelsPage, OverviewPage, Page, RequestsPage, SettingsPage};
+use services::Services;
+use shell::Sidebar;
+
+/// A request-page preset used by the overview failure signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestPreset {
+    pub result: RequestResult,
+    pub range: TimeRange,
+}
+
+/// Where the settings page should put its initial focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsFocus {
+    None,
+    Account,
+}
+
+pub struct ConsoleApp {
+    services: Arc<Services>,
+    page: Page,
+    sidebar_collapsed: bool,
+    pages: Vec<AnyView>,
+    _overview: gpui_kit::Entity<OverviewPage>,
+    requests: gpui_kit::Entity<RequestsPage>,
+    settings: gpui_kit::Entity<SettingsPage>,
+    shell: ShellState,
+    window_handle: Option<AnyWindowHandle>,
+    #[cfg(windows)]
+    tray: Option<crate::tray::Tray>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ConsoleApp {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, services: Arc<Services>) -> Self {
+        let config = services.config_snapshot();
+        theme::apply_appearance(&config, window, cx);
+
+        let overview = cx.new(|cx| OverviewPage::new(cx, services.clone()));
+        let requests = cx.new(|cx| RequestsPage::new(cx, services.clone()));
+        let logs = cx.new(|cx| LogsPage::new(cx, services.clone()));
+        let models = cx.new(|cx| ModelsPage::new(cx, services.clone()));
+        let settings_page = cx.new(|cx| SettingsPage::new(cx, services.clone()));
+        let help = cx.new(|cx| HelpPage::new(cx, services.clone()));
+
+        let pages: Vec<AnyView> = vec![
+            overview.clone().into(),
+            requests.clone().into(),
+            logs.clone().into(),
+            models.clone().into(),
+            settings_page.clone().into(),
+            help.clone().into(),
+        ];
+
+        let sidebar_collapsed = config.settings.sidebar == crate::config::SidebarMode::IconsOnly;
+        let mut app = Self {
+            services,
+            page: Page::Overview,
+            sidebar_collapsed,
+            pages,
+            _overview: overview.clone(),
+            requests,
+            settings: settings_page,
+            shell: ShellState::new(),
+            window_handle: Some(window.window_handle()),
+            #[cfg(windows)]
+            tray: None,
+            _subscriptions: Vec::new(),
+        };
+
+        let configure = cx.subscribe_in(
+            &overview,
+            window,
+            |this, _, _: &pages::overview::PageEvent, window, cx| {
+                this.navigate_to_settings(SettingsFocus::Account, window, cx);
+            },
+        );
+        app._subscriptions.push(configure);
+
+        let weak = cx.entity().downgrade();
+        let appearance = window.observe_window_appearance(move |window, cx| {
+            if let Some(this) = weak.upgrade() {
+                this.update(cx, |this, cx| {
+                    let config = this.services.config_snapshot();
+                    if config.theme == crate::config::ThemeMode::System {
+                        theme::apply_theme_mode(config.theme, Some(window), cx);
+                    }
+                });
+            }
+        });
+        app._subscriptions.push(appearance);
+
+        overview.update(cx, |page, cx| page.start(cx));
+        app.requests.update(cx, |page, cx| page.start(cx));
+        logs.update(cx, |page, cx| page.start(cx));
+        models.update(cx, |page, cx| page.start(cx));
+        app.settings.update(cx, |page, cx| page.start(cx));
+        help.update(cx, |page, cx| page.start(cx));
+
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            if let Some(this) = weak.upgrade() {
+                this.update(cx, |this, _| {
+                    this.shell_action(ShellEvent::CloseRequested);
+                });
+            }
+            cx.hide();
+            native_window_visibility(false);
+            false
+        });
+
+        app
+    }
+
+    pub fn services(&self) -> Arc<Services> {
+        Arc::clone(&self.services)
+    }
+
+    pub fn page(&self) -> Page {
+        self.page
+    }
+
+    pub fn set_page(&mut self, page: Page, _window: &mut Window, cx: &mut Context<Self>) {
+        self.set_page_inner(page, cx);
+    }
+
+    fn set_page_inner(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        self.services.bump_refresh();
+        cx.notify();
+    }
+
+    pub fn navigate(&mut self, page: Page, _window: &mut Window, cx: &mut Context<Self>) {
+        self.set_page_inner(page, cx);
+    }
+
+    pub fn navigate_to_requests(
+        &mut self,
+        preset: Option<RequestPreset>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(preset) = preset {
+            self.requests
+                .update(cx, |page, cx| page.apply_preset(preset, cx));
+        }
+        self.set_page(Page::Requests, window, cx);
+    }
+
+    pub fn navigate_to_settings(
+        &mut self,
+        focus: SettingsFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.update(cx, |page, cx| match focus {
+            SettingsFocus::None => {}
+            SettingsFocus::Account => page.focus_account(cx),
+        });
+        self.set_page(Page::Settings, window, cx);
+    }
+
+    pub fn toggle_sidebar(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_sidebar_inner(cx);
+    }
+
+    fn toggle_sidebar_inner(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        cx.notify();
+    }
+
+    pub fn sidebar_collapsed(&self) -> bool {
+        self.sidebar_collapsed
+    }
+
+    pub fn effective_collapsed(&self, window: &Window) -> bool {
+        shell::effective_collapsed(self.sidebar_collapsed, window.viewport_size().width)
+    }
+
+    /// Applies one shell event to the window/tray state machine. Kept pure so
+    /// the GPUI window test can verify the event-to-action mapping without a
+    /// native tray.
+    pub fn shell_action(&mut self, event: ShellEvent) -> ShellAction {
+        self.shell.apply(event)
+    }
+
+    pub fn shell_state(&self) -> &ShellState {
+        &self.shell
+    }
+
+    pub fn settings_focus(&self, cx: &App) -> SettingsFocus {
+        self.settings.read(cx).focus()
+    }
+
+    /// The close/show/quit side effects for one shell event.
+    pub fn handle_shell_event(
+        &mut self,
+        event: ShellEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ShellAction {
+        let action = self.shell_action(event);
+        match action {
+            ShellAction::HideWindow => {
+                cx.hide();
+                native_window_visibility(false);
+            }
+            ShellAction::ShowWindow => {
+                cx.activate(true);
+                native_window_visibility(true);
+                window.activate_window();
+            }
+            ShellAction::Quit => self.request_quit(cx),
+        }
+        action
+    }
+
+    /// Stops this instance's gateway before quitting the app.
+    pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        if self.shell.quitting() {
+            return;
+        }
+        let supervisor = Arc::clone(&self.services.supervisor);
+        let status = Arc::clone(&self.services.gateway);
+        cx.spawn(async move |this, cx| {
+            let stopped = cx
+                .background_spawn(async move {
+                    let mut guard = supervisor
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard
+                        .as_mut()
+                        .map(|supervisor| supervisor.stop(StopReason::UserRequested))
+                })
+                .await;
+            if let Some(stopped) = stopped {
+                *status
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = stopped;
+            }
+            this.update(cx, |_, cx| cx.quit()).ok();
+        })
+        .detach();
+    }
+
+    #[cfg(windows)]
+    pub fn attach_tray(&mut self, tray: crate::tray::Tray, cx: &mut Context<Self>) {
+        self.tray = Some(tray);
+        self.poll_tray(cx);
+    }
+
+    #[cfg(windows)]
+    fn poll_tray(&mut self, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            let Some(this) = weak.upgrade() else {
+                break;
+            };
+            let quitting = this.update(cx, |this, _| this.shell.quitting());
+            if quitting {
+                this.update(cx, |this, _| {
+                    if let Some(tray) = this.tray.take() {
+                        tray.remove();
+                    }
+                });
+                break;
+            }
+            let flag = this.update(cx, |this, _| {
+                this.tray.as_ref().and_then(|tray| tray.pump())
+            });
+            let Some(flag) = flag else {
+                continue;
+            };
+            let Some(window) = this.update(cx, |this, _| this.window_handle) else {
+                continue;
+            };
+            let _ = window.update(cx, |_, window, cx| match flag {
+                crate::tray::SHOW => {
+                    cx.activate(true);
+                    native_window_visibility(true);
+                    window.activate_window();
+                    this.update(cx, |this, _| {
+                        this.shell_action(ShellEvent::TrayShow);
+                    });
+                }
+                crate::tray::QUIT => {
+                    this.update(cx, |this, cx| this.request_quit(cx));
+                }
+                _ => {}
+            });
+        })
+        .detach();
+    }
+}
+
+/// GPUI's Windows platform `hide()` is a no-op; the native window still has to
+/// be hidden for the tray to own the app while it keeps serving.
+#[cfg(windows)]
+fn native_window_visibility(visible: bool) {
+    use std::iter::once;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW,
+    };
+
+    let wide: Vec<u16> = crate::instance::WINDOW_TITLE
+        .encode_utf16()
+        .chain(once(0))
+        .collect();
+    unsafe {
+        let Ok(hwnd) = FindWindowW(None, PCWSTR(wide.as_ptr())) else {
+            return;
+        };
+        if hwnd.0.is_null() {
+            return;
+        }
+        let _ = ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+        if visible {
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn native_window_visibility(_visible: bool) {}
+
+impl Render for ConsoleApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let collapsed = self.effective_collapsed(window);
+        let weak = cx.entity().downgrade();
+        let on_toggle = move |_window: &mut Window, cx: &mut App| {
+            if let Some(this) = weak.upgrade() {
+                this.update(cx, |this, cx| this.toggle_sidebar_inner(cx));
+            }
+        };
+        let weak = cx.entity().downgrade();
+        let on_select = move |page: Page, _window: &mut Window, cx: &mut App| {
+            if let Some(this) = weak.upgrade() {
+                this.update(cx, |this, cx| this.set_page_inner(page, cx));
+            }
+        };
+
+        v_flex()
+            .id("console-root")
+            .test_support()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .bg(cx.theme().background)
+            .child(shell::render_title_bar(collapsed, on_toggle))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .items_stretch()
+                    .child(Sidebar::new(self.page, collapsed).on_select(on_select))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(self.pages[self.page.index()].clone()),
+                    ),
+            )
+    }
+}
