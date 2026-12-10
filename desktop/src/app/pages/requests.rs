@@ -1,73 +1,1225 @@
-//! Request diagnostics placeholder (#171 owns the table, drawer and CSV export).
+//! Request diagnostics: the selected-range KPI cards, the collapsible trend and
+//! model-speed analysis, and the virtual request table with its right-side detail
+//! drawer.
+//!
+//! The page owns no request logic of its own: `RequestNav` holds the displayed
+//! page, the pending read and the open detail, and every filter change starts one
+//! query against the same snapshot. The page only renders that state and starts the
+//! reads on the background executor.
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
+use chrono::Utc;
+use gpui_kit::base::{Selectable as _, StyledExt as _};
+use gpui_kit::component::button::{Button, DropdownButton};
+use gpui_kit::component::chart::BarChart;
+use gpui_kit::component::h_flex;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::v_flex;
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, Context, IntoElement, ParentElement, Render, Styled, Window};
+use gpui_kit::{
+    div, point, px, AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, Render,
+    ScrollHandle, SharedString, Stateful, Styled, Subscription, Task, Window,
+};
 
-use crate::app::components::{page_header::PageHeader, section_card::SectionCard};
+use crate::app::components::{
+    copy_button::CopyButton, drawer::Drawer, kpi_card::KpiCard, page_header::PageHeader,
+    section_card::SectionCard,
+};
 use crate::app::services::Services;
 use crate::app::RequestPreset;
+use crate::config::RequestResult;
+use crate::usage::{
+    export_requests_csv, read_request_logs, request_detail, Coverage, MetricCard, ModelSpeed,
+    Range, RequestChart, RequestDetailRead, RequestFilters, RequestLogs, RequestNav, RequestPage,
+    RequestRead, RequestReadOutcome, RequestRow, RequestSummary,
+};
+use gpui_kit::base::Disableable as _;
+
+/// The injected read sources. Production uses the instance ledger and service log;
+/// tests point both at a temp directory and may start with a prepared nav.
+pub struct RequestSources {
+    pub ledger: PathBuf,
+    pub history_log: PathBuf,
+    pub nav: RequestNav,
+}
+
+/// The page's view of the last query. `Failed` keeps the previous rows visible
+/// and offers a retry; `Loading` keeps them visible and disables paging.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueryState {
+    Idle,
+    Loading,
+    Failed,
+}
+
+struct DetailState {
+    read: RequestDetailRead,
+    logs: Option<RequestLogs>,
+    copy: Option<Entity<CopyButton>>,
+}
+
+struct RequestsTableDelegate {
+    rows: Vec<RequestRow>,
+}
+
+impl TableDelegate for RequestsTableDelegate {
+    fn columns_count(&self, _: &App) -> usize {
+        5
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.rows.len()
+    }
+
+    fn column(&self, col_ix: usize, _: &App) -> Column {
+        let column = match col_ix {
+            0 => Column::new("time", "时间").width(px(132.)),
+            1 => Column::new("model", "模型").width(px(180.)),
+            2 => Column::new("result", "结果").width(px(92.)),
+            3 => Column::new("first_token", "首字耗时").width(px(112.)),
+            _ => Column::new("request_id", "请求 ID").width(px(300.)),
+        };
+        column.resizable(false).movable(false)
+    }
+
+    fn render_header(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let mut header = div()
+            .id("requests-table-head")
+            .h_flex()
+            .w_full()
+            .flex_shrink_0();
+        for col_ix in 0..self.columns_count(cx) {
+            let column = self.column(col_ix, cx);
+            header = header.child(
+                div()
+                    .w(column.width)
+                    .flex_shrink_0()
+                    .px_2()
+                    .child(column.name),
+            );
+        }
+        header
+    }
+
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        div().id(format!("requests-row-{row_ix}"))
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let Some(row) = self.rows.get(row_ix) else {
+            return div().id("requests-cell-missing").test_support();
+        };
+        let (text, mono) = match col_ix {
+            0 => (row.at.clone(), true),
+            1 => (row.model.clone(), false),
+            2 => (row.result.clone(), false),
+            3 => (row.first_token.clone(), true),
+            _ => (row.request_id.clone().unwrap_or_else(|| "—".into()), true),
+        };
+        let mut cell = div()
+            .id(format!("requests-cell-{row_ix}-{col_ix}"))
+            .test_support()
+            .w_full()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .child(text);
+        if mono {
+            cell = cell.font_family(cx.theme().mono_font_family.clone());
+        }
+        cell
+    }
+
+    fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
+        let row = self.rows.get(row_ix)?;
+        Some(match col_ix {
+            0 => row.at.clone().into(),
+            1 => row.model.clone().into(),
+            2 => row.result.clone().into(),
+            3 => row.first_token.clone().into(),
+            _ => row.request_id.clone().unwrap_or_else(|| "—".into()).into(),
+        })
+    }
+}
+
+const RANGES: [(Range, &str, &str); 5] = [
+    (Range::Today, "今天", "today"),
+    (Range::Day, "24 小时", "24h"),
+    (Range::Week, "7 天", "7d"),
+    (Range::Month, "30 天", "30d"),
+    (Range::All, "全部", "all"),
+];
+
+const RESULTS: [(RequestResult, &str, &str); 7] = [
+    (RequestResult::All, "全部", "all"),
+    (RequestResult::Success, "成功", "success"),
+    (RequestResult::Failed, "失败", "failed"),
+    (RequestResult::Truncated, "截断", "truncated"),
+    (
+        RequestResult::ClientDisconnected,
+        "客户端断开",
+        "client-disconnected",
+    ),
+    (RequestResult::Cancelled, "已取消", "cancelled"),
+    (RequestResult::Unknown, "未知", "unknown"),
+];
 
 pub struct RequestsPage {
     services: Arc<Services>,
+    sources: RequestSources,
+    filters: RequestFilters,
     preset: Option<RequestPreset>,
+    query: QueryState,
+    view: RequestPage,
+    detail: Option<DetailState>,
+    chart_open: bool,
+    notice: Option<String>,
+    failure: Option<String>,
+    table: Option<Entity<TableState<RequestsTableDelegate>>>,
+    table_subscription: Option<Subscription>,
+    keyword_input: Option<Entity<InputState>>,
+    keyword_subscription: Option<Subscription>,
+    refresh_task: Option<Task<()>>,
+    scroll_handle: ScrollHandle,
 }
 
 impl RequestsPage {
-    pub fn new(_cx: &mut Context<Self>, services: Arc<Services>) -> Self {
+    pub fn new(cx: &mut Context<Self>, services: Arc<Services>) -> Self {
+        let paths = services.paths.clone();
+        Self::new_with_sources(
+            cx,
+            services,
+            RequestSources {
+                ledger: paths.usage_log,
+                history_log: paths.service_log,
+                nav: RequestNav::default(),
+            },
+        )
+    }
+
+    pub fn new_with_sources(
+        _cx: &mut Context<Self>,
+        services: Arc<Services>,
+        sources: RequestSources,
+    ) -> Self {
+        let config = services.config_snapshot();
+        let filters = RequestFilters {
+            range: Range::from_index(config.settings.request_range.index()),
+            model: String::new(),
+            result: config.settings.request_result.index(),
+            keyword: String::new(),
+        };
         Self {
             services,
+            sources,
+            filters,
             preset: None,
+            query: QueryState::Idle,
+            view: empty_page(),
+            detail: None,
+            chart_open: true,
+            notice: None,
+            failure: None,
+            table: None,
+            table_subscription: None,
+            keyword_input: None,
+            keyword_subscription: None,
+            refresh_task: None,
+            scroll_handle: ScrollHandle::new(),
+        }
+    }
+
+    /// Starts the page's own refresh loop. The shell calls this once when the
+    /// page is constructed; tests call `refresh_now` directly instead.
+    pub fn start(&mut self, cx: &mut Context<Self>) {
+        if self.refresh_task.is_some() {
+            return;
+        }
+        self.refresh_now(cx);
+        let weak = cx.entity().downgrade();
+        self.refresh_task = Some(cx.spawn(async move |_, cx| loop {
+            let Some(this) = weak.upgrade() else {
+                break;
+            };
+            let seconds = this.update(cx, |this, _| {
+                this.services
+                    .config_snapshot()
+                    .settings
+                    .auto_refresh
+                    .seconds()
+            });
+            if seconds <= 0 {
+                break;
+            }
+            cx.background_executor()
+                .timer(Duration::from_secs(seconds as u64))
+                .await;
+            let Some(this) = weak.upgrade() else {
+                break;
+            };
+            let paused = this.update(cx, |this, _| this.services.is_paused());
+            if paused {
+                continue;
+            }
+            this.update(cx, |this, cx| this.refresh_now(cx));
+        }));
+    }
+
+    /// Reads the displayed page again. The overview failure signal calls this
+    /// before navigating; tests use it to drive one read at a time.
+    pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
+        let now = Utc::now().timestamp_millis();
+        let read = match &self.query {
+            QueryState::Failed => self.sources.nav.retry(),
+            _ => self.sources.nav.refresh(now),
+        };
+        let read = read.or_else(|| {
+            self.sources
+                .nav
+                .current_page()
+                .is_none()
+                .then(|| self.sources.nav.query(self.filters.clone(), now))
+        });
+        match read {
+            Some(read) => self.start_read(read, cx),
+            None => cx.notify(),
         }
     }
 
     pub fn apply_preset(&mut self, preset: RequestPreset, cx: &mut Context<Self>) {
         self.preset = Some(preset);
-        cx.notify();
+        self.filters.range = Range::from_index(preset.range.index());
+        self.filters.result = preset.result.index();
+        self.query_now(cx);
     }
 
     pub fn preset(&self) -> Option<RequestPreset> {
         self.preset
     }
 
-    pub fn start(&mut self, _cx: &mut Context<Self>) {}
+    pub fn services(&self) -> Arc<Services> {
+        Arc::clone(&self.services)
+    }
 
-    pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
+    pub fn filters(&self) -> &RequestFilters {
+        &self.filters
+    }
+
+    pub fn rows(&self) -> &[RequestRow] {
+        self.sources.nav.rows()
+    }
+
+    pub fn kpi_cards(&self) -> Vec<MetricCard> {
+        self.view.summary.cards()
+    }
+
+    pub fn chart_open(&self) -> bool {
+        self.chart_open
+    }
+
+    pub fn toggle_chart(&mut self, cx: &mut Context<Self>) {
+        self.chart_open = !self.chart_open;
         cx.notify();
     }
 
-    pub fn services(&self) -> Arc<Services> {
-        Arc::clone(&self.services)
+    pub fn detail_request_id(&self) -> Option<&str> {
+        self.detail
+            .as_ref()
+            .and_then(|detail| detail.read.row.request_id.as_deref())
+    }
+
+    pub fn detail_log_text(&self) -> Option<String> {
+        self.detail
+            .as_ref()
+            .and_then(|detail| detail.logs.as_ref())
+            .map(|logs| logs.lines.join("\n"))
+    }
+
+    pub fn export_csv(&mut self, cx: &mut Context<Self>) {
+        let path = self
+            .services
+            .paths
+            .instance_dir
+            .join("exports")
+            .join("requests.csv");
+        self.notice = Some(
+            export_requests_csv(self.sources.nav.rows(), &path).unwrap_or_else(|message| message),
+        );
+        cx.notify();
+    }
+
+    pub fn set_range(&mut self, range: Range, cx: &mut Context<Self>) {
+        if self.filters.range == range {
+            return;
+        }
+        self.filters.range = range;
+        self.query_now(cx);
+    }
+
+    pub fn set_result(&mut self, result: RequestResult, cx: &mut Context<Self>) {
+        if self.filters.result == result.index() {
+            return;
+        }
+        self.filters.result = result.index();
+        self.query_now(cx);
+    }
+
+    pub fn set_model_filter(&mut self, model: Option<&str>, cx: &mut Context<Self>) {
+        let next = model.unwrap_or_default().to_string();
+        if self.filters.model == next {
+            return;
+        }
+        self.filters.model = next;
+        self.query_now(cx);
+    }
+
+    pub fn set_keyword_filter(&mut self, keyword: &str, cx: &mut Context<Self>) {
+        if self.filters.keyword == keyword {
+            return;
+        }
+        self.filters.keyword = keyword.to_string();
+        self.query_now(cx);
+    }
+
+    pub fn open_detail(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(read) = self.sources.nav.open_detail(key) else {
+            return;
+        };
+        let request_id = read.row.request_id.clone();
+        let copy = request_id.as_ref().map(|request_id| {
+            cx.new(|cx| CopyButton::new("requests-detail-copy", request_id.clone(), cx))
+        });
+        self.detail = Some(DetailState {
+            read,
+            logs: None,
+            copy,
+        });
+        let log = self.sources.history_log.clone();
+        let log_request_id = request_id.clone();
+        let now = Utc::now().timestamp_millis();
+        cx.spawn(async move |this, cx| {
+            let logs = cx
+                .background_spawn(
+                    async move { read_request_logs(&log, log_request_id.as_deref(), now) },
+                )
+                .await;
+            this.update(cx, |this, cx| this.apply_detail_logs(logs, cx))
+                .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn close_detail(&mut self, cx: &mut Context<Self>) {
+        self.sources.nav.close_detail();
+        self.detail = None;
+        if let Some(table) = &self.table {
+            table.update(cx, |table, cx| table.clear_selection(cx));
+        }
+        cx.notify();
+    }
+
+    fn query_now(&mut self, cx: &mut Context<Self>) {
+        let now = Utc::now().timestamp_millis();
+        let read = self.sources.nav.query(self.filters.clone(), now);
+        self.start_read(read, cx);
+    }
+
+    fn start_read(&mut self, read: RequestRead, cx: &mut Context<Self>) {
+        self.query = QueryState::Loading;
+        self.notice = None;
+        self.failure = None;
+        let ledger = self.sources.ledger.clone();
+        let read_for_load = read.clone();
+        cx.spawn(async move |this, cx| {
+            let page = cx
+                .background_spawn(async move { read_for_load.load(&ledger) })
+                .await;
+            this.update(cx, |this, cx| this.finish_read(&read, page, cx))
+                .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_read(&mut self, read: &RequestRead, page: RequestPage, cx: &mut Context<Self>) {
+        let Some(outcome) = self.sources.nav.finish(read, page) else {
+            return;
+        };
+        self.query = QueryState::Idle;
+        match outcome {
+            RequestReadOutcome::Replaced { reset_scroll } => {
+                self.failure = None;
+                self.sync_page(cx);
+                if reset_scroll {
+                    self.scroll_handle.set_offset(point(px(0.), px(0.)));
+                    if let Some(table) = &self.table {
+                        table.update(cx, |table, cx| table.scroll_to_row(0, cx));
+                    }
+                }
+                if self.sources.nav.selected_request().is_none() {
+                    self.detail = None;
+                }
+            }
+            RequestReadOutcome::Appended { .. } => {
+                self.failure = None;
+                self.sync_page(cx);
+            }
+            RequestReadOutcome::HistoryEnd => {
+                self.failure = None;
+                self.sync_page(cx);
+                self.notice = Some("已到最早记录".into());
+            }
+            RequestReadOutcome::Failed(message) => {
+                self.query = QueryState::Failed;
+                self.failure = Some(message);
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_detail_logs(&mut self, logs: RequestLogs, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.as_mut() else {
+            return;
+        };
+        if !self.sources.nav.accepts_detail(&detail.read) {
+            // The drawer closed or moved to another request after this read
+            // started; the old request's events are dropped.
+            return;
+        }
+        detail.logs = Some(logs);
+        cx.notify();
+    }
+
+    fn sync_page(&mut self, cx: &mut Context<Self>) {
+        if let Some(page) = self.sources.nav.current_page() {
+            self.view = page.clone();
+        }
+        let rows = self.sources.nav.rows().to_vec();
+        if let Some(table) = &self.table {
+            table.update(cx, |table, _| {
+                table.delegate_mut().rows = rows;
+            });
+        }
+    }
+
+    fn ensure_keyword_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.keyword_input.is_some() {
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索请求 ID、模型或错误"));
+        let subscription =
+            cx.subscribe_in(&input, window, |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let keyword = input.read(cx).value().to_string();
+                    this.set_keyword_filter(&keyword, cx);
+                }
+            });
+        self.keyword_input = Some(input);
+        self.keyword_subscription = Some(subscription);
+    }
+
+    fn ensure_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table.is_none() {
+            let delegate = RequestsTableDelegate {
+                rows: self.sources.nav.rows().to_vec(),
+            };
+            let table = cx.new(|cx| {
+                TableState::new(delegate, window, cx)
+                    .row_selectable(true)
+                    .col_selectable(false)
+                    .sortable(false)
+                    .col_movable(false)
+                    .col_resizable(false)
+            });
+            let subscription =
+                cx.subscribe_in(&table, window, |this, _, event: &TableEvent, _, cx| {
+                    if let TableEvent::SelectRow(row_ix) = event {
+                        if let Some(key) = this
+                            .sources
+                            .nav
+                            .rows()
+                            .get(*row_ix)
+                            .map(|row| row.key.clone())
+                        {
+                            this.open_detail(&key, cx);
+                        }
+                    }
+                });
+            self.table = Some(table);
+            self.table_subscription = Some(subscription);
+        }
+        let rows = self.sources.nav.rows().to_vec();
+        if let Some(table) = &self.table {
+            table.update(cx, |table, _| {
+                table.delegate_mut().rows = rows;
+            });
+        }
+    }
+
+    fn range_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let weak = cx.entity().downgrade();
+        RANGES
+            .into_iter()
+            .map(|(range, label, key)| {
+                let weak = weak.clone();
+                Button::new(format!("requests-range-{key}"))
+                    .small()
+                    .label(label)
+                    .selected(self.filters.range == range)
+                    .on_click(move |_, _, cx| {
+                        if let Some(this) = weak.upgrade() {
+                            this.update(cx, |this, cx| this.set_range(range, cx));
+                        }
+                    })
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn result_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let weak = cx.entity().downgrade();
+        RESULTS
+            .into_iter()
+            .map(|(result, label, key)| {
+                let weak = weak.clone();
+                Button::new(format!("requests-result-{key}"))
+                    .small()
+                    .label(label)
+                    .selected(self.filters.result == result.index())
+                    .on_click(move |_, _, cx| {
+                        if let Some(this) = weak.upgrade() {
+                            this.update(cx, |this, cx| this.set_result(result, cx));
+                        }
+                    })
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn model_dropdown(&self, cx: &mut Context<Self>) -> AnyElement {
+        let weak = cx.entity().downgrade();
+        let models = self.view.models.clone();
+        let label = if self.filters.model.is_empty() {
+            "全部模型".to_string()
+        } else {
+            self.filters.model.clone()
+        };
+        DropdownButton::new("requests-model")
+            .button(Button::new("requests-model-button").small().label(label))
+            .dropdown_menu(move |mut menu, _, _| {
+                let weak_all = weak.clone();
+                menu = menu.item(PopupMenuItem::new("全部模型").on_click(move |_, _, cx| {
+                    if let Some(this) = weak_all.upgrade() {
+                        this.update(cx, |this, cx| this.set_model_filter(None, cx));
+                    }
+                }));
+                for model in models.iter() {
+                    let weak = weak.clone();
+                    let filter = model.clone();
+                    menu =
+                        menu.item(PopupMenuItem::new(model.clone()).on_click(move |_, _, cx| {
+                            if let Some(this) = weak.upgrade() {
+                                this.update(cx, |this, cx| {
+                                    this.set_model_filter(Some(&filter), cx)
+                                });
+                            }
+                        }));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
+    fn filters_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let range_buttons = self.range_buttons(cx);
+        let result_buttons = self.result_buttons(cx);
+        let model = self.model_dropdown(cx);
+        let keyword = self.keyword_input.clone();
+        SectionCard::new("requests-filters", "筛选")
+            .description("时间范围、模型、结果与关键词共同决定这一页的查询快照。")
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("时间范围"),
+                    )
+                    .children(range_buttons),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("结果"),
+                    )
+                    .children(result_buttons),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("模型"),
+                    )
+                    .child(model)
+                    .when_some(keyword, |this, input| {
+                        this.child(
+                            Input::new(&input)
+                                .id("requests-keyword")
+                                .small()
+                                .w(px(240.))
+                                .aria_label("关键词"),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn kpi_row(&self) -> AnyElement {
+        let cards = self.view.summary.cards();
+        h_flex()
+            .id("requests-kpis")
+            .test_support()
+            .gap_3()
+            .flex_wrap()
+            .w_full()
+            .children(cards.into_iter().enumerate().map(|(index, card)| {
+                let key = ["token", "requests", "cache", "speed", "first-token"][index.min(4)];
+                KpiCard::new(format!("requests-kpi-{key}"), card)
+            }))
+            .into_any_element()
+    }
+
+    fn analysis_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let chart_open = self.chart_open;
+        let state_label = if chart_open { "已展开" } else { "已收起" };
+        let toggle_label = if chart_open { "收起" } else { "展开" };
+        let weak = cx.entity().downgrade();
+        let toggle = Button::new("requests-chart-toggle")
+            .small()
+            .label(toggle_label)
+            .on_click(move |_, _, cx| {
+                if let Some(this) = weak.upgrade() {
+                    this.update(cx, |this, cx| this.toggle_chart(cx));
+                }
+            });
+        let mut card = SectionCard::new("requests-analysis", "分析（所选范围）")
+            .description("趋势与按模型的输出速率都按「所选范围」统计。")
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("requests-chart-state")
+                            .test_support()
+                            .aria_label(state_label)
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(state_label),
+                    )
+                    .child(toggle),
+            );
+        if chart_open {
+            card = card.child(self.chart_body(cx)).child(self.model_speeds(cx));
+        } else {
+            card = card.child(
+                div()
+                    .id("requests-chart-body")
+                    .test_support()
+                    .aria_label("已收起")
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("趋势图已收起，展开后查看。"),
+            );
+        }
+        card.into_any_element()
+    }
+
+    fn chart_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let chart = self.view.chart.clone();
+        let mut body = div()
+            .id("requests-chart-body")
+            .test_support()
+            .aria_label("已展开")
+            .w_full()
+            .min_w_0()
+            .h(px(180.))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Token 趋势"),
+            );
+        if chart.points.is_empty() {
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("所选范围没有趋势数据。"),
+            );
+        } else {
+            body = body.child(
+                div()
+                    .id("requests-chart-chart")
+                    .test_support()
+                    .h(px(150.))
+                    .w_full()
+                    .child(
+                        BarChart::new(chart.points)
+                            .id("requests-chart-bars")
+                            .accessibility_label("所选范围 Token 趋势")
+                            .band(|point: &crate::usage::RequestPoint| {
+                                SharedString::from(point.label.clone())
+                            })
+                            .value(|point: &crate::usage::RequestPoint| {
+                                point.token_count.unwrap_or(0) as f64
+                            })
+                            .value_tick_format(|value| format!("{}", value as i64)),
+                    ),
+            );
+        }
+        body.into_any_element()
+    }
+
+    fn model_speeds(&self, cx: &mut Context<Self>) -> AnyElement {
+        let speeds = self.view.model_speeds.clone();
+        let mut section = v_flex()
+            .id("requests-model-speeds")
+            .test_support()
+            .w_full()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("按模型 · 模型整次平均输出速率"),
+            );
+        if speeds.is_empty() {
+            section = section.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("所选范围没有按模型的速度数据。"),
+            );
+        } else {
+            section = section.child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(div().flex_1().child("模型"))
+                    .child(div().w(px(72.)).child("请求"))
+                    .child(div().w(px(96.)).child("输出 Token"))
+                    .child(div().w(px(120.)).child("输出速度（整次平均）"))
+                    .child(div().w(px(96.)).child("首字耗时")),
+            );
+            section = section.children(speeds.into_iter().enumerate().map(
+                |(index, speed): (usize, ModelSpeed)| {
+                    h_flex()
+                        .id(format!("requests-model-speed-{index}"))
+                        .test_support()
+                        .w_full()
+                        .gap_2()
+                        .text_sm()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .py_1()
+                        .child(div().flex_1().child(speed.model))
+                        .child(div().w(px(72.)).child(speed.requests))
+                        .child(div().w(px(96.)).child(speed.output))
+                        .child(div().w(px(120.)).child(speed.speed))
+                        .child(div().w(px(96.)).child(speed.first_token))
+                },
+            ));
+        }
+        section.into_any_element()
+    }
+
+    fn table_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let rows = self.sources.nav.rows();
+        let status_text = format!("本页 {} 条", rows.len());
+        let state_label = match self.query {
+            QueryState::Idle => "空闲",
+            QueryState::Loading => "查询中…",
+            QueryState::Failed => "仍显示上次结果",
+        };
+        let state_color = if self.query == QueryState::Failed {
+            cx.theme().danger
+        } else {
+            cx.theme().muted_foreground
+        };
+        let weak = cx.entity().downgrade();
+        let retry = Button::new("requests-retry")
+            .small()
+            .label("重试")
+            .on_click(move |_, _, cx| {
+                if let Some(this) = weak.upgrade() {
+                    this.update(cx, |this, cx| this.refresh_now(cx));
+                }
+            });
+        let mut card = SectionCard::new("requests-table-card", "请求列表")
+            .description("点击任意请求行打开右侧详情；状态行只统计本页。")
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("requests-status")
+                            .test_support()
+                            .aria_label(status_text.clone())
+                            .text_sm()
+                            .child(status_text),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id("requests-state")
+                                    .test_support()
+                                    .aria_label(state_label)
+                                    .text_xs()
+                                    .text_color(state_color)
+                                    .child(state_label),
+                            )
+                            .when(self.query == QueryState::Failed, |this| this.child(retry)),
+                    ),
+            )
+            .when_some(self.failure.clone(), |this, failure| {
+                this.child(
+                    div()
+                        .id("requests-failure")
+                        .test_support()
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child(failure),
+                )
+            })
+            .when(
+                !self.view.message.is_empty() && self.view.coverage != Coverage::Complete,
+                |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(self.view.message.clone()),
+                    )
+                },
+            );
+        if rows.is_empty() {
+            card = card.child(self.empty_state(cx));
+        } else if let Some(table) = &self.table {
+            card = card.child(
+                div()
+                    .id("requests-table")
+                    .test_support()
+                    .h(px(320.))
+                    .w_full()
+                    .child(
+                        DataTable::new(table)
+                            .stripe(true)
+                            .bordered(false)
+                            .scroll_bounce(false)
+                            .accessibility_label("请求列表"),
+                    ),
+            );
+        }
+        card = card.child(self.pagination(cx));
+        card.into_any_element()
+    }
+
+    fn empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
+        let weak = cx.entity().downgrade();
+        let expand_weak = weak.clone();
+        let expand = Button::new("requests-empty-expand")
+            .small()
+            .label("扩大时间范围")
+            .on_click(move |_, _, cx| {
+                if let Some(this) = expand_weak.upgrade() {
+                    this.update(cx, |this, cx| this.expand_range(cx));
+                }
+            });
+        let refresh = Button::new("requests-empty-refresh")
+            .small()
+            .label("刷新")
+            .on_click(move |_, _, cx| {
+                if let Some(this) = weak.upgrade() {
+                    this.update(cx, |this, cx| this.refresh_now(cx));
+                }
+            });
+        let message = if self.view.message.is_empty() {
+            "所选范围没有请求记录。".to_string()
+        } else {
+            self.view.message.clone()
+        };
+        v_flex()
+            .id("requests-empty")
+            .test_support()
+            .aria_label("空态")
+            .w_full()
+            .items_center()
+            .gap_3()
+            .py_6()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(message),
+            )
+            .child(h_flex().gap_2().child(expand).child(refresh))
+            .into_any_element()
+    }
+
+    fn expand_range(&mut self, cx: &mut Context<Self>) {
+        if self.filters.range == Range::All {
+            self.refresh_now(cx);
+            return;
+        }
+        self.filters.range = Range::All;
+        self.query_now(cx);
+    }
+
+    fn pagination(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (previous, next, append) = self.sources.nav.navigation();
+        let weak = cx.entity().downgrade();
+        let page_button = |id: &'static str, label: &'static str, direction: i32, enabled: bool| {
+            let weak = weak.clone();
+            Button::new(id)
+                .small()
+                .label(label)
+                .disabled(!enabled)
+                .on_click(move |_, _, cx| {
+                    if let Some(this) = weak.upgrade() {
+                        this.update(cx, |this, cx| {
+                            if let Some(read) = this.sources.nav.page(direction) {
+                                this.start_read(read, cx);
+                            }
+                        });
+                    }
+                })
+        };
+        let append_button = {
+            let weak = weak.clone();
+            Button::new("requests-append")
+                .small()
+                .label("加载更早")
+                .disabled(!append)
+                .on_click(move |_, _, cx| {
+                    if let Some(this) = weak.upgrade() {
+                        this.update(cx, |this, cx| {
+                            if let Some(read) = this.sources.nav.append() {
+                                this.start_read(read, cx);
+                            }
+                        });
+                    }
+                })
+        };
+        let show = !self.sources.nav.rows().is_empty();
+        div()
+            .id("requests-pagination")
+            .test_support()
+            .when(!show, |this| this.invisible())
+            .w_full()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(page_button("requests-page-older", "较早", 1, next))
+                            .child(page_button("requests-page-newer", "较新", -1, previous)),
+                    )
+                    .child(append_button),
+            )
+            .into_any_element()
+    }
+
+    fn drawer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let detail = self.detail.as_ref()?;
+        let row = &detail.read.row;
+        let detail_view = request_detail(row, detail.logs.as_ref());
+        let mut children: Vec<AnyElement> = Vec::new();
+        let request_id = row.request_id.clone().unwrap_or_else(|| "—".to_string());
+        let mut id_row = h_flex()
+            .id("requests-drawer-request-id")
+            .test_support()
+            .gap_2()
+            .items_center()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("请求 ID"),
+            )
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_sm()
+                    .child(request_id),
+            );
+        if let Some(copy) = &detail.copy {
+            id_row = id_row.child(copy.clone());
+        }
+        children.push(id_row.into_any_element());
+        children.push(
+            div()
+                .id("requests-drawer-metrics")
+                .test_support()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_sm()
+                .child(detail_view.body)
+                .into_any_element(),
+        );
+        let logs = match detail.logs.as_ref() {
+            Some(logs) => v_flex()
+                .id("requests-drawer-logs")
+                .test_support()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(logs.message.clone()),
+                )
+                .when(!logs.lines.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_sm()
+                            .child(logs.lines.join("\n")),
+                    )
+                }),
+            None => v_flex()
+                .id("requests-drawer-logs")
+                .test_support()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("正在读取关联运行日志…"),
+                ),
+        };
+        children.push(logs.into_any_element());
+        let weak = cx.entity().downgrade();
+        Some(
+            Drawer::new("requests-drawer", "请求详情")
+                .on_close(move |_, _, cx| {
+                    if let Some(this) = weak.upgrade() {
+                        this.update(cx, |this, cx| this.close_detail(cx));
+                    }
+                })
+                .children(children)
+                .into_any_element(),
+        )
+    }
+}
+
+fn empty_page() -> RequestPage {
+    RequestPage {
+        rows: Vec::new(),
+        earlier: None,
+        coverage: Coverage::Empty,
+        message: String::new(),
+        summary: RequestSummary::default(),
+        model_speeds: Vec::new(),
+        chart: RequestChart::default(),
+        models: Vec::new(),
     }
 }
 
 impl Render for RequestsPage {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let preset = self
-            .preset
-            .map(|preset| {
-                format!(
-                    "预设筛选：{} · {}。",
-                    preset.result.key(),
-                    preset.range.key()
-                )
-            })
-            .unwrap_or_default();
-        let description =
-            "请求诊断将在后续票中接入虚拟滚动请求表、右侧详情抽屉、指标卡与 CSV 导出。";
-        v_flex()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_keyword_input(window, cx);
+        self.ensure_table(window, cx);
+
+        let weak = cx.entity().downgrade();
+        let refresh = {
+            let weak = weak.clone();
+            Button::new("requests-refresh")
+                .small()
+                .label("刷新")
+                .on_click(move |_, _, cx| {
+                    if let Some(this) = weak.upgrade() {
+                        this.update(cx, |this, cx| this.refresh_now(cx));
+                    }
+                })
+        };
+        let export = {
+            let weak = weak.clone();
+            Button::new("requests-export")
+                .small()
+                .label("导出 CSV")
+                .on_click(move |_, _, cx| {
+                    if let Some(this) = weak.upgrade() {
+                        this.update(cx, |this, cx| this.export_csv(cx));
+                    }
+                })
+        };
+        let filters = self.filters_card(cx);
+        let kpis = self.kpi_row();
+        let analysis = self.analysis_card(cx);
+        let table = self.table_card(cx);
+        let notice = self.notice.clone();
+
+        let mut root = v_flex()
             .id("page-requests")
             .test_support()
             .aria_label("请求诊断")
+            .relative()
             .size_full()
             .min_w_0()
             .min_h_0()
-            .child(div().px_6().pt_6().pb_4().child(
-                PageHeader::new("page-requests-header", "请求诊断").description(description),
-            ))
+            .child(
+                div().px_6().pt_6().pb_4().child(
+                    PageHeader::new("page-requests-header", "请求诊断")
+                        .description("按所选范围查看请求、Token、缓存、输出速度与失败。")
+                        .actions(h_flex().gap_2().child(refresh).child(export)),
+                ),
+            )
             .child(
                 div()
                     .id("page-requests-scroll")
@@ -76,17 +1228,39 @@ impl Render for RequestsPage {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
                     .p_6()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
                     .child(
-                        SectionCard::new("page-requests-placeholder", "请求列表")
-                            .description(description)
-                            .when(!preset.is_empty(), |this| {
-                                this.child(div().id("page-requests-preset").text_sm().child(preset))
+                        v_flex()
+                            .w_full()
+                            .gap_4()
+                            .child(filters)
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(
+                                        div().text_sm().font_semibold().child("指标（所选范围）"),
+                                    )
+                                    .child(kpis),
+                            )
+                            .child(analysis)
+                            .child(table)
+                            .when_some(notice, |this, notice| {
+                                this.child(
+                                    div()
+                                        .id("requests-notice")
+                                        .test_support()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(notice),
+                                )
                             }),
                     ),
-            )
+            );
+        if let Some(drawer) = self.drawer(cx) {
+            root = root.child(drawer);
+        }
+        root
     }
 }
