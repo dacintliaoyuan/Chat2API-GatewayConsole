@@ -220,3 +220,21 @@ Method: design review only (detector not applicable, native platform)
 环境阻塞：需关闭上述两个遗留 `pwsh` 进程（或重启）后重跑 `bash scripts/check-rust.sh`；这不涉及本次代码改动。
 
 补充（无沙箱复跑）：在关闭沙箱的 `bash scripts/check-rust.sh` 中，该测试仍报同一 `进程归属无法确认（PID 26756,56764）`。这两个 `pwsh` 的父进程是 `svchost.exe`（PID 4140），属于本机系统/验收脚本残留，`taskkill` 与 `Stop-Process` 均返回「拒绝访问」；它们命令行不可读，被运行时脚本按 fail-closed 归为 Unconfirmed。最小解除条件：由有权限的会话关闭这两个进程或重启后重跑 `bash scripts/check-rust.sh`，预期 1059 passed / 0 failed。
+
+## 13. 最终全量门禁（2026-12-11，全绿）
+
+`check-rust.sh` 的唯一失败来自测试夹具把机器上无关的 `pwsh` 进程当作候选（fail-closed）。已把真实运行时测试改为**隔离的 `dummy-pwsh` 进程**：`fake-start.cmd` 把 `$PSHOME` 复制到测试临时目录、把 `pwsh.exe` 改名为 `dummy-pwsh.exe` 再启动；运行时描述符的 `StopProcessName`/`OwnerProcessName`/`StopIdentities`/`OwnerIdentities` 全部改为 `dummy-pwsh.exe`。这是 `rust/crates/console/tests/local_service_actions.rs` 的**测试夹具改动**，生产 `lib/gateway-runtime.ps1` 与 8001/8002 未改。
+
+提交：`8a2abfe`（`test(console): 真实运行时测试改用隔离的 dummy-pwsh 进程`）。
+
+最终实测（集成 worktree）：
+
+| 命令 | 结果 |
+|---|---|
+| `bash scripts/check.sh --full` | 退出 0；Python `Ran 348 tests` → OK（skipped=12）；desktop 33 个测试目标 **373 passed / 0 failed / 3 ignored** |
+| `bash scripts/check-rust.sh` | 退出 0；148 个测试目标 **1059 passed / 0 failed / 9 ignored** |
+| `cd web && npm run check:cloud-console` | 退出 0；**74 pass / 0 fail** |
+| `python scripts/check_line_endings.py` | 退出 0 |
+| `git status --porcelain rust/ web/ usagesrv.py console/ share/` | 仅 `rust/crates/console/tests/local_service_actions.rs`（测试夹具）；生产 `rust/`、`web/`、`console/`、`share/`、`usagesrv.py` 未改 |
+
+8001 本机 Web 控制台与 8002 云端控制台均未删除或修改；`rust/` 只改测试夹具，未抬高主 workspace MSRV。
