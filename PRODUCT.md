@@ -6,7 +6,7 @@
 
 web
 
-> 平台说明：产品的主要界面是 Windows 原生 Slint App（`desktop/`，`um-desktop`），设计语言来自浏览器控制台（`web/`）。`web` 是两者共同的设计语言基线；Slint 原生窗口不在 impeccable 的 web/iOS/Android 机械检测、`live` 与 `generate` 范围内。
+> 平台说明：产品的主要界面是 Windows 原生 Rust + GPUI（`GPUI Kit`）桌面应用（`desktop/`，`um-desktop`，见 ADR 0018）；云端控制台继续保留浏览器页面（`web/src/cloud`，8002），本机浏览器页面（`web/src/local`，8001）在 GPUI 桌面版验收可发布前作过渡保底。GPUI 原生窗口不在 impeccable 的 web/iOS/Android 机械检测、`live` 与 `generate` 范围内。
 
 ## Users
 
@@ -20,7 +20,7 @@ web
 
 成功意味着：用户不用翻日志或手动折腾浏览器，就能看清网关、UM 登录、上游三项状态，并完成下一步动作（登录、重启、诊断、导出用量）。
 
-桌面 App 为主界面；浏览器控制台保留同一设计语言。App 缺少的浏览器控制台功能要补齐（App-first parity），不是两套产品。
+桌面 App 为本机唯一主界面（GPUI 版验收通过后退役本机浏览器控制台，见 ADR 0016/0018）；云端 8002 控制台维持浏览器页面形态。
 
 ## Positioning
 
@@ -36,33 +36,33 @@ web
 
 ## Capabilities and Constraints
 
-- 已确认功能：本机网关/控制台状态、UM 认证与按需登录、模型目录与 context probe、运行日志、端口审计、用量账本、请求诊断、云端分享 Key 管理。
-- 已确认技术约束：桌面 App 是独立 Slint crate（不在 `rust/` workspace），Windows 原生窗口 + 托盘；浏览器控制台与 App 共用同一设计语言；界面使用简体中文。
-- 已确认约束：桌面凭据保存在 `%LOCALAPPDATA%\Chat2API\credentials.json`，明文 0600（用户明确不要 DPAPI）。
+- 已确认功能（六页信息架构）：总览（三态卡、实时脉搏区、用量趋势、地址复制与客户端接入配置弹窗）、请求诊断（虚拟滚动请求表、右侧滑出详情、KPI 与趋势、导出 CSV）、运行日志（实时流、历史检索、UM 登录轮次）、模型目录（可用模型、批量上下文能力探测与历史）、设置（UM 账号与人工接管、本机网关与按需端口审计弹窗、外观与自启）、帮助（可搜索只读指引）；云端分享 Key 管理归云端 8002 网页版。
+- 已确认技术约束：桌面 App 是独立 Rust + GPUI（`GPUI Kit`）crate（不在 `rust/` workspace），Windows 原生一体化自定义标题栏 + Win11 Mica 材质（自动降级纯色）+ 系统托盘；原地替换 `desktop/` 的旧 Slint UI 壳并复用现有非 UI Rust 业务模块；界面使用简体中文。
+- 已确认约束：桌面凭据保存在 `%LOCALAPPDATA%\Chat2API\credentials.json`，明文 0600（用户明确不要 DPAPI）；客户端接入配置为只读片段复制与本地自测，绝不修改外部软件配置。
 - 明确未定：端口与角色契约不作为长期产品约束保留（2026-11-22 用户未选入）；多租户、公开发布与计费形态未定。
-- 平台检测限制：机械设计检测只读 HTML/CSS，Slint（`.slint`）不适用；评审以人工/评审 subagent 为准。
+- 平台检测限制：机械设计检测只读 HTML/CSS，GPUI 原生窗口不适用；评审以 GPUI 窗口截图与人工/评审 subagent 为准。
 
 ## Brand Commitments
 
 - 名称：AI 网关控制台（AIGatewayConsole）。
-- 简体中文界面；Windows 习惯（托盘、关闭到托盘、随登录启动）。
-- Magpie 只作为初期界面设定与打磨参考（2026-11-22 确认），不是长期依赖或品牌资产。
+- 简体中文界面；Windows 11 原生现代监控台质感（参考 Argus：Fluent / Mica 一体化标题栏 + `GPUI Kit` 克制组件，跟随系统浅/深色，状态语义色固定，主强调色默认统一克制色且可选跟随系统强调色）；Windows 习惯（托盘、关闭到托盘、随登录启动）。
+- 早期 Magpie 参考已由 Argus / Windows 原生现代监控台基调取代（ADR 0018）。
 
 ## Evidence on Hand
 
-- `desktop/`：Slint 桌面 App 源码、`desktop/ui/` 界面、`desktop/tests/` headless 布局/键盘/图表测试。
-- `web/`：浏览器控制台源码与前端契约门禁脚本。
-- `docs/adr/`：ADR 0011、0012、0013、0014、0015 等已确认决策。
-- `docs/research/desktop-prototype-109.md`：Slint 与 Tauri 2 原型测量记录。
+- `desktop/`：桌面 App 源码（原 Slint 实现，按 ADR 0018 原地迁移至 GPUI Kit，保留非 UI 业务模块）。
+- `web/`：浏览器控制台源码与前端契约门禁脚本（8001 本机页作过渡保底；8002 云端页保持不变）。
+- `docs/adr/`：ADR 0011–0018 等已确认决策。
+- `docs/research/desktop-prototype-109.md`：早期 Slint 与 Tauri 2 原型测量记录（轻量驻留结论延续至 GPUI 选型）。
 - `output/impeccable-ui-review/`：本地 UI 预览与截图证据（gitignored，不入库）。
-- 缺口：日志及时性 p95 ≤ 500ms 目标尚未在真实负载下验收；不得编造基准、用量或用户数据。
+- 缺口：GPUI 最小底座的 Windows 实测（Mica、中文输入法、托盘、冷启动与驻留内存）及日志及时性 p95 ≤ 500ms 尚未在真实负载下验收；不得编造基准、用量或用户数据。
 
 ## Product Principles
 
 1. 先看状态，再做动作：总览先显示网关运行、UM 登录、上游三项状态，再给下一步入口。
 2. 本机优先：Windows 用户会话、托盘与简体中文是默认场景，不是附加主题。
 3. 登录恢复是一等公民：UMPASS/Duo、会话复用和自动重登必须可见、可接管。
-4. App 与浏览器控制台同一设计语言：App 为主界面，缺的功能补齐，不另起一套视觉。
+4. 原生克制的监控台体验：采用 Argus 风格的 Windows 11 原生质感与高信息密度布局，清晰优先于装饰。
 5. 不编造事实：用量、日志、延迟与失败原因都来自真实账本或接口，缺失就显示缺失。
 
 ## Accessibility & Inclusion
