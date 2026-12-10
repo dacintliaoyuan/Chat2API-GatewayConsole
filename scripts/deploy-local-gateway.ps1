@@ -54,16 +54,20 @@ function Invoke-LocalReleaseBuild {
         Push-Location $webRoot
         try {
             if (-not (Test-Path (Join-Path $webRoot 'node_modules'))) {
-                & npm ci
+                & npm.cmd ci
                 if ($LASTEXITCODE -ne 0) { Stop-Deploy 'npm ci 失败。' }
             }
             $env:CONSOLE_PRODUCTION_BUILD = '1'
             $env:CONSOLE_ROLE = 'local'
             $env:CONSOLE_LOCAL_SHARE_RETIRED = '1'
             try {
-                & npm run build -- --mode production-local-stage
+                # PowerShell 7.7's native argument passing splits the `--mode=`
+                # argument after `--` and hands npm an unknown `--mode` flag.
+                # Calling the npm.cmd shim by its explicit path keeps the
+                # argument intact; `cmd /c` would do the same but adds a shell.
+                & npm.cmd run build -- --mode=production-local-stage
                 if ($LASTEXITCODE -ne 0) { Stop-Deploy '前端构建失败。' }
-                & npm run check:local-release
+                & npm.cmd run check:local-release
                 if ($LASTEXITCODE -ne 0) { Stop-Deploy '隔离端口上的生产页面验收失败。' }
             } finally {
                 Remove-Item Env:CONSOLE_PRODUCTION_BUILD -ErrorAction SilentlyContinue
