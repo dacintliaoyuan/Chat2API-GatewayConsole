@@ -1436,6 +1436,163 @@ fn exporting_usage_writes_the_default_csv(cx: &mut TestAppContext) {
         .contains("已导出"));
 }
 
+#[gpui_kit::test]
+fn the_export_dir_input_persists_and_the_export_button_uses_it(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-export-dir");
+    let config_path = dir.path().join("Chat2API").join("desktop.json");
+    let ledger = dir.path().join("instance").join("usage.jsonl");
+    std::fs::create_dir_all(ledger.parent().unwrap()).expect("create instance");
+    std::fs::write(
+        &ledger,
+        format!(
+            "{}\n",
+            json!({
+                "time": chrono::Utc::now().to_rfc3339(),
+                "service": "chat2api",
+                "model": "fixture-model",
+                "stream": true,
+                "status": "ok",
+                "input_tokens": 10,
+                "output_tokens": 2,
+                "cached_input_tokens": 0,
+                "cache_report_status": "reported",
+                "reasoning_tokens": 0,
+                "total_tokens": 12,
+                "estimated": false,
+                "duration_ms": 1200,
+                "first_token_ms": 100,
+                "usage_source": "upstream",
+                "protocol": "chat",
+                "key_id": null,
+                "request_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "attribution": "absent",
+            })
+        ),
+    )
+    .expect("write ledger");
+    let config = DesktopConfig {
+        settings: Settings {
+            usage_range: TimeRange::All,
+            ..Settings::default()
+        },
+        ..DesktopConfig::default()
+    };
+    let services = services(
+        &dir,
+        Some(config_path.clone()),
+        config,
+        LoadOutcome::Missing,
+    );
+    let (mut window, _page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            Arc::new(FakeAuth::new(
+                Err("fixture: 认证状态不参与本测试".into()),
+                Err("fixture: 核验不参与本测试".into()),
+            )),
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+
+    let custom = dir.path().join("custom-exports");
+    click(&mut window, "settings-export-dir-input");
+    window.update(|window, cx| window.input(&custom.display().to_string(), cx));
+    click(&mut window, "settings-export-dir-save");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    let loaded = match load_config(&config_path) {
+        ConfigLoadOutcome::Loaded(config) => config,
+        other => panic!("the saved export dir must load, got {other:?}"),
+    };
+    assert_eq!(loaded.settings.export_dir, Some(custom.clone()));
+    assert_eq!(
+        config::usage_export_path(&loaded, &services.paths.instance_dir),
+        custom.join("usage.csv")
+    );
+    assert!(label(&mut window, "settings-export-status")
+        .unwrap_or_default()
+        .contains("导出目录已设为"));
+
+    click(&mut window, "settings-export-usage");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(
+        custom.join("usage.csv").exists(),
+        "the export button must follow the saved export directory"
+    );
+}
+
+#[gpui_kit::test]
+fn an_unusable_export_dir_keeps_the_old_setting_and_shows_the_reason(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-export-dir-bad");
+    let config_path = dir.path().join("Chat2API").join("desktop.json");
+    config::save_to(&config_path, &DesktopConfig::default()).expect("seed config");
+    let blocked = dir.path().join("blocked-file");
+    std::fs::write(&blocked, "not a directory").expect("write blocking file");
+    let services = services(
+        &dir,
+        Some(config_path.clone()),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut window, _page) = open_page(
+        cx,
+        services,
+        sources(
+            Arc::new(FakeAuth::new(
+                Err("fixture: 认证状态不参与本测试".into()),
+                Err("fixture: 核验不参与本测试".into()),
+            )),
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+
+    let unusable = blocked.join("child");
+    click(&mut window, "settings-export-dir-input");
+    window.update(|window, cx| window.input(&unusable.display().to_string(), cx));
+    click(&mut window, "settings-export-dir-save");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert!(
+        label(&mut window, "settings-export-status")
+            .unwrap_or_default()
+            .contains("无法使用导出目录"),
+        "{:?}",
+        label(&mut window, "settings-export-status")
+    );
+    let loaded = match load_config(&config_path) {
+        ConfigLoadOutcome::Loaded(config) => config,
+        other => panic!("the seeded config must load, got {other:?}"),
+    };
+    assert_eq!(
+        loaded.settings.export_dir, None,
+        "an unusable export directory must not be saved"
+    );
+}
+
 #[test]
 fn the_usage_range_maps_to_the_export_helper() {
     for (range, expected) in [

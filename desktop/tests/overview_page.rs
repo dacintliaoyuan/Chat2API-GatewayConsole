@@ -565,6 +565,66 @@ fn the_recent_issue_evidence_opens_requests_with_the_preset(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn the_upstream_fault_rows_open_requests_with_the_failed_preset(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-fault-diagnose");
+    let services = services(&dir, LoadOutcome::Missing);
+    let faults = services.paths.upstream_faults.clone();
+    std::fs::create_dir_all(faults.parent().expect("fault parent")).expect("fault dir");
+    std::fs::write(
+        &faults,
+        json!({
+            "active": {
+                "classification": "timeout",
+                "failures": 1,
+                "started_epoch": 1765000000.0,
+                "last_epoch": 1765000100.0,
+                "source": "business_request"
+            },
+            "history": [{
+                "classification": "upstream_5xx",
+                "failures": 2,
+                "started_epoch": 1764990000.0,
+                "last_epoch": 1764990100.0,
+                "recovered_epoch": 1764990200.0,
+                "recovery_source": "background_probe",
+                "source": "business_request",
+                "upstream_status": 502
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write fault record");
+    let (mut window, app) = open_console(cx, services);
+    window.cx.run_until_parked();
+    window.update(|_, cx| app.update(cx, |app, cx| app.refresh_overview_at(noon_ms(), cx)));
+    window.cx.run_until_parked();
+    render(&mut window);
+    window.update(|window, cx| {
+        window.scroll(
+            "page-overview-scroll",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-1600.))),
+            cx,
+        );
+    });
+    render(&mut window);
+
+    assert!(visible(&mut window, "overview-fault-active-diagnose"));
+    assert!(visible(&mut window, "overview-fault-diagnose-0"));
+    click(&mut window, "overview-fault-diagnose-0");
+    render(&mut window);
+
+    assert_eq!(window.update(|_, cx| app.read(cx).page()), Page::Requests);
+    assert_eq!(
+        window.update(|_, cx| app.read(cx).requests_preset(cx)),
+        Some(RequestPreset {
+            result: RequestResult::Failed,
+            range: TimeRange::Today,
+        })
+    );
+}
+
+#[gpui_kit::test]
 fn the_first_read_shows_skeletons_instead_of_a_full_page_spinner(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-skeleton");

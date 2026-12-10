@@ -10,6 +10,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
@@ -513,4 +514,50 @@ fn the_three_sub_tabs_switch_and_the_title_has_no_address_chip(cx: &mut TestAppC
     window.update(|window, _cx| {
         assert!(window.find("page-logs-live").visible());
     });
+}
+
+#[gpui_kit::test]
+fn auto_refresh_off_stops_polling_and_re_enabling_resumes(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-refresh-off");
+    let services = services(&dir);
+    let log = services.paths.service_log.clone();
+    fs::create_dir_all(log.parent().unwrap()).expect("log dir");
+    fs::write(&log, "line-1\n").expect("seed log");
+    let (mut window, page) = open_logs_window(
+        cx,
+        services.clone(),
+        sources(
+            Arc::new(FakeHistory::new(Vec::new())),
+            Arc::new(FakeRounds::new(Vec::new())),
+        ),
+    );
+    window.update(|window, cx| window.render_frame(cx));
+    page.update(cx, |page, cx| page.start(cx));
+
+    window.cx.executor().advance_clock(Duration::from_secs(5));
+    window.cx.run_until_parked();
+    assert_eq!(with_page(cx, &page, |page| page.live_rows().len()), 1);
+
+    let mut config = services.config_snapshot();
+    config.settings.auto_refresh = config::AutoRefresh::Off;
+    services.store_config(&config);
+    append(&log, "line-2\n");
+    window.cx.executor().advance_clock(Duration::from_secs(5));
+    window.cx.run_until_parked();
+    assert_eq!(
+        with_page(cx, &page, |page| page.live_rows().len()),
+        1,
+        "Off must not poll the live log"
+    );
+
+    config.settings.auto_refresh = config::AutoRefresh::Five;
+    services.store_config(&config);
+    window.cx.executor().advance_clock(Duration::from_secs(5));
+    window.cx.run_until_parked();
+    assert_eq!(
+        with_page(cx, &page, |page| page.live_rows().len()),
+        2,
+        "re-enabling 5 seconds must resume polling"
+    );
 }

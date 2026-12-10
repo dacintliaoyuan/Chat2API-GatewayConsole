@@ -13,10 +13,10 @@ use gpui_kit::{
     Window,
 };
 
+use crate::app::theme;
 use crate::log_history::HistoryRow;
 use crate::login_rounds::LoginRoundRow;
 use crate::logstream::{format_log_time, StreamLine};
-use crate::overview::Tone;
 
 /// One collapsed live row.
 pub const LIVE_ROW_HEIGHT: f32 = 36.;
@@ -33,16 +33,6 @@ pub fn level_color(level: &str, theme: &Theme) -> Hsla {
         "info" => theme.info,
         "debug" => theme.muted_foreground,
         _ => theme.foreground,
-    }
-}
-
-/// The semantic colour for a status tone.
-pub fn tone_color(tone: Tone, theme: &Theme) -> Hsla {
-    match tone {
-        Tone::Good => theme.success,
-        Tone::Warn => theme.warning,
-        Tone::Bad => theme.danger,
-        Tone::Neutral => theme.muted_foreground,
     }
 }
 
@@ -248,7 +238,7 @@ pub fn render_round_row<F>(
 where
     F: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 {
-    let state_color = tone_color(row.state_tone, theme);
+    let state_color = theme::tone_color(row.state_tone, theme);
     let label = SharedString::from(format!(
         "第 {} 轮 {} {} {} {}",
         row.round, row.state, row.trigger, row.outcome, row.reason

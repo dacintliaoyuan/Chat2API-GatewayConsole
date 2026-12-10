@@ -224,10 +224,23 @@ impl LogsPage {
                 Ok(seconds) => seconds,
                 Err(_) => break,
             };
+            // `Off` still wakes up so a later settings change is picked up, but the
+            // tick itself skips the read. Re-reading after the wait also skips a
+            // refresh when the interval was turned off during the wait.
             let wait = if seconds == 0 { 5 } else { seconds };
             cx.background_executor()
                 .timer(Duration::from_secs(wait))
                 .await;
+            let seconds = match this.update(cx, |page, _| {
+                let config = page.services.config_snapshot();
+                crate::app::theme::auto_refresh_seconds(&config)
+            }) {
+                Ok(seconds) => seconds,
+                Err(_) => break,
+            };
+            if seconds == 0 {
+                continue;
+            }
             if this
                 .update(cx, |page, cx| {
                     if page.services.is_paused() {
@@ -782,7 +795,7 @@ impl LogsPage {
         } else {
             Tone::Good
         };
-        let status_color = log_list::tone_color(tone, &theme);
+        let status_color = crate::app::theme::tone_color(tone, &theme);
         let rows = self.live.rows.clone();
         let sizes = rows
             .iter()
@@ -910,7 +923,7 @@ impl LogsPage {
                 .unwrap_or_else(|| "尚未读取历史日志".to_string())
         };
         let tone = view.as_ref().map(|view| view.tone).unwrap_or(Tone::Neutral);
-        let status_color = log_list::tone_color(tone, &theme);
+        let status_color = crate::app::theme::tone_color(tone, &theme);
         let note = view
             .as_ref()
             .map(|view| view.note.clone())
@@ -1252,7 +1265,7 @@ impl LogsPage {
                 String::new(),
             ),
         };
-        let status_color = log_list::tone_color(tone, &theme);
+        let status_color = crate::app::theme::tone_color(tone, &theme);
         let failed = matches!(
             &view,
             Some(LoginRoundsView::Unavailable { .. }) | Some(LoginRoundsView::Failed(_))

@@ -29,6 +29,17 @@ impl From<Tone> for StatusTone {
     }
 }
 
+impl From<StatusTone> for Tone {
+    fn from(tone: StatusTone) -> Self {
+        match tone {
+            StatusTone::Good => Self::Good,
+            StatusTone::Warn => Self::Warn,
+            StatusTone::Bad => Self::Bad,
+            StatusTone::Neutral => Self::Neutral,
+        }
+    }
+}
+
 #[derive(IntoElement)]
 pub struct StatusDot {
     id: SharedString,
@@ -52,12 +63,7 @@ impl StatusDot {
 }
 
 fn tone_color(tone: StatusTone, cx: &App) -> Hsla {
-    match tone {
-        StatusTone::Good => cx.theme().success,
-        StatusTone::Warn => cx.theme().warning,
-        StatusTone::Bad => cx.theme().danger,
-        StatusTone::Neutral => cx.theme().muted_foreground,
-    }
+    crate::app::theme::tone_color(tone.into(), cx.theme())
 }
 
 impl RenderOnce for StatusDot {
