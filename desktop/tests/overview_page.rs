@@ -14,8 +14,8 @@ use common::TempDir;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    px, size, AnyWindowHandle, AppContext, Context, Entity, IntoElement, Render, TestAppContext,
-    VisualTestContext, Window,
+    px, size, AnyWindowHandle, AppContext, Context, Entity, TestAppContext, VisualTestContext,
+    Window,
 };
 use serde_json::{json, Value};
 
@@ -130,8 +130,28 @@ fn open_console(
     )
 }
 
+fn noon_ms() -> i64 {
+    use chrono::TimeZone;
+    chrono::FixedOffset::east_opt(8 * 3600)
+        .expect("valid Beijing offset")
+        .with_ymd_and_hms(2026, 12, 10, 12, 0, 0)
+        .single()
+        .expect("fixed Beijing noon")
+        .timestamp_millis()
+}
+
+fn beijing(now: i64) -> String {
+    use chrono::TimeZone;
+    chrono::FixedOffset::east_opt(8 * 3600)
+        .expect("valid Beijing offset")
+        .timestamp_millis_opt(now)
+        .single()
+        .expect("fixed Beijing noon")
+        .to_rfc3339()
+}
+
 fn read(cx: &mut TestAppContext, page: &Entity<OverviewPage>) {
-    page.update(cx, |page, cx| page.refresh_now(cx));
+    page.update(cx, |page, cx| page.refresh_at(noon_ms(), cx));
     cx.run_until_parked();
 }
 
@@ -165,16 +185,6 @@ fn health(authentication: Value, recovery: Value, watch: Value) -> Value {
         "recovery": recovery,
         "watch": watch,
     })
-}
-
-fn beijing_now() -> String {
-    use chrono::TimeZone;
-    chrono::FixedOffset::east_opt(8 * 3600)
-        .expect("valid Beijing offset")
-        .timestamp_millis_opt(chrono::Utc::now().timestamp_millis())
-        .single()
-        .expect("current time")
-        .to_rfc3339()
 }
 
 fn ledger_row(at: &str, status: &str, model: &str, request_id: &str) -> Value {
@@ -382,7 +392,7 @@ fn the_usage_chart_switches_metric_and_mode_and_pins_a_bucket(cx: &mut TestAppCo
     let ledger = write_ledger(
         &dir,
         &[ledger_row(
-            &beijing_now(),
+            &beijing(noon_ms()),
             "ok",
             "fixture-model",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -442,7 +452,7 @@ fn the_recent_issue_evidence_opens_requests_with_the_preset(cx: &mut TestAppCont
     write_ledger(
         &dir,
         &[ledger_row(
-            &beijing_now(),
+            &beijing(noon_ms()),
             "upstream_unavailable",
             "fixture-model",
             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -450,6 +460,8 @@ fn the_recent_issue_evidence_opens_requests_with_the_preset(cx: &mut TestAppCont
     );
     let services = services(&dir, LoadOutcome::Missing);
     let (mut window, app) = open_console(cx, services);
+    window.cx.run_until_parked();
+    window.update(|_, cx| app.update(cx, |app, cx| app.refresh_overview_at(noon_ms(), cx)));
     window.cx.run_until_parked();
     render(&mut window);
 

@@ -166,6 +166,13 @@ impl ConsoleApp {
         self.requests.read(cx).preset()
     }
 
+    /// Refreshes the overview at a fixed epoch; the overview page test uses a
+    /// Beijing noon so the read cannot straddle midnight.
+    pub fn refresh_overview_at(&mut self, now: i64, cx: &mut Context<Self>) {
+        self._overview
+            .update(cx, |page, cx| page.refresh_at(now, cx));
+    }
+
     pub fn navigate_to_requests(
         &mut self,
         preset: Option<RequestPreset>,

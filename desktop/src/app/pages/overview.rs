@@ -96,6 +96,7 @@ impl Probe for CapturingProbe {
 }
 
 struct OverviewRead {
+    now: i64,
     overview: Overview,
     health: Option<Value>,
     usage: UsageView,
@@ -237,9 +238,15 @@ impl OverviewPage {
         .detach();
     }
 
-    /// Reads once immediately. Tests call this directly; navigation and the
-    /// manual refresh button also land here.
+    /// Reads once immediately with the current clock. Tests that need a fixed
+    /// Beijing noon call [`Self::refresh_at`] instead.
     pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
+        self.refresh_at(chrono::Utc::now().timestamp_millis(), cx);
+    }
+
+    /// Reads once at the given epoch. The usage trend and the recent issues
+    /// share the same `now`, so a page read cannot straddle Beijing midnight.
+    pub fn refresh_at(&mut self, now: i64, cx: &mut Context<Self>) {
         let base = self.services.base_url();
         self.copy_base.update(cx, |button, cx| {
             button.set_text(base.clone(), cx);
@@ -251,10 +258,10 @@ impl OverviewPage {
             self.pending = true;
             return;
         }
-        self.begin_read(cx);
+        self.begin_read(now, cx);
     }
 
-    fn begin_read(&mut self, cx: &mut Context<Self>) {
+    fn begin_read(&mut self, now: i64, cx: &mut Context<Self>) {
         self.reading = true;
         self.pending = false;
         let services = Arc::clone(&self.services);
@@ -270,7 +277,6 @@ impl OverviewPage {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .card();
-        let now = chrono::Utc::now().timestamp_millis();
 
         cx.spawn(async move |this, cx| {
             let read = cx
@@ -292,6 +298,7 @@ impl OverviewPage {
                         read_recent_issues(&ledger, now, &login, Some(&service), None, None);
                     let faults = read_fault_history(&faults_path);
                     OverviewRead {
+                        now,
                         overview,
                         health,
                         usage,
@@ -318,7 +325,7 @@ impl OverviewPage {
         self.reading = false;
         if self.pending {
             self.pending = false;
-            self.begin_read(cx);
+            self.begin_read(read.now, cx);
         }
         cx.notify();
     }
