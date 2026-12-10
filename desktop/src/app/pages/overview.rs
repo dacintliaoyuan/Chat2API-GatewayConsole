@@ -23,6 +23,7 @@ use serde_json::Value;
 
 use crate::account::{AuthAdmin, HttpAuthAdmin, LoadOutcome};
 use crate::app::components::{
+    access_modal::{AccessModal, HttpConnectivityProbe},
     address_chip::AddressChip,
     copy_button::CopyButton,
     page_header::PageHeader,
@@ -134,6 +135,7 @@ pub struct OverviewPage {
     restart: RestartState,
     copy_base: Entity<CopyButton>,
     copy_v1: Entity<CopyButton>,
+    access_modal: Entity<AccessModal>,
     maintenance_open: bool,
     maintenance_confirm: Option<i32>,
     maintenance_result: Option<String>,
@@ -160,6 +162,9 @@ impl OverviewPage {
         let v1 = format!("{base}/v1");
         let copy_base = cx.new(|cx| CopyButton::new("overview-address-base-copy", base, cx));
         let copy_v1 = cx.new(|cx| CopyButton::new("overview-address-v1-copy", v1, cx));
+        let access_modal = cx.new(|cx| {
+            AccessModal::new(cx, services.clone(), Arc::new(HttpConnectivityProbe::new()))
+        });
         let chart_focus = cx.focus_handle();
         Self {
             services,
@@ -183,6 +188,7 @@ impl OverviewPage {
             restart: RestartState::Idle,
             copy_base,
             copy_v1,
+            access_modal,
             maintenance_open: false,
             maintenance_confirm: None,
             maintenance_result: None,
@@ -1116,6 +1122,21 @@ impl Render for OverviewPage {
                 format!("{base}/v1"),
                 self.copy_v1.clone(),
             ))
+            .child(
+                div()
+                    .id("overview-access-config")
+                    .test_support()
+                    .aria_label("接入配置")
+                    .child(
+                        Button::new("overview-access-config-button")
+                            .ghost()
+                            .label("接入配置")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let modal = this.access_modal.clone();
+                                modal.update(cx, |modal, cx| modal.open(window, cx));
+                            })),
+                    ),
+            )
             .child(
                 div()
                     .relative()
