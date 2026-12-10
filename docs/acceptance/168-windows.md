@@ -204,3 +204,17 @@ Method: design review only (detector not applicable, native platform)
 | `71` | 请求 KPI（540×420 逻辑） | 3+2 换行，无横向截断 |
 
 补充修复：`kpi_card.rs` 去掉值 `whitespace_nowrap`，`min_w` 96，窄窗与 150% 下换行不截断；提交 `880c1e2`，合入集成枝 `3f37d66`。
+
+## 12. 集成枝最终门禁（2026-12-11）
+
+在集成 worktree `D:\git\github\Chat2API-GatewayConsole.wt-168\integration` 实际运行：
+
+| 命令 | 结果 |
+|---|---|
+| `bash scripts/check.sh --full` | 退出 0；Python `Ran 348 tests` → OK（skipped=12）；desktop 33 个测试目标共 373 passed / 0 failed / 3 ignored |
+| `cd web && npm run check:cloud-console` | 退出 0；74 pass / 0 fail |
+| `python scripts/check_line_endings.py` | 退出 0 |
+| `git status --porcelain rust/ web/ usagesrv.py console/ share/` | 空 |
+| `bash scripts/check-rust.sh` | **1058 passed / 1 failed / 9 ignored**；失败为 `um-console::the_real_powershell_entry_covers_running_stopped_repeated_and_conflict`，原因 `进程归属无法确认（PID 26756,56764）`：这两个 `pwsh` 是验收脚本遗留、当前 shell 无权限终止；`rust/` 自 `5cbfc94` 起未改动，既有 `check-rust.sh` 在 `7ac11af` 曾 1059 passed / 0 failed |
+
+环境阻塞：需关闭上述两个遗留 `pwsh` 进程（或重启）后重跑 `bash scripts/check-rust.sh`；这不涉及本次代码改动。
