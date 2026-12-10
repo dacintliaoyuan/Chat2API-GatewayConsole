@@ -517,3 +517,21 @@ fn the_production_probe_uses_a_three_second_timeout() {
         Duration::from_secs(3)
     );
 }
+
+#[test]
+fn the_production_probe_reports_a_closed_port_as_not_running() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a loopback port");
+    let port = listener
+        .local_addr()
+        .expect("read the loopback port")
+        .port();
+    drop(listener);
+
+    let probe = um_desktop::app::components::access_modal::HttpConnectivityProbe::with_timeout(
+        Duration::from_secs(1),
+    );
+    let error = probe
+        .check(&format!("http://127.0.0.1:{port}"))
+        .expect_err("a closed loopback port must fail");
+    assert!(error.contains("本机网关未运行"), "{error}");
+}
