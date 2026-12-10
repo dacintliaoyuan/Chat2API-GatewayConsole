@@ -727,6 +727,7 @@ impl RequestsPage {
             .test_support()
             .gap_3()
             .flex_wrap()
+            .items_stretch()
             .w_full()
             .children(cards.into_iter().enumerate().map(|(index, card)| {
                 let key = ["token", "requests", "cache", "speed", "first-token"][index.min(4)];

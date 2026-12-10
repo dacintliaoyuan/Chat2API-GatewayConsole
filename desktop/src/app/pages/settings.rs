@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
@@ -19,8 +20,8 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Si
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, App, Context, Entity, EventEmitter, Hsla, IntoElement, ParentElement, Render, Styled,
-    Subscription, Window,
+    div, px, relative, App, Context, Entity, EventEmitter, Hsla, IntoElement, ParentElement,
+    Render, Styled, Subscription, Window,
 };
 
 use crate::access_info::{self, AccessInfoReader, AccessInfoView, HttpAccessInfoReader};
@@ -324,7 +325,6 @@ impl SettingsPage {
     pub fn port_audit_rows(&self) -> Option<&[PortAuditRow]> {
         self.port_audit_rows.as_deref()
     }
-
 
     pub fn export_status(&self) -> Option<&(String, Tone)> {
         self.export_status.as_ref()
@@ -806,8 +806,7 @@ impl SettingsPage {
     }
 
     fn open_access_modal(&mut self, cx: &mut Context<Self>) {
-        self.access_modal
-            .update(cx, |modal, cx| modal.refresh(cx));
+        self.access_modal.update(cx, |modal, cx| modal.refresh(cx));
         self.access_modal_open = true;
         cx.notify();
     }
@@ -1404,6 +1403,7 @@ impl SettingsPage {
                     )
                     .child(
                         Switch::new("settings-launch-at-login")
+                            .accessibility_label("随 Windows 登录自启")
                             .checked(launch.unwrap_or(false))
                             .disabled(launch.is_none())
                             .on_change(
@@ -1502,6 +1502,7 @@ impl SettingsPage {
                     )
                     .child(
                         Switch::new("settings-reduce-transparency")
+                            .accessibility_label("降低透明")
                             .checked(reduce)
                             .on_change(cx.listener(|this, enabled, window, cx| {
                                 this.set_reduce_transparency(*enabled, window, cx)
@@ -1690,14 +1691,20 @@ impl Render for SettingsPage {
                 .flex()
                 .items_center()
                 .justify_center()
+                .p_4()
                 .bg(gpui_kit::black().opacity(0.28))
                 .child(
                     div()
+                        .id("settings-access-modal-card")
                         .relative()
-                        .w(px(720.))
+                        .w_full()
+                        .max_w(px(720.))
+                        .max_h(relative(0.92))
+                        .overflow_y_scroll()
                         .rounded_lg()
                         .bg(cx.theme().background)
                         .p_4()
+                        .child(div().text_lg().font_semibold().child("客户端接入配置"))
                         .child(self.access_modal.clone())
                         .child(
                             h_flex().justify_end().child(
@@ -1721,13 +1728,19 @@ impl Render for SettingsPage {
                 .flex()
                 .items_center()
                 .justify_center()
+                .p_4()
                 .bg(gpui_kit::black().opacity(0.28))
                 .child(
                     div()
-                        .w(px(640.))
+                        .id("settings-port-audit-card")
+                        .w_full()
+                        .max_w(px(640.))
+                        .max_h(relative(0.92))
+                        .overflow_y_scroll()
                         .rounded_lg()
                         .bg(cx.theme().background)
                         .p_4()
+                        .child(div().text_lg().font_semibold().child("端口审计"))
                         .child(port_audit_body(rows))
                         .child(
                             h_flex().justify_end().child(

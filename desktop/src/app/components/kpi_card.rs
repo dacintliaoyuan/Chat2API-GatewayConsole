@@ -51,6 +51,7 @@ impl RenderOnce for KpiCard {
         } else {
             cx.theme().muted_foreground
         };
+        let long_value = self.card.value.chars().count() > 6;
         v_flex()
             .id(self.id)
             .test_support()
@@ -72,8 +73,10 @@ impl RenderOnce for KpiCard {
             )
             .child(
                 div()
-                    .text_2xl()
+                    .whitespace_nowrap()
                     .font_semibold()
+                    .when(long_value, |this| this.text_xl())
+                    .when(!long_value, |this| this.text_2xl())
                     .child(self.card.value.clone()),
             )
             .child(

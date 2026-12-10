@@ -5,7 +5,7 @@
 ## 迭代顺序
 
 1. **只改 UI 时用 GPUI 窗口测试**：`desktop/tests/gpui_shell.rs` 用 `#[gpui_kit::test]` 的 headless 窗口检查六页导航、侧栏收起、窄窗与主题；不要停真实 App，也不要动 8000/8001。夹具的合成数据必须按产品实际格式生成（千分位/亿、本页口径），否则评审会把夹具文案当成产品缺陷。
-2. **要真实 App 截图时用 smoke**：`python output/desktop-sse-smoke.py` 用隔离的 `LOCALAPPDATA` 和随机端口启动 App，结束时只停本轮启动的 App 和它的子网关。
+2. **要真实 App 截图时用 smoke**：`python output/desktop-sse-smoke.py` 用隔离的 `LOCALAPPDATA` 和随机端口启动 App，结束时只停本轮启动的 App 和它的子网关。本机实机验收用 `output/spec168-acceptance/launch.ps1` 与 `ui.ps1`（隔离 7998、假网关、截图与测量，均不入库）；结果见 [docs/acceptance/168-windows.md](../acceptance/168-windows.md)。
 3. **要重建 `desktop/target/debug` 时用独立 target**：
 
    ```bash

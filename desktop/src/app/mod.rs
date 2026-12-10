@@ -182,6 +182,13 @@ impl ConsoleApp {
     fn set_page_inner(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
         self.services.bump_refresh();
+        // The settings page is constructed before the supervised gateway has
+        // created its control token. Re-read on every navigation so its account
+        // and access rows reflect the current gateway instead of the first-open
+        // "token missing / gateway not running" snapshot.
+        if page == Page::Settings {
+            self.settings.update(cx, |page, cx| page.refresh_now(cx));
+        }
         cx.notify();
     }
 
@@ -422,19 +429,18 @@ impl ConsoleApp {
 /// be hidden for the tray to own the app while it keeps serving.
 #[cfg(windows)]
 fn native_window_visibility(visible: bool) {
-    use std::iter::once;
-
-    use windows::core::PCWSTR;
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW,
     };
 
-    let wide: Vec<u16> = crate::instance::WINDOW_TITLE
-        .encode_utf16()
-        .chain(once(0))
-        .collect();
     unsafe {
-        let Ok(hwnd) = FindWindowW(None, PCWSTR(wide.as_ptr())) else {
+        // The native window title is the app identity, not the custom title
+        // bar's label. Find GPUI's window class instead; the class is unique
+        // to this process and also finds the window while it is hidden.
+        let Ok(hwnd) = FindWindowW(
+            windows::core::w!("Zed::Window"),
+            windows::core::PCWSTR::null(),
+        ) else {
             return;
         };
         if hwnd.0.is_null() {

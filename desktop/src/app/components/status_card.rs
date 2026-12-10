@@ -3,10 +3,10 @@
 //! A failed read keeps its reason on the card; a first read shows a skeleton
 //! instead of a full-page spinner.
 
+use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::v_flex;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::base::StyledExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -153,6 +153,7 @@ impl RenderOnce for StatusCard {
                         .id(format!("{id}-detail"))
                         .test_support()
                         .aria_label(detail.clone())
+                        .min_w_0()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
                         .child(detail),
