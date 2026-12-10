@@ -196,7 +196,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             app.update(cx, |app, cx| app.attach_tray(tray, cx));
                         }
                         // The native window exists after the open task
-                        // resolves; replace the class icon once.
+                        // resolves; replace the class icon once. GPUI has no
+                        // window-created callback, so this waits for the first
+                        // frame to finish instead of changing the behavior.
                         cx.background_executor()
                             .timer(Duration::from_millis(250))
                             .await;

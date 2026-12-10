@@ -8,6 +8,7 @@ mod common;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone};
 use common::TempDir;
@@ -22,7 +23,7 @@ use serde_json::{json, Value};
 use um_desktop::account::LoadOutcome;
 use um_desktop::app::pages::requests::{RequestSources, RequestsPage};
 use um_desktop::app::services::Services;
-use um_desktop::config::DesktopConfig;
+use um_desktop::config::{AutoRefresh, DesktopConfig};
 use um_desktop::gateway::{GatewayState, GatewayStatus, InstancePaths};
 use um_desktop::usage::{Range, RequestNav};
 
@@ -346,6 +347,11 @@ fn the_status_line_counts_only_this_page_and_empty_hides_paging(cx: &mut TestApp
     window.update(|window, _cx| {
         assert_eq!(window.find("requests-status").label(), Some("本页 0 条"));
         assert!(!window.find("requests-pagination").visible());
+        assert_eq!(
+            window.find("requests-pagination").bounds().size.height,
+            px(0.),
+            "the empty footer must take zero height, not just be invisible"
+        );
         assert!(window.find("requests-empty").visible());
         assert_eq!(
             window.find("requests-empty-expand").label(),
@@ -386,6 +392,7 @@ fn the_status_line_counts_only_this_page_and_empty_hides_paging(cx: &mut TestApp
     });
 
     click(&mut window, "requests-export");
+    window.cx.run_until_parked();
     let export = dir.path().join("instance/exports/requests.csv");
     let csv = std::fs::read_to_string(&export).expect("the page exported its rows");
     assert!(csv.contains("fixture-model"), "{csv}");
@@ -454,7 +461,7 @@ fn kpis_mark_failures_in_the_error_tone_and_the_chart_collapses(cx: &mut TestApp
         let cards = page.read(cx).kpi_cards();
         assert_eq!(cards.len(), 5);
         assert_eq!(cards[1].label, "请求");
-        assert_eq!(cards[1].detail, "失败 1");
+        assert_eq!(cards[1].detail, "失败 1 · 共 2");
         assert_eq!(
             cards[1].detail_tone, 2,
             "a real failure count uses the error tone"
@@ -466,7 +473,7 @@ fn kpis_mark_failures_in_the_error_tone_and_the_chart_collapses(cx: &mut TestApp
         assert_eq!(window.find("requests-kpi-requests").label(), Some("请求"));
         assert_eq!(
             window.find("requests-kpi-requests").description(),
-            Some("失败 1")
+            Some("失败 1 · 共 2")
         );
         assert!(window.find("requests-chart-body").visible());
         assert_eq!(window.find("requests-chart-state").label(), Some("已展开"));
@@ -481,5 +488,106 @@ fn kpis_mark_failures_in_the_error_tone_and_the_chart_collapses(cx: &mut TestApp
     click(&mut window, "requests-chart-toggle");
     window.update(|_window, cx| {
         assert!(page.read(cx).chart_open());
+    });
+}
+
+#[gpui_kit::test]
+fn auto_refresh_off_stops_refreshing_and_re_enabling_resumes(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-refresh-off");
+    let services = services(&dir);
+    let mut config = services.config_snapshot();
+    config.settings.auto_refresh = AutoRefresh::Off;
+    services.store_config(&config);
+    let sources = sources(&dir);
+    let ledger = sources.ledger.clone();
+    write_rows(&ledger, &[]);
+    let (mut window, page, _) = open_page(cx, services.clone(), sources);
+    page.update(cx, |page, cx| page.start(cx));
+    window.cx.run_until_parked();
+    render(&mut window);
+    window.update(|_, cx| assert_eq!(page.read(cx).rows().len(), 0));
+
+    write_rows(
+        &ledger,
+        &[ledger_row(
+            &chrono::Utc::now().to_rfc3339(),
+            "fixture-model",
+            "ok",
+            REQUEST_A,
+        )],
+    );
+    window.cx.executor().advance_clock(Duration::from_secs(5));
+    window.cx.run_until_parked();
+    render(&mut window);
+    window.update(|_, cx| {
+        assert_eq!(
+            page.read(cx).rows().len(),
+            0,
+            "Off must not refresh the displayed page"
+        );
+    });
+
+    let mut config = services.config_snapshot();
+    config.settings.auto_refresh = AutoRefresh::Five;
+    services.store_config(&config);
+    window.cx.executor().advance_clock(Duration::from_secs(5));
+    window.cx.run_until_parked();
+    render(&mut window);
+    window.update(|_, cx| {
+        assert_eq!(
+            page.read(cx).rows().len(),
+            1,
+            "re-enabling 5 seconds must resume refreshing"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn export_csv_writes_every_page_of_the_current_filter(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-page-export-all");
+    let services = services(&dir);
+    let sources = sources(&dir);
+    let ledger = sources.ledger.clone();
+    let now = noon_ms();
+    let rows = (0..65)
+        .map(|index| {
+            ledger_row(
+                &beijing(now, index + 1),
+                "fixture-model",
+                "ok",
+                &format!("{:032x}", index + 1),
+            )
+        })
+        .collect::<Vec<_>>();
+    write_rows(&ledger, &rows);
+    let (mut window, page, _) = open_page(cx, services, sources);
+    refresh(&mut window, &page);
+    window.update(|window, _| {
+        assert_eq!(window.find("requests-status").label(), Some("本页 60 条"));
+    });
+
+    click(&mut window, "requests-export");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    let path = dir.path().join("instance/exports/requests.csv");
+    let csv = std::fs::read_to_string(&path).expect("the page exported every page");
+    assert_eq!(csv.lines().count(), 66, "header + 65 rows: {csv}");
+    assert!(
+        csv.contains(&format!("{:032x}", 65)),
+        "the export must include the last page: {csv}"
+    );
+    window.update(|window, _| {
+        assert!(
+            window
+                .find("requests-notice")
+                .label()
+                .unwrap_or_default()
+                .contains("已导出当前筛选 65 条请求"),
+            "{:?}",
+            window.find("requests-notice").label()
+        );
     });
 }

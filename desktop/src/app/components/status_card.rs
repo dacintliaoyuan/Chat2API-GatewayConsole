@@ -73,12 +73,7 @@ impl StatusCard {
 }
 
 fn tone_color(tone: StatusTone, cx: &App) -> gpui_kit::Hsla {
-    match tone {
-        StatusTone::Good => cx.theme().success,
-        StatusTone::Warn => cx.theme().warning,
-        StatusTone::Bad => cx.theme().danger,
-        StatusTone::Neutral => cx.theme().muted_foreground,
-    }
+    crate::app::theme::tone_color(tone.into(), cx.theme())
 }
 
 impl RenderOnce for StatusCard {

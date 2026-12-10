@@ -7,6 +7,7 @@ use gpui_kit::{App, Hsla, Rgba, Window, WindowBackgroundAppearance};
 use crate::config::{
     AccentMode, AutoRefresh, DesktopConfig, MotionPreference, SidebarMode, ThemeMode,
 };
+use crate::overview::Tone;
 
 /// Expanded rail width, kept in step with the old Slint shell (#148).
 pub const SIDEBAR_EXPANDED_WIDTH: f32 = 196.;
@@ -14,6 +15,17 @@ pub const SIDEBAR_EXPANDED_WIDTH: f32 = 196.;
 pub const SIDEBAR_ICON_WIDTH: f32 = 84.;
 /// Below this width the rail always uses icons only.
 pub const SIDEBAR_COLLAPSE_WIDTH: f32 = 800.;
+
+/// The semantic colour for a status tone. The status cards, dots, log rows and
+/// settings/overview status lines all resolve their ink through this one rule.
+pub fn tone_color(tone: Tone, theme: &Theme) -> Hsla {
+    match tone {
+        Tone::Good => theme.success,
+        Tone::Warn => theme.warning,
+        Tone::Bad => theme.danger,
+        Tone::Neutral => theme.muted_foreground,
+    }
+}
 
 /// The saved appearance choices the shell consumes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

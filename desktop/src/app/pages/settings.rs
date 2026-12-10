@@ -158,12 +158,7 @@ pub fn switch_message(outcome: &PortSwitch) -> (String, Tone) {
 }
 
 fn tone_color(tone: Tone, cx: &App) -> Hsla {
-    match tone {
-        Tone::Good => cx.theme().success,
-        Tone::Warn => cx.theme().warning,
-        Tone::Bad => cx.theme().danger,
-        Tone::Neutral => cx.theme().muted_foreground,
-    }
+    theme::tone_color(tone, cx.theme())
 }
 
 fn save_message(applied: &str, result: Result<(), String>) -> (String, Tone) {
@@ -204,6 +199,7 @@ pub struct SettingsPage {
     account_input: Option<Entity<InputState>>,
     password_input: Option<Entity<InputState>>,
     port_input_state: Option<Entity<InputState>>,
+    export_dir_input: Option<Entity<InputState>>,
     subscriptions: Vec<Subscription>,
     access_modal: Entity<AccessModal>,
 }
@@ -263,6 +259,7 @@ impl SettingsPage {
             account_input: None,
             password_input: None,
             port_input_state: None,
+            export_dir_input: None,
             subscriptions: Vec::new(),
             access_modal,
         }
@@ -957,6 +954,41 @@ impl SettingsPage {
         cx.notify();
     }
 
+    /// Persists the editable export directory. An empty field restores the default
+    /// `<instance_dir>/exports`; an unusable path keeps the old directory and
+    /// shows why instead of saving a path the export would later fail on.
+    fn save_export_dir(&mut self, cx: &mut Context<Self>) {
+        let text = self
+            .export_dir_input
+            .as_ref()
+            .map(|input| input.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let export_dir = (!text.is_empty()).then(|| PathBuf::from(&text));
+        if let Some(dir) = &export_dir {
+            if let Err(error) = std::fs::create_dir_all(dir) {
+                self.export_status = Some((
+                    format!("无法使用导出目录 {}：{error}", dir.display()),
+                    Tone::Bad,
+                ));
+                cx.notify();
+                return;
+            }
+        }
+        let mut config = self.services.config_snapshot();
+        let result = config::apply_export_dir(
+            self.services.config_path.as_deref(),
+            &mut config,
+            export_dir.clone(),
+        );
+        self.services.store_config(&config);
+        let label = match &export_dir {
+            Some(dir) => format!("导出目录已设为 {}", dir.display()),
+            None => "导出目录已恢复默认".to_string(),
+        };
+        self.export_status = Some(save_message(&label, result));
+        cx.notify();
+    }
+
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.account_input.is_some() {
             return;
@@ -1004,9 +1036,22 @@ impl SettingsPage {
                     cx.notify();
                 }
             });
+        let export_dir = self
+            .services
+            .config_snapshot()
+            .settings
+            .export_dir
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        let export_dir_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("留空使用默认导出目录")
+                .default_value(export_dir)
+        });
         self.account_input = Some(account);
         self.password_input = Some(password);
         self.port_input_state = Some(port);
+        self.export_dir_input = Some(export_dir_input);
         self.subscriptions.push(account_subscription);
         self.subscriptions.push(password_subscription);
         self.subscriptions.push(port_subscription);
@@ -1631,6 +1676,42 @@ impl SettingsPage {
                             .font_family(mono.clone())
                             .text_sm()
                             .child(config_path),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("settings-export-dir-row")
+                    .test_support()
+                    .gap_1()
+                    .child(div().text_xs().text_color(muted).child("导出目录"))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .when_some(self.export_dir_input.clone(), |this, input| {
+                                this.child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&input)
+                                            .id("settings-export-dir-input")
+                                            .small()
+                                            .aria_label("导出目录"),
+                                    ),
+                                )
+                            })
+                            .child(
+                                Button::new("settings-export-dir-save")
+                                    .compact()
+                                    .label("保存目录")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.save_export_dir(cx)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("留空使用默认导出目录。"),
                     ),
             )
             .child(

@@ -196,6 +196,8 @@ fn request_page_keeps_summary_model_speeds_chart_and_first_token_across_the_page
     assert_eq!(page.rows.len(), 60, "the page still holds 60 rows");
     assert_eq!(page.summary.token_total, "1,400");
     assert_eq!(page.summary.request_total, "70");
+    assert_eq!(page.summary.token_total_exact, Some(1_400));
+    assert_eq!(page.summary.request_total_exact, Some(70));
     assert_eq!(page.summary.cache_hit_rate, "20.0%");
     assert_eq!(page.summary.speed, "10.0");
     assert_eq!(page.summary.first_token, "100 ms");
@@ -928,7 +930,7 @@ fn exporting_requests_writes_the_displayed_rows_and_refuses_an_empty_list() {
     assert_eq!(page.rows.len(), 1);
     let out = tmp.path().join("requests.csv");
     let message = export_requests_csv(&page.rows, &out).expect("export requests");
-    assert!(message.contains("已导出 1 条请求"), "{message}");
+    assert!(message.contains("已导出当前筛选 1 条请求"), "{message}");
     let csv = std::fs::read_to_string(&out).unwrap();
     assert!(
         csv.starts_with("时间,模型,结果,首字耗时,请求 ID\n"),
@@ -936,4 +938,87 @@ fn exporting_requests_writes_the_displayed_rows_and_refuses_an_empty_list() {
     );
     assert!(csv.contains(REQUEST), "{csv}");
     assert!(export_requests_csv(&[], &out).is_err());
+}
+
+#[test]
+fn request_export_reads_every_page_of_the_current_filter() {
+    let tmp = common::TempDir::new("requests-export-all-pages");
+    let ledger = tmp.path().join("usage.jsonl");
+    let rows = (0..65)
+        .map(|index| {
+            ledger_row(
+                &format!(
+                    "2026-11-23T{:02}:{:02}:00+08:00",
+                    9 + index / 60,
+                    index % 60
+                ),
+                "ok",
+                "fixture-model",
+                true,
+                "chat",
+                10,
+                2,
+                &format!("{:032x}", index + 1),
+            )
+        })
+        .collect::<Vec<_>>();
+    write_rows(&ledger, &rows);
+    let now = time("2026-11-23T19:00:00+08:00");
+    let mut nav = RequestNav::default();
+    let read = nav.query(request_filters(Range::Today), now);
+    let page = read.load(&ledger);
+    assert_eq!(page.rows.len(), 60, "the first page still holds 60 rows");
+    nav.finish(&read, page).unwrap();
+
+    let (exported, failure) = nav.export_rows(&ledger);
+    assert_eq!(failure, None);
+    assert_eq!(
+        exported.len(),
+        65,
+        "the export must follow every earlier cursor, not only the loaded page"
+    );
+    let keys = exported
+        .iter()
+        .map(|row| row.key.clone())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(keys.len(), 65, "exported rows must stay unique");
+}
+
+#[test]
+fn request_metric_cards_keep_exact_totals_in_the_detail() {
+    let summary = RequestSummary {
+        token_total: "43 亿".into(),
+        token_input: "20 亿".into(),
+        token_output: "23 亿".into(),
+        token_total_exact: Some(4_300_000_000),
+        request_total: "123 万".into(),
+        request_failed: "3".into(),
+        request_total_exact: Some(1_234_567),
+        ..RequestSummary::default()
+    };
+    let cards = summary.cards();
+    assert_eq!(cards[0].value, "43 亿");
+    assert!(
+        cards[0].detail.contains("共 4,300,000,000"),
+        "the exact token total must stay in the detail: {}",
+        cards[0].detail
+    );
+    assert_eq!(cards[1].value, "123 万");
+    assert!(
+        cards[1].detail.contains("共 1,234,567"),
+        "the exact request total must stay in the detail: {}",
+        cards[1].detail
+    );
+
+    let missing = RequestSummary::default().cards();
+    assert!(
+        !missing[0].detail.contains("共"),
+        "a missing token total must not invent one: {}",
+        missing[0].detail
+    );
+    assert!(
+        !missing[1].detail.contains("共"),
+        "a missing request total must not invent one: {}",
+        missing[1].detail
+    );
 }

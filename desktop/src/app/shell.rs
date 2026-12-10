@@ -15,20 +15,16 @@ use gpui_kit::{div, px, App, Hsla, IntoElement, ParentElement, Pixels, RenderOnc
 
 use crate::app::pages::{NavGroup, Page};
 
-pub const SIDEBAR_EXPANDED_WIDTH: Pixels = px(196.);
-pub const SIDEBAR_ICON_WIDTH: Pixels = px(84.);
-pub const SIDEBAR_COLLAPSE_WIDTH: Pixels = px(800.);
-
 /// A saved rail preference only expands when the window has room.
 pub fn effective_collapsed(preference: bool, window_width: Pixels) -> bool {
-    preference || window_width < SIDEBAR_COLLAPSE_WIDTH
+    preference || window_width < px(crate::app::theme::SIDEBAR_COLLAPSE_WIDTH)
 }
 
 pub fn sidebar_width(collapsed: bool) -> Pixels {
     if collapsed {
-        SIDEBAR_ICON_WIDTH
+        px(crate::app::theme::SIDEBAR_ICON_WIDTH)
     } else {
-        SIDEBAR_EXPANDED_WIDTH
+        px(crate::app::theme::SIDEBAR_EXPANDED_WIDTH)
     }
 }
 

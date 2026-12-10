@@ -73,7 +73,7 @@
 
 ## 5. 许可
 
-第三方代码与字体的许可证保留在原目录：`chat2api/LICENSE`、`web/LICENSE`、`web/public/fonts/`、`web/public/licenses/`；来源说明见各目录的 README。
+第三方代码与字体的许可证保留在原目录：`chat2api/LICENSE`、`web/LICENSE`、`web/public/fonts/`、`web/public/licenses/`；来源说明见各目录的 README。桌面端依赖 `gpui-kit`（Apache-2.0，Lucide 资产随 crate 提供），`desktop/` 不再 vendored 第三方 SVG 或字体。
 
 ## Agent skills
 

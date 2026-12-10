@@ -151,7 +151,38 @@ Method: design review only (detector not applicable, native platform)
 | `desktop/src/app/components/status_card.rs` | 详情允许在卡片内换行，不再裁切 |
 | `desktop/src/gateway.rs` | 网关监督卡详情改用日志文件名，避免完整路径撑高卡片 |
 
-## 9. 未验证 / 需用户本人配合
+## 9. code-review 修复（2026-12-11，`168/review-fixes`）
+
+本轮只修 Standards + Spec 双轴 review 发现的问题，不扩大范围；`rust/`、`web/`、`console/`、`share/`、`usagesrv.py` 未改动。
+
+| 文件 | 修复 |
+|---|---|
+| `desktop/src/app/pages/logs.rs` | 自动刷新为关闭时，等待后跳过本轮并重新读取配置；重新开启后恢复轮询 |
+| `desktop/src/app/pages/requests.rs` | 同上；空列表时 footer 不渲染可见子元素，`requests-pagination` 为可见性 false 且零高；导出改为后台读取当前筛选全部页 |
+| `desktop/src/usage.rs` | `RequestSummary` 增加精确总量字段，Token/请求卡 detail 保留「共 N」；`RequestNav::export_rows` 逐页读取全部结果，失败返回原因；导出文案改为「已导出当前筛选 N 条请求」 |
+| `desktop/src/app/pages/overview.rs` | 「上游故障」活动故障与历史故障行增加「查看诊断」，发 `OpenRequests(Failed/Today)` |
+| `desktop/src/app/pages/settings.rs` | 「数据与导出」增加导出目录输入与保存按钮，经 `config::apply_export_dir` 持久化；坏路径显示原因且不保存 |
+| `desktop/src/app/theme.rs`、`components/{log_list,status_card,status_dot}.rs`、`pages/{logs,overview,settings}.rs` | `tone_color(Tone, &Theme)` 收敛到主题模块；shell 侧栏宽度改用主题常量 |
+| `desktop/src/app/services.rs`、`components/settings_card.rs` | 删除无读方的 `HttpClients` 与空的 `settings_card` 占位模块 |
+| `desktop/src/main.rs` | 250ms 等待补充原因注释（GPUI 没有窗口创建完成回调），行为不变 |
+| `CODING_STANDARDS.md`、`docs/agents/desktop-review.md`、`AGENTS.md` | 桌面 UI 规则改为 GPUI；术语「网关状态」改「服务状态」；许可说明补 gpui-kit |
+
+### 重新验收（自动化）
+
+在 worktree `D:\git\github\Chat2API-GatewayConsole.wt-168\fixes` 实际运行：
+
+| 命令 | 结果 |
+|---|---|
+| `cd desktop && CARGO_INCREMENTAL=0 cargo build --manifest-path Cargo.toml` | 退出码 0 |
+| `cd desktop && CARGO_INCREMENTAL=0 cargo test -j 2 --manifest-path Cargo.toml --lib --tests` | 退出码 0；33 个测试二进制共 373 个测试通过，0 失败（`gateway` 2 个、`request_detail` 1 个既有 ignored） |
+| `cd desktop && CARGO_INCREMENTAL=0 cargo test -j 2 --manifest-path Cargo.toml --test gateway` | 退出码 0；47 通过，0 失败，2 ignored；本轮并行全量未出现 gateway flake |
+| `python scripts/check_desktop_ui.py` | 退出码 0 |
+| `python scripts/check_line_endings.py` | 退出码 0 |
+| `git status --porcelain rust/ web/ usagesrv.py console/ share/` | 输出为空 |
+
+本轮 UI 变化（空态 footer、KPI 精确 detail、导出目录输入、故障「查看诊断」）由窗口测试覆盖；未重新生成真实窗口截图，未重跑真实 UM 登录与托盘人工验收，视觉复核仍需在合入后按 §6 重新截图确认。
+
+## 10. 未验证 / 需用户本人配合
 
 - 真实 UM 账号登录与 UMPASS/Duo 推送：本轮只用假网关的 `token.json` 模拟已登录，未使用真实凭据。
 - 真实 Windows 通知外观：只验证 `notification_for` 纯函数与托盘逻辑，未触发真实系统通知。

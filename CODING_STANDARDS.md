@@ -17,15 +17,17 @@
 - 成功、合法空结果、用户取消、暂时失败、配置错误、数据损坏要可区分；不用一个布尔压平。
 - 失败关闭的路径必须返回可读原因；不要用「看起来没问题」补齐未知。
 
-## 桌面 UI
+## 桌面 UI（GPUI）
 
-- 图标用第三方 Lucide（ISC），SVG 在 `desktop/ui/icons/`，许可证在 `desktop/ui/icons/LICENSE`；不手绘 `Path`，不用 Unicode 字符代替图标。
-- 侧栏导航只保留文字；搜索、刷新、查询、分页、暂停/播放、复制、关闭、编辑、删除、切换、勾选、电源用图标 + `accessible-label`。
-- 键盘焦点用背景或 `Theme.edge-strong` 表达；不用蓝色描边，不用 2px 焦点边框。
-- 字段文字垂直居中；label/input/button 同行对齐、同高；`Field` 无标签时 `spacing` 为 0。
-- 动效 120–180ms；页面切换 cross-fade；分段选中底块滑动；实例管理整卡可点并展开；图表尊重 reduced motion。
-- 一次性 `Timer` 必须在 `triggered` 里把 `running` 设回 `false`（或调用 `stop()`）：Slint 的 `Timer` 在 `running` 为真时重复触发，`start()` 只把它置真，不会自己停。
-- 视觉复核用 `output/impeccable-ui-review` 截图；golden 截图需人工批准；`impeccable detect` 只覆盖 web，不能替代 Slint 截图。
+- 图标用 `gpui_kit::component::IconName`（Lucide，ISC；资产随 gpui-kit 提供）；不手绘 `Path`，不用 Unicode 字符或 emoji 代替图标。
+- 侧栏导航展开态为图标 + 文字；仅图标态提供 tooltip；图标动作按钮带可访问名称。
+- 键盘焦点用背景或主题 ring/`edge-strong` 表达；不用蓝色描边，不用 2px 焦点边框。
+- 数字、地址、请求 ID 与日志用主题等宽字体（`theme.mono_font_family`）；标题与说明用系统 UI 字体。
+- 每个页面根元素有稳定 id 与 `test_support()`；窗口测试按 id 查找并断言可见性与状态。
+- 动效只用于 150–250ms 的功能过渡（展开、切换、抽屉）；不做入场编排；尊重 reduced motion。
+- 窗口默认请求 Mica，失败或「降低透明」时使用纯色主题背景；不自行绘制半透明表面。
+- 失败原因、缺失读数与空态如实显示；空态不保留可见但占版面的占位元素。
+- 视觉复核用 GPUI 窗口截图与人工/评审 subagent；`impeccable detect` 只覆盖 web，不适用于 GPUI 原生窗口。
 
 ## 文档与证据
 

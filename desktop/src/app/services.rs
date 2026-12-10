@@ -1,61 +1,16 @@
 //! Shared services for the GPUI console pages.
 //!
-//! The pages read the same instance paths, saved settings, gateway status and
-//! HTTP clients; this aggregate is the one injection point so every page can be
-//! constructed with `Services` in tests without a live gateway.
+//! The pages read the same instance paths, saved settings and gateway status; this
+//! aggregate is the one injection point so every page can be constructed with
+//! `Services` in tests without a live gateway.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::access_info::HttpAccessInfoReader;
-use crate::account::{HttpAuthAdmin, LoadOutcome};
+use crate::account::LoadOutcome;
 use crate::config::{self, DesktopConfig};
 use crate::gateway::{self, ControlToken, GatewayStatus, GatewaySupervisor, InstancePaths};
-use crate::log_history::HttpHistoryClient;
-use crate::login_rounds::HttpLoginRounds;
-use crate::maintenance::HttpRecordsApi;
-use crate::models::{HttpCatalogReader, HttpProbeClient};
-use crate::overview::HttpProbe;
-use crate::recent_issues::HttpLoginRoundsReader;
-use crate::um_service::HttpServiceApi;
-
-/// Every HTTP client the console pages share.
-pub struct HttpClients {
-    pub auth_admin: HttpAuthAdmin,
-    pub access_info: HttpAccessInfoReader,
-    pub catalog: HttpCatalogReader,
-    pub probe_client: HttpProbeClient,
-    pub history: HttpHistoryClient,
-    pub login_rounds: HttpLoginRounds,
-    pub login_rounds_reader: HttpLoginRoundsReader,
-    pub service: HttpServiceApi,
-    pub records: HttpRecordsApi,
-    pub overview_probe: HttpProbe,
-}
-
-impl HttpClients {
-    pub fn new() -> Self {
-        Self {
-            auth_admin: HttpAuthAdmin::new(),
-            access_info: HttpAccessInfoReader::new(),
-            catalog: HttpCatalogReader::new(),
-            probe_client: HttpProbeClient::new(),
-            history: HttpHistoryClient::new(),
-            login_rounds: HttpLoginRounds::new(),
-            login_rounds_reader: HttpLoginRoundsReader::new(),
-            service: HttpServiceApi::new(),
-            records: HttpRecordsApi::new(),
-            overview_probe: HttpProbe::new(),
-        }
-    }
-}
-
-impl Default for HttpClients {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 /// The one state bundle the console pages and the shell share.
 pub struct Services {
@@ -66,7 +21,6 @@ pub struct Services {
     pub supervisor: Arc<Mutex<Option<GatewaySupervisor>>>,
     pub port: Arc<AtomicU16>,
     pub credentials: Arc<Mutex<LoadOutcome>>,
-    pub clients: HttpClients,
     refresh_epoch: AtomicU64,
     paused: AtomicBool,
 }
@@ -89,7 +43,6 @@ impl Services {
             supervisor,
             port: Arc::new(port),
             credentials: Arc::new(Mutex::new(credentials)),
-            clients: HttpClients::new(),
             refresh_epoch: AtomicU64::new(0),
             paused: AtomicBool::new(false),
         }

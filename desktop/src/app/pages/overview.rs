@@ -16,8 +16,8 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, relative, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Hsla,
-    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, Styled, Window,
+    div, px, relative, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, IntoElement,
+    KeyDownEvent, ParentElement, Render, SharedString, Styled, Window,
 };
 use serde_json::Value;
 
@@ -34,6 +34,7 @@ use crate::app::components::{
 };
 use crate::app::services::Services;
 use crate::app::RequestPreset;
+use crate::config::{RequestResult, TimeRange};
 use crate::gateway::{GatewayState, StopReason};
 use crate::maintenance::{action_result, read_records, Action, MenuState, RecordsView};
 use crate::overview::{
@@ -724,15 +725,6 @@ fn service_view(overview: &Overview) -> ServiceView {
     }
 }
 
-fn tone_color(tone: Tone, cx: &App) -> Hsla {
-    match tone {
-        Tone::Good => cx.theme().success,
-        Tone::Warn => cx.theme().warning,
-        Tone::Bad => cx.theme().danger,
-        Tone::Neutral => cx.theme().muted_foreground,
-    }
-}
-
 fn recovery_label(state: Option<&str>) -> String {
     match state {
         None => "暂无".to_string(),
@@ -902,6 +894,26 @@ fn restart_controls(state: &RestartState, cx: &mut Context<OverviewPage>) -> Any
             )
             .into_any_element(),
     }
+}
+
+/// One upstream-fault row's entry into the request diagnostics page. The
+/// diagnostics preset is the same failed/today filter the fault evidence implies.
+fn fault_diagnose_button(id: String, cx: &mut Context<OverviewPage>) -> impl IntoElement {
+    div()
+        .id(id.clone())
+        .test_support()
+        .aria_label("查看诊断")
+        .child(
+            Button::new(format!("{id}-button"))
+                .compact()
+                .label("查看诊断")
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.emit(PageEvent::OpenRequests(RequestPreset {
+                        result: RequestResult::Failed,
+                        range: TimeRange::Today,
+                    }));
+                })),
+        )
 }
 
 fn issue_row(
@@ -1487,7 +1499,10 @@ impl Render for OverviewPage {
                                                 .test_support()
                                                 .aria_label(issues.status.clone())
                                                 .text_sm()
-                                                .text_color(tone_color(issues.tone, cx))
+                                                .text_color(crate::app::theme::tone_color(
+                                                    issues.tone,
+                                                    cx.theme(),
+                                                ))
                                                 .child(issues.status.clone()),
                                         )
                                         .children(
@@ -1522,7 +1537,10 @@ impl Render for OverviewPage {
                                         .test_support()
                                         .aria_label(faults.status.clone())
                                         .text_sm()
-                                        .text_color(tone_color(faults.tone, cx))
+                                        .text_color(crate::app::theme::tone_color(
+                                            faults.tone,
+                                            cx.theme(),
+                                        ))
                                         .child(faults.status.clone()),
                                 )
                                 .child(
@@ -1547,7 +1565,11 @@ impl Render for OverviewPage {
                                                     .text_sm()
                                                     .text_color(muted)
                                                     .child(active.detail),
-                                            ),
+                                            )
+                                            .child(fault_diagnose_button(
+                                                "overview-fault-active-diagnose".to_string(),
+                                                cx,
+                                            )),
                                     )
                                 })
                                 .children(
@@ -1570,6 +1592,10 @@ impl Render for OverviewPage {
                                                     .text_color(muted)
                                                     .child(row.evidence.clone()),
                                             )
+                                            .child(fault_diagnose_button(
+                                                format!("overview-fault-diagnose-{index}"),
+                                                cx,
+                                            ))
                                     }),
                                 )
                             }),

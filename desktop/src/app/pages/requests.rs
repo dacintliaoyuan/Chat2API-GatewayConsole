@@ -37,9 +37,9 @@ use crate::app::services::Services;
 use crate::app::RequestPreset;
 use crate::config::RequestResult;
 use crate::usage::{
-    export_requests_csv, read_request_logs, request_detail, Coverage, MetricCard, ModelSpeed,
-    Range, RequestChart, RequestDetailRead, RequestFilters, RequestLogs, RequestNav, RequestPage,
-    RequestRead, RequestReadOutcome, RequestRow, RequestSummary,
+    export_request_rows, export_requests_csv, read_request_logs, request_detail, Coverage,
+    MetricCard, ModelSpeed, Range, RequestChart, RequestDetailRead, RequestFilters, RequestLogs,
+    RequestNav, RequestPage, RequestRead, RequestReadOutcome, RequestRow, RequestSummary,
 };
 use gpui_kit::base::Disableable as _;
 
@@ -197,6 +197,7 @@ pub struct RequestsPage {
     detail: Option<DetailState>,
     chart_open: bool,
     notice: Option<String>,
+    exporting: bool,
     failure: Option<String>,
     table: Option<Entity<TableState<RequestsTableDelegate>>>,
     table_subscription: Option<Subscription>,
@@ -243,6 +244,7 @@ impl RequestsPage {
             detail: None,
             chart_open: true,
             notice: None,
+            exporting: false,
             failure: None,
             table: None,
             table_subscription: None,
@@ -272,15 +274,26 @@ impl RequestsPage {
                     .auto_refresh
                     .seconds()
             });
-            if seconds <= 0 {
-                break;
-            }
+            // `Off` still wakes up so the loop can pick up a later settings
+            // change; the tick itself skips the read. Re-reading after the wait
+            // also skips a refresh when the interval was turned off during it.
+            let wait = if seconds <= 0 { 5 } else { seconds as u64 };
             cx.background_executor()
-                .timer(Duration::from_secs(seconds as u64))
+                .timer(Duration::from_secs(wait))
                 .await;
             let Some(this) = weak.upgrade() else {
                 break;
             };
+            let seconds = this.update(cx, |this, _| {
+                this.services
+                    .config_snapshot()
+                    .settings
+                    .auto_refresh
+                    .seconds()
+            });
+            if seconds <= 0 {
+                continue;
+            }
             let paused = this.update(cx, |this, _| this.services.is_paused());
             if paused {
                 continue;
@@ -366,16 +379,46 @@ impl RequestsPage {
             .map(|logs| logs.lines.join("\n"))
     }
 
+    /// Exports every request of the displayed filter, not only the loaded page.
+    /// The read and the write run off the UI thread; the status line reports the
+    /// real count or the reason the export was refused.
     pub fn export_csv(&mut self, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
+        let Some((filters, now)) = self.sources.nav.export_snapshot() else {
+            self.notice = Some("尚未加载请求列表，无法导出".to_string());
+            cx.notify();
+            return;
+        };
+        self.exporting = true;
+        self.notice = Some("正在导出当前筛选…".to_string());
+        let ledger = self.sources.ledger.clone();
         let path = self
             .services
             .paths
             .instance_dir
             .join("exports")
             .join("requests.csv");
-        self.notice = Some(
-            export_requests_csv(self.sources.nav.rows(), &path).unwrap_or_else(|message| message),
-        );
+        cx.spawn(async move |this, cx| {
+            let (rows, failure) = cx
+                .background_spawn(async move { export_request_rows(&ledger, &filters, now) })
+                .await;
+            let outcome = match failure {
+                Some(reason) => Err(reason),
+                None => export_requests_csv(&rows, &path),
+            };
+            this.update(cx, |this, cx| {
+                this.exporting = false;
+                this.notice = Some(match outcome {
+                    Ok(message) => message,
+                    Err(reason) => reason,
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1066,24 +1109,28 @@ impl RequestsPage {
                 })
         };
         let show = !self.sources.nav.rows().is_empty();
+        // The empty state keeps only 「扩大时间范围 / 刷新」. The footer element
+        // stays addressable for tests but renders no children, so it is invisible
+        // and takes zero height instead of reserving a row with `.invisible()`.
         div()
             .id("requests-pagination")
             .test_support()
-            .when(!show, |this| this.invisible())
             .w_full()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(page_button("requests-page-older", "较早", 1, next))
-                            .child(page_button("requests-page-newer", "较新", -1, previous)),
-                    )
-                    .child(append_button),
-            )
+            .when(show, |this| {
+                this.child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(page_button("requests-page-older", "较早", 1, next))
+                                .child(page_button("requests-page-newer", "较新", -1, previous)),
+                        )
+                        .child(append_button),
+                )
+            })
             .into_any_element()
     }
 
@@ -1202,7 +1249,12 @@ impl Render for RequestsPage {
             let weak = weak.clone();
             Button::new("requests-export")
                 .small()
-                .label("导出 CSV")
+                .label(if self.exporting {
+                    "正在导出…"
+                } else {
+                    "导出 CSV"
+                })
+                .disabled(self.exporting)
                 .on_click(move |_, _, cx| {
                     if let Some(this) = weak.upgrade() {
                         this.update(cx, |this, cx| this.export_csv(cx));
@@ -1261,6 +1313,7 @@ impl Render for RequestsPage {
                                     div()
                                         .id("requests-notice")
                                         .test_support()
+                                        .aria_label(notice.clone())
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(notice),
