@@ -2,9 +2,11 @@
 //! saved sidebar/auto-refresh defaults.
 
 use gpui_kit::component::{Theme, ThemeColor, ThemeMode as ComponentThemeMode};
-use gpui_kit::{App, Hsla, Window, WindowBackgroundAppearance};
+use gpui_kit::{App, Hsla, Rgba, Window, WindowBackgroundAppearance};
 
-use crate::config::{AutoRefresh, DesktopConfig, MotionPreference, SidebarMode, ThemeMode};
+use crate::config::{
+    AccentMode, AutoRefresh, DesktopConfig, MotionPreference, SidebarMode, ThemeMode,
+};
 
 /// Expanded rail width, kept in step with the old Slint shell (#148).
 pub const SIDEBAR_EXPANDED_WIDTH: f32 = 196.;
@@ -21,6 +23,7 @@ pub struct AppearanceSettings {
     pub reduced_motion: MotionPreference,
     pub reduce_transparency: bool,
     pub auto_refresh: AutoRefresh,
+    pub accent: AccentMode,
 }
 
 impl AppearanceSettings {
@@ -31,6 +34,7 @@ impl AppearanceSettings {
             reduced_motion: config.settings.reduced_motion,
             reduce_transparency: config.settings.reduce_transparency,
             auto_refresh: config.settings.auto_refresh,
+            accent: config.settings.accent,
         }
     }
 }
@@ -84,9 +88,85 @@ pub fn apply_theme_mode(mode: ThemeMode, window: Option<&mut Window>, cx: &mut A
     }
 }
 
+/// Converts one Windows `0xAARRGGBB` color to an opaque theme color.
+///
+/// The Windows accent is an interface color, so its alpha is dropped: a
+/// translucent accent would make primary buttons unreadable.
+pub fn accent_color_from_argb(argb: u32) -> Hsla {
+    let channel = |shift: u32| ((argb >> shift) & 0xff) as f32 / 255.0;
+    Hsla::from(Rgba {
+        r: channel(16),
+        g: channel(8),
+        b: channel(0),
+        a: 1.0,
+    })
+}
+
+/// The current Windows accent color, when the DWM value is readable.
+#[cfg(windows)]
+pub fn system_accent_color() -> Option<Hsla> {
+    use std::ffi::c_void;
+    use std::iter::once;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+
+    let subkey: Vec<u16> = r"Software\Microsoft\Windows\DWM"
+        .encode_utf16()
+        .chain(once(0))
+        .collect();
+    let value_name: Vec<u16> = "ColorizationColor".encode_utf16().chain(once(0)).collect();
+    let mut argb = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut argb as *mut u32 as *mut c_void),
+            Some(&mut size),
+        )
+    };
+    (result == ERROR_SUCCESS).then(|| accent_color_from_argb(argb))
+}
+
+#[cfg(not(windows))]
+pub fn system_accent_color() -> Option<Hsla> {
+    None
+}
+
+/// Applies the saved accent choice.
+///
+/// `Unified` reloads the current theme's restrained accent; `System` replaces
+/// the primary and accent colors with the Windows accent when it is available.
+pub fn apply_accent_mode(mode: AccentMode, window: Option<&mut Window>, cx: &mut App) {
+    match mode {
+        AccentMode::Unified => {
+            let current = Theme::global(cx).mode;
+            Theme::change(current, window, cx);
+        }
+        AccentMode::System => {
+            if let Some(color) = system_accent_color() {
+                Theme::update(cx, |theme| {
+                    theme.primary = color;
+                    theme.primary_hover = color;
+                    theme.primary_active = color;
+                    theme.accent = color;
+                });
+            }
+        }
+    }
+}
+
 /// Applies the saved theme and window backdrop.
 pub fn apply_appearance(config: &DesktopConfig, window: &mut Window, cx: &mut App) {
     apply_theme_mode(config.theme, Some(window), cx);
+    if config.settings.accent == AccentMode::System {
+        apply_accent_mode(config.settings.accent, Some(window), cx);
+    }
     window.set_background_appearance(window_background(config.settings.reduce_transparency));
 }
 

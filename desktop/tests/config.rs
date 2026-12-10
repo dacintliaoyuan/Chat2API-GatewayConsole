@@ -1,10 +1,10 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use um_desktop::config::{
     apply_theme, config_path, load_from, load_from_with_warnings, model_api_bind, parse_config,
-    parse_config_with_warnings, save_to, validate_port, AutoRefresh, DesktopConfig, LoadOutcome,
-    LogLevels, LogRange, MotionPreference, RequestResult, Settings, SidebarMode, ThemeMode,
-    TimeRange, DEFAULT_MODEL_API_PORT, MODEL_API_HOST,
+    parse_config_with_warnings, save_to, validate_port, AccentMode, AutoRefresh, DesktopConfig,
+    LoadOutcome, LogLevels, LogRange, MotionPreference, RequestResult, Settings, SidebarMode,
+    ThemeMode, TimeRange, DEFAULT_MODEL_API_PORT, MODEL_API_HOST,
 };
 
 mod common;
@@ -24,6 +24,9 @@ fn assert_default_settings(settings: &Settings) {
     assert_eq!(settings.sidebar, SidebarMode::Expanded);
     assert_eq!(settings.reduced_motion, MotionPreference::System);
     assert!(!settings.reduce_transparency);
+    assert_eq!(settings.accent, AccentMode::Unified);
+    assert!(!settings.launch_at_login);
+    assert_eq!(settings.export_dir, None);
     assert_eq!(settings.request_chart_collapsed, None);
 }
 
@@ -40,6 +43,9 @@ fn non_default_settings() -> Settings {
         sidebar: SidebarMode::IconsOnly,
         reduced_motion: MotionPreference::Reduced,
         reduce_transparency: true,
+        accent: AccentMode::System,
+        launch_at_login: true,
+        export_dir: Some(PathBuf::from("D:/exports")),
         request_chart_collapsed: Some(true),
     }
 }
@@ -262,6 +268,9 @@ fn saving_writes_every_setting_to_desktop_json() {
     assert_eq!(body["sidebar"], "icons", "{text}");
     assert_eq!(body["reduced_motion"], "reduced", "{text}");
     assert_eq!(body["reduce_transparency"], true, "{text}");
+    assert_eq!(body["accent"], "system", "{text}");
+    assert_eq!(body["launch_at_login"], true, "{text}");
+    assert_eq!(body["export_dir"], "D:/exports", "{text}");
     assert_eq!(body["request_chart_collapsed"], true, "{text}");
 }
 
@@ -331,6 +340,9 @@ fn invalid_setting_values_fall_back_with_reasons() {
             "sidebar":"hidden",
             "reduced_motion":"always",
             "reduce_transparency":"yes",
+            "accent":"sepia",
+            "launch_at_login":"yes",
+            "export_dir":42,
             "request_chart_collapsed":"auto"
         }"#,
     )
@@ -348,6 +360,9 @@ fn invalid_setting_values_fall_back_with_reasons() {
         "sidebar",
         "reduced_motion",
         "reduce_transparency",
+        "accent",
+        "launch_at_login",
+        "export_dir",
         "request_chart_collapsed",
     ] {
         assert!(

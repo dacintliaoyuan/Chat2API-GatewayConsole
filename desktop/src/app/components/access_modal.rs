@@ -210,6 +210,7 @@ enum ProbeState {
 
 pub struct AccessModal {
     services: Arc<Services>,
+    inline: bool,
     probe: Arc<dyn ConnectivityProbe>,
     key_required: bool,
     snippets: Vec<Snippet>,
@@ -241,6 +242,7 @@ impl AccessModal {
             .collect();
         Self {
             base_url: services.base_url(),
+            inline: false,
             services,
             probe,
             key_required: true,
@@ -257,6 +259,12 @@ impl AccessModal {
         self
     }
 
+    /// Renders inside the settings page's own overlay instead of a dialog.
+    pub fn with_inline(mut self, inline: bool) -> Self {
+        self.inline = inline;
+        self
+    }
+
     pub fn set_key_required(&mut self, key_required: bool, cx: &mut Context<Self>) {
         if self.key_required == key_required {
             return;
@@ -265,12 +273,21 @@ impl AccessModal {
         self.refresh_snippets(cx);
     }
 
-    /// Opens the dialog. Every open regenerates the snippets from the current
-    /// port and resets the probe result.
-    pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Regenerates the snippets from the current port and resets the probe.
+    ///
+    /// The settings page's inline overlay calls this on every open, so a port
+    /// switch is reflected the next time the modal is shown.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_snippets(cx);
         self.probe_state = ProbeState::Idle;
         self.refresh_key_state(cx);
+        cx.notify();
+    }
+
+    /// Opens the dialog. Every open regenerates the snippets from the current
+    /// port and resets the probe result.
+    pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh(cx);
         let modal = cx.entity();
         window.open_dialog(cx, move |dialog, _, _| {
             dialog
@@ -486,18 +503,20 @@ impl Render for AccessModal {
                             .child(probe_text),
                     ),
             )
-            .child(
-                h_flex().justify_end().child(
-                    div()
-                        .id("access-modal-close")
-                        .test_support()
-                        .aria_label("关闭")
-                        .child(
-                            Button::new("access-modal-close-button")
-                                .label("关闭")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        ),
-                ),
-            )
+            .when(!self.inline, |this| {
+                this.child(
+                    h_flex().justify_end().child(
+                        div()
+                            .id("access-modal-close")
+                            .test_support()
+                            .aria_label("关闭")
+                            .child(
+                                Button::new("access-modal-close-button")
+                                    .label("关闭")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            ),
+                    ),
+                )
+            })
     }
 }

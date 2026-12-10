@@ -2,12 +2,14 @@
 //! services. Later tickets replace the placeholder page bodies only.
 
 pub mod components;
+pub mod notify;
 pub mod pages;
 pub mod services;
 pub mod shell;
 pub mod theme;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -17,7 +19,8 @@ use gpui_kit::{
     Subscription, Window,
 };
 
-use crate::config::{RequestResult, TimeRange};
+use crate::account::{AuthAdmin as _, AuthStatus, HttpAuthAdmin};
+use crate::config::{RequestResult, SidebarMode, TimeRange};
 use crate::gateway::StopReason;
 use crate::shell::{ShellAction, ShellEvent, ShellState};
 use pages::{HelpPage, LogsPage, ModelsPage, OverviewPage, Page, RequestsPage, SettingsPage};
@@ -38,6 +41,15 @@ pub enum SettingsFocus {
     Account,
 }
 
+/// One appearance change the settings page made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsEvent {
+    /// The saved default rail mode changed.
+    SidebarMode(SidebarMode),
+    /// A theme, accent or transparency change needs a shell re-render.
+    AppearanceChanged,
+}
+
 pub struct ConsoleApp {
     services: Arc<Services>,
     page: Page,
@@ -46,6 +58,7 @@ pub struct ConsoleApp {
     _overview: gpui_kit::Entity<OverviewPage>,
     requests: gpui_kit::Entity<RequestsPage>,
     settings: gpui_kit::Entity<SettingsPage>,
+    notifications: notify::NotificationTracker,
     shell: ShellState,
     window_handle: Option<AnyWindowHandle>,
     #[cfg(windows)]
@@ -82,7 +95,8 @@ impl ConsoleApp {
             pages,
             _overview: overview.clone(),
             requests,
-            settings: settings_page,
+            settings: settings_page.clone(),
+            notifications: notify::NotificationTracker::new(),
             shell: ShellState::new(),
             window_handle: Some(window.window_handle()),
             #[cfg(windows)]
@@ -104,6 +118,18 @@ impl ConsoleApp {
         );
         app._subscriptions.push(configure);
 
+        let settings_events = cx.subscribe_in(
+            &settings_page,
+            window,
+            |this, _, event: &SettingsEvent, _window, cx| {
+                if let SettingsEvent::SidebarMode(mode) = event {
+                    this.sidebar_collapsed = *mode == SidebarMode::IconsOnly;
+                }
+                cx.notify();
+            },
+        );
+        app._subscriptions.push(settings_events);
+
         let weak = cx.entity().downgrade();
         let appearance = window.observe_window_appearance(move |window, cx| {
             if let Some(this) = weak.upgrade() {
@@ -123,6 +149,7 @@ impl ConsoleApp {
         models.update(cx, |page, cx| page.start(cx));
         app.settings.update(cx, |page, cx| page.start(cx));
         help.update(cx, |page, cx| page.start(cx));
+        app.start_notifications(cx);
 
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
@@ -291,6 +318,52 @@ impl ConsoleApp {
         .detach();
     }
 
+    /// Posts one auth notification when the hidden window needs the operator.
+    ///
+    /// The tracker keeps the same state from posting twice. A routine automatic
+    /// re-login returns `None`, so only a manual takeover or a Duo wait reaches
+    /// the Windows notification center.
+    pub fn handle_auth_notification(
+        &mut self,
+        auth: &AuthStatus,
+        paused: bool,
+        cx: &mut App,
+    ) -> Option<notify::Notification> {
+        let notification = self.notifications.update(auth, paused)?;
+        cx.show_system_notification(notification.system());
+        Some(notification)
+    }
+
+    /// Polls the auth state at a low frequency while the window is hidden.
+    fn start_notifications(&mut self, cx: &mut Context<Self>) {
+        let services = Arc::clone(&self.services);
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let Some(entity) = this.upgrade() else {
+                break;
+            };
+            if !services.paused() {
+                continue;
+            }
+            let token = match services.control_token() {
+                Ok(token) => token,
+                Err(_) => continue,
+            };
+            let base = services.base_url();
+            let auth = HttpAuthAdmin::new();
+            let read = cx
+                .background_spawn(async move { auth.read_status(&base, &token) })
+                .await;
+            let Ok(status) = read else {
+                continue;
+            };
+            let _ = entity.update(cx, |app, cx| {
+                app.handle_auth_notification(&status, true, cx);
+            });
+        })
+        .detach();
+    }
+
     #[cfg(windows)]
     pub fn attach_tray(&mut self, tray: crate::tray::Tray, cx: &mut Context<Self>) {
         self.tray = Some(tray);
@@ -409,9 +482,7 @@ impl Render for ConsoleApp {
                     .min_h_0()
                     .w_full()
                     .items_stretch()
-                    .child(
-                        Sidebar::new(self.page, collapsed, surface).on_select(on_select),
-                    )
+                    .child(Sidebar::new(self.page, collapsed, surface).on_select(on_select))
                     .child(
                         div()
                             .flex_1()

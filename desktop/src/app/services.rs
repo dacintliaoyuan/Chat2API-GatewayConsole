@@ -119,17 +119,30 @@ impl Services {
     }
 
     pub fn save_config(&self, config: &DesktopConfig) -> Result<(), String> {
-        {
-            let mut current = self
-                .config
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *current = config.clone();
-        }
+        self.store_config(config);
         let Some(path) = self.config_path.as_ref() else {
             return Err("无法定位配置文件".to_string());
         };
         config::save_to(path, config)
+    }
+
+    /// Replaces the in-memory config without touching the disk. The settings
+    /// page uses it after an `apply_*` helper already persisted the change.
+    pub fn store_config(&self, config: &DesktopConfig) {
+        let mut current = self
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *current = config.clone();
+    }
+
+    /// Replaces the saved-credential outcome after the file changes.
+    pub fn set_credentials(&self, outcome: LoadOutcome) {
+        let mut current = self
+            .credentials
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *current = outcome;
     }
 
     pub fn refresh_epoch(&self) -> u64 {

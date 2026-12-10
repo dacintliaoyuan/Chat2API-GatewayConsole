@@ -166,6 +166,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.set_app_identity("Chat2API.UmDesktop", "Chat2API 本机控制台");
             let tray = match tray::install() {
                 Ok(tray) => Some(tray),
                 Err(error) => {
