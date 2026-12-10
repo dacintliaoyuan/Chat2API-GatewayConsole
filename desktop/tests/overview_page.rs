@@ -25,7 +25,9 @@ use um_desktop::app::pages::Page;
 use um_desktop::app::services::Services;
 use um_desktop::app::{ConsoleApp, RequestPreset};
 use um_desktop::config::{DesktopConfig, RequestResult, TimeRange};
-use um_desktop::gateway::{ControlToken, GatewayState, GatewayStatus, InstancePaths};
+use um_desktop::gateway::{
+    ControlToken, GatewayState, GatewayStatus, InstancePaths, Ownership,
+};
 use um_desktop::overview::Probe;
 use um_desktop::recent_issues::LoginRoundsReader;
 
@@ -277,6 +279,89 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
     assert_eq!(label(&mut window, "overview-status-auth-value").as_deref(), Some("尚未登录"));
     assert_eq!(label(&mut window, "overview-login-dot").as_deref(), Some("尚未登录"));
     assert!(visible(&mut window, "overview-configure-account"));
+}
+
+#[gpui_kit::test]
+fn the_maintenance_menu_confirms_destructive_actions_and_opens_records(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-maintenance");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    let health = health(
+        json!({"state": "valid"}),
+        json!({"state": "idle"}),
+        json!({"rounds": 0}),
+    );
+    let (mut window, page) = open_page(cx, services, sources(Ok(health)));
+    read(cx, &page);
+    render(&mut window);
+
+    click(&mut window, "overview-maintenance-toggle-button");
+    render(&mut window);
+    assert!(visible(&mut window, "overview-maintenance-menu"));
+    click(&mut window, "overview-maintenance-action-4-button");
+    render(&mut window);
+    assert!(
+        window.update(|window, _| window.try_find("overview-maintenance-confirm-4").is_some()),
+        "破坏性动作必须先进入确认态"
+    );
+    click(&mut window, "overview-maintenance-cancel-4-button");
+    render(&mut window);
+    assert!(
+        window.update(|window, _| window.try_find("overview-maintenance-confirm-4").is_none()),
+        "取消确认必须恢复原菜单"
+    );
+
+    click(&mut window, "overview-maintenance-records-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(
+        window
+            .update(|window, _| window
+                .try_find("overview-maintenance-records-panel")
+                .is_some()),
+        "维护记录面板必须能打开"
+    );
+}
+
+#[gpui_kit::test]
+fn address_chips_follow_the_current_gateway_port(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-address");
+    let services = services(&dir, LoadOutcome::Missing);
+    let health = health(
+        json!({"state": "valid"}),
+        json!({"state": "idle"}),
+        json!({"rounds": 0}),
+    );
+    let (mut window, page) = open_page(cx, services.clone(), sources(Ok(health)));
+    read(cx, &page);
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "overview-address-base").as_deref(),
+        Some("http://127.0.0.1:7999")
+    );
+
+    services.set_port(8123);
+    page.update(cx, |page, cx| page.refresh_at(noon_ms(), cx));
+    cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "overview-address-base").as_deref(),
+        Some("http://127.0.0.1:8123")
+    );
+    assert_eq!(
+        label(&mut window, "overview-address-v1").as_deref(),
+        Some("http://127.0.0.1:8123/v1")
+    );
 }
 
 #[gpui_kit::test]
