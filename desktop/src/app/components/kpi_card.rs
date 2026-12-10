@@ -58,7 +58,7 @@ impl RenderOnce for KpiCard {
             .aria_label(self.card.label.clone())
             .aria_description(self.card.detail.clone())
             .flex_1()
-            .min_w(px(120.))
+            .min_w(px(96.))
             .gap_1()
             .rounded_lg()
             .border_1()
@@ -73,7 +73,6 @@ impl RenderOnce for KpiCard {
             )
             .child(
                 div()
-                    .whitespace_nowrap()
                     .font_semibold()
                     .when(long_value, |this| this.text_xl())
                     .when(!long_value, |this| this.text_2xl())
