@@ -48,22 +48,35 @@ function Invoke-LocalReleaseBuild {
     # 1) 先在独立目录构建并验证本机生产页。
     Assert-LocalReleasePaths @($webRoot, $releaseRoot, $stagedWeb, $webDist)
     if (-not $SkipWebBuild) {
-        if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
+        $npm = Get-Command npm -ErrorAction SilentlyContinue
+        if (-not $npm) {
             Stop-Deploy '未找到 npm。先安装 Node.js，或加 -SkipWebBuild 复用已有 web/dist。'
+        }
+        # PowerShell 7.7's native argument passing splits the `--mode=` argument
+        # that follows `--` and hands npm an unknown `--mode` flag, so the
+        # space-separated form cannot be used. The `.cmd` sibling is preferred
+        # because cmd passes the argument through untouched; a PATH-provided
+        # `.ps1`/`.bat` shim (the release tests install one) has no `.cmd`
+        # sibling and is used as-is.
+        $npmCmd = $npm.Source
+        $npmCmdSibling = Join-Path (Split-Path -Parent $npm.Source) 'npm.cmd'
+        if ($npm.Source -and [IO.Path]::GetExtension($npm.Source) -ne '.cmd' -and
+                (Test-Path -LiteralPath $npmCmdSibling -PathType Leaf)) {
+            $npmCmd = $npmCmdSibling
         }
         Push-Location $webRoot
         try {
             if (-not (Test-Path (Join-Path $webRoot 'node_modules'))) {
-                & npm ci
+                & $npmCmd ci
                 if ($LASTEXITCODE -ne 0) { Stop-Deploy 'npm ci 失败。' }
             }
             $env:CONSOLE_PRODUCTION_BUILD = '1'
             $env:CONSOLE_ROLE = 'local'
             $env:CONSOLE_LOCAL_SHARE_RETIRED = '1'
             try {
-                & npm run build -- --mode production-local-stage
+                & $npmCmd run build -- --mode=production-local-stage
                 if ($LASTEXITCODE -ne 0) { Stop-Deploy '前端构建失败。' }
-                & npm run check:local-release
+                & $npmCmd run check:local-release
                 if ($LASTEXITCODE -ne 0) { Stop-Deploy '隔离端口上的生产页面验收失败。' }
             } finally {
                 Remove-Item Env:CONSOLE_PRODUCTION_BUILD -ErrorAction SilentlyContinue
