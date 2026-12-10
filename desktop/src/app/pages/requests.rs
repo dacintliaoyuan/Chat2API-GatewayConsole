@@ -190,6 +190,7 @@ pub struct RequestsPage {
     services: Arc<Services>,
     sources: RequestSources,
     filters: RequestFilters,
+    now: i64,
     preset: Option<RequestPreset>,
     query: QueryState,
     view: RequestPage,
@@ -235,6 +236,7 @@ impl RequestsPage {
             services,
             sources,
             filters,
+            now: Utc::now().timestamp_millis(),
             preset: None,
             query: QueryState::Idle,
             view: empty_page(),
@@ -290,7 +292,14 @@ impl RequestsPage {
     /// Reads the displayed page again. The overview failure signal calls this
     /// before navigating; tests use it to drive one read at a time.
     pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
-        let now = Utc::now().timestamp_millis();
+        self.refresh_at(Utc::now().timestamp_millis(), cx);
+    }
+
+    /// Reads the displayed page at an explicit instant. The page clock is fixed
+    /// at this instant for later filter changes, so a test can pin it to a
+    /// Beijing noon and a filter change never crosses midnight on its own.
+    pub fn refresh_at(&mut self, now: i64, cx: &mut Context<Self>) {
+        self.now = now;
         let read = match &self.query {
             QueryState::Failed => self.sources.nav.retry(),
             _ => self.sources.nav.refresh(now),
@@ -312,7 +321,7 @@ impl RequestsPage {
         self.preset = Some(preset);
         self.filters.range = Range::from_index(preset.range.index());
         self.filters.result = preset.result.index();
-        self.query_now(cx);
+        self.query_now(Utc::now().timestamp_millis(), cx);
     }
 
     pub fn preset(&self) -> Option<RequestPreset> {
@@ -375,7 +384,7 @@ impl RequestsPage {
             return;
         }
         self.filters.range = range;
-        self.query_now(cx);
+        self.query_now(self.now, cx);
     }
 
     pub fn set_result(&mut self, result: RequestResult, cx: &mut Context<Self>) {
@@ -383,7 +392,7 @@ impl RequestsPage {
             return;
         }
         self.filters.result = result.index();
-        self.query_now(cx);
+        self.query_now(self.now, cx);
     }
 
     pub fn set_model_filter(&mut self, model: Option<&str>, cx: &mut Context<Self>) {
@@ -392,7 +401,7 @@ impl RequestsPage {
             return;
         }
         self.filters.model = next;
-        self.query_now(cx);
+        self.query_now(self.now, cx);
     }
 
     pub fn set_keyword_filter(&mut self, keyword: &str, cx: &mut Context<Self>) {
@@ -400,7 +409,7 @@ impl RequestsPage {
             return;
         }
         self.filters.keyword = keyword.to_string();
-        self.query_now(cx);
+        self.query_now(self.now, cx);
     }
 
     pub fn open_detail(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -418,7 +427,7 @@ impl RequestsPage {
         });
         let log = self.sources.history_log.clone();
         let log_request_id = request_id.clone();
-        let now = Utc::now().timestamp_millis();
+        let now = self.now;
         cx.spawn(async move |this, cx| {
             let logs = cx
                 .background_spawn(
@@ -441,8 +450,8 @@ impl RequestsPage {
         cx.notify();
     }
 
-    fn query_now(&mut self, cx: &mut Context<Self>) {
-        let now = Utc::now().timestamp_millis();
+    fn query_now(&mut self, now: i64, cx: &mut Context<Self>) {
+        self.now = now;
         let read = self.sources.nav.query(self.filters.clone(), now);
         self.start_read(read, cx);
     }
@@ -1017,7 +1026,7 @@ impl RequestsPage {
             return;
         }
         self.filters.range = Range::All;
-        self.query_now(cx);
+        self.query_now(self.now, cx);
     }
 
     fn pagination(&self, cx: &mut Context<Self>) -> AnyElement {
