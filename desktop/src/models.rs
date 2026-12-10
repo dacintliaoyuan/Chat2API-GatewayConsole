@@ -765,48 +765,42 @@ pub fn apply_probe<S: ProbeSurface>(surface: &S, view: &ProbeView) {
 }
 
 /// Toggle one model in the batch selection. An unknown model id is ignored.
-pub fn toggle_probe_model<S: ProbeSurface>(surface: &S, id: &str) {
+///
+/// The selection is plain page state; the caller re-renders the rows after this
+/// returns.
+pub fn toggle_probe_model(selection: &mut Vec<String>, rows: &[ProbeRow], id: &str) {
     if id.is_empty() {
         return;
     }
-    let mut selection = surface.probe_selection();
     if let Some(index) = selection.iter().position(|model| model == id) {
         selection.remove(index);
-    } else if surface.probe_rows().iter().any(|row| row.model_id == id) {
+    } else if rows.iter().any(|row| row.model_id == id) {
         selection.push(id.to_string());
-    } else {
-        return;
     }
-    apply_probe_selection(surface, selection);
 }
 
 /// Select every model the card shows: the catalog plus any probe record that is
 /// not in the catalog yet, so 全选 never misses a visible row.
-pub fn select_all_probes<S: ProbeSurface>(surface: &S, catalog: Option<&CatalogView>) {
+pub fn select_all_probes(
+    selection: &mut Vec<String>,
+    rows: &[ProbeRow],
+    catalog: Option<&CatalogView>,
+) {
     let mut ids: Vec<String> = Vec::new();
     if let Some(catalog) = catalog {
         ids.extend(catalog.models.iter().map(|model| model.id.clone()));
     }
-    for row in surface.probe_rows() {
+    for row in rows {
         if !ids.iter().any(|known| known == &row.model_id) {
             ids.push(row.model_id.clone());
         }
     }
-    apply_probe_selection(surface, ids);
+    *selection = ids;
 }
 
 /// Clear the batch selection without touching the visible results.
-pub fn clear_probe_selection<S: ProbeSurface>(surface: &S) {
-    apply_probe_selection(surface, Vec::new());
-}
-
-fn apply_probe_selection<S: ProbeSurface>(surface: &S, selection: Vec<String>) {
-    let mut rows = surface.probe_rows();
-    for row in &mut rows {
-        row.selected = selection.iter().any(|id| id == &row.model_id);
-    }
-    surface.set_probe_rows(&rows);
-    surface.set_probe_selection(&selection);
+pub fn clear_probe_selection(selection: &mut Vec<String>) {
+    selection.clear();
 }
 
 /// Submit the selected models as one ordered batch. An empty selection is a

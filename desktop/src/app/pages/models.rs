@@ -1,38 +1,822 @@
-//! Model catalog placeholder (#173 owns the table and context probe panel).
+//! The model catalog page (#173): the authoritative UM catalog, the measured
+//! context lower bound and the explicit batch context probe.
+//!
+//! Refreshing the catalog is a read-only action and never starts a probe. The probe
+//! is submitted only from the explicit 「开始探测」 action after the page-local
+//! selection; the page then polls the gateway snapshot until the batch is no longer
+//! running. The history starts collapsed.
 
+use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
-use gpui_kit::component::v_flex;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::list::{List, ListState};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, IconName};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, Context, IntoElement, ParentElement, Render, Styled, Window};
+use gpui_kit::{
+    div, px, Context, Entity, IntoElement, ParentElement, Render, Styled, Task, Window,
+};
+use serde_json::Value;
 
-use crate::app::components::{page_header::PageHeader, section_card::SectionCard};
+use crate::app::components::model_table::{table_header, ModelTableDelegate, ModelTableEntry};
+use crate::app::components::page_header::PageHeader;
+use crate::app::components::probe_panel::ProbePanel;
+use crate::app::components::section_card::SectionCard;
+use crate::app::components::status_dot::StatusDot;
 use crate::app::services::Services;
+use crate::clipboard;
+use crate::models::{
+    catalog_failure, clear_probe_selection, parse_probe_snapshot, probe_failure, refresh_catalog,
+    select_all_probes, toggle_probe_model, CatalogReader, CatalogView, HttpCatalogReader,
+    HttpProbeClient, ProbeClient, ProbeRow, ProbeView,
+};
+use crate::overview::Tone;
+
+/// The two read seams the page uses. The real HTTP clients are the default; the
+/// window tests inject fakes.
+#[derive(Clone)]
+pub struct ModelSources {
+    pub catalog: Arc<dyn CatalogReader>,
+    pub probe: Arc<dyn ProbeClient>,
+}
+
+impl ModelSources {
+    pub fn http() -> Self {
+        Self {
+            catalog: Arc::new(HttpCatalogReader::new()),
+            probe: Arc::new(HttpProbeClient::new()),
+        }
+    }
+}
 
 pub struct ModelsPage {
     services: Arc<Services>,
+    sources: ModelSources,
+    catalog: Option<CatalogView>,
+    probe: Option<ProbeView>,
+    selection: Vec<String>,
+    probe_batch: Option<Vec<String>>,
+    catalog_loading: bool,
+    probe_loading: bool,
+    copied_model: Option<String>,
+    copied_reset: Option<Task<()>>,
+    history_expanded: bool,
+    started: bool,
+    list_state: Option<Entity<ListState<ModelTableDelegate>>>,
 }
 
 impl ModelsPage {
-    pub fn new(_cx: &mut Context<Self>, services: Arc<Services>) -> Self {
-        Self { services }
+    pub fn new(cx: &mut Context<Self>, services: Arc<Services>) -> Self {
+        Self::new_with_sources(cx, services, ModelSources::http())
     }
 
-    pub fn start(&mut self, _cx: &mut Context<Self>) {}
+    pub fn new_with_sources(
+        _cx: &mut Context<Self>,
+        services: Arc<Services>,
+        sources: ModelSources,
+    ) -> Self {
+        Self {
+            services,
+            sources,
+            catalog: None,
+            probe: None,
+            selection: Vec::new(),
+            probe_batch: None,
+            catalog_loading: false,
+            probe_loading: false,
+            copied_model: None,
+            copied_reset: None,
+            history_expanded: false,
+            started: false,
+            list_state: None,
+        }
+    }
 
+    /// Starts the page refresh loop. `ConsoleApp` calls this once after it builds
+    /// the page; tests call it explicitly before asserting.
+    pub fn start(&mut self, cx: &mut Context<Self>) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        self.refresh_now(cx);
+        self.spawn_refresh_loop(cx);
+    }
+
+    /// Reads the catalog and the probe snapshot once, without starting a probe.
     pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
-        cx.notify();
+        self.read_catalog(cx);
+        self.read_probe_snapshot(cx);
     }
 
     pub fn services(&self) -> Arc<Services> {
         Arc::clone(&self.services)
     }
+
+    fn spawn_refresh_loop(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            let (seconds, enabled) = this
+                .update(cx, |this, _| {
+                    let seconds = this
+                        .services
+                        .config_snapshot()
+                        .settings
+                        .auto_refresh
+                        .seconds();
+                    if seconds > 0 {
+                        (seconds as u64, true)
+                    } else {
+                        // 「关闭自动刷新」 keeps the loop parked; manual refresh
+                        // and the probe poll loop still read on demand.
+                        (30, false)
+                    }
+                })
+                .unwrap_or((5, true));
+            cx.background_executor()
+                .timer(Duration::from_secs(seconds))
+                .await;
+            let alive = this
+                .update(cx, |this, cx| {
+                    if enabled && !this.services.is_paused() {
+                        this.read_catalog(cx);
+                        this.read_probe_snapshot(cx);
+                    }
+                })
+                .is_ok();
+            if !alive {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn read_catalog(&mut self, cx: &mut Context<Self>) {
+        if !self.services.gateway_running() {
+            self.catalog_loading = false;
+            self.catalog = Some(catalog_failure(
+                "本机网关未运行，暂不读取模型目录".to_string(),
+                self.catalog.as_ref(),
+            ));
+            self.sync_table(cx);
+            cx.notify();
+            return;
+        }
+        let token = match self.services.control_token() {
+            Ok(token) => token,
+            Err(reason) => {
+                self.catalog_loading = false;
+                self.catalog = Some(catalog_failure(reason, self.catalog.as_ref()));
+                self.sync_table(cx);
+                cx.notify();
+                return;
+            }
+        };
+        let reader = Arc::clone(&self.sources.catalog);
+        let base = self.services.base_url();
+        let previous = self.catalog.clone();
+        self.catalog_loading = true;
+        cx.spawn(async move |this, cx| {
+            let view = cx
+                .background_spawn(async move {
+                    refresh_catalog(reader.as_ref(), &base, &token, previous.as_ref())
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.catalog = Some(view);
+                this.catalog_loading = false;
+                this.prune_selection();
+                this.sync_table(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn read_probe_snapshot(&mut self, cx: &mut Context<Self>) {
+        if !self.services.gateway_running() {
+            self.probe_loading = false;
+            self.probe = Some(probe_failure(
+                "本机网关未运行，暂不读取上下文探测".to_string(),
+                self.probe.as_ref(),
+            ));
+            self.sync_table(cx);
+            cx.notify();
+            return;
+        }
+        let token = match self.services.control_token() {
+            Ok(token) => token,
+            Err(reason) => {
+                self.probe_loading = false;
+                self.probe = Some(probe_failure(reason, self.probe.as_ref()));
+                self.sync_table(cx);
+                cx.notify();
+                return;
+            }
+        };
+        let client = Arc::clone(&self.sources.probe);
+        let base = self.services.base_url();
+        let batch = self.probe_batch.clone();
+        let catalog = self.catalog.clone();
+        let previous = self.probe.clone();
+        self.probe_loading = true;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { client.read_probes(&base, &token) })
+                .await;
+            this.update(cx, |this, cx| {
+                let next = match result {
+                    Ok(payload) => {
+                        parse_probe_snapshot(&payload, batch.as_deref(), catalog.as_ref())
+                            .unwrap_or_else(|reason| probe_failure(reason, previous.as_ref()))
+                    }
+                    Err(reason) => probe_failure(reason, previous.as_ref()),
+                };
+                this.probe = Some(next);
+                this.probe_loading = false;
+                this.prune_selection();
+                this.sync_table(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn start_probe(&mut self, cx: &mut Context<Self>) {
+        if self.selection.is_empty() {
+            self.set_probe_status("请先勾选要探测的模型".to_string(), Tone::Warn);
+            cx.notify();
+            return;
+        }
+        if !self.services.gateway_running() {
+            self.set_probe_status("本机网关未运行，无法发起上下文探测".to_string(), Tone::Bad);
+            cx.notify();
+            return;
+        }
+        let token = match self.services.control_token() {
+            Ok(token) => token,
+            Err(reason) => {
+                self.set_probe_status(format!("控制令牌不可用：{reason}"), Tone::Bad);
+                cx.notify();
+                return;
+            }
+        };
+        let selection = self.selection.clone();
+        let batch = selection.clone();
+        let client = Arc::clone(&self.sources.probe);
+        let base = self.services.base_url();
+        self.probe_batch = Some(batch.clone());
+        self.ensure_probe_view();
+        if let Some(probe) = &mut self.probe {
+            probe.status = format!("正在提交上下文探测：{} 个模型", selection.len());
+            probe.tone = Tone::Neutral;
+            probe.running = true;
+            probe.stop_requested = false;
+            probe.progress = format!("已完成 0/{} · 排队 {}", selection.len(), selection.len());
+        }
+        self.sync_table(cx);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let start = {
+                let client = Arc::clone(&client);
+                let base = base.clone();
+                let token = token.clone();
+                let batch = batch.clone();
+                cx.background_spawn(async move { client.start_probes(&base, &token, &batch) })
+                    .await
+            };
+            let started = this
+                .update(cx, |this, cx| match start {
+                    Ok(payload) => {
+                        let queued = payload
+                            .get("queued")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(batch.len() as u64);
+                        if let Some(probe) = &mut this.probe {
+                            probe.status = format!("已提交上下文探测：{queued} 个模型按顺序执行");
+                            probe.tone = Tone::Neutral;
+                            probe.running = true;
+                            probe.stop_requested = false;
+                            probe.progress = format!("已完成 0/{} · 排队 {queued}", batch.len());
+                        }
+                        this.sync_table(cx);
+                        cx.notify();
+                        true
+                    }
+                    Err(reason) => {
+                        let mut view = probe_view_with_status(
+                            format!("上下文探测启动失败：{reason}"),
+                            Tone::Bad,
+                            this.probe.as_ref(),
+                        );
+                        view.running = false;
+                        view.stop_requested = false;
+                        this.probe = Some(view);
+                        this.sync_table(cx);
+                        cx.notify();
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !started {
+                return;
+            }
+            loop {
+                let read = {
+                    let client = Arc::clone(&client);
+                    let base = base.clone();
+                    let token = token.clone();
+                    cx.background_spawn(async move { client.read_probes(&base, &token) })
+                        .await
+                };
+                let running = this
+                    .update(cx, |this, cx| {
+                        let next = match read {
+                            Ok(payload) => parse_probe_snapshot(
+                                &payload,
+                                this.probe_batch.as_deref(),
+                                this.catalog.as_ref(),
+                            )
+                            .unwrap_or_else(|reason| probe_failure(reason, this.probe.as_ref())),
+                            Err(reason) => probe_failure(reason, this.probe.as_ref()),
+                        };
+                        this.probe = Some(next);
+                        this.probe_loading = false;
+                        this.prune_selection();
+                        this.sync_table(cx);
+                        cx.notify();
+                        this.probe
+                            .as_ref()
+                            .map(|probe| probe.running)
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if !running {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    fn stop_probe(&mut self, cx: &mut Context<Self>) {
+        if !self.services.gateway_running() {
+            self.set_probe_status("本机网关未运行，无法停止上下文探测".to_string(), Tone::Bad);
+            cx.notify();
+            return;
+        }
+        let token = match self.services.control_token() {
+            Ok(token) => token,
+            Err(reason) => {
+                self.set_probe_status(format!("控制令牌不可用：{reason}"), Tone::Bad);
+                cx.notify();
+                return;
+            }
+        };
+        let client = Arc::clone(&self.sources.probe);
+        let base = self.services.base_url();
+        self.set_probe_status("正在请求停止…".to_string(), Tone::Warn);
+        self.sync_table(cx);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { client.stop_probes(&base, &token) })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(payload) => {
+                        let stopped = payload
+                            .get("stopped")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if stopped {
+                            this.set_probe_status(
+                                "已请求停止：在途请求返回后不再开始后续模型".to_string(),
+                                Tone::Warn,
+                            );
+                            if let Some(probe) = &mut this.probe {
+                                probe.stop_requested = true;
+                                probe.running = true;
+                            }
+                        } else {
+                            this.set_probe_status(
+                                "当前没有运行中的探测批次".to_string(),
+                                Tone::Neutral,
+                            );
+                            if let Some(probe) = &mut this.probe {
+                                probe.stop_requested = false;
+                                probe.running = false;
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        this.set_probe_status(format!("停止失败：{reason}"), Tone::Bad);
+                    }
+                }
+                this.sync_table(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn retry_probe(&mut self, cx: &mut Context<Self>) {
+        self.read_probe_snapshot(cx);
+    }
+
+    fn toggle_history(&mut self, cx: &mut Context<Self>) {
+        self.history_expanded = !self.history_expanded;
+        cx.notify();
+    }
+
+    fn toggle_model(&mut self, id: &str, cx: &mut Context<Self>) {
+        let rows = self.probe_rows();
+        toggle_probe_model(&mut self.selection, &rows, id);
+        self.sync_table(cx);
+        cx.notify();
+    }
+
+    fn select_all_models(&mut self, cx: &mut Context<Self>) {
+        let rows = self.probe_rows();
+        select_all_probes(&mut self.selection, &rows, self.catalog.as_ref());
+        self.sync_table(cx);
+        cx.notify();
+    }
+
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        clear_probe_selection(&mut self.selection);
+        self.sync_table(cx);
+        cx.notify();
+    }
+
+    fn copy_model_id(&mut self, id: &str, cx: &mut Context<Self>) {
+        match clipboard::write_text(id) {
+            Ok(()) => {
+                self.copied_model = Some(id.to_string());
+                let copied = id.to_string();
+                self.copied_reset = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1500))
+                        .await;
+                    this.update(cx, |this, cx| {
+                        if this.copied_model.as_deref() == Some(copied.as_str()) {
+                            this.copied_model = None;
+                            this.sync_table(cx);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                }));
+                self.sync_table(cx);
+                cx.notify();
+            }
+            Err(error) => {
+                if let Some(catalog) = &mut self.catalog {
+                    catalog.status = format!("复制模型 ID 失败：{error}");
+                    catalog.tone = Tone::Bad;
+                }
+                self.sync_table(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn prune_selection(&mut self) {
+        let rows = self.probe_rows();
+        self.selection
+            .retain(|id| rows.iter().any(|row| &row.model_id == id));
+    }
+
+    fn probe_rows(&self) -> Vec<ProbeRow> {
+        let mut rows: Vec<ProbeRow> = self
+            .catalog
+            .as_ref()
+            .map(|catalog| {
+                catalog
+                    .models
+                    .iter()
+                    .map(|model| ProbeRow {
+                        model_id: model.id.clone(),
+                        name: model.name.clone(),
+                        state: "未测".to_string(),
+                        summary: "尚未执行上下文探测".to_string(),
+                        tone: Tone::Neutral,
+                        selected: false,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(probe) = &self.probe {
+            for row in &probe.rows {
+                match rows.iter_mut().find(|known| known.model_id == row.model_id) {
+                    Some(known) => *known = row.clone(),
+                    None => rows.push(row.clone()),
+                }
+            }
+        }
+        rows
+    }
+
+    fn ensure_probe_view(&mut self) {
+        if self.probe.is_some() {
+            return;
+        }
+        let rows = self.probe_rows();
+        self.probe = Some(ProbeView {
+            status: "尚未执行上下文探测".to_string(),
+            tone: Tone::Neutral,
+            running: false,
+            stop_requested: false,
+            progress: String::new(),
+            budget: "请求预算：不可用".to_string(),
+            rows,
+            history: Vec::new(),
+        });
+    }
+
+    fn set_probe_status(&mut self, status: String, tone: Tone) {
+        self.ensure_probe_view();
+        if let Some(probe) = &mut self.probe {
+            probe.status = status;
+            probe.tone = tone;
+        }
+    }
+
+    fn table_entries(&self) -> Vec<ModelTableEntry> {
+        let probe_by_id: BTreeMap<&str, &ProbeRow> = self
+            .probe
+            .as_ref()
+            .map(|probe| {
+                probe
+                    .rows
+                    .iter()
+                    .map(|row| (row.model_id.as_str(), row))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut entries = Vec::new();
+        if let Some(catalog) = &self.catalog {
+            let availability = availability_label(catalog);
+            let availability_tone = availability_tone(catalog);
+            for model in &catalog.models {
+                let probe = probe_by_id.get(model.id.as_str());
+                entries.push(ModelTableEntry {
+                    id: model.id.clone(),
+                    name: model.name.clone(),
+                    context: model.context.clone(),
+                    context_note: if model.context == "未知" {
+                        "未测".to_string()
+                    } else {
+                        "下界 · 目录声明".to_string()
+                    },
+                    availability: availability.clone(),
+                    availability_tone,
+                    probe_state: probe
+                        .map(|probe| probe.state.clone())
+                        .unwrap_or_else(|| "未测".to_string()),
+                    probe_summary: probe
+                        .map(|probe| probe.summary.clone())
+                        .unwrap_or_else(|| "尚未执行上下文探测".to_string()),
+                    probe_tone: probe.map(|probe| probe.tone).unwrap_or(Tone::Neutral),
+                    selected: self.selection.iter().any(|id| id == &model.id),
+                    copied: self.copied_model.as_deref() == Some(model.id.as_str()),
+                });
+            }
+        }
+        if let Some(probe) = &self.probe {
+            for row in &probe.rows {
+                if entries.iter().any(|entry| entry.id == row.model_id) {
+                    continue;
+                }
+                entries.push(ModelTableEntry {
+                    id: row.model_id.clone(),
+                    name: row.name.clone(),
+                    context: "未知".to_string(),
+                    context_note: "未测".to_string(),
+                    availability: "未知".to_string(),
+                    availability_tone: Tone::Neutral,
+                    probe_state: row.state.clone(),
+                    probe_summary: row.summary.clone(),
+                    probe_tone: row.tone,
+                    selected: self.selection.iter().any(|id| id == &row.model_id),
+                    copied: self.copied_model.as_deref() == Some(row.model_id.as_str()),
+                });
+            }
+        }
+        entries
+    }
+
+    fn empty_table_label(&self) -> String {
+        match &self.catalog {
+            None => "尚未读取模型目录".to_string(),
+            Some(catalog) if catalog.empty => "UM 目录是空的：无模型".to_string(),
+            Some(catalog) if catalog.tone == Tone::Bad && catalog.models.is_empty() => {
+                "读取模型目录失败".to_string()
+            }
+            Some(_) => "没有可显示的模型".to_string(),
+        }
+    }
+
+    fn ensure_list_state(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ListState<ModelTableDelegate>> {
+        if let Some(state) = &self.list_state {
+            return state.clone();
+        }
+        let entries = self.table_entries();
+        let empty_label = self.empty_table_label();
+        let weak = cx.entity().downgrade();
+        let on_toggle: Rc<dyn Fn(&str, &mut Window, &mut gpui_kit::App)> =
+            Rc::new(move |id, _window, cx| {
+                if let Some(page) = weak.upgrade() {
+                    page.update(cx, |page, cx| page.toggle_model(id, cx));
+                }
+            });
+        let weak = cx.entity().downgrade();
+        let on_copy: Rc<dyn Fn(&str, &mut Window, &mut gpui_kit::App)> =
+            Rc::new(move |id, _window, cx| {
+                if let Some(page) = weak.upgrade() {
+                    page.update(cx, |page, cx| page.copy_model_id(id, cx));
+                }
+            });
+        let delegate =
+            ModelTableDelegate::new(entries, empty_label, Some(on_toggle), Some(on_copy));
+        let state = cx.new(|cx| ListState::new(delegate, window, cx));
+        self.list_state = Some(state.clone());
+        state
+    }
+
+    fn sync_table(&mut self, cx: &mut Context<Self>) {
+        let entries = self.table_entries();
+        let empty_label = self.empty_table_label();
+        let Some(list) = self.list_state.clone() else {
+            return;
+        };
+        list.update(cx, |state, cx| {
+            if state.delegate().entries() != entries.as_slice() {
+                state.delegate_mut().set_entries(entries);
+                state.delegate_mut().set_empty_label(empty_label);
+                cx.notify();
+            }
+        });
+    }
+}
+
+fn availability_label(catalog: &CatalogView) -> String {
+    if catalog.stale {
+        "目录已过期".to_string()
+    } else if catalog.tone == Tone::Bad {
+        "读取失败".to_string()
+    } else if catalog.empty {
+        "无模型".to_string()
+    } else {
+        "可用".to_string()
+    }
+}
+
+fn availability_tone(catalog: &CatalogView) -> Tone {
+    if catalog.stale {
+        Tone::Warn
+    } else if catalog.tone == Tone::Bad {
+        Tone::Bad
+    } else if catalog.empty {
+        Tone::Neutral
+    } else {
+        Tone::Good
+    }
+}
+
+fn probe_view_with_status(status: String, tone: Tone, previous: Option<&ProbeView>) -> ProbeView {
+    match previous {
+        Some(previous) => ProbeView {
+            status,
+            tone,
+            rows: previous.rows.clone(),
+            history: previous.history.clone(),
+            ..previous.clone()
+        },
+        None => ProbeView {
+            status,
+            tone,
+            running: false,
+            stop_requested: false,
+            progress: String::new(),
+            budget: "请求预算：不可用".to_string(),
+            rows: Vec::new(),
+            history: Vec::new(),
+        },
+    }
 }
 
 impl Render for ModelsPage {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let description = "模型目录将在后续票中接入可用模型、上下文能力探测与历史。";
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let list_state = self.ensure_list_state(window, cx);
+        let catalog_status = self
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.status.clone())
+            .unwrap_or_else(|| "尚未读取模型目录".to_string());
+        let catalog_tone = self
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.tone)
+            .unwrap_or(Tone::Neutral);
+        let catalog_loading = self.catalog_loading;
+        let muted = cx.theme().muted_foreground;
+
+        let probe_status = self
+            .probe
+            .as_ref()
+            .map(|probe| probe.status.clone())
+            .unwrap_or_else(|| "尚未执行上下文探测".to_string());
+        let probe_tone = self
+            .probe
+            .as_ref()
+            .map(|probe| probe.tone)
+            .unwrap_or(Tone::Neutral);
+        let probe_progress = self
+            .probe
+            .as_ref()
+            .map(|probe| probe.progress.clone())
+            .unwrap_or_default();
+        let probe_budget = self
+            .probe
+            .as_ref()
+            .map(|probe| probe.budget.clone())
+            .unwrap_or_else(|| "请求预算：不可用".to_string());
+        let probe_running = self
+            .probe
+            .as_ref()
+            .map(|probe| probe.running)
+            .unwrap_or(false);
+        let probe_stop_requested = self
+            .probe
+            .as_ref()
+            .map(|probe| probe.stop_requested)
+            .unwrap_or(false);
+        let probe_history = self
+            .probe
+            .as_ref()
+            .map(|probe| probe.history.clone())
+            .unwrap_or_default();
+        let selection_count = self.selection.len();
+        let history_expanded = self.history_expanded;
+
+        let weak = cx.entity().downgrade();
+        let refresh = move |_window: &mut Window, cx: &mut gpui_kit::App| {
+            if let Some(page) = weak.upgrade() {
+                page.update(cx, |page, cx| page.refresh_now(cx));
+            }
+        };
+        let weak = cx.entity().downgrade();
+        let on_start = move |_window: &mut Window, cx: &mut gpui_kit::App| {
+            if let Some(page) = weak.upgrade() {
+                page.update(cx, |page, cx| page.start_probe(cx));
+            }
+        };
+        let weak = cx.entity().downgrade();
+        let on_stop = move |_window: &mut Window, cx: &mut gpui_kit::App| {
+            if let Some(page) = weak.upgrade() {
+                page.update(cx, |page, cx| page.stop_probe(cx));
+            }
+        };
+        let weak = cx.entity().downgrade();
+        let on_select_all = move |_window: &mut Window, cx: &mut gpui_kit::App| {
+            if let Some(page) = weak.upgrade() {
+                page.update(cx, |page, cx| page.select_all_models(cx));
+            }
+        };
+        let weak = cx.entity().downgrade();
+        let on_clear_selection = move |_window: &mut Window, cx: &mut gpui_kit::App| {
+            if let Some(page) = weak.upgrade() {
+                page.update(cx, |page, cx| page.clear_selection(cx));
+            }
+        };
+        let weak = cx.entity().downgrade();
+        let on_toggle_history = move |_window: &mut Window, cx: &mut gpui_kit::App| {
+            if let Some(page) = weak.upgrade() {
+                page.update(cx, |page, cx| page.toggle_history(cx));
+            }
+        };
+        let weak = cx.entity().downgrade();
+        let on_retry = move |_window: &mut Window, cx: &mut gpui_kit::App| {
+            if let Some(page) = weak.upgrade() {
+                page.update(cx, |page, cx| page.retry_probe(cx));
+            }
+        };
+
         v_flex()
             .id("page-models")
             .test_support()
@@ -41,8 +825,10 @@ impl Render for ModelsPage {
             .min_w_0()
             .min_h_0()
             .child(
-                div().px_6().pt_6().pb_4().child(
-                    PageHeader::new("page-models-header", "模型目录").description(description),
+                div().px_6().pt_6().pb_2().child(
+                    PageHeader::new("page-models-header", "模型目录").description(
+                        "UM 模型目录、实测上下文下界与显式批量能力探测；刷新目录不会自动探测。",
+                    ),
                 ),
             )
             .child(
@@ -53,9 +839,96 @@ impl Render for ModelsPage {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
+                    .p_6()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
                     .child(
-                        SectionCard::new("page-models-placeholder", "模型表")
-                            .description(description),
+                        SectionCard::new("models-catalog-card", "模型目录")
+                            .description(
+                                "刷新只读 UM 目录；「可用状态」表示最近一次目录读取的结果。",
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                StatusDot::new("models-catalog-dot", catalog_tone.into())
+                                                    .label(if catalog_loading {
+                                                        "读取中"
+                                                    } else {
+                                                        "目录状态"
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("models-catalog-status")
+                                                    .test_support()
+                                                    .aria_label(catalog_status.clone())
+                                                    .text_sm()
+                                                    .truncate()
+                                                    .child(catalog_status),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("models-refresh")
+                                            .compact()
+                                            .icon(IconName::RefreshCw)
+                                            .label("刷新模型目录")
+                                            .on_click(move |_, window, cx| refresh(window, cx)),
+                                    ),
+                            )
+                            .child(table_header(cx))
+                            .child(
+                                div()
+                                    .id("models-table")
+                                    .test_support()
+                                    .w_full()
+                                    .h(px(240.))
+                                    .min_h_0()
+                                    .child(
+                                        List::new(&list_state)
+                                            .scrollbar_visible(true)
+                                            .size_full(),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("models-table-footnote")
+                                    .text_xs()
+                                    .text_color(muted.clone())
+                                    .child(
+                                        "上下文下界来自目录声明；实测下界以「最近探测」中的 ≥ 值为准，二者都不代表精确最大容量。",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        ProbePanel::new(
+                            probe_status,
+                            probe_tone,
+                            probe_progress,
+                            probe_budget,
+                            probe_running,
+                            probe_stop_requested,
+                            selection_count,
+                            probe_history,
+                            history_expanded,
+                        )
+                        .on_start(on_start)
+                        .on_stop(on_stop)
+                        .on_select_all(on_select_all)
+                        .on_clear_selection(on_clear_selection)
+                        .on_toggle_history(on_toggle_history)
+                        .on_retry(on_retry),
                     ),
             )
     }
