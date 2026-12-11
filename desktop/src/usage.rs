@@ -143,6 +143,12 @@ pub struct RequestSummary {
     pub speed: String,
     pub speed_note: String,
     pub first_token: String,
+    /// The exact token total behind `token_total`'s 亿/万 form; `None` when the
+    /// ledger did not report a usable total.
+    pub token_total_exact: Option<i64>,
+    /// The exact recorded-request total behind `request_total`'s 亿/万 form;
+    /// `None` when the ledger did not report a usable total.
+    pub request_total_exact: Option<i64>,
 }
 
 impl Default for RequestSummary {
@@ -157,6 +163,8 @@ impl Default for RequestSummary {
             speed: "—".into(),
             speed_note: String::new(),
             first_token: "—".into(),
+            token_total_exact: None,
+            request_total_exact: None,
         }
     }
 }
@@ -188,21 +196,34 @@ impl RequestSummary {
         let speed_detail = if speed_note.is_empty() {
             "整次平均，含首字等待"
         } else {
-            speed_note
-                .strip_prefix("Token/秒 · ")
-                .unwrap_or(speed_note)
+            speed_note.strip_prefix("Token/秒 · ").unwrap_or(speed_note)
+        };
+        // The value uses 亿/万 so a nine-digit total stays readable; the exact
+        // ledger total stays in the detail line and never becomes a made-up zero.
+        let token_detail = match self.token_total_exact {
+            Some(exact) => format!(
+                "入 {} · 出 {} · 共 {}",
+                self.token_input,
+                self.token_output,
+                exact_grouped(exact)
+            ),
+            None => format!("入 {} · 出 {}", self.token_input, self.token_output),
+        };
+        let request_detail = match self.request_total_exact {
+            Some(exact) => format!("失败 {} · 共 {}", self.request_failed, exact_grouped(exact)),
+            None => format!("失败 {}", self.request_failed),
         };
         vec![
             MetricCard {
                 label: "Token".into(),
                 value: self.token_total.clone(),
-                detail: format!("入 {} · 出 {}", self.token_input, self.token_output),
+                detail: token_detail,
                 detail_tone: 3,
             },
             MetricCard {
                 label: "请求".into(),
                 value: self.request_total.clone(),
-                detail: format!("失败 {}", self.request_failed),
+                detail: request_detail,
                 detail_tone: if failed { 2 } else { 0 },
             },
             MetricCard {
@@ -452,6 +473,25 @@ impl RequestNav {
         Some(self.start(pending.read.snapshot.clone(), pending.change.clone()))
     }
 
+    /// The filters and clock of the displayed page; `None` before the first page.
+    /// The page copies this snapshot before an export so the background read uses
+    /// the same filter the user sees, not whatever arrives later.
+    pub fn export_snapshot(&self) -> Option<(RequestFilters, i64)> {
+        self.displayed
+            .as_ref()
+            .map(|displayed| (displayed.filters.clone(), displayed.now))
+    }
+
+    /// Reads every page of the displayed filter, oldest cursor last, for the CSV
+    /// export. A failed read returns its reason instead of a partial list; the
+    /// bounded page count refuses an export that would silently stop early.
+    pub fn export_rows(&self, ledger: &Path) -> (Vec<RequestRow>, Option<String>) {
+        match self.export_snapshot() {
+            Some((filters, now)) => export_request_rows(ledger, &filters, now),
+            None => (Vec::new(), Some("尚未加载请求列表，无法导出".to_string())),
+        }
+    }
+
     pub fn finish(&mut self, read: &RequestRead, page: RequestPage) -> Option<RequestReadOutcome> {
         let pending = match std::mem::take(&mut self.read) {
             RequestReadState::Loading(pending) if pending.read.generation == read.generation => {
@@ -634,6 +674,12 @@ fn grouped(value: i64) -> String {
     if magnitude >= 10_000 {
         return format!("{} 万", scaled(value as f64 / 10_000.0));
     }
+    exact_grouped(value)
+}
+
+/// Thousands separators without 亿/万 scaling, for the exact total in a KPI
+/// detail line.
+fn exact_grouped(value: i64) -> String {
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.chars().enumerate() {
@@ -885,6 +931,54 @@ pub fn export_usage_csv(
     ))
 }
 
+/// The page cap for an export. Each page holds at most 60 rows, so the export
+/// refuses rather than silently writing a truncated file.
+pub const EXPORT_PAGE_LIMIT: usize = 100;
+
+/// Reads every page of one filter snapshot for the request CSV export. A failed
+/// read returns its reason instead of a partial list; reaching the page cap is also
+/// refused with a reason so the file never claims to be complete.
+pub fn export_request_rows(
+    ledger: &Path,
+    filters: &RequestFilters,
+    now: i64,
+) -> (Vec<RequestRow>, Option<String>) {
+    let model = (!filters.model.is_empty()).then_some(filters.model.as_str());
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..EXPORT_PAGE_LIMIT {
+        let page = read_requests(
+            ledger,
+            filters.range,
+            model,
+            filters.result,
+            &filters.keyword,
+            cursor.as_deref(),
+            now,
+        );
+        if page.coverage == Coverage::Unavailable {
+            return (Vec::new(), Some(page.message));
+        }
+        let before = rows.len();
+        for row in page.rows {
+            if seen.insert(row.key.clone()) {
+                rows.push(row);
+            }
+        }
+        match page.earlier {
+            Some(next) if rows.len() > before => cursor = Some(next),
+            _ => return (rows, None),
+        }
+    }
+    (
+        Vec::new(),
+        Some(format!(
+            "当前筛选超过 {EXPORT_PAGE_LIMIT} 页导出上限，请缩小时间范围或筛选条件后再导出"
+        )),
+    )
+}
+
 /// Writes the displayed request rows as CSV to the given path. An empty list is
 /// refused instead of writing a header-only file.
 pub fn export_requests_csv(rows: &[RequestRow], path: &Path) -> Result<String, String> {
@@ -910,7 +1004,11 @@ pub fn export_requests_csv(rows: &[RequestRow], path: &Path) -> Result<String, S
             .map_err(|error| format!("无法创建导出目录 {}：{error}", parent.display()))?;
     }
     std::fs::write(path, csv).map_err(|error| format!("无法写入 {}：{error}", path.display()))?;
-    Ok(format!("已导出 {} 条请求到 {}", rows.len(), path.display()))
+    Ok(format!(
+        "已导出当前筛选 {} 条请求到 {}",
+        rows.len(),
+        path.display()
+    ))
 }
 
 fn csv_field(text: &str) -> String {
@@ -1039,6 +1137,8 @@ fn request_summary(value: &Value) -> RequestSummary {
         speed: float_display(&value["speed"]["value"]),
         speed_note: text(&value["speed"]["coverage"]["note"], ""),
         first_token: first_token_display(&value["firstTokenMs"]),
+        token_total_exact: amount(&value["tokens"]["total"]),
+        request_total_exact: amount(&value["requests"]["recorded"]),
     }
 }
 

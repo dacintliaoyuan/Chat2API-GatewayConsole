@@ -1,0 +1,166 @@
+---
+name: AI 网关控制台
+description: 本机 UM 网关的 Argus 风格 Windows 11 原生监控台
+colors:
+  background: "#f3f5f8"
+  background-dark: "#1c1d20"
+  surface: "#fcfdfe"
+  surface-dark: "#25262b"
+  border: "rgba(15, 23, 42, 0.08)"
+  border-dark: "rgba(255, 255, 255, 0.085)"
+  foreground: "#181a1f"
+  foreground-dark: "#f1f3f6"
+  muted-foreground: "#5f6672"
+  muted-foreground-dark: "#9aa1ad"
+  primary: "#005fb8"
+  primary-dark: "#2b84ea"
+  primary-foreground: "#ffffff"
+  primary-foreground-dark: "#ffffff"
+  success: "#15803d"
+  success-dark: "#34d399"
+  warning: "#b45309"
+  warning-dark: "#fbbf24"
+  danger: "#c62828"
+  danger-dark: "#f87171"
+  accent-soft: "rgba(0, 95, 184, 0.09)"
+  accent-soft-dark: "rgba(77, 163, 255, 0.14)"
+  chart-1: "#0070d1"
+  chart-1-dark: "#4da3ff"
+  chart-2: "#7c5cff"
+  chart-2-dark: "#9c7cff"
+  chart-3: "#16a34a"
+  chart-3-dark: "#34d399"
+  chart-4: "#d97706"
+  chart-4-dark: "#f59e0b"
+  chart-5: "#dc2626"
+  chart-5-dark: "#f87171"
+  sidebar: "#f3f5f8"
+  sidebar-dark: "#1c1d20"
+  title-bar: "#f3f5f8"
+  title-bar-dark: "#1c1d20"
+  status-bar: "#edf0f5"
+  status-bar-dark: "#18191c"
+typography:
+  display:
+    fontFamily: ".SystemUIFont"
+    fontSize: "1.25rem"
+    fontWeight: 600
+    lineHeight: "1.75rem"
+  title:
+    fontFamily: ".SystemUIFont"
+    fontSize: "0.875rem"
+    fontWeight: 600
+    lineHeight: "1.25rem"
+  body:
+    fontFamily: ".SystemUIFont"
+    fontSize: "0.875rem"
+    fontWeight: 400
+    lineHeight: "1.25rem"
+  label:
+    fontFamily: ".SystemUIFont"
+    fontSize: "0.75rem"
+    fontWeight: 400
+    lineHeight: "1rem"
+  mono:
+    fontFamily: "Consolas"
+    fontSize: "0.75rem"
+    fontWeight: 400
+    lineHeight: "1.125rem"
+rounded:
+  sm: "4px"
+  md: "6px"
+  lg: "8px"
+  full: "9999px"
+spacing:
+  xs: "4px"
+  sm: "8px"
+  md: "12px"
+  lg: "16px"
+  xl: "20px"
+components:
+  card:
+    backgroundColor: "{colors.surface}"
+    rounded: "{rounded.lg}"
+    padding: "16px"
+  setting-row:
+    backgroundColor: "{colors.surface}"
+    rounded: "{rounded.lg}"
+    padding: "12px 16px"
+  button-primary:
+    backgroundColor: "{colors.primary}"
+    textColor: "{colors.primary-foreground}"
+    rounded: "{rounded.md}"
+    padding: "4px 10px"
+  button-ghost:
+    backgroundColor: "transparent"
+    textColor: "{colors.foreground}"
+    rounded: "{rounded.md}"
+    padding: "4px 10px"
+  address-chip:
+    backgroundColor: "{colors.surface}"
+    textColor: "{colors.foreground}"
+    rounded: "{rounded.md}"
+    padding: "0px 3px 0px 10px"
+  input:
+    backgroundColor: "{colors.surface}"
+    textColor: "{colors.foreground}"
+    rounded: "{rounded.md}"
+    height: "28px"
+---
+
+# Design System: AI 网关控制台
+
+## Overview
+
+**Creative North Star: “Argus 式 Windows 11 原生监控台”**
+
+界面以真实 Windows 11 Fluent 与 Argus 浅/深色界面为视觉标尺：外层窗口画布、自定义标题栏与左侧导航构成统一柔和的云母画布，内容卡片与独立设置行卡作为更亮一层的清晰表面浮起；窗口底部常驻 28px 全局状态栏，随时呈现版本、网关状态、当前端口与快捷自动刷新周期。
+
+浅色模式用冷浅灰云母底（`#f3f5f8`）托起纯白轻盈卡片（`#fcfdfe`），深色模式用柔和深炭灰底（`#1c1d20`）托起微亮板岩灰卡片（`#25262b`），彻底告别浅色灰砖压白纸和深色刺眼纯黑/纯白块。
+
+## Colors
+
+### Surface Hierarchy
+- **浅色层级**：画布/侧栏/顶栏 `#f3f5f8`（Mica 下 62% 透明） → 卡片与行卡 `#fcfdfe` → 1px 淡描边 `rgba(15, 23, 42, 0.08)` → 底栏 `#edf0f5`。
+- **深色层级**：画布/侧栏/顶栏 `#1c1d20`（Mica 下 68% 透明） → 卡片与行卡 `#25262b` → 1px 淡亮描边 `rgba(255, 255, 255, 0.085)` → 底栏 `#18191c`。
+
+### Primary Accent & Status Semantics
+- **统一钴蓝强调色**（浅色 `#005fb8`，深色 `#2b84ea`，白字）：主按钮、侧栏选中态左侧 3px 竖条、Toggle 开关开启态与选中态高亮；设置支持切换为「跟随 Windows」系统强调色。
+- **固定状态语义色**：健康翡翠绿（`#15803d` / `#34d399`）、警告琥珀（`#b45309` / `#fbbf24`）、故障绯红（`#c62828` / `#f87171`），永不随系统强调色偏移。
+- **柔和热力底色**：表格结果徽章与慢耗时单元格采用 11%（浅色）/ 18%（深色）同色系半透明柔底，清晰区分状态而不刺眼。
+- **多指标图表五色**：Token 钴蓝（`chart-1`）、请求紫罗兰（`chart-2`）、输出速率翡翠绿（`chart-3`）、首字耗时琥珀（`chart-4`）、失败绯红（`chart-5`）。
+
+## Typography
+
+- 正文与标题统一使用系统 UI 字体（`.SystemUIFont`）；数字、端口、地址、请求 ID 与日志统一使用等宽字体（`Consolas`）。
+- 表格与速度表中的数值均右对齐；长请求 ID 自动省略号截断。
+
+## Layout
+
+- **壳层**：顶部一体化自定义标题栏 + 中部左对齐双分组侧栏（展开 196px / 仅图标 84px，设置与帮助锚定侧栏底部）与独立滚动内容区 + 底部 28px 全局状态栏。
+- **总览**：单行紧凑顶栏（分段风格 `AddressChip` + 统一 28px 工具按钮）→ 三态卡（右上角柔和语义药丸徽章）→ 2×3 规整实时脉搏网格 → 用量趋势（顶部彩色圆点指标胶囊 + 分段柱/折线切换 + 平滑面积折线图/渐变参考线柱图）→ 近期问题与上游故障。
+- **请求诊断**：筛选卡 → 5 项 KPI 卡（失败数 >0 用柔和错误底高亮）→ 分析卡（标题行右侧折叠控制 + 平滑面积折线图 + 右对齐模型速度表）→ 虚拟请求表（柔和结果徽章 + 慢耗时热力单元格 + 截断 ID）+ 右侧详情抽屉。
+- **设置**：按分组呈现 Argus 风格独立行卡（左图标 + 标题与精炼说明 + 右侧控件，项间 6px 间距）。
+
+## Elevation & Depth
+
+- 静止卡片与行卡依靠清晰表面反差与 1px 细腻描边建立层次，不堆砌装饰阴影；仅右侧请求详情抽屉使用柔和投影浮于内容之上。
+- 「降低透明」关闭 Mica 并切为完全不透明纯色画布，不支持 Mica 的环境自动降级为纯色。
+
+## Shapes
+
+- 卡片与设置行卡 8px 圆角；按钮、地址微框、输入框、结果徽章与指标胶囊 6px 圆角；状态点、选中指示条与开关为全圆角。
+
+## Components
+
+- **Sidebar**：左对齐图标 + 文字；选中态为纯白（浅色）或微亮板岩（深色）浮卡配左侧 3px 强调竖条。
+- **Status Bar**：28px 全局底栏，左显版本、网关微状态点、当前端口与当前页，右显可点击切换的刷新间隔指示器。
+- **Area / Bar Charts**：均带极淡水平参考网格与纵轴刻度；折线模式采用 `AreaChart` 平滑自然曲线配半透明同色面积渐变。
+- **Setting Row Cards**：左 18px Lucide 图标 + 中粗标题与次要说明 + 右对齐控件。
+
+## Do's and Don'ts
+
+- **Do** 保持浅色「淡灰画布 + 亮白卡片」与深色「炭灰画布 + 微亮卡片」的表面层级，绝不让卡片比浅色背景更灰暗。
+- **Do** 去掉区块内啰嗦的解释性副标题，用清晰标签、微状态点和工具提示承载信息。
+- **Do** 保持全部数字、地址与请求 ID 使用等宽字体且长 ID 自动截断。
+- **Don't** 使用纯黑/纯白高反差主按钮、居中对齐的侧栏导航、或无边界的大灰块。

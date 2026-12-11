@@ -1,65 +1,9 @@
-use std::cell::Cell;
-use std::rc::Rc;
-use std::time::Duration;
-
-use slint::ComponentHandle;
 use um_desktop::account::{
-    apply_verify, verify_reason_label, verify_view, AuthAdmin, HttpAuthAdmin, VerifyOutcome,
-    VerifyReport, VerifySurface, VerifyVerdict,
+    verify_reason_label, verify_view, AuthAdmin, HttpAuthAdmin, VerifyOutcome, VerifyReport,
+    VerifyVerdict,
 };
 use um_desktop::gateway::ControlToken;
 use um_desktop::overview::Tone;
-
-slint::include_modules!();
-
-impl VerifySurface for MainWindow {
-    fn set_verify_at_label(&self, value: &str) {
-        self.set_verify_at(value.into());
-    }
-
-    fn set_verify_result_label(&self, value: &str) {
-        self.set_verify_result(value.into());
-    }
-
-    fn set_verify_detail_text(&self, value: &str) {
-        self.set_verify_detail(value.into());
-    }
-
-    fn set_verify_tone_index(&self, tone: Tone) {
-        self.set_verify_tone(match tone {
-            Tone::Good => 0,
-            Tone::Warn => 1,
-            Tone::Bad => 2,
-            Tone::Neutral => 3,
-        });
-    }
-
-    fn set_verify_action_text(&self, value: &str) {
-        self.set_verify_action_label(value.into());
-    }
-}
-
-thread_local! {
-    static INIT: std::sync::Once = std::sync::Once::new();
-}
-
-fn init_backend() {
-    INIT.with(|init| {
-        init.call_once(|| i_slint_backend_testing::init_no_event_loop());
-    });
-}
-
-fn window() -> MainWindow {
-    init_backend();
-    let window = MainWindow::new().expect("create MainWindow");
-    slintplot::register!(window);
-    window
-        .window()
-        .set_size(slint::LogicalSize::new(1060.0, 720.0));
-    window.show().expect("show MainWindow");
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(250));
-    window
-}
 
 fn report(verdict: VerifyVerdict, reason: Option<&str>, status: Option<u16>) -> VerifyReport {
     VerifyReport {
@@ -218,122 +162,6 @@ fn http_auth_admin_keeps_the_verify_failure_without_relaying_the_body() {
 }
 
 #[test]
-fn the_overview_starts_with_no_verification_and_offers_the_first_probe() {
-    let window = window();
-    let view = verify_view(None);
-    apply_verify(&window, &view);
-    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
-
-    assert!(window.get_verify_card_visible());
-    assert_eq!(window.get_verify_at(), "");
-    assert_eq!(window.get_verify_result(), "从未核验");
-    assert!(window.get_verify_detail().contains("还没有"));
-    assert_eq!(window.get_verify_action_label(), "立即核验");
-    assert!(window.get_verify_button_enabled());
-}
-
-#[test]
-fn a_passed_verification_shows_the_time_result_and_reverify_action() {
-    let window = window();
-    let view = verify_view(Some(&VerifyOutcome::Report(report(
-        VerifyVerdict::Valid,
-        None,
-        Some(200),
-    ))));
-    apply_verify(&window, &view);
-    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
-
-    assert_eq!(window.get_verify_result(), "通过");
-    assert!(
-        window.get_verify_detail().contains("未调用模型"),
-        "{}",
-        window.get_verify_detail()
-    );
-    assert!(
-        window.get_verify_at().starts_with("核验于 "),
-        "{}",
-        window.get_verify_at()
-    );
-    assert_eq!(window.get_verify_action_label(), "重新核验");
-    assert_eq!(window.get_verify_tone(), 0);
-}
-
-#[test]
-fn a_rejected_verification_keeps_its_reason_and_is_not_folded_into_logged_in() {
-    let window = window();
-    window.set_account_label("尚未登录".into());
-    let view = verify_view(Some(&VerifyOutcome::Report(report(
-        VerifyVerdict::Rejected,
-        Some("upstream_rejected"),
-        Some(401),
-    ))));
-    apply_verify(&window, &view);
-    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
-
-    assert_eq!(window.get_verify_result(), "未通过");
-    assert!(
-        window.get_verify_detail().contains("上游拒绝"),
-        "{}",
-        window.get_verify_detail()
-    );
-    assert!(
-        window.get_verify_detail().contains("401"),
-        "{}",
-        window.get_verify_detail()
-    );
-    assert_eq!(window.get_verify_tone(), 2);
-    assert_eq!(
-        window.get_account_label(),
-        "尚未登录",
-        "核验失败不能折成已登录"
-    );
-    assert!(window.get_verify_at().starts_with("核验于 "));
-    assert_eq!(window.get_verify_action_label(), "重新核验");
-}
-
-#[test]
-fn an_inconclusive_verification_keeps_the_timeout_reason() {
-    let window = window();
-    let view = verify_view(Some(&VerifyOutcome::Report(report(
-        VerifyVerdict::Unknown,
-        Some("timeout"),
-        None,
-    ))));
-    apply_verify(&window, &view);
-    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
-
-    assert_eq!(window.get_verify_result(), "结果未知");
-    assert!(
-        window.get_verify_detail().contains("超时"),
-        "{}",
-        window.get_verify_detail()
-    );
-    assert_eq!(window.get_verify_tone(), 1);
-}
-
-#[test]
-fn the_verify_action_is_disabled_while_a_probe_is_in_flight() {
-    let window = window();
-    assert!(window.get_verify_button_enabled());
-    window.set_verify_busy(true);
-    assert!(!window.get_verify_button_enabled());
-    window.set_verify_busy(false);
-    assert!(window.get_verify_button_enabled());
-}
-
-#[test]
-fn the_verify_card_runs_the_verify_login_callback() {
-    let window = window();
-    let clicks = Rc::new(Cell::new(0usize));
-    window.on_verify_login({
-        let clicks = Rc::clone(&clicks);
-        move || clicks.set(clicks.get() + 1)
-    });
-    window.invoke_verify_login();
-    assert_eq!(clicks.get(), 1);
-}
-
-#[test]
 fn the_verify_view_never_reports_a_failed_probe_as_passed() {
     for outcome in [
         VerifyOutcome::Report(report(
@@ -354,18 +182,6 @@ fn the_verify_view_never_reports_a_failed_probe_as_passed() {
         assert_ne!(view.tone, Tone::Good, "{outcome:?}");
         assert!(!view.detail.is_empty(), "{outcome:?}");
     }
-}
-
-#[test]
-fn the_login_action_reads_on_demand_and_only_a_manual_takeover_says_continue() {
-    let window = window();
-    window.set_account_can_continue(true);
-    window.set_account_manual_takeover(false);
-    assert_eq!(window.get_continue_login_label(), "按需登录");
-    window.set_account_manual_takeover(true);
-    assert_eq!(window.get_continue_login_label(), "继续登录");
-    window.set_account_can_continue(false);
-    assert_eq!(window.get_continue_login_label(), "配置账号");
 }
 
 use std::sync::atomic::{AtomicUsize, Ordering};

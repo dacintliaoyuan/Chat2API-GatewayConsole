@@ -17,18 +17,35 @@
 - 成功、合法空结果、用户取消、暂时失败、配置错误、数据损坏要可区分；不用一个布尔压平。
 - 失败关闭的路径必须返回可读原因；不要用「看起来没问题」补齐未知。
 
-## 桌面 UI
+## 桌面 UI（GPUI）
 
-- 图标用第三方 Lucide（ISC），SVG 在 `desktop/ui/icons/`，许可证在 `desktop/ui/icons/LICENSE`；不手绘 `Path`，不用 Unicode 字符代替图标。
-- 侧栏导航只保留文字；搜索、刷新、查询、分页、暂停/播放、复制、关闭、编辑、删除、切换、勾选、电源用图标 + `accessible-label`。
-- 键盘焦点用背景或 `Theme.edge-strong` 表达；不用蓝色描边，不用 2px 焦点边框。
-- 字段文字垂直居中；label/input/button 同行对齐、同高；`Field` 无标签时 `spacing` 为 0。
-- 动效 120–180ms；页面切换 cross-fade；分段选中底块滑动；实例管理整卡可点并展开；图表尊重 reduced motion。
-- 一次性 `Timer` 必须在 `triggered` 里把 `running` 设回 `false`（或调用 `stop()`）：Slint 的 `Timer` 在 `running` 为真时重复触发，`start()` 只把它置真，不会自己停。
-- 视觉复核用 `output/impeccable-ui-review` 截图；golden 截图需人工批准；`impeccable detect` 只覆盖 web，不能替代 Slint 截图。
+- 图标用 `gpui_kit::component::IconName`（Lucide，ISC；资产随 gpui-kit 提供）；不手绘 `Path`，不用 Unicode 字符或 emoji 代替图标。
+- 侧栏导航展开态为图标 + 文字；仅图标态提供 tooltip；图标动作按钮带可访问名称。
+- 键盘焦点用背景或主题 ring/`edge-strong` 表达；不用蓝色描边，不用 2px 焦点边框。
+- 数字、地址、请求 ID 与日志用主题等宽字体（`theme.mono_font_family`）；标题与说明用系统 UI 字体。
+- 每个页面根元素有稳定 id 与 `test_support()`；窗口测试按 id 查找并断言可见性与状态。
+- 动效只用于 150–250ms 的功能过渡（展开、切换、抽屉）；不做入场编排；尊重 reduced motion。
+- 窗口默认请求 Mica，失败或「降低透明」时使用纯色主题背景；不自行绘制半透明表面。
+- 失败原因、缺失读数与空态如实显示；空态不保留可见但占版面的占位元素。
+- 视觉复核用 GPUI 窗口截图与人工/评审 subagent；`impeccable detect` 只覆盖 web，不适用于 GPUI 原生窗口。
+- 请求诊断、运行日志与总览的账本/日志行使用固定时钟；测试不得用 `Utc::now()`/`Local::now()` 生成「今天」数据。
+- 请求页状态行只写「本页 N 条」；指标卡与图表标题写「所选范围」，失败数大于 0 时用固定错误色。
+- 请求页 KPI 同时保留亿/万缩写与精确值；详情与提示不丢精确总数。
+- 上游故障行提供「查看诊断」跳转（`Failed/Today`）；近期问题有证据的条目可跳请求诊断。
+- 请求页导出 CSV 覆盖当前筛选的全部结果，不是已加载页；设置页导出目录可编辑，留空用默认目录。
+- 语义色映射只在 `app/theme.rs` 保留一份；组件从主题取色，不各自复制。
+- 删除无读方的抽象与空占位模块；需要时再加。
+
+## 桌面测试
+
+- 进程/端口测试使用隔离的进程名与端口；`ProcessName`/`StopProcessName` 不得写成 `pwsh.exe`、`python.exe` 这类通用名，改用测试专用的 `dummy-pwsh.exe`。
+- 进程/端口测试的启动、停止与冲突断言在隔离夹具上运行；测试不依赖机器上其他进程或端口的状态。
+- 桌面测试的账本/日志行使用固定北京时间（如 `noon_ms()`），并调用页面的 `refresh_at(noon)`；测试不依赖墙上时钟。
 
 ## 文档与证据
 
 - 运行过测试、构建或脚本时，记录命令、工作目录、版本或状态、实际结果与未验证范围。
 - 本次回归、既有失败和环境缺失分别报告；不把未跑过的检查写成交付证据。
 - 生成物走生成器；契约夹具用 `python tests/generate_frontend_contract_fixture.py` 重新生成，不手改。
+- 新建或修改文件保持原行尾风格；提交前跑 `python scripts/check_line_endings.py`。
+- 只格式化本票改动的文件；不跑全仓 `cargo fmt --all`，也不格式化其他 crate 或 `rust/`。

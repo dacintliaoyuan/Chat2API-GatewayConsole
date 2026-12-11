@@ -6,14 +6,11 @@
 //! failure.
 
 use serde_json::json;
-use slint::{ComponentHandle, LogicalSize, Model};
 use um_desktop::gateway::ControlToken;
 use um_desktop::login_rounds::{
-    apply_login_rounds, open_round, parse_login_rounds, query_url, read, LoginRoundsApi,
-    LoginRoundsQuery, LoginRoundsView,
+    parse_login_rounds, query_url, read, LoginRoundsApi, LoginRoundsQuery, LoginRoundsView,
 };
 use um_desktop::overview::Tone;
-use um_desktop::ui::*;
 
 fn payload(rounds: serde_json::Value) -> serde_json::Value {
     json!({
@@ -415,159 +412,6 @@ fn a_non_numeric_round_filter_is_reported_before_the_read() {
     )
     .unwrap_err()
     .contains("轮次必须是数字"));
-}
-
-thread_local! {
-    static INIT: std::sync::Once = std::sync::Once::new();
-}
-
-fn window() -> MainWindow {
-    INIT.with(|init| {
-        init.call_once(|| i_slint_backend_testing::init_no_event_loop());
-    });
-    let window = MainWindow::new().expect("create MainWindow");
-    slintplot::register!(window);
-    window.set_page(2);
-    window.window().set_size(LogicalSize::new(1060.0, 720.0));
-    window.show().expect("show MainWindow");
-    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
-    window
-}
-
-#[test]
-fn the_settings_table_shows_rows_in_a_bounded_list() {
-    let rounds: Vec<serde_json::Value> = (1..=200)
-        .map(|round| {
-            json!({
-                "key": format!("run-1:{round}"),
-                "runId": "run-1",
-                "round": round,
-                "state": "completed",
-                "triggerSource": "auth_watch",
-                "driver": "native",
-                "visible": false,
-                "startedAt": 1_765_000_000_000i64,
-                "endedAt": 1_765_000_060_000i64,
-                "submitCount": 1,
-                "outcome": "restored",
-                "reason": "duo_approved",
-                "detail": null,
-                "upstreamStatus": 200,
-                "evidenceVerdict": "valid",
-                "rejectedBeforeExpiryStatus": null,
-            })
-        })
-        .collect();
-    let view = parse_login_rounds(&payload(json!(rounds)), &LoginRoundsQuery::default())
-        .expect("login rounds");
-    let window = window();
-    apply_login_rounds(&window, &view);
-    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
-
-    assert!(window.get_login_rounds_table_visible());
-    assert_eq!(window.get_login_rounds().row_count(), 200);
-    assert!(window.get_login_rounds_empty_text().is_empty());
-    assert!(window.get_login_rounds_status().contains("本页 200 轮"));
-    let row = window
-        .get_login_rounds()
-        .row_data(0)
-        .expect("the first login round");
-    assert_eq!(row.round, "1");
-    assert_eq!(row.state, "已完成");
-    assert_eq!(row.state_tone, 0);
-    assert_eq!(row.mode, "后台");
-    assert_eq!(row.trigger, "后台巡检");
-    assert_eq!(row.submit, "1");
-    assert_eq!(row.outcome, "已恢复");
-    assert_eq!(row.upstream, "HTTP 200 · 有效");
-    assert!(
-        window.get_login_rounds_list_height() > 0.0,
-        "the table needs a viewport"
-    );
-    assert!(
-        window.get_login_rounds_list_height() < 200.0 * window.get_login_rounds_row_height(),
-        "a long history must not render every row"
-    );
-}
-
-#[test]
-fn an_empty_or_failed_read_is_an_empty_state_not_a_table() {
-    let window = window();
-    let empty = parse_login_rounds(&payload(json!([])), &LoginRoundsQuery::default())
-        .expect("empty history");
-    apply_login_rounds(&window, &empty);
-    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
-
-    assert!(!window.get_login_rounds_table_visible());
-    assert_eq!(window.get_login_rounds().row_count(), 0);
-    assert_eq!(window.get_login_rounds_empty_text(), "暂无登录轮次");
-    assert_eq!(window.get_login_rounds_tone(), 3);
-
-    let failed = LoginRoundsView::failed("无法连接本机网关（连接被拒绝）");
-    apply_login_rounds(&window, &failed);
-    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
-
-    assert!(!window.get_login_rounds_table_visible());
-    assert_eq!(window.get_login_rounds().row_count(), 0);
-    assert!(
-        window.get_login_rounds_empty_text().contains("连接被拒绝"),
-        "{}",
-        window.get_login_rounds_empty_text()
-    );
-    assert!(
-        window.get_login_rounds_status().contains("读取失败"),
-        "{}",
-        window.get_login_rounds_status()
-    );
-    assert_eq!(window.get_login_rounds_tone(), 2);
-}
-
-#[test]
-fn activating_a_round_opens_and_closes_its_detail() {
-    let window = window();
-    let view = parse_login_rounds(&payload(json!([round()])), &LoginRoundsQuery::default())
-        .expect("login rounds");
-    apply_login_rounds(&window, &view);
-    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
-
-    open_round(&window, Some(&view), "run-1:3");
-    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
-    assert_eq!(window.get_login_rounds_selected(), "run-1:3");
-    assert!(
-        window.get_login_rounds_detail().contains("run-1"),
-        "{}",
-        window.get_login_rounds_detail()
-    );
-    assert!(
-        window.get_login_rounds_detail().contains("native"),
-        "{}",
-        window.get_login_rounds_detail()
-    );
-
-    open_round(&window, Some(&view), "run-1:3");
-    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
-    assert!(window.get_login_rounds_selected().is_empty());
-    assert!(window.get_login_rounds_detail().is_empty());
-}
-
-#[test]
-fn the_filter_action_reads_the_two_fields() {
-    let window = window();
-    let captured = std::rc::Rc::new(std::cell::RefCell::new(None::<(String, String)>));
-    let sink = captured.clone();
-    window.on_filter_login_rounds(move |round, query| {
-        *sink.borrow_mut() = Some((round.to_string(), query.to_string()));
-    });
-    window.set_login_rounds_round_filter("3".into());
-    window.set_login_rounds_reason_filter("restored".into());
-    window.invoke_filter_login_rounds(
-        window.get_login_rounds_round_filter(),
-        window.get_login_rounds_reason_filter(),
-    );
-    assert_eq!(
-        captured.borrow().clone(),
-        Some(("3".to_string(), "restored".to_string()))
-    );
 }
 
 #[test]

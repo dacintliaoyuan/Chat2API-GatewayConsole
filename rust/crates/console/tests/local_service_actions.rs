@@ -440,19 +440,19 @@ $script:GatewayServiceDescriptors = [ordered]@{
         StartPath = 'fake-start.cmd'; StartArguments = ''
         StartWorkingDirectory = '.'; StartTimeoutSeconds = 10
         StopStrategy = 'Port'
-        StopProcessName = 'pwsh.exe'
+        StopProcessName = 'dummy-pwsh.exe'
         StopCommandLinePattern = '(^|\s)dummy-server\.ps1(\s|$)'
         StopInstanceScript = 'dummy-server.ps1'
         StopIdentities = @([pscustomobject]@{
-            ProcessName = 'pwsh.exe'
+            ProcessName = 'dummy-pwsh.exe'
             CommandLinePattern = '(^|\s)dummy-server\.ps1(\s|$)'
             InstanceScript = 'dummy-server.ps1'
             ForeignArgumentPatterns = @()
         })
-        OwnerProcessName = 'pwsh.exe'
+        OwnerProcessName = 'dummy-pwsh.exe'
         OwnerCommandLinePattern = 'dummy-server\.ps1'
         OwnerIdentities = @([pscustomobject]@{
-            ProcessName = 'pwsh.exe'
+            ProcessName = 'dummy-pwsh.exe'
             CommandLinePattern = 'dummy-server\.ps1'
         })
         DesiredStateTracked = $false
@@ -520,7 +520,7 @@ fn real_runtime_repo(temp: &TempDataDir, port: u16) -> PathBuf {
     .expect("foreign server");
     std::fs::write(
         root.join("fake-start.cmd"),
-        format!("@echo off\r\nstart \"\" /b pwsh -NoProfile -File \"%~dp0dummy-server.ps1\" -Port {port}\r\n"),
+        format!("@echo off\r\nif not exist \"%~dp0pwsh-home\" xcopy /E /I /Q /Y \"%ProgramFiles%\\PowerShell\\7\" \"%~dp0pwsh-home\" >nul\r\nren \"%~dp0pwsh-home\\pwsh.exe\" dummy-pwsh.exe\r\nstart \"\" /b \"%~dp0pwsh-home\\dummy-pwsh.exe\" -NoProfile -File \"%~dp0dummy-server.ps1\" -Port {port}\r\n"),
     )
     .expect("start script");
     root
