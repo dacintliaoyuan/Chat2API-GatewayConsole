@@ -1,0 +1,655 @@
+//! Window-level tests for the overview page (#170).
+//!
+//! The page is mounted on a real GPUI window. The fake probe answers `/health`
+//! and the instance ledger is a temp file, so the cards, pulse strip and chart
+//! are exercised without a live gateway. The 3-second restart confirmation uses
+//! the test scheduler's clock, not a real sleep.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::TempDir;
+use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    px, size, AnyWindowHandle, AppContext, Context, Entity, TestAppContext, VisualTestContext,
+    Window,
+};
+use serde_json::{json, Value};
+
+use um_desktop::account::{AuthAdmin, AuthStatus, Credentials, LoadOutcome, VerifyReport};
+use um_desktop::app::pages::overview::{OverviewPage, OverviewSources};
+use um_desktop::app::pages::Page;
+use um_desktop::app::services::Services;
+use um_desktop::app::{ConsoleApp, RequestPreset};
+use um_desktop::config::{DesktopConfig, RequestResult, TimeRange};
+use um_desktop::gateway::{
+    ControlToken, GatewayState, GatewayStatus, InstancePaths, Ownership,
+};
+use um_desktop::overview::Probe;
+use um_desktop::recent_issues::LoginRoundsReader;
+
+struct FakeProbe {
+    health: Result<Value, String>,
+}
+
+impl Probe for FakeProbe {
+    fn get_json(&self, _url: &str) -> Result<Value, String> {
+        self.health.clone()
+    }
+}
+
+struct FakeAuth;
+
+impl AuthAdmin for FakeAuth {
+    fn read_status(&self, _base_url: &str, _token: &ControlToken) -> Result<AuthStatus, String> {
+        Err("fixture: 认证状态不参与本测试".to_string())
+    }
+
+    fn verify(&self, _base_url: &str, _token: &ControlToken) -> Result<VerifyReport, String> {
+        Err("fixture: 核验不参与本测试".to_string())
+    }
+
+    fn start_visible_login(
+        &self,
+        _base_url: &str,
+        _token: &ControlToken,
+    ) -> Result<AuthStatus, String> {
+        Err("fixture: 登录不参与本测试".to_string())
+    }
+}
+
+struct FakeLoginRounds;
+
+impl LoginRoundsReader for FakeLoginRounds {
+    fn read_rounds(&self, _base_url: &str, _token: &str) -> Result<Value, String> {
+        Ok(json!({"status": "ok", "rounds": []}))
+    }
+}
+
+fn sources(health: Result<Value, String>) -> OverviewSources {
+    OverviewSources {
+        probe: Arc::new(FakeProbe { health }),
+        auth: Arc::new(FakeAuth),
+        login_rounds: Arc::new(FakeLoginRounds),
+    }
+}
+
+fn services(dir: &TempDir, credentials: LoadOutcome) -> Arc<Services> {
+    let paths = InstancePaths::under(dir.path());
+    let status = GatewayStatus {
+        state: GatewayState::Stopped,
+        port: 7999,
+        base_url: paths.base_url(7999),
+        supervision_log: paths.supervision_log.clone(),
+    };
+    Arc::new(Services::new(
+        paths,
+        None,
+        DesktopConfig::default(),
+        credentials,
+        Arc::new(Mutex::new(status)),
+        Arc::new(Mutex::new(None)),
+    ))
+}
+
+fn open_page(
+    cx: &mut TestAppContext,
+    services: Arc<Services>,
+    sources: OverviewSources,
+) -> (VisualTestContext, Entity<OverviewPage>) {
+    let mut page = None;
+    let build = |window: &mut Window, cx: &mut Context<Root>| {
+        let entity = cx.new(|cx| OverviewPage::new_with_sources(cx, services.clone(), sources));
+        page = Some(entity.clone());
+        Root::new(entity, window, cx)
+    };
+    let window = cx.open_window(size(px(1060.), px(1600.)), build);
+    let handle: AnyWindowHandle = window.into();
+    (
+        VisualTestContext::from_window(handle, cx),
+        page.expect("the window ran its page builder"),
+    )
+}
+
+fn open_console(
+    cx: &mut TestAppContext,
+    services: Arc<Services>,
+) -> (VisualTestContext, Entity<ConsoleApp>) {
+    let mut app = None;
+    let build = |window: &mut Window, cx: &mut Context<Root>| {
+        let entity = cx.new(|cx| ConsoleApp::new(window, cx, services.clone()));
+        app = Some(entity.clone());
+        Root::new(entity, window, cx)
+    };
+    let window = cx.open_window(size(px(1060.), px(1600.)), build);
+    let handle: AnyWindowHandle = window.into();
+    (
+        VisualTestContext::from_window(handle, cx),
+        app.expect("the window ran the console builder"),
+    )
+}
+
+fn noon_ms() -> i64 {
+    use chrono::TimeZone;
+    chrono::FixedOffset::east_opt(8 * 3600)
+        .expect("valid Beijing offset")
+        .with_ymd_and_hms(2026, 12, 10, 12, 0, 0)
+        .single()
+        .expect("fixed Beijing noon")
+        .timestamp_millis()
+}
+
+fn beijing(now: i64) -> String {
+    use chrono::TimeZone;
+    chrono::FixedOffset::east_opt(8 * 3600)
+        .expect("valid Beijing offset")
+        .timestamp_millis_opt(now)
+        .single()
+        .expect("fixed Beijing noon")
+        .to_rfc3339()
+}
+
+fn read(cx: &mut TestAppContext, page: &Entity<OverviewPage>) {
+    page.update(cx, |page, cx| page.refresh_at(noon_ms(), cx));
+    cx.run_until_parked();
+}
+
+fn render(window: &mut VisualTestContext) {
+    window.update(|window, cx| window.render_frame(cx));
+}
+
+fn label(window: &mut VisualTestContext, id: &'static str) -> Option<String> {
+    window.update(|window, _| window.find(id).label().map(str::to_string))
+}
+
+fn visible(window: &mut VisualTestContext, id: &'static str) -> bool {
+    window.update(|window, _| window.find(id).visible())
+}
+
+fn click(window: &mut VisualTestContext, id: &'static str) {
+    window.update(|window, cx| window.click(id, cx));
+}
+
+fn press(window: &mut VisualTestContext, key: &str) {
+    window.update(|window, cx| window.press(key, cx));
+}
+
+fn health(authentication: Value, recovery: Value, watch: Value) -> Value {
+    json!({
+        "status": "ok",
+        "models": 3,
+        "authentication": authentication,
+        "upstream": {"name": "UM"},
+        "upstream_reachability": {"state": "ok", "upstream_status": 200},
+        "recovery": recovery,
+        "watch": watch,
+    })
+}
+
+fn ledger_row(at: &str, status: &str, model: &str, request_id: &str) -> Value {
+    json!({
+        "time": at,
+        "service": "chat2api",
+        "model": model,
+        "stream": true,
+        "status": status,
+        "input_tokens": 10,
+        "output_tokens": 2,
+        "cached_input_tokens": 0,
+        "cache_report_status": "reported",
+        "reasoning_tokens": 0,
+        "total_tokens": 12,
+        "estimated": false,
+        "duration_ms": 1200,
+        "first_token_ms": 100,
+        "usage_source": "upstream",
+        "protocol": "chat",
+        "key_id": null,
+        "request_id": request_id,
+        "attribution": "absent",
+    })
+}
+
+fn write_ledger(dir: &TempDir, rows: &[Value]) -> std::path::PathBuf {
+    let ledger = dir.path().join("instance").join("usage.jsonl");
+    std::fs::create_dir_all(ledger.parent().expect("ledger parent")).expect("create instance");
+    let lines = rows
+        .iter()
+        .map(|row| format!("{row}\n"))
+        .collect::<String>();
+    std::fs::write(&ledger, lines).expect("write ledger");
+    ledger
+}
+
+#[gpui_kit::test]
+fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-cards");
+    let services = services(&dir, LoadOutcome::Missing);
+    let success = health(
+        json!({"state": "valid", "label": "someone@um.edu.mo"}),
+        json!({"state": "idle"}),
+        json!({"rounds": 2}),
+    );
+    let (mut window, page) = open_page(cx, services.clone(), sources(Ok(success)));
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(label(&mut window, "overview-status-gateway-value").as_deref(), Some("运行中"));
+    assert_eq!(label(&mut window, "overview-status-auth-value").as_deref(), Some("已登录"));
+    assert_eq!(label(&mut window, "overview-status-upstream-value").as_deref(), Some("可达"));
+    assert_eq!(
+        label(&mut window, "overview-address-base").as_deref(),
+        Some("http://127.0.0.1:7999")
+    );
+    assert_eq!(
+        label(&mut window, "overview-address-v1").as_deref(),
+        Some("http://127.0.0.1:7999/v1")
+    );
+
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(Err("连接被拒绝".into())),
+    );
+    read(cx, &page);
+    render(&mut window);
+    assert_eq!(label(&mut window, "overview-status-gateway-value").as_deref(), Some("不可用"));
+    assert_eq!(label(&mut window, "overview-status-auth-value").as_deref(), Some("尚未登录"));
+    assert_eq!(label(&mut window, "overview-status-upstream-value").as_deref(), Some("未知"));
+    assert!(
+        label(&mut window, "overview-status-gateway-detail")
+            .unwrap_or_default()
+            .contains("连接被拒绝"),
+        "网关失败原因必须留在卡片上"
+    );
+    assert!(visible(&mut window, "overview-restart-gateway"));
+
+    let missing = health(
+        json!({"state": "missing"}),
+        json!({"state": "idle"}),
+        json!({"rounds": 0}),
+    );
+    let (mut window, page) = open_page(cx, services, sources(Ok(missing)));
+    read(cx, &page);
+    render(&mut window);
+    assert_eq!(label(&mut window, "overview-status-auth-value").as_deref(), Some("尚未登录"));
+    assert_eq!(label(&mut window, "overview-login-dot").as_deref(), Some("尚未登录"));
+    assert!(visible(&mut window, "overview-configure-account"));
+}
+
+#[gpui_kit::test]
+fn the_maintenance_menu_confirms_destructive_actions_and_opens_records(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-maintenance");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    let health = health(
+        json!({"state": "valid"}),
+        json!({"state": "idle"}),
+        json!({"rounds": 0}),
+    );
+    let (mut window, page) = open_page(cx, services, sources(Ok(health)));
+    read(cx, &page);
+    render(&mut window);
+
+    click(&mut window, "overview-maintenance-toggle-button");
+    render(&mut window);
+    assert!(visible(&mut window, "overview-maintenance-menu"));
+    click(&mut window, "overview-maintenance-action-4-button");
+    render(&mut window);
+    assert!(
+        window.update(|window, _| window.try_find("overview-maintenance-confirm-4").is_some()),
+        "破坏性动作必须先进入确认态"
+    );
+    click(&mut window, "overview-maintenance-cancel-4-button");
+    render(&mut window);
+    assert!(
+        window.update(|window, _| window.try_find("overview-maintenance-confirm-4").is_none()),
+        "取消确认必须恢复原菜单"
+    );
+
+    click(&mut window, "overview-maintenance-records-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(
+        window
+            .update(|window, _| window
+                .try_find("overview-maintenance-records-panel")
+                .is_some()),
+        "维护记录面板必须能打开"
+    );
+}
+
+#[gpui_kit::test]
+fn address_chips_follow_the_current_gateway_port(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-address");
+    let services = services(&dir, LoadOutcome::Missing);
+    let health = health(
+        json!({"state": "valid"}),
+        json!({"state": "idle"}),
+        json!({"rounds": 0}),
+    );
+    let (mut window, page) = open_page(cx, services.clone(), sources(Ok(health)));
+    read(cx, &page);
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "overview-address-base").as_deref(),
+        Some("http://127.0.0.1:7999")
+    );
+
+    services.set_port(8123);
+    page.update(cx, |page, cx| page.refresh_at(noon_ms(), cx));
+    cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "overview-address-base").as_deref(),
+        Some("http://127.0.0.1:8123")
+    );
+    assert_eq!(
+        label(&mut window, "overview-address-v1").as_deref(),
+        Some("http://127.0.0.1:8123/v1")
+    );
+}
+
+#[gpui_kit::test]
+fn gateway_restart_needs_a_second_click_and_cancels_after_three_seconds(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-restart");
+    let services = services(&dir, LoadOutcome::Missing);
+    let (mut window, page) = open_page(
+        cx,
+        services,
+        sources(Err("连接被拒绝".into())),
+    );
+    read(cx, &page);
+    render(&mut window);
+
+    click(&mut window, "overview-restart-gateway-button");
+    render(&mut window);
+    assert!(visible(&mut window, "overview-restart-confirm-button"));
+    assert!(visible(&mut window, "overview-restart-cancel-button"));
+    assert_eq!(
+        label(&mut window, "overview-restart-countdown").as_deref(),
+        Some("3 秒内再次点击确认")
+    );
+
+    window.cx.executor().advance_clock(Duration::from_secs(1));
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "overview-restart-countdown").as_deref(),
+        Some("2 秒内再次点击确认")
+    );
+
+    window.cx.executor().advance_clock(Duration::from_secs(2));
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(
+        window
+            .update(|window, _| window.try_find("overview-restart-confirm-button").is_none()),
+        "三秒后确认态必须自动取消"
+    );
+    assert!(visible(&mut window, "overview-restart-gateway"));
+
+    click(&mut window, "overview-restart-gateway-button");
+    render(&mut window);
+    click(&mut window, "overview-restart-cancel-button");
+    render(&mut window);
+    assert!(
+        window
+            .update(|window, _| window.try_find("overview-restart-confirm-button").is_none()),
+        "取消后恢复原按钮"
+    );
+
+    click(&mut window, "overview-restart-gateway-button");
+    render(&mut window);
+    click(&mut window, "overview-restart-confirm-button");
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "overview-restart-status").as_deref(),
+        Some("正在重启…")
+    );
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(
+        label(&mut window, "overview-restart-failed")
+            .unwrap_or_default()
+            .contains("网关监督不可用"),
+        "没有监督对象时必须显示失败原因"
+    );
+}
+
+#[gpui_kit::test]
+fn the_pulse_strip_never_invents_a_zero_for_missing_readings(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-pulse");
+    let services = services(
+        &dir,
+        LoadOutcome::Loaded(Credentials {
+            account: "someone@um.edu.mo".to_string(),
+            password: "secret".to_string(),
+        }),
+    );
+    let health = health(
+        json!({"state": "valid", "label": "someone@um.edu.mo"}),
+        json!({"state": "waiting", "next_attempt_epoch": 1700000000.0}),
+        json!({"rounds": 3, "thread_alive": true}),
+    );
+    let (mut window, page) = open_page(cx, services, sources(Ok(health)));
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(label(&mut window, "overview-pulse-inflight").as_deref(), Some("未知"));
+    assert_eq!(label(&mut window, "overview-pulse-first-token").as_deref(), Some("暂无"));
+    assert_eq!(label(&mut window, "overview-pulse-speed").as_deref(), Some("暂无"));
+    assert_eq!(
+        label(&mut window, "overview-pulse-recovery").as_deref(),
+        Some("等待自动重登")
+    );
+    assert!(
+        label(&mut window, "overview-pulse-watch")
+            .unwrap_or_default()
+            .contains("3 轮")
+    );
+    assert_eq!(label(&mut window, "overview-pulse-queue").as_deref(), Some("暂无"));
+}
+
+#[gpui_kit::test]
+fn the_usage_chart_switches_metric_and_mode_and_pins_a_bucket(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-chart");
+    let services = services(&dir, LoadOutcome::Missing);
+    let ledger = write_ledger(
+        &dir,
+        &[ledger_row(
+            &beijing(noon_ms()),
+            "ok",
+            "fixture-model",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )],
+    );
+    assert!(ledger.exists());
+    let health = health(
+        json!({"state": "valid"}),
+        json!({"state": "idle"}),
+        json!({"rounds": 1}),
+    );
+    let (mut window, page) = open_page(cx, services, sources(Ok(health)));
+    read(cx, &page);
+    render(&mut window);
+
+    assert!(visible(&mut window, "overview-chart-bucket-0"));
+    assert!(
+        label(&mut window, "overview-chart-readout")
+            .unwrap_or_default()
+            .contains("Token")
+    );
+
+    click(&mut window, "overview-chart-metric-requests-button");
+    render(&mut window);
+    assert!(
+        label(&mut window, "overview-chart-readout")
+            .unwrap_or_default()
+            .contains("请求")
+    );
+
+    click(&mut window, "overview-chart-bucket-0");
+    render(&mut window);
+    assert!(visible(&mut window, "overview-chart-pinned"));
+    assert!(
+        label(&mut window, "overview-chart-pinned")
+            .unwrap_or_default()
+            .starts_with("已固定")
+    );
+
+    click(&mut window, "overview-chart-mode-line-button");
+    render(&mut window);
+    assert!(visible(&mut window, "overview-chart-line-point-0"));
+
+    click(&mut window, "overview-chart");
+    render(&mut window);
+    let before = label(&mut window, "overview-chart-pinned").unwrap_or_default();
+    press(&mut window, "right");
+    render(&mut window);
+    let after = label(&mut window, "overview-chart-pinned").unwrap_or_default();
+    assert_ne!(before, after, "左右方向键必须切换固定时段");
+}
+
+#[gpui_kit::test]
+fn the_recent_issue_evidence_opens_requests_with_the_preset(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-evidence");
+    write_ledger(
+        &dir,
+        &[ledger_row(
+            &beijing(noon_ms()),
+            "upstream_unavailable",
+            "fixture-model",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        )],
+    );
+    let services = services(&dir, LoadOutcome::Missing);
+    let (mut window, app) = open_console(cx, services);
+    window.cx.run_until_parked();
+    window.update(|_, cx| app.update(cx, |app, cx| app.refresh_overview_at(noon_ms(), cx)));
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert!(visible(&mut window, "overview-issue-evidence-0"));
+    click(&mut window, "overview-issue-evidence-0");
+    render(&mut window);
+
+    assert_eq!(window.update(|_, cx| app.read(cx).page()), Page::Requests);
+    assert_eq!(
+        window.update(|_, cx| app.read(cx).requests_preset(cx)),
+        Some(RequestPreset {
+            result: RequestResult::Failed,
+            range: TimeRange::Today,
+        })
+    );
+}
+
+#[gpui_kit::test]
+fn the_upstream_fault_rows_open_requests_with_the_failed_preset(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-fault-diagnose");
+    let services = services(&dir, LoadOutcome::Missing);
+    let faults = services.paths.upstream_faults.clone();
+    std::fs::create_dir_all(faults.parent().expect("fault parent")).expect("fault dir");
+    std::fs::write(
+        &faults,
+        json!({
+            "active": {
+                "classification": "timeout",
+                "failures": 1,
+                "started_epoch": 1765000000.0,
+                "last_epoch": 1765000100.0,
+                "source": "business_request"
+            },
+            "history": [{
+                "classification": "upstream_5xx",
+                "failures": 2,
+                "started_epoch": 1764990000.0,
+                "last_epoch": 1764990100.0,
+                "recovered_epoch": 1764990200.0,
+                "recovery_source": "background_probe",
+                "source": "business_request",
+                "upstream_status": 502
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write fault record");
+    let (mut window, app) = open_console(cx, services);
+    window.cx.run_until_parked();
+    window.update(|_, cx| app.update(cx, |app, cx| app.refresh_overview_at(noon_ms(), cx)));
+    window.cx.run_until_parked();
+    render(&mut window);
+    window.update(|window, cx| {
+        window.scroll(
+            "page-overview-scroll",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-1600.))),
+            cx,
+        );
+    });
+    render(&mut window);
+
+    assert!(visible(&mut window, "overview-fault-active-diagnose"));
+    assert!(visible(&mut window, "overview-fault-diagnose-0"));
+    click(&mut window, "overview-fault-diagnose-0");
+    render(&mut window);
+
+    assert_eq!(window.update(|_, cx| app.read(cx).page()), Page::Requests);
+    assert_eq!(
+        window.update(|_, cx| app.read(cx).requests_preset(cx)),
+        Some(RequestPreset {
+            result: RequestResult::Failed,
+            range: TimeRange::Today,
+        })
+    );
+}
+
+#[gpui_kit::test]
+fn the_first_read_shows_skeletons_instead_of_a_full_page_spinner(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-skeleton");
+    let services = services(&dir, LoadOutcome::Missing);
+    let health = health(
+        json!({"state": "valid"}),
+        json!({"state": "idle"}),
+        json!({"rounds": 0}),
+    );
+    let (mut window, page) = open_page(cx, services, sources(Ok(health)));
+    render(&mut window);
+
+    assert!(visible(&mut window, "overview-status-gateway-skeleton"));
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-skeleton").as_deref(),
+        Some("正在读取…")
+    );
+    assert!(
+        window.update(|window, _| window.try_find("page-overview-spinner").is_none()),
+        "首次加载不应整页转圈"
+    );
+
+    read(cx, &page);
+    render(&mut window);
+    assert!(
+        window.update(|window, _| window.try_find("overview-status-gateway-skeleton").is_none())
+    );
+}

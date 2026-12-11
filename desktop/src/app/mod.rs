@@ -1,0 +1,540 @@
+//! The GPUI console shell: six pages, the two-group sidebar and the app-wide
+//! services. Later tickets replace the placeholder page bodies only.
+
+pub mod components;
+pub mod notify;
+pub mod pages;
+pub mod services;
+pub mod shell;
+pub mod theme;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::{
+    div, AnyView, AnyWindowHandle, App, Context, IntoElement, ParentElement, Render, Styled,
+    Subscription, Window,
+};
+
+use crate::account::{AuthAdmin as _, AuthStatus, HttpAuthAdmin};
+use crate::config::{self, AutoRefresh, RequestResult, SidebarMode, TimeRange};
+use crate::gateway::StopReason;
+use crate::shell::{ShellAction, ShellEvent, ShellState};
+use pages::{HelpPage, LogsPage, ModelsPage, OverviewPage, Page, RequestsPage, SettingsPage};
+use services::Services;
+use shell::Sidebar;
+
+/// A request-page preset used by the overview failure signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestPreset {
+    pub result: RequestResult,
+    pub range: TimeRange,
+}
+
+/// Where the settings page should put its initial focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsFocus {
+    None,
+    Account,
+}
+
+/// One appearance change the settings page made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsEvent {
+    /// The saved default rail mode changed.
+    SidebarMode(SidebarMode),
+    /// A theme, accent or transparency change needs a shell re-render.
+    AppearanceChanged,
+}
+
+pub struct ConsoleApp {
+    services: Arc<Services>,
+    page: Page,
+    sidebar_collapsed: bool,
+    pages: Vec<AnyView>,
+    _overview: gpui_kit::Entity<OverviewPage>,
+    requests: gpui_kit::Entity<RequestsPage>,
+    settings: gpui_kit::Entity<SettingsPage>,
+    notifications: notify::NotificationTracker,
+    shell: ShellState,
+    window_handle: Option<AnyWindowHandle>,
+    #[cfg(windows)]
+    tray: Option<crate::tray::Tray>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ConsoleApp {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, services: Arc<Services>) -> Self {
+        let config = services.config_snapshot();
+        theme::apply_appearance(&config, window, cx);
+
+        let overview = cx.new(|cx| OverviewPage::new(cx, services.clone()));
+        let requests = cx.new(|cx| RequestsPage::new(cx, services.clone()));
+        let logs = cx.new(|cx| LogsPage::new(cx, services.clone()));
+        let models = cx.new(|cx| ModelsPage::new(cx, services.clone()));
+        let settings_page = cx.new(|cx| SettingsPage::new(cx, services.clone()));
+        let help = cx.new(|cx| HelpPage::new(cx, services.clone()));
+
+        let pages: Vec<AnyView> = vec![
+            overview.clone().into(),
+            requests.clone().into(),
+            logs.clone().into(),
+            models.clone().into(),
+            settings_page.clone().into(),
+            help.clone().into(),
+        ];
+
+        let sidebar_collapsed = config.settings.sidebar == crate::config::SidebarMode::IconsOnly;
+        let mut app = Self {
+            services,
+            page: Page::Overview,
+            sidebar_collapsed,
+            pages,
+            _overview: overview.clone(),
+            requests,
+            settings: settings_page.clone(),
+            notifications: notify::NotificationTracker::new(),
+            shell: ShellState::new(),
+            window_handle: Some(window.window_handle()),
+            #[cfg(windows)]
+            tray: None,
+            _subscriptions: Vec::new(),
+        };
+
+        let configure = cx.subscribe_in(
+            &overview,
+            window,
+            |this, _, event: &pages::overview::PageEvent, window, cx| match event {
+                pages::overview::PageEvent::ConfigureAccount => {
+                    this.navigate_to_settings(SettingsFocus::Account, window, cx);
+                }
+                pages::overview::PageEvent::OpenRequests(preset) => {
+                    this.navigate_to_requests(Some(*preset), window, cx);
+                }
+            },
+        );
+        app._subscriptions.push(configure);
+
+        let settings_events = cx.subscribe_in(
+            &settings_page,
+            window,
+            |this, _, event: &SettingsEvent, _window, cx| {
+                if let SettingsEvent::SidebarMode(mode) = event {
+                    this.sidebar_collapsed = *mode == SidebarMode::IconsOnly;
+                }
+                cx.notify();
+            },
+        );
+        app._subscriptions.push(settings_events);
+
+        let weak = cx.entity().downgrade();
+        let appearance = window.observe_window_appearance(move |window, cx| {
+            if let Some(this) = weak.upgrade() {
+                this.update(cx, |this, cx| {
+                    let config = this.services.config_snapshot();
+                    if config.theme == crate::config::ThemeMode::System {
+                        theme::apply_theme_mode(config.theme, Some(window), cx);
+                    }
+                });
+            }
+        });
+        app._subscriptions.push(appearance);
+
+        overview.update(cx, |page, cx| page.start(cx));
+        app.requests.update(cx, |page, cx| page.start(cx));
+        logs.update(cx, |page, cx| page.start(cx));
+        models.update(cx, |page, cx| page.start(cx));
+        app.settings.update(cx, |page, cx| page.start(cx));
+        help.update(cx, |page, cx| page.start(cx));
+        app.start_notifications(cx);
+
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            if let Some(this) = weak.upgrade() {
+                this.update(cx, |this, _| {
+                    this.shell_action(ShellEvent::CloseRequested);
+                    this.services.set_paused(true);
+                });
+            }
+            cx.hide();
+            native_window_visibility(false);
+            false
+        });
+
+        app
+    }
+
+    pub fn services(&self) -> Arc<Services> {
+        Arc::clone(&self.services)
+    }
+
+    pub fn page(&self) -> Page {
+        self.page
+    }
+
+    pub fn set_page(&mut self, page: Page, _window: &mut Window, cx: &mut Context<Self>) {
+        self.set_page_inner(page, cx);
+    }
+
+    fn set_page_inner(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        self.services.bump_refresh();
+        // The settings page is constructed before the supervised gateway has
+        // created its control token. Re-read on every navigation so its account
+        // and access rows reflect the current gateway instead of the first-open
+        // "token missing / gateway not running" snapshot.
+        if page == Page::Settings {
+            self.settings.update(cx, |page, cx| page.refresh_now(cx));
+        }
+        cx.notify();
+    }
+
+    pub fn navigate(&mut self, page: Page, _window: &mut Window, cx: &mut Context<Self>) {
+        self.set_page_inner(page, cx);
+    }
+
+    pub fn requests_preset(&self, cx: &App) -> Option<RequestPreset> {
+        self.requests.read(cx).preset()
+    }
+
+    /// Refreshes the overview at a fixed epoch; the overview page test uses a
+    /// Beijing noon so the read cannot straddle midnight.
+    pub fn refresh_overview_at(&mut self, now: i64, cx: &mut Context<Self>) {
+        self._overview
+            .update(cx, |page, cx| page.refresh_at(now, cx));
+    }
+
+    pub fn navigate_to_requests(
+        &mut self,
+        preset: Option<RequestPreset>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(preset) = preset {
+            self.requests
+                .update(cx, |page, cx| page.apply_preset(preset, cx));
+        }
+        self.set_page(Page::Requests, window, cx);
+    }
+
+    pub fn navigate_to_settings(
+        &mut self,
+        focus: SettingsFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.update(cx, |page, cx| match focus {
+            SettingsFocus::None => {}
+            SettingsFocus::Account => page.focus_account(cx),
+        });
+        self.set_page(Page::Settings, window, cx);
+    }
+
+    pub fn toggle_sidebar(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_sidebar_inner(cx);
+    }
+
+    fn toggle_sidebar_inner(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        cx.notify();
+    }
+
+    fn cycle_auto_refresh(&mut self, cx: &mut Context<Self>) {
+        let mut config = self.services.config_snapshot();
+        config.settings.auto_refresh = match config.settings.auto_refresh {
+            AutoRefresh::Five => AutoRefresh::Fifteen,
+            AutoRefresh::Fifteen => AutoRefresh::Thirty,
+            AutoRefresh::Thirty => AutoRefresh::Sixty,
+            AutoRefresh::Sixty => AutoRefresh::Off,
+            AutoRefresh::Off => AutoRefresh::Five,
+        };
+        if let Some(path) = self.services.config_path.as_deref() {
+            let _ = config::save_to(path, &config);
+        }
+        self.services.store_config(&config);
+        self.services.bump_refresh();
+        cx.notify();
+    }
+
+    pub fn sidebar_collapsed(&self) -> bool {
+        self.sidebar_collapsed
+    }
+
+    pub fn effective_collapsed(&self, window: &Window) -> bool {
+        shell::effective_collapsed(self.sidebar_collapsed, window.viewport_size().width)
+    }
+
+    /// Applies one shell event to the window/tray state machine. Kept pure so
+    /// the GPUI window test can verify the event-to-action mapping without a
+    /// native tray.
+    pub fn shell_action(&mut self, event: ShellEvent) -> ShellAction {
+        self.shell.apply(event)
+    }
+
+    pub fn shell_state(&self) -> &ShellState {
+        &self.shell
+    }
+
+    /// Applies the page-refresh pause that belongs to one shell action.
+    pub fn apply_shell_pause(&mut self, action: ShellAction) {
+        match action {
+            ShellAction::HideWindow => self.services.set_paused(true),
+            ShellAction::ShowWindow => self.services.set_paused(false),
+            ShellAction::Quit => {}
+        }
+    }
+
+    pub fn settings_focus(&self, cx: &App) -> SettingsFocus {
+        self.settings.read(cx).focus()
+    }
+
+    /// The close/show/quit side effects for one shell event.
+    pub fn handle_shell_event(
+        &mut self,
+        event: ShellEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ShellAction {
+        let action = self.shell_action(event);
+        self.apply_shell_pause(action);
+        match action {
+            ShellAction::HideWindow => {
+                cx.hide();
+                native_window_visibility(false);
+            }
+            ShellAction::ShowWindow => {
+                cx.activate(true);
+                native_window_visibility(true);
+            }
+            ShellAction::Quit => self.request_quit(cx),
+        }
+        action
+    }
+
+    /// Stops this instance's gateway before quitting the app.
+    pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        if self.shell.quitting() {
+            return;
+        }
+        let supervisor = Arc::clone(&self.services.supervisor);
+        let status = Arc::clone(&self.services.gateway);
+        cx.spawn(async move |this, cx| {
+            let stopped = cx
+                .background_spawn(async move {
+                    let mut guard = supervisor
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard
+                        .as_mut()
+                        .map(|supervisor| supervisor.stop(StopReason::UserRequested))
+                })
+                .await;
+            if let Some(stopped) = stopped {
+                *status
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = stopped;
+            }
+            this.update(cx, |_, cx| cx.quit()).ok();
+        })
+        .detach();
+    }
+
+    /// Posts one auth notification when the hidden window needs the operator.
+    ///
+    /// The tracker keeps the same state from posting twice. A routine automatic
+    /// re-login returns `None`, so only a manual takeover or a Duo wait reaches
+    /// the Windows notification center.
+    pub fn handle_auth_notification(
+        &mut self,
+        auth: &AuthStatus,
+        paused: bool,
+        cx: &mut App,
+    ) -> Option<notify::Notification> {
+        let notification = self.notifications.update(auth, paused)?;
+        cx.show_system_notification(notification.system());
+        Some(notification)
+    }
+
+    /// Polls the auth state at a low frequency while the window is hidden.
+    fn start_notifications(&mut self, cx: &mut Context<Self>) {
+        let services = Arc::clone(&self.services);
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let Some(entity) = this.upgrade() else {
+                break;
+            };
+            if !services.paused() {
+                continue;
+            }
+            let token = match services.control_token() {
+                Ok(token) => token,
+                Err(_) => continue,
+            };
+            let base = services.base_url();
+            let auth = HttpAuthAdmin::new();
+            let read = cx
+                .background_spawn(async move { auth.read_status(&base, &token) })
+                .await;
+            let Ok(status) = read else {
+                continue;
+            };
+            let _ = entity.update(cx, |app, cx| {
+                app.handle_auth_notification(&status, true, cx);
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(windows)]
+    pub fn attach_tray(&mut self, tray: crate::tray::Tray, cx: &mut Context<Self>) {
+        self.tray = Some(tray);
+        self.poll_tray(cx);
+    }
+
+    #[cfg(windows)]
+    fn poll_tray(&mut self, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            let Some(this) = weak.upgrade() else {
+                break;
+            };
+            let quitting = this.update(cx, |this, _| this.shell.quitting());
+            if quitting {
+                this.update(cx, |this, _| {
+                    if let Some(tray) = this.tray.take() {
+                        tray.remove();
+                    }
+                });
+                break;
+            }
+            let flag = this.update(cx, |this, _| {
+                this.tray.as_ref().and_then(|tray| tray.pump())
+            });
+            let Some(flag) = flag else {
+                continue;
+            };
+            let Some(window) = this.update(cx, |this, _| this.window_handle) else {
+                continue;
+            };
+            let _ = window.update(cx, |_, window, cx| match flag {
+                crate::tray::SHOW => {
+                    cx.activate(true);
+                    native_window_visibility(true);
+                    window.activate_window();
+                    this.update(cx, |this, _| {
+                        this.shell_action(ShellEvent::TrayShow);
+                        this.services.set_paused(false);
+                    });
+                }
+                crate::tray::QUIT => {
+                    this.update(cx, |this, cx| this.request_quit(cx));
+                }
+                _ => {}
+            });
+        })
+        .detach();
+    }
+}
+
+/// GPUI's Windows platform `hide()` is a no-op; the native window still has to
+/// be hidden for the tray to own the app while it keeps serving.
+#[cfg(windows)]
+fn native_window_visibility(visible: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW,
+    };
+
+    unsafe {
+        // The native window title is the app identity, not the custom title
+        // bar's label. Find GPUI's window class instead; the class is unique
+        // to this process and also finds the window while it is hidden.
+        let Ok(hwnd) = FindWindowW(
+            windows::core::w!("Zed::Window"),
+            windows::core::PCWSTR::null(),
+        ) else {
+            return;
+        };
+        if hwnd.0.is_null() {
+            return;
+        }
+        let _ = ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+        if visible {
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn native_window_visibility(_visible: bool) {}
+
+impl Render for ConsoleApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let collapsed = self.effective_collapsed(window);
+        let config = self.services.config_snapshot();
+        let surface = theme::shell_surface(&config, cx);
+        let weak = cx.entity().downgrade();
+        let on_toggle = move |_window: &mut Window, cx: &mut App| {
+            if let Some(this) = weak.upgrade() {
+                this.update(cx, |this, cx| this.toggle_sidebar_inner(cx));
+            }
+        };
+        let weak = cx.entity().downgrade();
+        let on_select = move |page: Page, _window: &mut Window, cx: &mut App| {
+            if let Some(this) = weak.upgrade() {
+                this.update(cx, |this, cx| this.set_page_inner(page, cx));
+            }
+        };
+
+        let weak = cx.entity().downgrade();
+        let on_cycle_refresh = move |_window: &mut Window, cx: &mut App| {
+            if let Some(this) = weak.upgrade() {
+                this.update(cx, |this, cx| this.cycle_auto_refresh(cx));
+            }
+        };
+        let gw_status = self
+            .services
+            .gateway
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+
+        v_flex()
+            .id("console-root")
+            .test_support()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .bg(surface)
+            .child(shell::render_title_bar(collapsed, surface, on_toggle, cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .items_stretch()
+                    .child(Sidebar::new(self.page, collapsed, surface).on_select(on_select))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .bg(surface)
+                            .child(self.pages[self.page.index()].clone()),
+                    ),
+            )
+            .child(shell::render_status_bar(
+                gw_status.state,
+                gw_status.port,
+                config.settings.auto_refresh,
+                self.page,
+                on_cycle_refresh,
+                cx,
+            ))
+    }
+}

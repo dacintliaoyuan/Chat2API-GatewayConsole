@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Guard the desktop UI's visual rules that a screenshot review caught.
+"""Guard the desktop UI's visual rules on the GPUI Kit source.
 
-The Slint UI is not covered by `impeccable detect` (web only). These source
-checks are the mechanical subset of the design rules:
+`impeccable detect` only covers web pages, so these source checks are the
+mechanical subset of the desktop design rules:
 
-- icons come from Lucide, not hand-drawn paths;
+- icons come from `IconName` (Lucide assets), not hand-drawn paths;
 - keyboard focus never uses a blue outline;
-- field text is vertically centred and the segmented selection slides;
-- page navigation uses the cross-fade, not a direct cut;
-- the search affordance is an icon, not the Chinese word 搜索.
+- numbers and addresses use the theme monospace family;
+- every page has a stable id and test support;
+- the desktop crate does not depend on Slint.
 
 Exit codes: 0 clean; 1 rule violated.
 """
@@ -21,11 +21,11 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-UI = ROOT / "desktop" / "ui"
+DESKTOP = ROOT / "desktop"
+APP = DESKTOP / "src" / "app"
 
 
-def read(name: str) -> str:
-    path = UI / name
+def read(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8")
     except OSError as error:
@@ -33,175 +33,108 @@ def read(name: str) -> str:
 
 
 def main() -> int:
-    main_ui = read("main.slint")
-    icons = read("icons.slint")
-    theme = read("theme.slint")
-
     problems: list[str] = []
 
-    def require(name: str, text: str, pattern: str, reason: str) -> None:
-        if not re.search(pattern, text):
-            problems.append(f"{name}: {reason}")
+    cargo = read(DESKTOP / "Cargo.toml")
+    for dependency in ("slint", "slintplot", "i-slint-backend-testing"):
+        if re.search(rf"^\s*{re.escape(dependency)}\s*=", cargo, re.MULTILINE):
+            problems.append(f"desktop/Cargo.toml: 仍依赖 {dependency}")
+    if not re.search(r"^\s*gpui-kit\s*=", cargo, re.MULTILINE):
+        problems.append("desktop/Cargo.toml: 缺少 gpui-kit 依赖")
 
-    def forbid(name: str, text: str, pattern: str, reason: str) -> None:
-        match = re.search(pattern, text)
-        if match:
-            line = text.count("\n", 0, match.start()) + 1
-            problems.append(f"{name}:{line}: {reason}")
+    sources = {
+        path.relative_to(DESKTOP): read(path)
+        for path in sorted(APP.rglob("*.rs"))
+    }
+    if not sources:
+        problems.append("desktop/src/app: 没有 GPUI 源文件")
 
-    # Third-party icons: the map must load Lucide SVGs, never draw a Path.
-    require(
-        "desktop/ui/icons.slint",
-        icons,
-        r"@image-url\(\"icons/",
-        "图标必须引用 desktop/ui/icons/ 下的第三方 SVG",
-    )
-    require(
-        "desktop/ui/icons.slint",
-        icons,
-        r"Lucide",
-        "图标来源必须标为 Lucide（ISC）",
-    )
-    forbid(
-        "desktop/ui/icons.slint",
-        icons,
-        r"\bPath\s*\{",
-        "不要手绘图标 Path；改用第三方 Lucide SVG",
-    )
-    license_path = UI / "icons" / "LICENSE"
-    if not license_path.is_file():
-        problems.append("desktop/ui/icons/LICENSE: 缺少第三方图标许可证")
-    svg_count = len(list((UI / "icons").glob("*.svg"))) if (UI / "icons").is_dir() else 0
-    if svg_count < 10:
-        problems.append(
-            f"desktop/ui/icons/: 第三方 SVG 只有 {svg_count} 个，至少需要 10 个"
-        )
+    for relative, source in sources.items():
+        if re.search(r"\bslint\b|i_slint", source):
+            problems.append(f"{relative}: 不要引用 Slint")
+        if re.search(r"PathBuilder|Path::new\(|svg\(\)\.path", source):
+            problems.append(f"{relative}: 不要手绘图标 Path；改用 IconName")
+        if re.search(r"\bblue\b|#0078d4|0x0078d4|rgb\(0,\s*120,\s*212\)", source):
+            problems.append(f"{relative}: 键盘焦点不要用蓝色描边")
 
-    # Focus must be a background or a neutral edge, never a blue outline.
-    forbid(
-        "desktop/ui/theme.slint",
-        theme,
-        r"border-color:\s*focus\.has-focus\s*\?\s*Theme\.accent",
-        "键盘焦点不要用蓝色描边；改用背景或 Theme.edge-strong",
-    )
-    forbid(
-        "desktop/ui/theme.slint",
-        theme,
-        r"border-width:\s*focus\.has-focus\s*\?\s*2px",
-        "键盘焦点不要用 2px 边框；改用背景/中性边框",
-    )
-    require(
-        "desktop/ui/theme.slint",
-        theme,
-        r"selection\s*:=\s*Rectangle",
-        "分段控件必须有滑动的选中底块",
-    )
-    require(
-        "desktop/ui/theme.slint",
-        theme,
-        r"animate\s+x,\s*width",
-        "分段选中底块必须做 x/width 动效",
-    )
-    require(
-        "desktop/ui/theme.slint",
-        theme,
-        r"vertical-alignment:\s*center",
-        "字段文字必须垂直居中",
-    )
-    require(
-        "desktop/ui/icons.slint",
-        icons,
-        r"colorize:\s*root\.tint",
-        "AppIcon 必须用 colorize 着色第三方 SVG",
-    )
+    shell = sources.get(Path("src/app/shell.rs"), "")
+    if "IconName::" not in shell:
+        problems.append("src/app/shell.rs: 侧栏图标必须用 IconName/Lucide")
+    if "console-sidebar" not in shell or "nav-" not in shell:
+        problems.append("src/app/shell.rs: 侧栏必须有稳定 id")
+    if "sidebar-toggle" not in shell:
+        problems.append("src/app/shell.rs: 缺少侧栏收起/展开入口")
 
-    # Page switch must cross-fade, not cut.
-    require(
-        "desktop/ui/main.slint",
-        main_ui,
-        r"public\s+function\s+navigate-to",
-        "页面切换必须走 navigate-to 的淡出/淡入",
-    )
-    require(
-        "desktop/ui/main.slint",
-        main_ui,
-        r"page-out-timer\s*:=\s*Timer",
-        "页面切换必须有 page-out-timer",
-    )
-    require(
-        "desktop/ui/main.slint",
-        main_ui,
-        r"transform-rotation:",
-        "实例管理的 chevron 必须做旋转动效",
-    )
-    require(
-        "desktop/ui/main.slint",
-        main_ui,
-        r"clickable:\s*true",
-        "实例管理整卡必须可点",
-    )
-    require(
-        "desktop/ui/main.slint",
-        main_ui,
-        r"activated\s*=>",
-        "实例管理整卡必须绑定展开回调",
-    )
+    pages = sources.get(Path("src/app/pages/mod.rs"), "")
+    if "pub enum Page" not in pages or "pub enum NavGroup" not in pages:
+        problems.append("src/app/pages/mod.rs: 缺少 Page/NavGroup 定义")
 
-    # Search is an icon plus a noun placeholder, not the Chinese action word.
-    forbid(
-        "desktop/ui/main.slint",
-        main_ui,
-        r"[\"']搜索",
-        "不要显示「搜索」类操作文字；用搜索图标 + 关键词 placeholder",
-    )
-    require(
-        "desktop/ui/main.slint",
-        main_ui,
-        r"icon:\s*\"search\"",
-        "搜索框和查询按钮必须用 search 图标",
-    )
-    require(
-        "desktop/ui/main.slint",
-        main_ui,
-        r"icon-only:\s*true",
-        "查询/刷新/分页等操作按钮必须用图标",
-    )
+    for relative, source in sources.items():
+        if relative.parent.name != "pages" or relative.name == "mod.rs":
+            continue
+        page = relative.stem
+        if f'.id("page-{page}")' not in source:
+            problems.append(f"{relative}: 页面缺少稳定 id page-{page}")
+        if ".test_support()" not in source:
+            problems.append(f"{relative}: 页面根元素缺少 test_support")
+        if ".overflow_y_scroll()" not in source:
+            problems.append(f"{relative}: 页面内容必须可滚动")
 
-    # A one-shot Timer must stop itself: Slint repeats a Timer while `running`
-    # is true, and `start()` only sets it true.
-    for source_name in ("main.slint", "usage-chart.slint", "theme.slint"):
-        source = read(source_name)
-        for match in re.finditer(r"(\w+)\s*:=\s*Timer\s*\{", source):
-            name = match.group(1)
-            start = match.end() - 1
-            depth = 0
-            end = start
-            for index in range(start, len(source)):
-                char = source[index]
-                if char == "{":
-                    depth += 1
-                elif char == "}":
-                    depth -= 1
-                    if depth == 0:
-                        end = index + 1
-                        break
-            block = source[start:end]
-            if "running: false" not in block:
-                continue
-            if f"{name}.running = false" in block or f"{name}.stop()" in block:
-                continue
+    mono_use = any(
+        "mono_font_family" in source and ".font_family(" in source
+        for source in sources.values()
+    )
+    if not mono_use:
+        problems.append("desktop/src/app: 数字/地址必须使用等宽字体")
+
+    if not (DESKTOP / "tests" / "gpui_shell.rs").is_file():
+        problems.append("desktop/tests/gpui_shell.rs: 缺少 GPUI 窗口级测试")
+
+    # Tests that build ledger rows read "today"; a wall-clock there crosses
+    # midnight and turns a green suite red. A fixed Beijing noon keeps the test
+    # deterministic. The settings export runs over Range::All, so its rows may use
+    # the current instant.
+    for test_name in ("requests_page.rs", "overview_page.rs"):
+        test_path = DESKTOP / "tests" / test_name
+        if not test_path.is_file():
+            continue
+        source = read(test_path)
+        for match in re.finditer(r"(?:Utc|Local)::now\(\)", source):
             line = source.count("\n", 0, match.start()) + 1
             problems.append(
-                f"{source_name}:{line}: {name} 是一次性 Timer，triggered 里必须设 running = false"
+                f"desktop/tests/{test_name}:{line}: 测试账本行必须用固定时钟，不要用 Utc::now()/Local::now()"
             )
+
+    # The standards file must describe the current UI, not the retired Slint one.
+    standards = read(ROOT / "CODING_STANDARDS.md")
+    for retired in ("slint", ".slint", "cross-fade", "page-out-timer"):
+        if retired in standards:
+            problems.append(f"CODING_STANDARDS.md: 仍描述已退役的 Slint 规则（{retired}）")
+
+    # An empty request list must not render a visible footer bar that only
+    # occupies layout; the child subtree is skipped instead.
+    requests = sources.get(Path("src/app/pages/requests.rs"), "")
+    footer = requests.find("requests-pagination")
+    if footer != -1 and ".invisible()" in requests[footer:]:
+        problems.append("src/app/pages/requests.rs: 空态 footer 不要用 .invisible() 占位")
+
+    # The semantic color map has one source in app/theme.rs.
+    tone_functions = sum(
+        len(re.findall(r"fn tone_color\(", source)) for source in sources.values()
+    )
+    if tone_functions > 1:
+        problems.append(
+            f"desktop/src/app: tone_color 有 {tone_functions} 份；语义色映射只保留 theme.rs 一份"
+        )
+    if "fn tone_color" not in sources.get(Path("src/app/theme.rs"), ""):
+        problems.append("src/app/theme.rs: 缺少 tone_color 语义色映射")
 
     if problems:
         print("desktop UI rules violated:", file=sys.stderr)
         for problem in problems:
             print(f"  {problem}", file=sys.stderr)
         print(
-            "规则见 CODING_STANDARDS.md §桌面 UI；视觉复核用 "
-            "output/impeccable-ui-review 的截图。",
+            "规则见 CODING_STANDARDS.md §桌面 UI；视觉复核用 GPUI 窗口截图。",
             file=sys.stderr,
         )
         return 1

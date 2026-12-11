@@ -49,7 +49,7 @@ jobs:
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig-dev
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev
 
       - name: Desktop tests
         if: ${{ !cancelled() && steps.desktop-deps.outcome == 'success' }}

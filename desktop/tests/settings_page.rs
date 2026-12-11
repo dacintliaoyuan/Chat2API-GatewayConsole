@@ -1,0 +1,1693 @@
+//! Window-level tests for the settings page (#175).
+//!
+//! The page is mounted on a real GPUI window. The auth, access-info, port-switch,
+//! port-probe and startup-launch edges are fakes, so the tests never start a
+//! gateway, bind a production port or write the user's Run key. The ledger and
+//! config files live under a temp directory.
+
+mod common;
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use common::TempDir;
+use gpui_kit::base::Root;
+use gpui_kit::component::Theme;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    px, size, AnyWindowHandle, AppContext, Context, Entity, TestAppContext, VisualTestContext,
+    Window,
+};
+use serde_json::{json, Value};
+
+use um_desktop::access_info::AccessInfoReader;
+use um_desktop::account::{
+    self, AuthAdmin, AuthRead, AuthState, AuthStatus, Credentials, LoadOutcome, VerifyReport,
+    VerifyVerdict,
+};
+use um_desktop::app::components::access_modal::{ConnectivityProbe, ProbeReport};
+use um_desktop::app::pages::settings::{
+    progress_message, switch_message, PortSwitchBackend, SettingsPage, SettingsSources,
+};
+use um_desktop::app::services::Services;
+use um_desktop::app::theme;
+use um_desktop::config::{
+    self, load_from as load_config, AccentMode, AutoRefresh, DesktopConfig,
+    LoadOutcome as ConfigLoadOutcome, Settings, SidebarMode, ThemeMode, TimeRange,
+};
+use um_desktop::gateway::{
+    ControlToken, GatewayState, GatewayStatus, InstancePaths, PortSwitch, PortSwitchProgress,
+};
+use um_desktop::launch_at_login::LoginLaunch;
+use um_desktop::overview::Tone;
+use um_desktop::port_audit::{audit_rows, PortProbe, PortState};
+use um_desktop::usage::Range;
+
+const ACCOUNT: &str = "someone@um.edu.mo";
+const PASSWORD: &str = "secret";
+
+struct FakeAuth {
+    status: Mutex<Result<AuthStatus, String>>,
+    verify: Mutex<Result<VerifyReport, String>>,
+    visible_calls: AtomicUsize,
+    verify_calls: AtomicUsize,
+}
+
+impl FakeAuth {
+    fn new(status: Result<AuthStatus, String>, verify: Result<VerifyReport, String>) -> Self {
+        Self {
+            status: Mutex::new(status),
+            verify: Mutex::new(verify),
+            visible_calls: AtomicUsize::new(0),
+            verify_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl AuthAdmin for FakeAuth {
+    fn read_status(&self, _base_url: &str, _token: &ControlToken) -> Result<AuthStatus, String> {
+        self.status.lock().unwrap().clone()
+    }
+
+    fn verify(&self, _base_url: &str, _token: &ControlToken) -> Result<VerifyReport, String> {
+        self.verify_calls.fetch_add(1, Ordering::SeqCst);
+        self.verify.lock().unwrap().clone()
+    }
+
+    fn start_visible_login(
+        &self,
+        _base_url: &str,
+        _token: &ControlToken,
+    ) -> Result<AuthStatus, String> {
+        self.visible_calls.fetch_add(1, Ordering::SeqCst);
+        self.status.lock().unwrap().clone()
+    }
+}
+
+struct FakeAccess {
+    payload: Result<Value, String>,
+}
+
+impl AccessInfoReader for FakeAccess {
+    fn read_connection(&self, _base_url: &str, _token: &ControlToken) -> Result<Value, String> {
+        self.payload.clone()
+    }
+}
+
+struct FakePortProbe {
+    occupied: HashSet<u16>,
+}
+
+impl PortProbe for FakePortProbe {
+    fn check(&self, port: u16) -> Result<(), String> {
+        if self.occupied.contains(&port) {
+            Err(format!("127.0.0.1:{port} 已被占用"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct FakePortSwitch {
+    outcome: Mutex<Option<PortSwitch>>,
+    calls: AtomicUsize,
+}
+
+impl FakePortSwitch {
+    fn new(outcome: PortSwitch) -> Self {
+        Self {
+            outcome: Mutex::new(Some(outcome)),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl PortSwitchBackend for FakePortSwitch {
+    fn switch_port(&self, _port: u16, progress: &mut dyn FnMut(PortSwitchProgress)) -> PortSwitch {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        progress(PortSwitchProgress::Waiting { in_flight: 2 });
+        progress(PortSwitchProgress::Switching);
+        self.outcome
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the fake port switch answers once")
+    }
+}
+
+struct FakeLoginLaunch {
+    enabled: Mutex<bool>,
+    set_calls: Mutex<Vec<(bool, PathBuf)>>,
+}
+
+impl FakeLoginLaunch {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled: Mutex::new(enabled),
+            set_calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        *self.enabled.lock().unwrap()
+    }
+
+    fn set_calls(&self) -> Vec<(bool, PathBuf)> {
+        self.set_calls.lock().unwrap().clone()
+    }
+}
+
+impl LoginLaunch for FakeLoginLaunch {
+    fn is_enabled(&self) -> Result<bool, String> {
+        Ok(*self.enabled.lock().unwrap())
+    }
+
+    fn set(&self, enabled: bool, exe: &Path) -> Result<(), String> {
+        *self.enabled.lock().unwrap() = enabled;
+        self.set_calls
+            .lock()
+            .unwrap()
+            .push((enabled, exe.to_path_buf()));
+        Ok(())
+    }
+}
+
+struct FakeConnectivity;
+
+impl ConnectivityProbe for FakeConnectivity {
+    fn check(&self, _base_url: &str) -> Result<ProbeReport, String> {
+        Ok(ProbeReport {
+            ok: true,
+            status: Some(200),
+            elapsed_ms: 1,
+            detail: "fixture".to_string(),
+        })
+    }
+}
+
+fn auth_status(reason: &str, phase: Option<&str>) -> AuthStatus {
+    AuthStatus {
+        state: if reason == "duo_prompt_waiting" {
+            AuthState::LoggingIn
+        } else {
+            AuthState::NeedsLogin
+        },
+        label: "需要登录".to_string(),
+        error: None,
+        manual_reason: Some(reason.to_string()),
+        phase: phase.map(str::to_string),
+        detail: None,
+    }
+}
+
+fn plain_status() -> AuthStatus {
+    AuthStatus {
+        state: AuthState::NeedsLogin,
+        label: "需要登录".to_string(),
+        error: None,
+        manual_reason: None,
+        phase: None,
+        detail: None,
+    }
+}
+
+fn valid_report() -> VerifyReport {
+    VerifyReport {
+        verdict: VerifyVerdict::Valid,
+        reason: None,
+        upstream_status: Some(200),
+        checked_epoch: 1_700_000_000,
+        note: None,
+    }
+}
+
+fn sources(
+    auth: Arc<dyn AuthAdmin>,
+    access: Arc<dyn AccessInfoReader>,
+    port_switch: Arc<dyn PortSwitchBackend>,
+    port_probe: Arc<dyn PortProbe>,
+    login: Arc<dyn LoginLaunch>,
+) -> SettingsSources {
+    SettingsSources {
+        auth,
+        access_info: access,
+        port_switch,
+        port_probe,
+        login_launch: login,
+        connectivity: Arc::new(FakeConnectivity),
+    }
+}
+
+fn services(
+    dir: &TempDir,
+    config_path: Option<PathBuf>,
+    config: DesktopConfig,
+    credentials: LoadOutcome,
+) -> Arc<Services> {
+    let paths = InstancePaths::under(dir.path());
+    let status = GatewayStatus {
+        state: GatewayState::Stopped,
+        port: config.model_api_port,
+        base_url: paths.base_url(config.model_api_port),
+        supervision_log: paths.supervision_log.clone(),
+    };
+    Arc::new(Services::new(
+        paths,
+        config_path,
+        config,
+        credentials,
+        Arc::new(Mutex::new(status)),
+        Arc::new(Mutex::new(None)),
+    ))
+}
+
+fn write_credentials(dir: &TempDir, account: &str, password: &str) {
+    account::save_to(
+        &account::credentials_path(dir.path()),
+        &Credentials {
+            account: account.to_string(),
+            password: password.to_string(),
+        },
+    )
+    .expect("write fixture credentials");
+}
+
+fn write_control_token(dir: &TempDir) {
+    let path = dir.path().join("instance").join("admin-control-token");
+    std::fs::create_dir_all(path.parent().unwrap()).expect("create instance dir");
+    std::fs::write(path, format!("{}\n", "a".repeat(64))).expect("write token");
+}
+
+fn open_page(
+    cx: &mut TestAppContext,
+    services: Arc<Services>,
+    sources: SettingsSources,
+) -> (VisualTestContext, Entity<SettingsPage>) {
+    let mut page = None;
+    let build = |window: &mut Window, cx: &mut Context<Root>| {
+        let entity = cx.new(|cx| SettingsPage::new_with_sources(cx, services.clone(), sources));
+        page = Some(entity.clone());
+        Root::new(entity, window, cx)
+    };
+    let window = cx.open_window(size(px(1060.), px(2400.)), build);
+    let handle: AnyWindowHandle = window.into();
+    let window = VisualTestContext::from_window(handle, cx);
+    let page = page.expect("the window ran its page builder");
+    page.update(cx, |page, cx| page.start(cx));
+    window.cx.run_until_parked();
+    (window, page)
+}
+
+fn render(window: &mut VisualTestContext) {
+    window.update(|window, cx| window.render_frame(cx));
+}
+
+fn click(window: &mut VisualTestContext, id: &'static str) {
+    window.update(|window, cx| window.click(id, cx));
+}
+
+fn visible(window: &mut VisualTestContext, id: &'static str) -> bool {
+    window.update(|window, _| window.find(id).visible())
+}
+
+fn label(window: &mut VisualTestContext, id: &'static str) -> Option<String> {
+    window.update(|window, _| window.find(id).label().map(str::to_string))
+}
+
+fn port_status(window: &mut VisualTestContext, page: &Entity<SettingsPage>) -> String {
+    window.cx.update(|cx| {
+        page.read(cx)
+            .port_status()
+            .map(|(message, _)| message.clone())
+            .unwrap_or_default()
+    })
+}
+
+fn reserved_for_gateway_tests(port: u16) -> bool {
+    (7996..=8003).contains(&port)
+}
+
+fn free_port() -> u16 {
+    loop {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("free port");
+        let port = listener.local_addr().expect("local addr").port();
+        if !reserved_for_gateway_tests(port) {
+            return port;
+        }
+    }
+}
+
+fn occupied_port() -> (u16, std::net::TcpListener) {
+    loop {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind fixture");
+        let port = listener.local_addr().expect("local addr").port();
+        if !reserved_for_gateway_tests(port) {
+            return (port, listener);
+        }
+    }
+}
+
+#[test]
+fn accent_launch_and_export_choices_round_trip_through_desktop_json() {
+    let dir = TempDir::new("settings-config-roundtrip");
+    let path = dir.path().join("Chat2API").join("desktop.json");
+    let mut config = DesktopConfig::default();
+
+    config::apply_accent(Some(&path), &mut config, AccentMode::System).expect("accent");
+    config::apply_launch_at_login(Some(&path), &mut config, true).expect("launch");
+    let export_dir = dir.path().join("exports-custom");
+    config::apply_export_dir(Some(&path), &mut config, Some(export_dir.clone()))
+        .expect("export dir");
+
+    let loaded = match load_config(&path) {
+        ConfigLoadOutcome::Loaded(loaded) => loaded,
+        other => panic!("saved settings must load, got {other:?}"),
+    };
+    assert_eq!(loaded.settings.accent, AccentMode::System);
+    assert!(loaded.settings.launch_at_login);
+    assert_eq!(loaded.settings.export_dir, Some(export_dir.clone()));
+    assert_eq!(
+        config::usage_export_path(&loaded, dir.path()),
+        export_dir.join("usage.csv")
+    );
+}
+
+#[test]
+fn older_config_keeps_the_new_defaults_and_bad_values_become_warnings() {
+    let (older, warnings) =
+        config::parse_config_with_warnings(r#"{"version":1,"model_api_port":7999}"#)
+            .expect("older config");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(older.settings.accent, AccentMode::Unified);
+    assert!(!older.settings.launch_at_login);
+    assert_eq!(older.settings.export_dir, None);
+    assert_eq!(
+        config::usage_export_path(&older, Path::new("instance")),
+        Path::new("instance").join("exports").join("usage.csv")
+    );
+
+    let (invalid, warnings) = config::parse_config_with_warnings(
+        r#"{
+            "version":2,
+            "model_api_port":7999,
+            "accent":"sepia",
+            "launch_at_login":"yes",
+            "export_dir":42
+        }"#,
+    )
+    .expect("invalid values are warnings");
+    for field in ["accent", "launch_at_login", "export_dir"] {
+        assert!(
+            warnings.iter().any(|warning| warning.contains(field)),
+            "{field} 非法时必须说明原因：{warnings:?}"
+        );
+    }
+    assert_eq!(invalid.settings.accent, AccentMode::Unified);
+    assert!(!invalid.settings.launch_at_login);
+    assert_eq!(invalid.settings.export_dir, None);
+}
+
+#[test]
+fn port_audit_marks_the_own_port_and_probes_the_others() {
+    let probe = FakePortProbe {
+        occupied: HashSet::from([8000, 5173]),
+    };
+    let rows = audit_rows(7999, &probe);
+    assert_eq!(rows.len(), 10);
+    let row = |port| {
+        rows.iter()
+            .find(|row| row.port == port)
+            .expect("known port")
+    };
+    assert_eq!(row(7999).state, PortState::SelfInstance);
+    assert_eq!(row(8000).state, PortState::Occupied);
+    assert_eq!(row(8000).note, "127.0.0.1:8000 已被占用");
+    assert_eq!(row(8001).state, PortState::Free);
+    assert_eq!(row(5173).state, PortState::Occupied);
+    assert_eq!(row(7998).label, "测试实例");
+    assert_eq!(row(7999).label, "本实例默认");
+}
+
+#[test]
+fn every_switch_progress_and_result_has_visible_copy() {
+    assert!(progress_message(PortSwitchProgress::Waiting { in_flight: 3 }).contains("3"));
+    assert!(progress_message(PortSwitchProgress::Switching).contains("切换"));
+    assert!(progress_message(PortSwitchProgress::Restoring).contains("恢复"));
+
+    assert_eq!(
+        switch_message(&PortSwitch::Unchanged { port: 7999 }).1,
+        Tone::Neutral
+    );
+    assert_eq!(
+        switch_message(&PortSwitch::Switched {
+            from: 7999,
+            to: 8001
+        })
+        .1,
+        Tone::Good
+    );
+    assert_eq!(
+        switch_message(&PortSwitch::Rejected {
+            from: 7999,
+            to: 8001,
+            reason: "occupied".into()
+        })
+        .1,
+        Tone::Bad
+    );
+    assert_eq!(
+        switch_message(&PortSwitch::Restored {
+            from: 7999,
+            to: 8001,
+            reason: "start failed".into()
+        })
+        .1,
+        Tone::Warn
+    );
+    assert_eq!(
+        switch_message(&PortSwitch::RestoreFailed {
+            from: 7999,
+            to: 8001,
+            reason: "start failed".into(),
+            restore_error: "bind failed".into()
+        })
+        .1,
+        Tone::Bad
+    );
+}
+
+#[gpui_kit::test]
+fn account_form_saves_updates_and_clears_with_confirmation(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-account-save");
+    let config_path = dir.path().join("desktop.json");
+    let services = services(
+        &dir,
+        Some(config_path.clone()),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let auth = Arc::new(FakeAuth::new(
+        Err("fixture: 认证状态不参与本测试".into()),
+        Err("fixture: 核验不参与本测试".into()),
+    ));
+    let launch = Arc::new(FakeLoginLaunch::new(false));
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            auth,
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            launch.clone(),
+        ),
+    );
+    render(&mut window);
+
+    assert_eq!(
+        window
+            .cx
+            .update(|cx| page.read(cx).account_form().password_input_type()),
+        um_desktop::account::PasswordInput::Masked
+    );
+    click(&mut window, "settings-account-input");
+    window.update(|window, cx| window.input(ACCOUNT, cx));
+    click(&mut window, "settings-password-input");
+    window.update(|window, cx| window.input(PASSWORD, cx));
+    click(&mut window, "settings-account-save");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    let credentials_path = account::credentials_path(dir.path());
+    assert_eq!(
+        account::load_from(&credentials_path),
+        LoadOutcome::Loaded(Credentials {
+            account: ACCOUNT.to_string(),
+            password: PASSWORD.to_string(),
+        })
+    );
+    assert_eq!(
+        window
+            .cx
+            .update(|cx| page.read(cx).account_form().password().to_string()),
+        "",
+        "保存后密码栏必须清空"
+    );
+    assert!(
+        window.cx.update(|cx| page.read(cx).saved().clone())
+            == LoadOutcome::Loaded(Credentials {
+                account: ACCOUNT.to_string(),
+                password: PASSWORD.to_string(),
+            })
+    );
+
+    click(&mut window, "settings-account-clear");
+    render(&mut window);
+    assert!(
+        window.update(|window, _| window.try_find("settings-account-clear-confirm").is_some()),
+        "清除必须先进入二次确认"
+    );
+    assert!(credentials_path.exists(), "确认前不能删除凭据");
+    click(&mut window, "settings-account-clear-cancel-button");
+    render(&mut window);
+    assert!(
+        window.update(|window, _| window.try_find("settings-account-clear-confirm").is_none()),
+        "取消后恢复原按钮"
+    );
+    assert!(credentials_path.exists());
+
+    click(&mut window, "settings-account-clear");
+    render(&mut window);
+    click(&mut window, "settings-account-clear-confirm-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(!credentials_path.exists(), "确认清除必须删除凭据");
+    assert_eq!(
+        window.cx.update(|cx| page.read(cx).saved().clone()),
+        LoadOutcome::Missing
+    );
+}
+
+#[gpui_kit::test]
+fn a_corrupt_credentials_file_is_explained_and_can_be_reentered(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-account-corrupt");
+    let credentials_path = account::credentials_path(dir.path());
+    std::fs::write(&credentials_path, "{not json").expect("write corrupt credentials");
+    let services = services(
+        &dir,
+        None,
+        DesktopConfig::default(),
+        LoadOutcome::Unusable("凭据不是有效 JSON".into()),
+    );
+    let launch = Arc::new(FakeLoginLaunch::new(false));
+    let (mut window, page) = open_page(
+        cx,
+        services,
+        sources(
+            Arc::new(FakeAuth::new(
+                Err("fixture: 认证状态不参与本测试".into()),
+                Err("fixture: 核验不参与本测试".into()),
+            )),
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            launch,
+        ),
+    );
+    render(&mut window);
+
+    let unavailable = label(&mut window, "settings-credential-unavailable").unwrap_or_default();
+    assert!(unavailable.contains("凭据不可用"), "{unavailable}");
+    assert!(unavailable.contains("JSON"), "{unavailable}");
+
+    click(&mut window, "settings-account-input");
+    window.update(|window, cx| window.input(ACCOUNT, cx));
+    click(&mut window, "settings-password-input");
+    window.update(|window, cx| window.input(PASSWORD, cx));
+    click(&mut window, "settings-account-save");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(
+        account::load_from(&credentials_path),
+        LoadOutcome::Loaded(Credentials {
+            account: ACCOUNT.to_string(),
+            password: PASSWORD.to_string(),
+        })
+    );
+    assert!(
+        window.update(|window, _| window.try_find("settings-credential-unavailable").is_none()),
+        "重新录入后不再显示凭据不可用"
+    );
+    assert_eq!(
+        window.cx.update(|cx| page.read(cx).saved().clone()),
+        LoadOutcome::Loaded(Credentials {
+            account: ACCOUNT.to_string(),
+            password: PASSWORD.to_string(),
+        })
+    );
+}
+
+#[gpui_kit::test]
+fn an_account_conflict_pauses_autofill_and_never_submits(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-account-conflict");
+    write_credentials(&dir, ACCOUNT, PASSWORD);
+    let credentials_path = account::credentials_path(dir.path());
+    let services = services(
+        &dir,
+        None,
+        DesktopConfig::default(),
+        LoadOutcome::Loaded(Credentials {
+            account: ACCOUNT.to_string(),
+            password: PASSWORD.to_string(),
+        }),
+    );
+    let (mut window, page) = open_page(
+        cx,
+        services,
+        sources(
+            Arc::new(FakeAuth::new(
+                Err("fixture: 认证状态不参与本测试".into()),
+                Err("fixture: 核验不参与本测试".into()),
+            )),
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+
+    click(&mut window, "settings-account-input");
+    window.update(|window, cx| window.press("ctrl-a", cx));
+    window.update(|window, cx| window.input("other@um.edu.mo", cx));
+    render(&mut window);
+
+    assert!(window.cx.update(|cx| page.read(cx).account_conflict()));
+    assert!(
+        window.update(|window, _| window.try_find("settings-account-conflict").is_some()),
+        "账号不一致必须提示确认"
+    );
+    assert_eq!(
+        account::load_from(&credentials_path),
+        LoadOutcome::Loaded(Credentials {
+            account: ACCOUNT.to_string(),
+            password: PASSWORD.to_string(),
+        }),
+        "账号冲突时不能自动提交"
+    );
+}
+
+#[gpui_kit::test]
+fn duo_wait_is_calm_and_has_no_manual_takeover(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-duo");
+    write_control_token(&dir);
+    let services = services(
+        &dir,
+        None,
+        DesktopConfig::default(),
+        LoadOutcome::Loaded(Credentials {
+            account: ACCOUNT.to_string(),
+            password: PASSWORD.to_string(),
+        }),
+    );
+    let (mut window, page) = open_page(
+        cx,
+        services,
+        sources(
+            Arc::new(FakeAuth::new(
+                Ok(auth_status("duo_prompt_waiting", Some("awaiting_duo"))),
+                Ok(valid_report()),
+            )),
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "settings-account-state-label").as_deref(),
+        Some("正在完成 Duo 验证")
+    );
+    assert!(visible(&mut window, "settings-account-duo-wait"));
+    assert!(
+        window.update(|window, _| window.try_find("settings-account-manual").is_none()),
+        "Duo 等待不是人工接管"
+    );
+    assert!(!window
+        .cx
+        .update(|cx| page.read(cx).auth().is_some_and(|read| match read {
+            AuthRead::Status(status) => um_desktop::account::manual_takeover_status(status),
+            AuthRead::Unavailable(_) => false,
+        })));
+}
+
+#[gpui_kit::test]
+fn manual_takeover_opens_the_visible_window(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-takeover");
+    write_credentials(&dir, ACCOUNT, PASSWORD);
+    write_control_token(&dir);
+    let services = services(
+        &dir,
+        None,
+        DesktopConfig::default(),
+        LoadOutcome::Loaded(Credentials {
+            account: ACCOUNT.to_string(),
+            password: PASSWORD.to_string(),
+        }),
+    );
+    let auth = Arc::new(FakeAuth::new(
+        Ok(auth_status("umpass_prefill_missing", None)),
+        Ok(valid_report()),
+    ));
+    let (mut window, page) = open_page(
+        cx,
+        services,
+        sources(
+            auth.clone(),
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+
+    assert!(visible(&mut window, "settings-account-manual"));
+    click(&mut window, "settings-account-manual");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(auth.visible_calls.load(Ordering::SeqCst), 1);
+    assert!(label(&mut window, "settings-account-message")
+        .unwrap_or_default()
+        .contains("已打开可见登录窗口"));
+    assert_eq!(
+        window
+            .cx
+            .update(|cx| page.read(cx).account_form().password().to_string()),
+        ""
+    );
+}
+
+#[gpui_kit::test]
+fn on_demand_login_verifies_before_opening_the_visible_window(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-on-demand");
+    write_credentials(&dir, ACCOUNT, PASSWORD);
+    write_control_token(&dir);
+    let services = services(
+        &dir,
+        None,
+        DesktopConfig::default(),
+        LoadOutcome::Loaded(Credentials {
+            account: ACCOUNT.to_string(),
+            password: PASSWORD.to_string(),
+        }),
+    );
+    let auth = Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report())));
+    let (mut window, page) = open_page(
+        cx,
+        services,
+        sources(
+            auth.clone(),
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+
+    assert!(visible(&mut window, "settings-account-on-demand"));
+    assert!(window.update(|window, _| window.try_find("settings-account-manual").is_none()));
+    click(&mut window, "settings-account-on-demand");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(auth.verify_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(auth.visible_calls.load(Ordering::SeqCst), 0);
+    assert!(label(&mut window, "settings-account-message")
+        .unwrap_or_default()
+        .contains("核验通过"));
+    assert_eq!(
+        window
+            .cx
+            .update(|cx| page.read(cx).account_form().password().to_string()),
+        ""
+    );
+}
+
+#[gpui_kit::test]
+fn the_model_api_address_has_a_visible_copy_button(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-copy");
+    let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    let (mut window, _page) = open_page(
+        cx,
+        services,
+        sources(
+            Arc::new(FakeAuth::new(
+                Err("fixture: 认证状态不参与本测试".into()),
+                Err("fixture: 核验不参与本测试".into()),
+            )),
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "settings-gateway-address").as_deref(),
+        Some("http://127.0.0.1:7999")
+    );
+    assert_eq!(
+        label(&mut window, "settings-gateway-copy").as_deref(),
+        Some("复制")
+    );
+    click(&mut window, "settings-gateway-copy");
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "settings-gateway-copy-status").as_deref(),
+        Some("地址已复制")
+    );
+}
+
+#[gpui_kit::test]
+fn an_invalid_port_is_explained_before_the_switch(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-port-invalid");
+    let switch = Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 }));
+    let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    let (mut window, page) = open_page(
+        cx,
+        services,
+        sources(
+            Arc::new(FakeAuth::new(
+                Err("fixture: 认证状态不参与本测试".into()),
+                Err("fixture: 核验不参与本测试".into()),
+            )),
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            switch.clone(),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+
+    click(&mut window, "settings-port-input");
+    window.update(|window, cx| window.press("ctrl-a", cx));
+    window.update(|window, cx| window.input("0", cx));
+    click(&mut window, "settings-port-switch");
+    render(&mut window);
+
+    assert_eq!(switch.calls(), 0);
+    assert!(port_status(&mut window, &page).contains("1-65535"));
+}
+
+#[gpui_kit::test]
+fn switching_a_port_updates_the_address_and_keeps_a_conflict_on_the_old_port(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-port-switch");
+    let free = free_port();
+    let switch = Arc::new(FakePortSwitch::new(PortSwitch::Switched {
+        from: 7999,
+        to: free,
+    }));
+    let services = services(
+        &dir,
+        Some(dir.path().join("desktop.json")),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            Arc::new(FakeAuth::new(
+                Err("fixture: 认证状态不参与本测试".into()),
+                Err("fixture: 核验不参与本测试".into()),
+            )),
+            Arc::new(FakeAccess {
+                payload: Ok(json!({
+                    "base_url": "http://127.0.0.1:7999/v1",
+                    "port": 7999,
+                    "protocol": "openai-compatible",
+                    "protocol_path": "/v1",
+                    "hints": [],
+                })),
+            }),
+            switch.clone(),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+
+    click(&mut window, "settings-port-input");
+    window.update(|window, cx| window.press("ctrl-a", cx));
+    window.update(|window, cx| window.input(&free.to_string(), cx));
+    click(&mut window, "settings-port-switch");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(switch.calls(), 1);
+    assert_eq!(services.port.load(Ordering::SeqCst), free);
+    assert_eq!(
+        window
+            .cx
+            .update(|cx| page.read(cx).port_input().to_string()),
+        free.to_string()
+    );
+    assert!(port_status(&mut window, &page).contains("已从 7999 切换到"));
+
+    let rejected = Arc::new(FakePortSwitch::new(PortSwitch::Rejected {
+        from: free,
+        to: 8001,
+        reason: "fixture: 端口冲突".to_string(),
+    }));
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            Arc::new(FakeAuth::new(
+                Err("fixture: 认证状态不参与本测试".into()),
+                Err("fixture: 核验不参与本测试".into()),
+            )),
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            rejected.clone(),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    let another = free_port();
+    click(&mut window, "settings-port-input");
+    window.update(|window, cx| window.press("ctrl-a", cx));
+    window.update(|window, cx| window.input(&another.to_string(), cx));
+    click(&mut window, "settings-port-switch");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(rejected.calls(), 1);
+    assert_eq!(
+        services.port.load(Ordering::SeqCst),
+        free,
+        "冲突时必须保留原端口"
+    );
+    assert!(port_status(&mut window, &page).contains("端口冲突"));
+}
+
+#[gpui_kit::test]
+fn an_occupied_port_is_rejected_before_the_switch_starts(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-port-occupied");
+    let (port, _listener) = occupied_port();
+    let switch = Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 }));
+    let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    let (mut window, page) = open_page(
+        cx,
+        services,
+        sources(
+            Arc::new(FakeAuth::new(
+                Err("fixture: 认证状态不参与本测试".into()),
+                Err("fixture: 核验不参与本测试".into()),
+            )),
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            switch.clone(),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+
+    click(&mut window, "settings-port-input");
+    window.update(|window, cx| window.press("ctrl-a", cx));
+    window.update(|window, cx| window.input(&port.to_string(), cx));
+    click(&mut window, "settings-port-switch");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(switch.calls(), 0, "占用端口不能进入 supervisor");
+    assert!(port_status(&mut window, &page).contains("已被占用"));
+    assert_eq!(
+        window
+            .cx
+            .update(|cx| page.read(cx).port_input().to_string()),
+        port.to_string()
+    );
+}
+
+#[gpui_kit::test]
+fn the_access_config_entry_reuses_the_client_access_modal(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-access-modal");
+    let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    let (mut window, _page) = open_page(
+        cx,
+        services,
+        sources(
+            Arc::new(FakeAuth::new(
+                Err("fixture: 认证状态不参与本测试".into()),
+                Err("fixture: 核验不参与本测试".into()),
+            )),
+            Arc::new(FakeAccess {
+                payload: Ok(json!({
+                    "base_url": "http://127.0.0.1:7999/v1",
+                    "port": 7999,
+                    "protocol": "openai-compatible",
+                    "protocol_path": "/v1",
+                    "hints": [],
+                })),
+            }),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+
+    click(&mut window, "settings-access-config");
+    render(&mut window);
+    assert!(visible(&mut window, "settings-access-modal-overlay"));
+    assert!(visible(&mut window, "access-modal"));
+    click(&mut window, "settings-access-modal-close");
+    render(&mut window);
+    assert!(window.update(|window, _| window.try_find("settings-access-modal-overlay").is_none()));
+}
+
+#[test]
+fn the_system_accent_conversion_drops_alpha_and_keeps_the_hue() {
+    let red = theme::accent_color_from_argb(0xFFFF0000);
+    let blue = theme::accent_color_from_argb(0xFF0078D4);
+    assert_eq!(red.a, 1.0);
+    assert_eq!(blue.a, 1.0);
+    assert!(red.h < 0.05 || red.h > 0.95, "{red:?}");
+    assert!((0.5..0.65).contains(&blue.h), "{blue:?}");
+}
+
+#[gpui_kit::test]
+fn the_inline_access_modal_follows_a_switched_port(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-access-port");
+    let free = free_port();
+    let services = services(
+        &dir,
+        None,
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut window, _page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            Arc::new(FakeAuth::new(
+                Err("fixture: 认证状态不参与本测试".into()),
+                Err("fixture: 核验不参与本测试".into()),
+            )),
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            Arc::new(FakePortSwitch::new(PortSwitch::Switched {
+                from: 7999,
+                to: free,
+            })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+
+    click(&mut window, "settings-access-config");
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "access-modal-address").as_deref(),
+        Some("http://127.0.0.1:7999")
+    );
+    click(&mut window, "settings-access-modal-close");
+    render(&mut window);
+
+    click(&mut window, "settings-port-input");
+    window.update(|window, cx| window.press("ctrl-a", cx));
+    window.update(|window, cx| window.input(&free.to_string(), cx));
+    click(&mut window, "settings-port-switch");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    click(&mut window, "settings-access-config");
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "access-modal-address").as_deref(),
+        Some(format!("http://127.0.0.1:{free}").as_str())
+    );
+}
+
+#[gpui_kit::test]
+fn the_port_audit_dialog_is_opened_on_demand(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-port-audit");
+    let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    let (mut window, page) = open_page(
+        cx,
+        services,
+        sources(
+            Arc::new(FakeAuth::new(
+                Err("fixture: 认证状态不参与本测试".into()),
+                Err("fixture: 核验不参与本测试".into()),
+            )),
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::from([8000]),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+
+    assert!(
+        window.update(|window, _| window.try_find("settings-port-audit-row-7999").is_none()),
+        "端口审计不能常驻设置页"
+    );
+    click(&mut window, "settings-port-audit");
+    window.cx.run_until_parked();
+    render(&mut window);
+    render(&mut window);
+
+    assert!(
+        window
+            .cx
+            .update(|cx| page.read(cx).port_audit_rows().is_some()),
+        "点击端口审计必须读取读数"
+    );
+    assert!(visible(&mut window, "settings-port-audit-overlay"));
+    let own = label(&mut window, "settings-port-audit-row-7999").unwrap_or_default();
+    assert!(own.contains("本实例"), "{own}");
+    let occupied = label(&mut window, "settings-port-audit-row-8000").unwrap_or_default();
+    assert!(occupied.contains("已占用"), "{occupied}");
+
+    click(&mut window, "settings-port-audit-close");
+    render(&mut window);
+    render(&mut window);
+    assert!(
+        window.update(|window, _| window.try_find("settings-port-audit-row-7999").is_none()),
+        "关闭后端口审计必须消失"
+    );
+}
+
+#[gpui_kit::test]
+fn launch_at_login_switch_persists_the_choice(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-launch");
+    let config_path = dir.path().join("desktop.json");
+    let services = services(
+        &dir,
+        Some(config_path.clone()),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let launch = Arc::new(FakeLoginLaunch::new(false));
+    let (mut window, page) = open_page(
+        cx,
+        services,
+        sources(
+            Arc::new(FakeAuth::new(
+                Err("fixture: 认证状态不参与本测试".into()),
+                Err("fixture: 核验不参与本测试".into()),
+            )),
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            launch.clone(),
+        ),
+    );
+    render(&mut window);
+    assert_eq!(
+        window.cx.update(|cx| page.read(cx).launch_enabled()),
+        Some(false)
+    );
+
+    click(&mut window, "settings-launch-at-login");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert!(launch.enabled());
+    assert_eq!(launch.set_calls().len(), 1);
+    assert!(launch.set_calls()[0].0);
+    assert!(!launch.set_calls()[0].1.as_os_str().is_empty());
+    match load_config(&config_path) {
+        ConfigLoadOutcome::Loaded(config) => assert!(config.settings.launch_at_login),
+        other => panic!("saved config must load, got {other:?}"),
+    }
+}
+
+#[gpui_kit::test]
+fn appearance_controls_apply_immediately_and_persist(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-appearance");
+    let config_path = dir.path().join("desktop.json");
+    let services = services(
+        &dir,
+        Some(config_path.clone()),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut window, _page) = open_page(
+        cx,
+        services,
+        sources(
+            Arc::new(FakeAuth::new(
+                Err("fixture: 认证状态不参与本测试".into()),
+                Err("fixture: 核验不参与本测试".into()),
+            )),
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+
+    click(&mut window, "settings-theme-dark-button");
+    render(&mut window);
+    assert!(window.cx.update(|cx| Theme::global(cx).is_dark()));
+
+    click(&mut window, "settings-accent-system-button");
+    click(&mut window, "settings-reduce-transparency");
+    click(&mut window, "settings-sidebar-icons-button");
+    click(&mut window, "settings-auto-refresh-15-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    let loaded = match load_config(&config_path) {
+        ConfigLoadOutcome::Loaded(config) => config,
+        other => panic!("saved config must load, got {other:?}"),
+    };
+    assert_eq!(loaded.theme, ThemeMode::Dark);
+    assert_eq!(loaded.settings.accent, AccentMode::System);
+    assert!(loaded.settings.reduce_transparency);
+    assert_eq!(loaded.settings.sidebar, SidebarMode::IconsOnly);
+    assert_eq!(loaded.settings.auto_refresh, AutoRefresh::Fifteen);
+}
+
+#[gpui_kit::test]
+fn exporting_usage_writes_the_default_csv(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-export");
+    let ledger = dir.path().join("instance").join("usage.jsonl");
+    std::fs::create_dir_all(ledger.parent().unwrap()).expect("create instance");
+    std::fs::write(
+        &ledger,
+        format!(
+            "{}\n",
+            json!({
+                "time": chrono::Utc::now().to_rfc3339(),
+                "service": "chat2api",
+                "model": "fixture-model",
+                "stream": true,
+                "status": "ok",
+                "input_tokens": 10,
+                "output_tokens": 2,
+                "cached_input_tokens": 0,
+                "cache_report_status": "reported",
+                "reasoning_tokens": 0,
+                "total_tokens": 12,
+                "estimated": false,
+                "duration_ms": 1200,
+                "first_token_ms": 100,
+                "usage_source": "upstream",
+                "protocol": "chat",
+                "key_id": null,
+                "request_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "attribution": "absent",
+            })
+        ),
+    )
+    .expect("write ledger");
+    let config = DesktopConfig {
+        settings: Settings {
+            usage_range: TimeRange::All,
+            ..Settings::default()
+        },
+        ..DesktopConfig::default()
+    };
+    let services = services(&dir, None, config, LoadOutcome::Missing);
+    let (mut window, _page) = open_page(
+        cx,
+        services,
+        sources(
+            Arc::new(FakeAuth::new(
+                Err("fixture: 认证状态不参与本测试".into()),
+                Err("fixture: 核验不参与本测试".into()),
+            )),
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+
+    click(&mut window, "settings-export-usage");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    let path = dir
+        .path()
+        .join("instance")
+        .join("exports")
+        .join("usage.csv");
+    assert!(path.exists(), "默认导出路径必须写入 exports/usage.csv");
+    let text = std::fs::read_to_string(&path).expect("read csv");
+    assert!(text.starts_with("时间,Token,请求数"), "{text}");
+    assert!(label(&mut window, "settings-export-status")
+        .unwrap_or_default()
+        .contains("已导出"));
+}
+
+#[gpui_kit::test]
+fn the_export_dir_input_persists_and_the_export_button_uses_it(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-export-dir");
+    let config_path = dir.path().join("Chat2API").join("desktop.json");
+    let ledger = dir.path().join("instance").join("usage.jsonl");
+    std::fs::create_dir_all(ledger.parent().unwrap()).expect("create instance");
+    std::fs::write(
+        &ledger,
+        format!(
+            "{}\n",
+            json!({
+                "time": chrono::Utc::now().to_rfc3339(),
+                "service": "chat2api",
+                "model": "fixture-model",
+                "stream": true,
+                "status": "ok",
+                "input_tokens": 10,
+                "output_tokens": 2,
+                "cached_input_tokens": 0,
+                "cache_report_status": "reported",
+                "reasoning_tokens": 0,
+                "total_tokens": 12,
+                "estimated": false,
+                "duration_ms": 1200,
+                "first_token_ms": 100,
+                "usage_source": "upstream",
+                "protocol": "chat",
+                "key_id": null,
+                "request_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "attribution": "absent",
+            })
+        ),
+    )
+    .expect("write ledger");
+    let config = DesktopConfig {
+        settings: Settings {
+            usage_range: TimeRange::All,
+            ..Settings::default()
+        },
+        ..DesktopConfig::default()
+    };
+    let services = services(
+        &dir,
+        Some(config_path.clone()),
+        config,
+        LoadOutcome::Missing,
+    );
+    let (mut window, _page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            Arc::new(FakeAuth::new(
+                Err("fixture: 认证状态不参与本测试".into()),
+                Err("fixture: 核验不参与本测试".into()),
+            )),
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+
+    let custom = dir.path().join("custom-exports");
+    click(&mut window, "settings-export-dir-input");
+    window.update(|window, cx| window.input(&custom.display().to_string(), cx));
+    click(&mut window, "settings-export-dir-save");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    let loaded = match load_config(&config_path) {
+        ConfigLoadOutcome::Loaded(config) => config,
+        other => panic!("the saved export dir must load, got {other:?}"),
+    };
+    assert_eq!(loaded.settings.export_dir, Some(custom.clone()));
+    assert_eq!(
+        config::usage_export_path(&loaded, &services.paths.instance_dir),
+        custom.join("usage.csv")
+    );
+    assert!(label(&mut window, "settings-export-status")
+        .unwrap_or_default()
+        .contains("导出目录已设为"));
+
+    click(&mut window, "settings-export-usage");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(
+        custom.join("usage.csv").exists(),
+        "the export button must follow the saved export directory"
+    );
+}
+
+#[gpui_kit::test]
+fn an_unusable_export_dir_keeps_the_old_setting_and_shows_the_reason(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-export-dir-bad");
+    let config_path = dir.path().join("Chat2API").join("desktop.json");
+    config::save_to(&config_path, &DesktopConfig::default()).expect("seed config");
+    let blocked = dir.path().join("blocked-file");
+    std::fs::write(&blocked, "not a directory").expect("write blocking file");
+    let services = services(
+        &dir,
+        Some(config_path.clone()),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut window, _page) = open_page(
+        cx,
+        services,
+        sources(
+            Arc::new(FakeAuth::new(
+                Err("fixture: 认证状态不参与本测试".into()),
+                Err("fixture: 核验不参与本测试".into()),
+            )),
+            Arc::new(FakeAccess {
+                payload: Err("fixture: 接入信息不参与本测试".into()),
+            }),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+
+    let unusable = blocked.join("child");
+    click(&mut window, "settings-export-dir-input");
+    window.update(|window, cx| window.input(&unusable.display().to_string(), cx));
+    click(&mut window, "settings-export-dir-save");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert!(
+        label(&mut window, "settings-export-status")
+            .unwrap_or_default()
+            .contains("无法使用导出目录"),
+        "{:?}",
+        label(&mut window, "settings-export-status")
+    );
+    let loaded = match load_config(&config_path) {
+        ConfigLoadOutcome::Loaded(config) => config,
+        other => panic!("the seeded config must load, got {other:?}"),
+    };
+    assert_eq!(
+        loaded.settings.export_dir, None,
+        "an unusable export directory must not be saved"
+    );
+}
+
+#[test]
+fn the_usage_range_maps_to_the_export_helper() {
+    for (range, expected) in [
+        (TimeRange::Today, Range::Today),
+        (TimeRange::Day, Range::Day),
+        (TimeRange::Week, Range::Week),
+        (TimeRange::Month, Range::Month),
+        (TimeRange::All, Range::All),
+    ] {
+        assert_eq!(Range::from_index(range.index()), expected);
+    }
+}
+
+#[test]
+fn notification_targets_only_manual_takeover_or_duo_wait() {
+    let manual = auth_status("umpass_prefill_missing", None);
+    let duo = auth_status("duo_prompt_waiting", Some("awaiting_duo"));
+    let valid = AuthStatus {
+        state: AuthState::Valid,
+        label: "认证有效".to_string(),
+        error: None,
+        manual_reason: None,
+        phase: None,
+        detail: None,
+    };
+    let logging_in = AuthStatus {
+        state: AuthState::LoggingIn,
+        label: "登录中".to_string(),
+        error: None,
+        manual_reason: None,
+        phase: None,
+        detail: None,
+    };
+
+    assert!(um_desktop::app::notify::notification_for(&manual, true).is_some());
+    assert!(um_desktop::app::notify::notification_for(&duo, true).is_some());
+    assert!(um_desktop::app::notify::notification_for(&valid, true).is_none());
+    assert!(um_desktop::app::notify::notification_for(&logging_in, true).is_none());
+    assert!(
+        um_desktop::app::notify::notification_for(&manual, false).is_none(),
+        "窗口可见时不发系统通知"
+    );
+    assert!(!um_desktop::app::notify::duo_waiting(&manual));
+    assert!(um_desktop::app::notify::duo_waiting(&duo));
+
+    let mut tracker = um_desktop::app::notify::NotificationTracker::new();
+    assert!(tracker.update(&manual, true).is_some());
+    assert!(
+        tracker.update(&manual, true).is_none(),
+        "同一状态不能重复发通知"
+    );
+    assert!(tracker.update(&valid, true).is_none());
+    assert!(
+        tracker.update(&duo, true).is_some(),
+        "状态变化后必须重新通知"
+    );
+    assert!(tracker.update(&duo, true).is_none());
+    assert!(tracker.update(&manual, true).is_some());
+}
+
+#[gpui_kit::test]
+fn the_console_posts_a_system_notification_once_per_state(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_app_identity("Chat2API.UmDesktop", "Chat2API 本机控制台"));
+    let dir = TempDir::new("settings-notify");
+    let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    let mut app = None;
+    let build = |window: &mut Window, cx: &mut Context<Root>| {
+        let entity = cx.new(|cx| um_desktop::app::ConsoleApp::new(window, cx, services.clone()));
+        app = Some(entity.clone());
+        Root::new(entity, window, cx)
+    };
+    let window = cx.open_window(size(px(1060.), px(720.)), build);
+    let handle: AnyWindowHandle = window.into();
+    let mut window = VisualTestContext::from_window(handle, cx);
+    let app = app.expect("the window ran the console builder");
+    window.update(|window, cx| window.render_frame(cx));
+
+    let manual = auth_status("umpass_prefill_missing", None);
+    app.update(cx, |app, cx| {
+        assert!(app.handle_auth_notification(&manual, true, cx).is_some());
+        assert!(app.handle_auth_notification(&manual, true, cx).is_none());
+    });
+    assert_eq!(window.cx.shown_system_notifications().len(), 1);
+
+    let duo = auth_status("duo_prompt_waiting", Some("awaiting_duo"));
+    app.update(cx, |app, cx| {
+        assert!(app.handle_auth_notification(&duo, true, cx).is_some());
+        assert!(app.handle_auth_notification(&duo, true, cx).is_none());
+    });
+    assert_eq!(window.cx.shown_system_notifications().len(), 2);
+}
+
+#[test]
+fn a_switch_to_the_same_port_is_unchanged() {
+    let outcome = PortSwitch::Unchanged { port: 7999 };
+    assert_eq!(switch_message(&outcome).0, "端口未变化（仍为 7999）");
+}

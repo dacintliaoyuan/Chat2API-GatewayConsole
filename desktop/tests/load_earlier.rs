@@ -8,87 +8,16 @@
 
 mod common;
 
-use std::cell::Cell;
 use std::collections::HashSet;
-use std::path::Path;
-use std::rc::Rc;
-use std::time::Duration;
 
 use chrono::DateTime;
+use std::path::Path;
+
 use serde_json::{json, Value};
-use slint::platform::{PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, ModelRc};
 use um_desktop::usage::{
     read_requests, Coverage, Range, ReadingView, RequestChart, RequestFilters, RequestNav,
     RequestPage, RequestReadOutcome, RequestRow, RequestSummary,
 };
-
-mod main_ui {
-    slint::include_modules!();
-
-    pub fn register_chart(window: &MainWindow) {
-        slintplot::register!(window);
-    }
-}
-
-thread_local! {
-    static INIT: std::sync::Once = std::sync::Once::new();
-}
-
-fn init_backend() {
-    INIT.with(|init| {
-        init.call_once(|| i_slint_backend_testing::init_no_event_loop());
-    });
-}
-
-fn click<T: ComponentHandle>(component: &T, x: f32, y: f32) {
-    let position = LogicalPosition::new(x, y);
-    let window = component.window();
-    window.dispatch_event(WindowEvent::PointerMoved { position });
-    window.dispatch_event(WindowEvent::PointerPressed {
-        position,
-        button: PointerEventButton::Left,
-    });
-    window.dispatch_event(WindowEvent::PointerReleased {
-        position,
-        button: PointerEventButton::Left,
-    });
-    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
-}
-
-fn click_center<T: ComponentHandle>(component: &T, x: f32, y: f32, width: f32, height: f32) {
-    click(component, x + width / 2.0, y + height / 2.0);
-}
-
-fn request_window() -> main_ui::MainWindow {
-    init_backend();
-    let window = main_ui::MainWindow::new().expect("create MainWindow");
-    main_ui::register_chart(&window);
-    window.window().set_size(LogicalSize::new(1060.0, 720.0));
-    window.set_page(1);
-    window.show().expect("show MainWindow");
-    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
-    window
-}
-
-fn request_row(index: usize) -> main_ui::RequestRow {
-    main_ui::RequestRow {
-        id: format!("key-{index}").into(),
-        at: format!("11-20 00:{index:02}:00").into(),
-        model: "fixture-model".into(),
-        outcome: "成功".into(),
-        tone: 0,
-        summary: "耗时 900 ms · ID f314e7d8c7526367baec95ac155b6406".into(),
-        first_token: "100 ms".into(),
-        detail: "".into(),
-    }
-}
-
-fn set_rows(window: &main_ui::MainWindow, count: usize) {
-    let rows = (0..count).map(request_row).collect::<Vec<_>>();
-    window.set_requests(ModelRc::from(rows.as_slice()));
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
-}
 
 fn time(text: &str) -> i64 {
     DateTime::parse_from_rfc3339(text)
@@ -471,124 +400,5 @@ fn a_reopened_detail_rejects_an_older_read_for_the_same_key() {
     assert!(
         nav.open_detail("key-a").is_none(),
         "the accepted result no longer has the row"
-    );
-}
-
-#[test]
-fn the_load_earlier_button_appends_without_resetting_the_scroll_or_page() {
-    let window = request_window();
-    set_rows(&window, 20);
-    window.set_older_requests(true);
-    window.set_has_earlier_records(true);
-    window.set_selected_request("key-3".into());
-    window.set_request_scroll_y(-138.0);
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
-    let loads = Rc::new(Cell::new(0));
-    window.on_load_earlier_requests({
-        let loads = loads.clone();
-        move || loads.set(loads.get() + 1)
-    });
-
-    click_center(
-        &window,
-        window.get_request_load_earlier_x(),
-        window.get_request_load_earlier_y(),
-        window.get_request_load_earlier_width(),
-        window.get_request_load_earlier_height(),
-    );
-
-    assert_eq!(loads.get(), 1, "the button asks for the next older page");
-    assert_eq!(
-        window.get_requests().row_count(),
-        20,
-        "loading earlier must not replace the displayed rows"
-    );
-    assert!(
-        (window.get_request_scroll_y() + 138.0).abs() < 1.0,
-        "loading earlier must keep the scroll position"
-    );
-    assert_eq!(
-        window.get_selected_request().as_str(),
-        "key-3",
-        "loading earlier must keep the open request detail"
-    );
-
-    // The app appends the older page, keeps the reader in place and leaves
-    // the 较早 page pager alone when the history ends.
-    let rows = (0..25).map(request_row).collect::<Vec<_>>();
-    window.set_requests(ModelRc::from(rows.as_slice()));
-    window.set_has_earlier_records(false);
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
-    assert_eq!(window.get_requests().row_count(), 25);
-    assert!(
-        (window.get_request_scroll_y() + 138.0).abs() < 1.0,
-        "the appended rows must not move the scroll position"
-    );
-    assert!(!window.get_request_load_earlier_enabled());
-    assert_eq!(
-        window.get_request_load_earlier_tooltip().as_str(),
-        "没有更早的请求了",
-        "the disabled 加载更早 names the end of history"
-    );
-    assert!(
-        window.get_request_older_page_enabled(),
-        "加载更早 ending must not disable the 较早 page pager"
-    );
-}
-
-#[test]
-fn the_older_page_button_still_starts_a_new_page_at_the_top() {
-    let window = request_window();
-    set_rows(&window, 20);
-    window.set_older_requests(true);
-    window.set_request_scroll_y(-138.0);
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
-    let queries = Rc::new(Cell::new(0));
-    window.on_query_requests({
-        let queries = queries.clone();
-        move |direction| queries.set(direction)
-    });
-
-    click_center(
-        &window,
-        window.get_request_older_page_x(),
-        window.get_request_older_page_y(),
-        window.get_request_older_page_width(),
-        window.get_request_older_page_height(),
-    );
-
-    assert_eq!(queries.get(), 1, "较早 still asks for the next page");
-    assert_eq!(
-        window.get_request_scroll_y(),
-        0.0,
-        "较早 starts the new page at its top"
-    );
-}
-
-#[test]
-fn the_no_more_records_keeps_the_disabled_load_earlier_as_the_one_hint() {
-    let window = request_window();
-    set_rows(&window, 20);
-    window.set_older_requests(true);
-    window.set_has_earlier_records(false);
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
-
-    assert!(
-        !window.get_request_load_earlier_enabled(),
-        "the end of history disables 加载更早 instead of adding a second hint"
-    );
-    assert_eq!(
-        window.get_request_load_earlier_tooltip().as_str(),
-        "没有更早的请求了",
-        "the disabled action names the end of history"
-    );
-    assert_eq!(
-        window.get_requests().row_count(),
-        20,
-        "no empty list replaces the displayed rows"
-    );
-    assert!(
-        window.get_request_older_page_enabled(),
-        "the 较早 page pager keeps its own cursor"
     );
 }
