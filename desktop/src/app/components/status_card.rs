@@ -1,12 +1,8 @@
-//! One overview status card: a title, a semantic value and its own detail line.
-//!
-//! A failed read keeps its reason on the card; a first read shows a skeleton
-//! instead of a full-page spinner.
+//! One overview status card: crisp elevated surface, subtle semantic pill,
+//! restrained status value and compact detail line.
 
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::h_flex;
-use gpui_kit::component::v_flex;
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -14,6 +10,7 @@ use gpui_kit::{
 };
 
 use super::status_dot::{StatusDot, StatusTone};
+use crate::app::theme;
 
 #[derive(IntoElement)]
 pub struct StatusCard {
@@ -79,7 +76,9 @@ impl RenderOnce for StatusCard {
             .dot_id
             .clone()
             .unwrap_or_else(|| SharedString::from(format!("{id}-dot")));
-        let color = crate::app::theme::tone_color(self.tone.into(), cx.theme());
+        let tone: crate::overview::Tone = self.tone.into();
+        let color = theme::tone_color(tone, cx.theme());
+        let badge_bg = theme::heat_tint(tone, cx.theme());
         let value = self.value.clone();
         let detail = self.detail.clone();
         let mono = cx.theme().mono_font_family.clone();
@@ -98,10 +97,34 @@ impl RenderOnce for StatusCard {
             .p_4()
             .child(
                 h_flex()
+                    .w_full()
                     .items_center()
+                    .justify_between()
                     .gap_2()
-                    .child(StatusDot::new(dot_id, self.tone).label(value.clone()))
-                    .child(div().font_semibold().child(self.title)),
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(self.title),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded_full()
+                            .bg(badge_bg)
+                            .child(StatusDot::new(dot_id, self.tone).label(value.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(color)
+                                    .child(value.clone()),
+                            ),
+                    ),
             )
             .when(self.loading, |this| {
                 this.child(
@@ -114,14 +137,14 @@ impl RenderOnce for StatusCard {
                         .gap_2()
                         .child(
                             div()
-                                .h(px(10.))
+                                .h(px(12.))
                                 .w(px(112.))
                                 .rounded_sm()
                                 .bg(cx.theme().muted),
                         )
                         .child(
                             div()
-                                .text_sm()
+                                .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child("正在读取…"),
                         ),
@@ -134,9 +157,9 @@ impl RenderOnce for StatusCard {
                         .test_support()
                         .aria_label(value.clone())
                         .font_family(mono.clone())
-                        .text_xl()
+                        .text_lg()
                         .font_semibold()
-                        .text_color(color)
+                        .text_color(cx.theme().foreground)
                         .child(value),
                 )
                 .child(
@@ -145,7 +168,7 @@ impl RenderOnce for StatusCard {
                         .test_support()
                         .aria_label(detail.clone())
                         .min_w_0()
-                        .text_sm()
+                        .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(detail),
                 )

@@ -1,14 +1,12 @@
-//! An address chip: a monospaced address plus the shared copy button.
-//!
-//! The overview header owns the two chips; the address text follows the current
-//! gateway port, and the copy button reports its short success feedback.
+//! An address chip: a compact monospaced loopback address plus the shared copy
+//! button, styled to sit cleanly in the Argus-style overview toolbar.
 
 use gpui_kit::component::h_flex;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, App, Entity, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window,
+    div, px, App, Entity, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window,
 };
 
 use super::copy_button::CopyButton;
@@ -40,24 +38,26 @@ impl RenderOnce for AddressChip {
             .id(self.id)
             .test_support()
             .aria_label(self.address.clone())
+            .h(px(28.))
             .items_center()
             .gap_1()
             .min_w_0()
             .flex_shrink_1()
-            .rounded_full()
+            .rounded_md()
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .pl_3()
-            .pr_1()
-            .py_1()
+            .bg(cx.theme().button)
+            .pl(px(10.))
+            .pr(px(3.))
             .child(
                 div()
                     .min_w_0()
                     .overflow_hidden()
                     .text_ellipsis()
+                    .whitespace_nowrap()
                     .font_family(cx.theme().mono_font_family.clone())
-                    .text_sm()
+                    .text_xs()
+                    .text_color(cx.theme().foreground)
                     .child(self.address),
             )
             .child(self.copy)

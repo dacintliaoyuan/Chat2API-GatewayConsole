@@ -1,4 +1,5 @@
-//! A page title row with an optional description and right-side actions.
+//! A compact page title row with an optional concise subtitle and aligned
+//! right-side actions.
 
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::ActiveTheme as _;
@@ -47,19 +48,25 @@ impl RenderOnce for PageHeader {
             .aria_label(title.clone())
             .w_full()
             .min_w_0()
-            .items_start()
+            .items_center()
             .justify_between()
-            .gap_4()
+            .gap_3()
+            .flex_wrap()
             .child(
                 v_flex()
                     .min_w_0()
-                    .flex_1()
-                    .gap_1()
-                    .child(div().text_xl().font_semibold().child(title))
+                    .gap(px_gap())
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_semibold()
+                            .text_color(cx.theme().foreground)
+                            .child(title),
+                    )
                     .when_some(self.description, |this, description| {
                         this.child(
                             div()
-                                .text_sm()
+                                .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(description),
                         )
@@ -67,4 +74,8 @@ impl RenderOnce for PageHeader {
             )
             .when_some(self.actions, |this, actions| this.child(actions))
     }
+}
+
+fn px_gap() -> gpui_kit::Pixels {
+    gpui_kit::px(2.)
 }

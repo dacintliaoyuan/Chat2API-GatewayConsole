@@ -14,7 +14,7 @@ use std::time::Duration;
 use chrono::Utc;
 use gpui_kit::base::{Selectable as _, StyledExt as _};
 use gpui_kit::component::button::{Button, DropdownButton};
-use gpui_kit::component::chart::BarChart;
+use gpui_kit::component::chart::AreaChart;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::PopupMenuItem;
@@ -25,8 +25,9 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, point, px, AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, Render,
-    ScrollHandle, SharedString, Stateful, Styled, Subscription, Task, Window,
+    div, linear_color_stop, linear_gradient, point, px, AnyElement, App, Context, Div, Entity,
+    IntoElement, ParentElement, Render, ScrollHandle, SharedString, Stateful, Styled, Subscription,
+    Task, Window,
 };
 
 use crate::app::components::{
@@ -34,8 +35,10 @@ use crate::app::components::{
     section_card::SectionCard,
 };
 use crate::app::services::Services;
+use crate::app::theme;
 use crate::app::RequestPreset;
 use crate::config::RequestResult;
+use crate::overview::Tone;
 use crate::usage::{
     export_request_rows, export_requests_csv, read_request_logs, request_detail, Coverage,
     MetricCard, ModelSpeed, Range, RequestChart, RequestDetailRead, RequestFilters, RequestLogs,
@@ -99,7 +102,12 @@ impl TableDelegate for RequestsTableDelegate {
             .id("requests-table-head")
             .h_flex()
             .w_full()
-            .flex_shrink_0();
+            .h(px(32.))
+            .items_center()
+            .flex_shrink_0()
+            .text_xs()
+            .font_medium()
+            .text_color(cx.theme().table_head_foreground);
         for col_ix in 0..self.columns_count(cx) {
             let column = self.column(col_ix, cx);
             header = header.child(
@@ -119,7 +127,7 @@ impl TableDelegate for RequestsTableDelegate {
         _window: &mut Window,
         _cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
-        div().id(format!("requests-row-{row_ix}"))
+        div().id(format!("requests-row-{row_ix}")).h(px(34.))
     }
 
     fn render_td(
@@ -132,24 +140,111 @@ impl TableDelegate for RequestsTableDelegate {
         let Some(row) = self.rows.get(row_ix) else {
             return div().id("requests-cell-missing").test_support();
         };
-        let (text, mono) = match col_ix {
-            0 => (row.at.clone(), true),
-            1 => (row.model.clone(), false),
-            2 => (row.result.clone(), false),
-            3 => (row.first_token.clone(), true),
-            _ => (row.request_id.clone().unwrap_or_else(|| "—".into()), true),
-        };
-        let mut cell = div()
-            .id(format!("requests-cell-{row_ix}-{col_ix}"))
-            .test_support()
-            .w_full()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .child(text);
-        if mono {
-            cell = cell.font_family(cx.theme().mono_font_family.clone());
+        let mono = cx.theme().mono_font_family.clone();
+        match col_ix {
+            0 => div()
+                .id(format!("requests-cell-{row_ix}-{col_ix}"))
+                .test_support()
+                .w_full()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .font_family(mono)
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(row.at.clone()),
+            1 => div()
+                .id(format!("requests-cell-{row_ix}-{col_ix}"))
+                .test_support()
+                .w_full()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .text_sm()
+                .font_medium()
+                .text_color(cx.theme().foreground)
+                .child(row.model.clone()),
+            2 => {
+                let result_tone = match row.result.as_str() {
+                    "成功" => Tone::Good,
+                    "失败" => Tone::Bad,
+                    "截断" | "已取消" | "客户端断开" => Tone::Warn,
+                    _ => Tone::Neutral,
+                };
+                let pill_bg = theme::heat_tint(result_tone, cx.theme());
+                let pill_fg = theme::tone_color(result_tone, cx.theme());
+                div()
+                    .id(format!("requests-cell-{row_ix}-{col_ix}"))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded_sm()
+                            .bg(pill_bg)
+                            .text_xs()
+                            .font_medium()
+                            .text_color(pill_fg)
+                            .child(row.result.clone()),
+                    )
+            }
+            3 => {
+                let slow_ms = row
+                    .first_token
+                    .trim_end_matches(" ms")
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .or_else(|| {
+                        row.first_token
+                            .trim_end_matches(" s")
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .map(|s| s * 1000.0)
+                    });
+                let heat = match slow_ms {
+                    Some(ms) if ms >= 3000.0 => Some(Tone::Bad),
+                    Some(ms) if ms >= 1000.0 => Some(Tone::Warn),
+                    _ => None,
+                };
+                let mut cell = div()
+                    .id(format!("requests-cell-{row_ix}-{col_ix}"))
+                    .test_support()
+                    .w_full()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded_sm()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .font_family(mono)
+                    .text_xs()
+                    .text_color(match heat {
+                        Some(tone) => theme::tone_color(tone, cx.theme()),
+                        None => cx.theme().foreground,
+                    })
+                    .child(row.first_token.clone());
+                if let Some(tone) = heat {
+                    cell = cell.bg(theme::heat_tint(tone, cx.theme()));
+                }
+                cell
+            }
+            _ => div()
+                .id(format!("requests-cell-{row_ix}-{col_ix}"))
+                .test_support()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .font_family(mono)
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(row.request_id.clone().unwrap_or_else(|| "—".into())),
         }
-        cell
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
@@ -711,7 +806,6 @@ impl RequestsPage {
         let model = self.model_dropdown(cx);
         let keyword = self.keyword_input.clone();
         SectionCard::new("requests-filters", "筛选")
-            .description("时间范围、模型、结果与关键词共同决定这一页的查询快照。")
             .child(
                 h_flex()
                     .gap_2()
@@ -792,23 +886,21 @@ impl RequestsPage {
                     this.update(cx, |this, cx| this.toggle_chart(cx));
                 }
             });
-        let mut card = SectionCard::new("requests-analysis", "分析（所选范围）")
-            .description("趋势与按模型的输出速率都按「所选范围」统计。")
+        let header_controls = h_flex()
+            .items_center()
+            .gap_2()
             .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .id("requests-chart-state")
-                            .test_support()
-                            .aria_label(state_label)
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(state_label),
-                    )
-                    .child(toggle),
-            );
+                div()
+                    .id("requests-chart-state")
+                    .test_support()
+                    .aria_label(state_label)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(state_label),
+            )
+            .child(toggle);
+        let mut card = SectionCard::new("requests-analysis", "分析（所选范围）")
+            .header_right(header_controls);
         if chart_open {
             card = card.child(self.chart_body(cx)).child(self.model_speeds(cx));
         } else {
@@ -817,9 +909,9 @@ impl RequestsPage {
                     .id("requests-chart-body")
                     .test_support()
                     .aria_label("已收起")
-                    .text_sm()
+                    .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("趋势图已收起，展开后查看。"),
+                    .child("趋势图已收起，点击右侧「展开」查看。"),
             );
         }
         card.into_any_element()
@@ -827,23 +919,39 @@ impl RequestsPage {
 
     fn chart_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let chart = self.view.chart.clone();
-        let mut body = div()
+        let series_color = cx.theme().chart_2;
+        let mut body = v_flex()
             .id("requests-chart-body")
             .test_support()
             .aria_label("已展开")
             .w_full()
             .min_w_0()
-            .h(px(180.))
+            .gap_2()
             .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Token 趋势"),
+                h_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().size(px(7.)).rounded_full().bg(series_color))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .child("Token 趋势"),
+                    ),
             );
         if chart.points.is_empty() {
             body = body.child(
                 div()
-                    .text_sm()
+                    .h(px(140.))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child("所选范围没有趋势数据。"),
             );
@@ -852,19 +960,34 @@ impl RequestsPage {
                 div()
                     .id("requests-chart-chart")
                     .test_support()
-                    .h(px(150.))
+                    .h(px(176.))
                     .w_full()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background.opacity(0.45))
+                    .p_2()
                     .child(
-                        BarChart::new(chart.points)
+                        AreaChart::new(chart.points)
                             .id("requests-chart-bars")
                             .accessibility_label("所选范围 Token 趋势")
-                            .band(|point: &crate::usage::RequestPoint| {
+                            .x(|point: &crate::usage::RequestPoint| {
                                 SharedString::from(point.label.clone())
                             })
-                            .value(|point: &crate::usage::RequestPoint| {
+                            .y(|point: &crate::usage::RequestPoint| {
                                 point.token_count.unwrap_or(0) as f64
                             })
-                            .value_tick_format(|value| format!("{}", value as i64)),
+                            .name("Token")
+                            .stroke(series_color)
+                            .fill(linear_gradient(
+                                0.,
+                                linear_color_stop(series_color.opacity(0.32), 0.),
+                                linear_color_stop(series_color.opacity(0.02), 1.),
+                            ))
+                            .natural()
+                            .grid(true)
+                            .y_axis(true)
+                            .appear(false),
                     ),
             );
         }
@@ -884,10 +1007,11 @@ impl RequestsPage {
                     .text_color(cx.theme().muted_foreground)
                     .child("按模型 · 模型整次平均输出速率"),
             );
+        let mono = cx.theme().mono_font_family.clone();
         if speeds.is_empty() {
             section = section.child(
                 div()
-                    .text_sm()
+                    .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child("所选范围没有按模型的速度数据。"),
             );
@@ -896,13 +1020,15 @@ impl RequestsPage {
                 h_flex()
                     .w_full()
                     .gap_2()
+                    .px_2()
+                    .py_1()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(div().flex_1().child("模型"))
-                    .child(div().w(px(72.)).child("请求"))
-                    .child(div().w(px(96.)).child("输出 Token"))
-                    .child(div().w(px(120.)).child("输出速度（整次平均）"))
-                    .child(div().w(px(96.)).child("首字耗时")),
+                    .child(div().w(px(64.)).text_right().child("请求"))
+                    .child(div().w(px(96.)).text_right().child("输出 Token"))
+                    .child(div().w(px(136.)).text_right().child("输出速度（整次平均）"))
+                    .child(div().w(px(90.)).text_right().child("首字耗时")),
             );
             section = section.children(speeds.into_iter().enumerate().map(
                 |(index, speed): (usize, ModelSpeed)| {
@@ -911,15 +1037,45 @@ impl RequestsPage {
                         .test_support()
                         .w_full()
                         .gap_2()
+                        .px_2()
+                        .py(px(6.))
                         .text_sm()
                         .border_t_1()
-                        .border_color(cx.theme().border)
-                        .py_1()
-                        .child(div().flex_1().child(speed.model))
-                        .child(div().w(px(72.)).child(speed.requests))
-                        .child(div().w(px(96.)).child(speed.output))
-                        .child(div().w(px(120.)).child(speed.speed))
-                        .child(div().w(px(96.)).child(speed.first_token))
+                        .border_color(cx.theme().table_row_border)
+                        .child(div().flex_1().font_medium().child(speed.model))
+                        .child(
+                            div()
+                                .w(px(64.))
+                                .text_right()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .child(speed.requests),
+                        )
+                        .child(
+                            div()
+                                .w(px(96.))
+                                .text_right()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .child(speed.output),
+                        )
+                        .child(
+                            div()
+                                .w(px(136.))
+                                .text_right()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(cx.theme().chart_3)
+                                .child(speed.speed),
+                        )
+                        .child(
+                            div()
+                                .w(px(90.))
+                                .text_right()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .child(speed.first_token),
+                        )
                 },
             ));
         }
@@ -948,37 +1104,30 @@ impl RequestsPage {
                     this.update(cx, |this, cx| this.refresh_now(cx));
                 }
             });
-        let mut card = SectionCard::new("requests-table-card", "请求列表")
-            .description("点击任意请求行打开右侧详情；状态行只统计本页。")
+        let table_header_right = h_flex()
+            .gap_3()
+            .items_center()
             .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .id("requests-status")
-                            .test_support()
-                            .aria_label(status_text.clone())
-                            .text_sm()
-                            .child(status_text),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .id("requests-state")
-                                    .test_support()
-                                    .aria_label(state_label)
-                                    .text_xs()
-                                    .text_color(state_color)
-                                    .child(state_label),
-                            )
-                            .when(self.query == QueryState::Failed, |this| this.child(retry)),
-                    ),
+                div()
+                    .id("requests-status")
+                    .test_support()
+                    .aria_label(status_text.clone())
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(status_text),
             )
+            .child(
+                div()
+                    .id("requests-state")
+                    .test_support()
+                    .aria_label(state_label)
+                    .text_xs()
+                    .text_color(state_color)
+                    .child(state_label),
+            )
+            .when(self.query == QueryState::Failed, |this| this.child(retry));
+        let mut card = SectionCard::new("requests-table-card", "请求列表")
+            .header_right(table_header_right)
             .when_some(self.failure.clone(), |this, failure| {
                 this.child(
                     div()
@@ -1276,9 +1425,8 @@ impl Render for RequestsPage {
             .min_w_0()
             .min_h_0()
             .child(
-                div().px_6().pt_6().pb_4().child(
+                div().px_5().pt_4().pb_2().child(
                     PageHeader::new("page-requests-header", "请求诊断")
-                        .description("按所选范围查看请求、Token、缓存、输出速度与失败。")
                         .actions(h_flex().gap_2().child(refresh).child(export)),
                 ),
             )
@@ -1291,11 +1439,13 @@ impl Render for RequestsPage {
                     .w_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll_handle)
-                    .p_6()
+                    .px_5()
+                    .pb_5()
+                    .pt_2()
                     .child(
                         v_flex()
                             .w_full()
-                            .gap_4()
+                            .gap_3()
                             .child(filters)
                             .child(
                                 v_flex()

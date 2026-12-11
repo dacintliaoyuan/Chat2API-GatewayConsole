@@ -16,12 +16,14 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::component::{
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, relative, Context, Entity, EventEmitter, IntoElement, ParentElement,
-    Render, Styled, Subscription, Window,
+    div, px, relative, App, Context, Entity, EventEmitter, IntoElement, ParentElement, Render,
+    Styled, Subscription, Window,
 };
 
 use crate::access_info::{self, AccessInfoReader, AccessInfoView, HttpAccessInfoReader};
@@ -1297,67 +1299,107 @@ impl SettingsPage {
         let switching = self.switching_port;
         let copy_status = self.copy_status.clone();
 
-        SectionCard::new("settings-gateway-card", "本机网关")
-            .description("模型 API 地址、端口热切、按需端口审计与开机自启。")
-            .child(
-                v_flex()
-                    .id("settings-gateway-address-row")
-                    .test_support()
-                    .gap_1()
-                    .child(div().text_xs().text_color(muted).child("模型 API 地址"))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("settings-gateway-address")
-                                    .test_support()
-                                    .aria_label(address.clone())
-                                    .font_family(mono.clone())
-                                    .text_sm()
-                                    .child(address.clone()),
-                            )
-                            .child(
-                                Button::new("settings-gateway-copy")
-                                    .ghost()
-                                    .compact()
-                                    .label("复制")
-                                    .on_click(cx.listener(|this, _, _, cx| this.copy_address(cx))),
-                            ),
-                    )
-                    .when_some(access_status, |this, (status, tone)| {
-                        this.child(
-                            div()
-                                .id("settings-access-status")
-                                .test_support()
-                                .aria_label(status.clone())
-                                .text_xs()
-                                .text_color(theme::tone_color(tone, cx.theme()))
-                                .child(status),
-                        )
-                    })
-                    .when_some(copy_status.as_ref(), |this, (message, tone)| {
-                        this.child(
-                            div()
-                                .id("settings-gateway-copy-status")
-                                .test_support()
-                                .aria_label(message.clone())
-                                .text_xs()
-                                .text_color(theme::tone_color(*tone, cx.theme()))
-                                .child(message.clone()),
-                        )
-                    }),
-            )
-            .child(
+        v_flex()
+            .id("settings-gateway-card")
+            .test_support()
+            .aria_label("本机网关")
+            .w_full()
+            .gap(px(6.))
+            .child(setting_group_title("本机网关", cx))
+            .child(setting_row_card(
+                "settings-gateway-address-row",
+                IconName::Globe,
+                "模型 API 地址",
+                "本机模型客户端使用的回环地址与接入配置入口。",
                 h_flex()
+                    .items_center()
                     .gap_2()
                     .flex_wrap()
+                    .child(
+                        div()
+                            .id("settings-gateway-address")
+                            .test_support()
+                            .aria_label(address.clone())
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().background.opacity(0.6))
+                            .child(address.clone()),
+                    )
+                    .child(
+                        Button::new("settings-gateway-copy")
+                            .compact()
+                            .label("复制")
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_address(cx))),
+                    )
                     .child(
                         Button::new("settings-access-config")
                             .compact()
                             .label("接入配置")
                             .on_click(cx.listener(|this, _, _, cx| this.open_access_modal(cx))),
+                    ),
+                cx,
+            ))
+            .when_some(access_status, |this, (status, tone)| {
+                this.child(
+                    div()
+                        .id("settings-access-status")
+                        .test_support()
+                        .aria_label(status.clone())
+                        .px_2()
+                        .text_xs()
+                        .text_color(theme::tone_color(tone, cx.theme()))
+                        .child(status),
+                )
+            })
+            .when_some(copy_status.as_ref(), |this, (message, tone)| {
+                this.child(
+                    div()
+                        .id("settings-gateway-copy-status")
+                        .test_support()
+                        .aria_label(message.clone())
+                        .px_2()
+                        .text_xs()
+                        .text_color(theme::tone_color(*tone, cx.theme()))
+                        .child(message.clone()),
+                )
+            })
+            .child(setting_row_card(
+                "settings-port-row",
+                IconName::Settings,
+                "本机网关端口与审计",
+                "切换前检查端口占用并等待在途请求自然结束。",
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .when_some(self.port_input_state.clone(), |this, input| {
+                        this.child(
+                            div().w(px(110.)).child(
+                                Input::new(&input)
+                                    .id("settings-port-input")
+                                    .small()
+                                    .aria_label("本机网关端口"),
+                            ),
+                        )
+                    })
+                    .child(
+                        Button::new("settings-port-switch")
+                            .primary()
+                            .compact()
+                            .label(if switching {
+                                "切换中…"
+                            } else {
+                                "切换端口"
+                            })
+                            .disabled(switching)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.begin_port_switch(window, cx)
+                            })),
                     )
                     .child(
                         Button::new("settings-port-audit")
@@ -1367,47 +1409,15 @@ impl SettingsPage {
                                 cx.listener(|this, _, window, cx| this.open_port_audit(window, cx)),
                             ),
                     ),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(div().text_xs().text_color(muted).child("本机网关端口"))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .when_some(self.port_input_state.clone(), |this, input| {
-                                this.child(
-                                    div().w(px(140.)).child(
-                                        Input::new(&input)
-                                            .id("settings-port-input")
-                                            .small()
-                                            .aria_label("本机网关端口"),
-                                    ),
-                                )
-                            })
-                            .child(
-                                Button::new("settings-port-switch")
-                                    .primary()
-                                    .compact()
-                                    .label(if switching {
-                                        "切换中…"
-                                    } else {
-                                        "切换端口"
-                                    })
-                                    .disabled(switching)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.begin_port_switch(window, cx)
-                                    })),
-                            ),
-                    ),
-            )
+                cx,
+            ))
             .when_some(self.port_progress_text.clone(), |this, text| {
                 this.child(
                     div()
                         .id("settings-port-progress")
                         .test_support()
                         .aria_label(text.clone())
+                        .px_2()
                         .text_xs()
                         .text_color(cx.theme().warning)
                         .child(text),
@@ -1419,28 +1429,25 @@ impl SettingsPage {
                         .id("settings-port-status")
                         .test_support()
                         .aria_label(message.clone())
-                        .text_sm()
+                        .px_2()
+                        .text_xs()
                         .text_color(theme::tone_color(*tone, cx.theme()))
                         .child(message.clone()),
                 )
             })
-            .child(
+            .child(setting_row_card(
+                "settings-launch-row",
+                IconName::LayoutDashboard,
+                "随 Windows 登录自启",
+                "只写入当前用户的 Run 注册表项，不需要管理员权限。",
                 h_flex()
-                    .id("settings-launch-row")
-                    .test_support()
                     .items_center()
-                    .justify_between()
-                    .gap_3()
+                    .gap_2()
                     .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_sm().child("随 Windows 登录自启"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("只写入当前用户的 Run 注册表项，不需要管理员权限。"),
-                            ),
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(if launch.unwrap_or(false) { "开" } else { "关" }),
                     )
                     .child(
                         Switch::new("settings-launch-at-login")
@@ -1451,14 +1458,16 @@ impl SettingsPage {
                                 cx.listener(|this, enabled, _, cx| this.set_launch(*enabled, cx)),
                             ),
                     ),
-            )
+                cx,
+            ))
             .when_some(self.launch_status.as_ref(), |this, (message, tone)| {
                 this.child(
                     div()
                         .id("settings-launch-status")
                         .test_support()
                         .aria_label(message.clone())
-                        .text_sm()
+                        .px_2()
+                        .text_xs()
                         .text_color(theme::tone_color(*tone, cx.theme()))
                         .child(message.clone()),
                 )
@@ -1474,11 +1483,18 @@ impl SettingsPage {
         let refresh = config.settings.auto_refresh;
         let reduce = config.settings.reduce_transparency;
 
-        SectionCard::new("settings-appearance-card", "外观与刷新")
-            .description("主题、强调色、透明度、侧栏默认与自动刷新都会立即生效并保存。")
+        v_flex()
+            .id("settings-appearance-card")
+            .test_support()
+            .aria_label("外观与刷新")
+            .w_full()
+            .gap(px(6.))
+            .child(setting_group_title("外观与刷新", cx))
             .child(choice_row(
                 "settings-theme",
+                IconName::Moon,
                 "控制台主题",
+                "跟随系统自动切换浅色与深色，或手动固定。",
                 [
                     (
                         "settings-theme-system",
@@ -1500,7 +1516,9 @@ impl SettingsPage {
             ))
             .child(choice_row(
                 "settings-accent",
+                IconName::Palette,
                 "强调色",
+                "使用统一钴蓝强调色，或读取 Windows 系统强调色。",
                 [
                     (
                         "settings-accent-unified",
@@ -1523,23 +1541,19 @@ impl SettingsPage {
                     this.set_accent(mode, window, cx);
                 },
             ))
-            .child(
+            .child(setting_row_card(
+                "settings-transparency-row",
+                IconName::Eye,
+                "降低透明",
+                "开启后关闭 Windows 11 Mica 云母材质，使用纯色背景。",
                 h_flex()
-                    .id("settings-transparency-row")
-                    .test_support()
                     .items_center()
-                    .justify_between()
-                    .gap_3()
+                    .gap_2()
                     .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_sm().child("降低透明"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("开启后使用纯色窗口，关闭 Mica。"),
-                            ),
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(if reduce { "开" } else { "关" }),
                     )
                     .child(
                         Switch::new("settings-reduce-transparency")
@@ -1549,10 +1563,13 @@ impl SettingsPage {
                                 this.set_reduce_transparency(*enabled, window, cx)
                             })),
                     ),
-            )
+                cx,
+            ))
             .child(choice_row(
                 "settings-sidebar",
+                IconName::PanelLeftClose,
                 "侧栏默认",
+                "窗口够宽时的默认侧栏展开方式，窄窗会自动收起。",
                 [
                     (
                         "settings-sidebar-expanded",
@@ -1577,7 +1594,9 @@ impl SettingsPage {
             ))
             .child(choice_row(
                 "settings-auto-refresh",
+                IconName::Info,
                 "控制台自动刷新",
+                "总览状态与用量的自动拉取周期，也可在底栏快捷切换。",
                 [
                     (
                         "settings-auto-refresh-5",
@@ -1623,7 +1642,8 @@ impl SettingsPage {
                         .id("settings-appearance-status")
                         .test_support()
                         .aria_label(message.clone())
-                        .text_sm()
+                        .px_2()
+                        .text_xs()
                         .text_color(theme::tone_color(*tone, cx.theme()))
                         .child(message.clone()),
                 )
@@ -1644,79 +1664,71 @@ impl SettingsPage {
         let export_path = config::usage_export_path(&config, &self.services.paths.instance_dir);
         let exporting = self.exporting;
 
-        SectionCard::new("settings-data-card", "数据与导出")
-            .description("本实例的数据路径与用量 CSV 导出。")
-            .child(
+        v_flex()
+            .id("settings-data-card")
+            .test_support()
+            .aria_label("数据与导出")
+            .w_full()
+            .gap(px(6.))
+            .child(setting_group_title("数据与导出", cx))
+            .child(setting_row_card(
+                "settings-data-paths-row",
+                IconName::Folder,
+                "本实例数据与配置路径",
+                "桌面版独立的本地账本、日志与配置位置。",
                 v_flex()
-                    .gap_1()
-                    .child(div().text_xs().text_color(muted).child("本实例数据目录"))
+                    .items_end()
+                    .gap(px(2.))
                     .child(
                         div()
                             .id("settings-data-instance-dir")
                             .test_support()
                             .aria_label(instance_dir.clone())
                             .font_family(mono.clone())
-                            .text_sm()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
                             .child(instance_dir),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(div().text_xs().text_color(muted).child("配置文件"))
+                    )
                     .child(
                         div()
                             .id("settings-data-config-path")
                             .test_support()
                             .aria_label(config_path.clone())
                             .font_family(mono.clone())
-                            .text_sm()
-                            .child(config_path),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .id("settings-export-dir-row")
-                    .test_support()
-                    .gap_1()
-                    .child(div().text_xs().text_color(muted).child("导出目录"))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .when_some(self.export_dir_input.clone(), |this, input| {
-                                this.child(
-                                    div().flex_1().min_w_0().child(
-                                        Input::new(&input)
-                                            .id("settings-export-dir-input")
-                                            .small()
-                                            .aria_label("导出目录"),
-                                    ),
-                                )
-                            })
-                            .child(
-                                Button::new("settings-export-dir-save")
-                                    .compact()
-                                    .label("保存目录")
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.save_export_dir(cx)),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
                             .text_xs()
                             .text_color(muted)
-                            .child("留空使用默认导出目录。"),
+                            .child(config_path),
                     ),
-            )
-            .child(
+                cx,
+            ))
+            .child(setting_row_card(
+                "settings-export-dir-row",
+                IconName::File,
+                "用量 CSV 导出目录",
+                "留空使用默认导出目录；点击右侧立即导出当前用量 CSV。",
                 h_flex()
                     .items_center()
                     .gap_2()
                     .flex_wrap()
+                    .when_some(self.export_dir_input.clone(), |this, input| {
+                        this.child(
+                            div().w(px(220.)).child(
+                                Input::new(&input)
+                                    .id("settings-export-dir-input")
+                                    .small()
+                                    .aria_label("导出目录"),
+                            ),
+                        )
+                    })
+                    .child(
+                        Button::new("settings-export-dir-save")
+                            .compact()
+                            .label("保存目录")
+                            .on_click(cx.listener(|this, _, _, cx| this.save_export_dir(cx))),
+                    )
                     .child(
                         Button::new("settings-export-usage")
+                            .primary()
                             .compact()
                             .label(if exporting {
                                 "正在导出…"
@@ -1725,13 +1737,16 @@ impl SettingsPage {
                             })
                             .disabled(exporting)
                             .on_click(cx.listener(|this, _, _, cx| this.export_usage(cx))),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("导出到 {}", export_path.display())),
                     ),
+                cx,
+            ))
+            .child(
+                div()
+                    .px_2()
+                    .font_family(mono)
+                    .text_xs()
+                    .text_color(muted)
+                    .child(format!("当前导出目标：{}", export_path.display())),
             )
             .when_some(self.export_status.as_ref(), |this, (message, tone)| {
                 this.child(
@@ -1739,7 +1754,8 @@ impl SettingsPage {
                         .id("settings-export-status")
                         .test_support()
                         .aria_label(message.clone())
-                        .text_sm()
+                        .px_2()
+                        .text_xs()
                         .text_color(theme::tone_color(*tone, cx.theme()))
                         .child(message.clone()),
                 )
@@ -1755,9 +1771,9 @@ impl Render for SettingsPage {
         let appearance_card = self.appearance_card(cx);
         let data_card = self.data_card(cx);
         let description = if self.focus == SettingsFocus::Account {
-            "已从首次启动入口定位到 UM 账号。"
+            Some("已定位到 UM 账号。")
         } else {
-            "UM 账号、本机网关、外观与刷新、数据与导出。"
+            None
         };
         let access_modal = self.access_modal_open.then(|| {
             div()
@@ -1841,9 +1857,13 @@ impl Render for SettingsPage {
             .min_h_0()
             .relative()
             .child(
-                div().px_6().pt_6().pb_4().child(
-                    PageHeader::new("page-settings-header", "设置").description(description),
-                ),
+                div().px_5().pt_4().pb_2().child({
+                    let header = PageHeader::new("page-settings-header", "设置");
+                    match description {
+                        Some(text) => header.description(text),
+                        None => header,
+                    }
+                }),
             )
             .child(
                 div()
@@ -1853,10 +1873,12 @@ impl Render for SettingsPage {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
-                    .p_6()
+                    .px_5()
+                    .pb_5()
+                    .pt_2()
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .gap_5()
                     .child(account_card)
                     .child(gateway_card)
                     .child(appearance_card)
@@ -1867,9 +1889,78 @@ impl Render for SettingsPage {
     }
 }
 
+fn setting_group_title(title: &'static str, cx: &App) -> impl IntoElement {
+    div()
+        .px_1()
+        .pb(px(2.))
+        .text_xs()
+        .font_semibold()
+        .text_color(cx.theme().muted_foreground)
+        .child(title)
+}
+
+fn setting_row_card(
+    id: &'static str,
+    icon: IconName,
+    title: &'static str,
+    subtitle: &'static str,
+    control: impl IntoElement,
+    cx: &App,
+) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .test_support()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .flex_wrap()
+        .rounded_lg()
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().secondary)
+        .px_4()
+        .py_3()
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w(px(200.))
+                .items_center()
+                .gap_3()
+                .child(
+                    Icon::from(icon)
+                        .size(px(18.))
+                        .text_color(cx.theme().muted_foreground)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(subtitle),
+                        ),
+                ),
+        )
+        .child(control)
+}
+
 fn choice_row<F, const N: usize>(
     id: &'static str,
+    icon: IconName,
     label: &'static str,
+    subtitle: &'static str,
     choices: [(&'static str, &'static str, bool); N],
     cx: &mut Context<SettingsPage>,
     on_click: F,
@@ -1880,30 +1971,34 @@ where
     let mut row = h_flex()
         .id(format!("{id}-row"))
         .test_support()
-        .gap_2()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded_md()
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().background.opacity(0.65))
         .flex_wrap();
-    for (index, (choice_id, label, selected)) in choices.into_iter().enumerate() {
+    for (index, (choice_id, choice_label, selected)) in choices.into_iter().enumerate() {
         let mut button = Button::new(format!("{choice_id}-button"))
             .compact()
-            .label(label);
+            .label(choice_label);
         button = if selected {
             button.primary()
         } else {
             button.ghost()
         };
         let on_click = on_click.clone();
-        row = row.child(div().id(choice_id).test_support().aria_label(label).child(
-            button.on_click(
-                cx.listener(move |this, _, window, cx| on_click(this, index, window, cx)),
-            ),
-        ));
+        row = row.child(
+            div()
+                .id(choice_id)
+                .test_support()
+                .aria_label(choice_label)
+                .child(button.on_click(cx.listener(move |this, _, window, cx| {
+                    on_click(this, index, window, cx)
+                }))),
+        );
     }
-    v_flex()
-        .id(id)
-        .test_support()
-        .gap_1()
-        .child(div().text_sm().child(label))
-        .child(row)
+    setting_row_card(id, icon, label, subtitle, row, cx)
 }
 
 fn port_audit_body(rows: Vec<PortAuditRow>) -> impl IntoElement {

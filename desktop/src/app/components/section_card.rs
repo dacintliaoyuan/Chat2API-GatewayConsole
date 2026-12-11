@@ -1,17 +1,20 @@
-//! A card container with a title, an optional description and content.
+//! A crisp elevated card container (porcelain-white in light mode, softly
+//! lifted slate in dark mode) with an optional header action slot.
 
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::v_flex;
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, App, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window};
+use gpui_kit::{
+    div, px, AnyElement, App, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window,
+};
 
 #[derive(IntoElement)]
 pub struct SectionCard {
     id: SharedString,
     title: SharedString,
     description: Option<SharedString>,
+    header_right: Option<AnyElement>,
     children: Vec<gpui_kit::AnyElement>,
 }
 
@@ -21,12 +24,18 @@ impl SectionCard {
             id: id.into(),
             title: title.into(),
             description: None,
+            header_right: None,
             children: Vec::new(),
         }
     }
 
     pub fn description(mut self, description: impl Into<SharedString>) -> Self {
         self.description = Some(description.into());
+        self
+    }
+
+    pub fn header_right(mut self, actions: impl IntoElement) -> Self {
+        self.header_right = Some(actions.into_any_element());
         self
     }
 }
@@ -52,15 +61,36 @@ impl RenderOnce for SectionCard {
             .border_color(cx.theme().border)
             .bg(cx.theme().secondary)
             .p_4()
-            .child(div().font_semibold().child(title))
-            .when_some(self.description, |this, description| {
-                this.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(description),
-                )
-            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child(title),
+                            )
+                            .when_some(self.description, |this, description| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(description),
+                                )
+                            }),
+                    )
+                    .when_some(self.header_right, |this, right| this.child(right)),
+            )
             .children(self.children)
     }
 }

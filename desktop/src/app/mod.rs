@@ -20,7 +20,7 @@ use gpui_kit::{
 };
 
 use crate::account::{AuthAdmin as _, AuthStatus, HttpAuthAdmin};
-use crate::config::{RequestResult, SidebarMode, TimeRange};
+use crate::config::{self, AutoRefresh, RequestResult, SidebarMode, TimeRange};
 use crate::gateway::StopReason;
 use crate::shell::{ShellAction, ShellEvent, ShellState};
 use pages::{HelpPage, LogsPage, ModelsPage, OverviewPage, Page, RequestsPage, SettingsPage};
@@ -239,6 +239,23 @@ impl ConsoleApp {
 
     fn toggle_sidebar_inner(&mut self, cx: &mut Context<Self>) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
+        cx.notify();
+    }
+
+    fn cycle_auto_refresh(&mut self, cx: &mut Context<Self>) {
+        let mut config = self.services.config_snapshot();
+        config.settings.auto_refresh = match config.settings.auto_refresh {
+            AutoRefresh::Five => AutoRefresh::Fifteen,
+            AutoRefresh::Fifteen => AutoRefresh::Thirty,
+            AutoRefresh::Thirty => AutoRefresh::Sixty,
+            AutoRefresh::Sixty => AutoRefresh::Off,
+            AutoRefresh::Off => AutoRefresh::Five,
+        };
+        if let Some(path) = self.services.config_path.as_deref() {
+            let _ = config::save_to(path, &config);
+        }
+        self.services.store_config(&config);
+        self.services.bump_refresh();
         cx.notify();
     }
 
@@ -474,6 +491,19 @@ impl Render for ConsoleApp {
             }
         };
 
+        let weak = cx.entity().downgrade();
+        let on_cycle_refresh = move |_window: &mut Window, cx: &mut App| {
+            if let Some(this) = weak.upgrade() {
+                this.update(cx, |this, cx| this.cycle_auto_refresh(cx));
+            }
+        };
+        let gw_status = self
+            .services
+            .gateway
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+
         v_flex()
             .id("console-root")
             .test_support()
@@ -481,7 +511,7 @@ impl Render for ConsoleApp {
             .min_w_0()
             .min_h_0()
             .bg(surface)
-            .child(shell::render_title_bar(collapsed, surface, on_toggle))
+            .child(shell::render_title_bar(collapsed, surface, on_toggle, cx))
             .child(
                 h_flex()
                     .flex_1()
@@ -498,5 +528,13 @@ impl Render for ConsoleApp {
                             .child(self.pages[self.page.index()].clone()),
                     ),
             )
+            .child(shell::render_status_bar(
+                gw_status.state,
+                gw_status.port,
+                config.settings.auto_refresh,
+                self.page,
+                on_cycle_refresh,
+                cx,
+            ))
     }
 }

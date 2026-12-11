@@ -1,20 +1,16 @@
-//! The overview usage trend chart.
-//!
-//! Buckets come from `usage::read_usage`. The chart switches between bars and a
-//! step line, between Token and request metrics, shows a hover readout and pins a
-//! bucket on click. The left/right arrow keys move the pinned bucket; the readout
-//! never invents a value for a bucket the ledger did not record.
+//! The overview usage trend chart: Argus-inspired smooth AreaChart in line mode
+//! and crisp gridded bars in bar mode, keeping hover readout, click-to-pin and
+//! arrow-key navigation intact.
 
 use std::sync::Arc;
 
-use gpui_kit::component::h_flex;
-use gpui_kit::component::v_flex;
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::chart::AreaChart;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, relative, App, FocusHandle, IntoElement, KeyDownEvent, ParentElement, RenderOnce,
-    SharedString, Styled, Window,
+    div, linear_color_stop, linear_gradient, px, relative, App, FocusHandle, Hsla, IntoElement,
+    KeyDownEvent, ParentElement, RenderOnce, SharedString, Styled, Window,
 };
 
 use crate::usage::Bucket;
@@ -47,6 +43,13 @@ impl ChartMetric {
             Self::Requests => "请求",
         }
     }
+
+    pub fn series_color(self, cx: &App) -> Hsla {
+        match self {
+            Self::Tokens => cx.theme().chart_1,
+            Self::Requests => cx.theme().chart_2,
+        }
+    }
 }
 
 pub fn values(buckets: &[Bucket], metric: ChartMetric) -> Vec<Option<i64>> {
@@ -65,7 +68,7 @@ pub fn max_value(values: &[Option<i64>]) -> i64 {
 
 pub fn bar_height(value: Option<i64>, max: i64) -> f32 {
     let value = value.unwrap_or(0).max(0) as f32;
-    2. + (value / max as f32) * 108.
+    2. + (value / max as f32) * 124.
 }
 
 pub fn readout(bucket: &Bucket, metric: ChartMetric, pinned: bool) -> String {
@@ -79,6 +82,18 @@ pub fn readout(bucket: &Bucket, metric: ChartMetric, pinned: bool) -> String {
 
 pub fn placeholder(metric: ChartMetric) -> String {
     format!("指标：{} · 悬停或点击查看时段读数", metric.label())
+}
+
+fn format_axis_num(n: i64) -> String {
+    if n >= 100_000_000 {
+        format!("{:.1}亿", n as f64 / 100_000_000.0)
+    } else if n >= 10_000 {
+        format!("{:.1}万", n as f64 / 10_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
 }
 
 type HoverHandler = Arc<dyn Fn(&Option<usize>, &mut Window, &mut App) + 'static>;
@@ -156,7 +171,7 @@ impl RenderOnce for UsageChart {
                 .id(format!("{id}-empty"))
                 .test_support()
                 .aria_label("暂无用量数据")
-                .h(px(150.))
+                .h(px(176.))
                 .w_full()
                 .flex()
                 .items_center()
@@ -164,17 +179,20 @@ impl RenderOnce for UsageChart {
                 .rounded_md()
                 .border_1()
                 .border_color(cx.theme().border)
+                .bg(cx.theme().background.opacity(0.45))
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
                 .child("暂无用量数据")
                 .into_any_element();
         }
 
-        let values = values(&self.buckets, self.metric);
-        let max = max_value(&values);
+        let vals = values(&self.buckets, self.metric);
+        let max = max_value(&vals);
         let bucket_count = self.buckets.len();
-        let bar = cx.theme().primary;
+        let series_color = self.metric.series_color(cx);
+        let grid_color = cx.theme().chart_grid;
         let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
         let selected = self.pinned;
         let hovered = self.hovered;
         let on_hover = Arc::clone(&self.on_hover);
@@ -183,9 +201,43 @@ impl RenderOnce for UsageChart {
         let focus = self.focus.clone();
         let focus_click = focus.clone();
 
+        let y_ticks = v_flex()
+            .w(px(44.))
+            .h(px(152.))
+            .flex_shrink_0()
+            .justify_between()
+            .items_end()
+            .pr_2()
+            .font_family(mono.clone())
+            .text_xs()
+            .text_color(muted.opacity(0.8))
+            .child(format_axis_num(max))
+            .child(format_axis_num(max / 2))
+            .child("0");
+
+        let x_step = (bucket_count / 6).max(1);
+        let mut x_labels = h_flex()
+            .w_full()
+            .pl(px(44.))
+            .pt_1()
+            .font_family(mono.clone())
+            .text_xs()
+            .text_color(muted.opacity(0.8));
+        for (index, bucket) in self.buckets.iter().enumerate() {
+            let show = index % x_step == 0 || index + 1 == bucket_count;
+            x_labels = x_labels.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(if show { bucket.label.clone() } else { String::new() }),
+            );
+        }
+
         match self.mode {
             ChartMode::Bar => {
-                let mut chart = h_flex()
+                let mut bars = h_flex()
                     .id(id.clone())
                     .test_support()
                     .aria_label("用量趋势图")
@@ -195,27 +247,63 @@ impl RenderOnce for UsageChart {
                         window.focus(&focus_click, cx);
                     })
                     .on_key_down(move |event, window, cx| on_key(event, window, cx))
-                    .h(px(150.))
-                    .w_full()
+                    .relative()
+                    .flex_1()
+                    .h(px(152.))
                     .items_end()
-                    .gap_1();
+                    .gap(px(3.))
+                    .pt_2()
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .child(div().w_full().h(px(1.)).bg(grid_color))
+                            .child(div().w_full().h(px(1.)).bg(grid_color))
+                            .child(div().w_full().h(px(1.)).bg(grid_color))
+                            .child(div().w_full().h(px(1.)).bg(grid_color)),
+                    );
+
                 for (index, bucket) in self.buckets.iter().enumerate() {
                     let label = readout(bucket, self.metric, false);
-                    let height = bar_height(values[index], max);
+                    let height = bar_height(vals[index], max);
                     let active = selected == Some(index) || hovered == Some(index);
-                    let color = if active { bar } else { bar.opacity(0.65) };
+                    let fill = linear_gradient(
+                        0.,
+                        linear_color_stop(
+                            if active {
+                                series_color
+                            } else {
+                                series_color.opacity(0.78)
+                            },
+                            0.,
+                        ),
+                        linear_color_stop(
+                            if active {
+                                series_color.opacity(0.45)
+                            } else {
+                                series_color.opacity(0.24)
+                            },
+                            1.,
+                        ),
+                    );
                     let on_hover = Arc::clone(&on_hover);
                     let on_select = Arc::clone(&on_select);
                     let on_hover_bar = Arc::clone(&on_hover);
                     let on_select_bar = Arc::clone(&on_select);
-                    chart = chart.child(
+                    bars = bars.child(
                         v_flex()
                             .id(format!("{id}-bucket-{index}"))
                             .test_support()
                             .aria_label(label)
+                            .relative()
                             .flex_1()
                             .h_full()
                             .justify_end()
+                            .cursor_pointer()
+                            .when(active, |this| this.bg(series_color.opacity(0.06)))
                             .on_hover(move |hovered, window, cx| {
                                 if *hovered {
                                     on_hover(&Some(index), window, cx);
@@ -229,8 +317,10 @@ impl RenderOnce for UsageChart {
                                     .id(format!("{id}-bar-{index}"))
                                     .w_full()
                                     .h(px(height))
-                                    .rounded_t_sm()
-                                    .bg(color)
+                                    .rounded_t(px(4.))
+                                    .border_t_1()
+                                    .border_color(series_color)
+                                    .bg(fill)
                                     .on_hover(move |hovered, window, cx| {
                                         if *hovered {
                                             on_hover_bar(&Some(index), window, cx);
@@ -244,10 +334,36 @@ impl RenderOnce for UsageChart {
                             ),
                     );
                 }
-                chart.into_any_element()
+
+                v_flex()
+                    .w_full()
+                    .child(h_flex().w_full().items_end().child(y_ticks).child(bars))
+                    .child(x_labels)
+                    .into_any_element()
             }
             ChartMode::Line => {
-                let mut chart = div()
+                let metric = self.metric;
+                let area_data = self.buckets.clone();
+                let area = AreaChart::new(area_data)
+                    .id(format!("{id}-area"))
+                    .x(|bucket: &Bucket| SharedString::from(bucket.label.clone()))
+                    .y(move |bucket: &Bucket| match metric {
+                        ChartMetric::Tokens => bucket.token_count.unwrap_or(0) as f64,
+                        ChartMetric::Requests => bucket.request_count.unwrap_or(0) as f64,
+                    })
+                    .stroke(series_color)
+                    .fill(linear_gradient(
+                        0.,
+                        linear_color_stop(series_color.opacity(0.32), 0.),
+                        linear_color_stop(series_color.opacity(0.02), 1.),
+                    ))
+                    .natural()
+                    .grid(true)
+                    .x_axis(false)
+                    .interactive(false)
+                    .appear(false);
+
+                let mut overlay = div()
                     .id(id.clone())
                     .test_support()
                     .aria_label("用量趋势图")
@@ -258,38 +374,48 @@ impl RenderOnce for UsageChart {
                     })
                     .on_key_down(move |event, window, cx| on_key(event, window, cx))
                     .relative()
-                    .h(px(150.))
-                    .w_full();
+                    .flex_1()
+                    .h(px(152.))
+                    .child(div().absolute().inset_0().child(area));
+
                 for (index, bucket) in self.buckets.iter().enumerate() {
                     let label = readout(bucket, self.metric, false);
-                    let height = bar_height(values[index], max);
+                    let height = bar_height(vals[index], max);
                     let left = index as f32 / bucket_count as f32;
                     let width = 1.0 / bucket_count as f32;
                     let active = selected == Some(index) || hovered == Some(index);
-                    let color = if active { bar } else { bar.opacity(0.65) };
                     let on_hover = Arc::clone(&on_hover);
                     let on_select = Arc::clone(&on_select);
-                    chart = chart
-                        .child(
-                            div()
-                                .absolute()
-                                .left(relative(left))
-                                .bottom(px(height))
-                                .w(relative(width))
-                                .h(px(2.))
-                                .bg(color),
-                        )
+                    overlay = overlay
+                        .when(active, |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .left(relative(left + width / 2.))
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(1.5))
+                                    .bg(series_color.opacity(0.85)),
+                            )
+                        })
                         .child(
                             div()
                                 .id(format!("{id}-line-point-{index}"))
                                 .test_support()
                                 .aria_label(label)
                                 .absolute()
-                                .left(relative(left + width / 2. - 0.005))
-                                .bottom(px(height - 3.))
-                                .size(px(6.))
+                                .left(relative(left + width / 2. - 0.008))
+                                .bottom(px((height - 4.).max(0.)))
+                                .size(if active { px(9.) } else { px(6.) })
                                 .rounded_full()
-                                .bg(if active { bar } else { muted })
+                                .border_1()
+                                .border_color(cx.theme().secondary)
+                                .bg(if active {
+                                    series_color
+                                } else {
+                                    series_color.opacity(0.55)
+                                })
+                                .cursor_pointer()
                                 .on_hover(move |hovered, window, cx| {
                                     if *hovered {
                                         on_hover(&Some(index), window, cx);
@@ -299,22 +425,13 @@ impl RenderOnce for UsageChart {
                                 })
                                 .on_click(move |_, window, cx| on_select(&index, window, cx)),
                         );
-                    if index + 1 < bucket_count {
-                        let next = bar_height(values[index + 1], max);
-                        let top = height.min(next);
-                        let span = (height - next).abs();
-                        chart = chart.child(
-                            div()
-                                .absolute()
-                                .left(relative(left + width))
-                                .bottom(px(top))
-                                .w(px(2.))
-                                .h(px(span.max(2.)))
-                                .bg(bar.opacity(0.5)),
-                        );
-                    }
                 }
-                chart.into_any_element()
+
+                v_flex()
+                    .w_full()
+                    .child(h_flex().w_full().items_end().child(y_ticks).child(overlay))
+                    .child(x_labels)
+                    .into_any_element()
             }
         }
     }

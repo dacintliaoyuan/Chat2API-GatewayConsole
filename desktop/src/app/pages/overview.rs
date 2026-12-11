@@ -16,7 +16,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, relative, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, IntoElement,
+    div, px, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, IntoElement,
     KeyDownEvent, ParentElement, Render, SharedString, Styled, Window,
 };
 use serde_json::Value;
@@ -765,35 +765,103 @@ fn pulse_metric(
     label: &'static str,
     value: String,
     note: String,
+    dot_color: gpui_kit::Hsla,
     mono: SharedString,
     cx: &App,
 ) -> impl IntoElement {
+    let muted_val = matches!(value.as_str(), "未知" | "暂无");
     v_flex()
         .id(id)
         .test_support()
         .aria_label(value.clone())
         .flex_1()
-        .min_w(px(120.))
-        .gap_1()
+        .min_w(px(140.))
+        .gap(px(4.))
+        .rounded_md()
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().background.opacity(0.45))
+        .px(px(12.))
+        .py(px(10.))
         .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(label),
+            h_flex()
+                .items_center()
+                .gap(px(6.))
+                .child(div().size(px(6.)).rounded_full().bg(dot_color))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(label),
+                ),
         )
         .child(
             div()
                 .font_family(mono)
-                .text_lg()
+                .text_base()
                 .font_semibold()
+                .text_color(if muted_val {
+                    cx.theme().muted_foreground
+                } else {
+                    cx.theme().foreground
+                })
                 .child(value),
         )
         .child(
             div()
                 .id(format!("{id}-note"))
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(cx.theme().muted_foreground.opacity(0.85))
                 .child(note),
+        )
+}
+
+fn metric_pill(
+    id: &'static str,
+    label: &'static str,
+    dot_color: gpui_kit::Hsla,
+    selected: bool,
+    cx: &mut Context<OverviewPage>,
+    on_click: impl Fn(&mut OverviewPage, &mut Context<OverviewPage>) + 'static,
+) -> impl IntoElement {
+    let active_bg = dot_color.opacity(if cx.theme().is_dark() { 0.18 } else { 0.10 });
+    let active_border = dot_color.opacity(if cx.theme().is_dark() { 0.55 } else { 0.40 });
+    h_flex()
+        .id(id)
+        .test_support()
+        .aria_label(label)
+        .h(px(26.))
+        .px(px(10.))
+        .gap(px(6.))
+        .items_center()
+        .rounded_md()
+        .border_1()
+        .border_color(if selected {
+            active_border
+        } else {
+            cx.theme().border
+        })
+        .bg(if selected {
+            active_bg
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+        .child(div().size(px(7.)).rounded_full().bg(dot_color))
+        .child(
+            div()
+                .id(format!("{id}-button"))
+                .test_support()
+                .aria_label(label)
+                .text_xs()
+                .when(selected, |t| t.font_semibold())
+                .text_color(if selected {
+                    cx.theme().foreground
+                } else {
+                    cx.theme().muted_foreground
+                })
+                .child(label),
         )
 }
 
@@ -1109,6 +1177,7 @@ impl Render for OverviewPage {
             .aria_label("维护")
             .child(
                 Button::new("overview-maintenance-toggle-button")
+                    .compact()
                     .label("维护")
                     .on_click(
                         cx.listener(|this, _, window, cx| this.toggle_maintenance(window, cx)),
@@ -1117,9 +1186,8 @@ impl Render for OverviewPage {
 
         let header_actions = h_flex()
             .items_center()
-            .gap_2()
+            .gap(px(6.))
             .min_w_0()
-            .max_w(relative(0.62))
             .flex_wrap()
             .child(AddressChip::new(
                 "overview-address-base",
@@ -1138,7 +1206,7 @@ impl Render for OverviewPage {
                     .aria_label("接入配置")
                     .child(
                         Button::new("overview-access-config-button")
-                            .ghost()
+                            .compact()
                             .label("接入配置")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let modal = this.access_modal.clone();
@@ -1154,7 +1222,7 @@ impl Render for OverviewPage {
                     .aria_label("刷新")
                     .child(
                         Button::new("overview-refresh-button")
-                            .ghost()
+                            .compact()
                             .label("刷新")
                             .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx))),
                     ),
@@ -1166,33 +1234,20 @@ impl Render for OverviewPage {
             None
         };
 
+        let c_tokens = cx.theme().chart_1;
+        let c_requests = cx.theme().chart_2;
+        let c_speed = cx.theme().chart_3;
+        let c_ttft = cx.theme().chart_4;
+        let c_primary = cx.theme().primary;
+
         let chart_controls = h_flex()
-            .gap_1()
+            .gap(px(6.))
             .items_center()
-            .child(chart_toggle(
-                "overview-chart-mode-bar",
-                "柱状",
-                self.mode == ChartMode::Bar,
-                cx,
-                |this, cx| {
-                    this.mode = ChartMode::Bar;
-                    cx.notify();
-                },
-            ))
-            .child(chart_toggle(
-                "overview-chart-mode-line",
-                "折线",
-                self.mode == ChartMode::Line,
-                cx,
-                |this, cx| {
-                    this.mode = ChartMode::Line;
-                    cx.notify();
-                },
-            ))
-            .child(div().w(px(8.)))
-            .child(chart_toggle(
+            .flex_wrap()
+            .child(metric_pill(
                 "overview-chart-metric-tokens",
                 "Token",
+                c_tokens,
                 self.metric == ChartMetric::Tokens,
                 cx,
                 |this, cx| {
@@ -1200,16 +1255,47 @@ impl Render for OverviewPage {
                     cx.notify();
                 },
             ))
-            .child(chart_toggle(
+            .child(metric_pill(
                 "overview-chart-metric-requests",
                 "请求",
+                c_requests,
                 self.metric == ChartMetric::Requests,
                 cx,
                 |this, cx| {
                     this.metric = ChartMetric::Requests;
                     cx.notify();
                 },
-            ));
+            ))
+            .child(div().w(px(6.)))
+            .child(
+                h_flex()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded_md()
+                    .bg(cx.theme().background.opacity(0.65))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(chart_toggle(
+                        "overview-chart-mode-bar",
+                        "柱状",
+                        self.mode == ChartMode::Bar,
+                        cx,
+                        |this, cx| {
+                            this.mode = ChartMode::Bar;
+                            cx.notify();
+                        },
+                    ))
+                    .child(chart_toggle(
+                        "overview-chart-mode-line",
+                        "折线",
+                        self.mode == ChartMode::Line,
+                        cx,
+                        |this, cx| {
+                            this.mode = ChartMode::Line;
+                            cx.notify();
+                        },
+                    )),
+            );
 
         let chart = UsageChart::new(
             "overview-chart",
@@ -1262,10 +1348,8 @@ impl Render for OverviewPage {
             .min_w_0()
             .min_h_0()
             .child(
-                div().px_6().pt_6().pb_4().child(
-                    PageHeader::new("page-overview-header", "总览")
-                        .description("本机网关的当前状态、实时脉搏与用量趋势。")
-                        .actions(header_actions),
+                div().px_5().pt_4().pb_2().child(
+                    PageHeader::new("page-overview-header", "总览").actions(header_actions),
                 ),
             )
             .child(
@@ -1277,10 +1361,12 @@ impl Render for OverviewPage {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
-                    .p_6()
+                    .px_5()
+                    .pb_5()
+                    .pt_2()
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .gap_3()
                     .child(
                         div()
                             .id("overview-status-cards")
@@ -1340,7 +1426,6 @@ impl Render for OverviewPage {
                     )
                     .child(
                         SectionCard::new("overview-pulse-card", "实时脉搏")
-                            .description("当前网关活跃状态；缺失读数如实标为未知或暂无。")
                             .when(loading, |this| {
                                 this.child(
                                     div()
@@ -1354,58 +1439,75 @@ impl Render for OverviewPage {
                             })
                             .when(!loading, |this| {
                                 this.child(
-                                    h_flex()
-                                        .gap_4()
-                                        .items_start()
-                                        .flex_wrap()
-                                        .child(pulse_metric(
-                                            "overview-pulse-inflight",
-                                            "在途并发",
-                                            pulse_inflight,
-                                            "网关未提供实时在途计数".to_string(),
-                                            mono.clone(),
-                                            cx,
-                                        ))
-                                        .child(pulse_metric(
-                                            "overview-pulse-first-token",
-                                            "最近首字耗时",
-                                            pulse_first_token,
-                                            "请求开始到首个输出".to_string(),
-                                            mono.clone(),
-                                            cx,
-                                        ))
-                                        .child(pulse_metric(
-                                            "overview-pulse-speed",
-                                            "整次平均输出速率",
-                                            pulse_speed,
-                                            "整次平均，含首字等待".to_string(),
-                                            mono.clone(),
-                                            cx,
-                                        ))
-                                        .child(pulse_metric(
-                                            "overview-pulse-recovery",
-                                            "自动重登",
-                                            recovery,
-                                            format!("认证：{pulse_auth}"),
-                                            mono.clone(),
-                                            cx,
-                                        ))
-                                        .child(pulse_metric(
-                                            "overview-pulse-watch",
-                                            "自动重登检查",
-                                            watch,
-                                            "已完成轮次".to_string(),
-                                            mono.clone(),
-                                            cx,
-                                        ))
-                                        .child(pulse_metric(
-                                            "overview-pulse-queue",
-                                            "排队等待",
-                                            "暂无".to_string(),
-                                            "网关未提供排队计数".to_string(),
-                                            mono.clone(),
-                                            cx,
-                                        )),
+                                    v_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .gap_2()
+                                                .flex_wrap()
+                                                .child(pulse_metric(
+                                                    "overview-pulse-inflight",
+                                                    "在途并发",
+                                                    pulse_inflight,
+                                                    "实时在途计数".to_string(),
+                                                    c_tokens,
+                                                    mono.clone(),
+                                                    cx,
+                                                ))
+                                                .child(pulse_metric(
+                                                    "overview-pulse-first-token",
+                                                    "最近首字耗时",
+                                                    pulse_first_token,
+                                                    "请求开始到首个输出".to_string(),
+                                                    c_ttft,
+                                                    mono.clone(),
+                                                    cx,
+                                                ))
+                                                .child(pulse_metric(
+                                                    "overview-pulse-speed",
+                                                    "整次平均输出速率",
+                                                    pulse_speed,
+                                                    "整次平均，含首字等待".to_string(),
+                                                    c_speed,
+                                                    mono.clone(),
+                                                    cx,
+                                                )),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .gap_2()
+                                                .flex_wrap()
+                                                .child(pulse_metric(
+                                                    "overview-pulse-recovery",
+                                                    "自动重登",
+                                                    recovery,
+                                                    format!("认证：{pulse_auth}"),
+                                                    c_requests,
+                                                    mono.clone(),
+                                                    cx,
+                                                ))
+                                                .child(pulse_metric(
+                                                    "overview-pulse-watch",
+                                                    "自动重登检查",
+                                                    watch,
+                                                    "已完成轮次".to_string(),
+                                                    c_primary,
+                                                    mono.clone(),
+                                                    cx,
+                                                ))
+                                                .child(pulse_metric(
+                                                    "overview-pulse-queue",
+                                                    "排队等待",
+                                                    "暂无".to_string(),
+                                                    "排队计数".to_string(),
+                                                    muted,
+                                                    mono.clone(),
+                                                    cx,
+                                                )),
+                                        ),
                                 )
                             })
                             .when(refresh_failed, |this| {
@@ -1422,13 +1524,7 @@ impl Render for OverviewPage {
                     )
                     .child(
                         SectionCard::new("overview-usage-card", "用量趋势")
-                            .description(format!(
-                                "{} · {} · {}",
-                                self.range.label(),
-                                self.metric.label(),
-                                self.mode.label()
-                            ))
-                            .child(chart_controls)
+                            .header_right(chart_controls)
                             .when(loading, |this| {
                                 this.child(
                                     div()
@@ -1443,27 +1539,35 @@ impl Render for OverviewPage {
                             .when(!loading, |this| {
                                 this.child(chart)
                                     .child(
-                                        div()
-                                            .id("overview-chart-readout")
-                                            .test_support()
-                                            .aria_label(chart_readout.clone())
-                                            .font_family(mono.clone())
-                                            .text_sm()
-                                            .text_color(muted)
-                                            .child(chart_readout),
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .id("overview-chart-readout")
+                                                    .test_support()
+                                                    .aria_label(chart_readout.clone())
+                                                    .font_family(mono.clone())
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(chart_readout),
+                                            )
+                                            .when_some(pinned_readout, |this, pinned| {
+                                                this.child(
+                                                    div()
+                                                        .id("overview-chart-pinned")
+                                                        .test_support()
+                                                        .aria_label(pinned.clone())
+                                                        .font_family(mono.clone())
+                                                        .text_xs()
+                                                        .text_color(cx.theme().primary)
+                                                        .child(pinned),
+                                                )
+                                            }),
                                     )
-                                    .when_some(pinned_readout, |this, pinned| {
-                                        this.child(
-                                            div()
-                                                .id("overview-chart-pinned")
-                                                .test_support()
-                                                .aria_label(pinned.clone())
-                                                .font_family(mono.clone())
-                                                .text_xs()
-                                                .text_color(cx.theme().primary)
-                                                .child(pinned),
-                                        )
-                                    })
                             })
                             .when_some(usage_message, |this, message| {
                                 this.child(
@@ -1479,9 +1583,6 @@ impl Render for OverviewPage {
                     )
                     .child(
                         SectionCard::new("overview-issues-card", "近期问题")
-                            .description(
-                                "请求失败、登录轮次与目录/测试问题；可跳转的条目带「查看证据」。",
-                            )
                             .when(loading, |this| {
                                 this.child(
                                     div()
@@ -1522,7 +1623,6 @@ impl Render for OverviewPage {
                     )
                     .child(
                         SectionCard::new("overview-faults-card", "上游故障")
-                            .description("本机网关记录的上游故障与恢复证据。")
                             .when(loading, |this| {
                                 this.child(
                                     div()
