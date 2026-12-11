@@ -62,7 +62,7 @@ impl Render for CopyButton {
                     })
                     .tooltip(label)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        match clipboard::write_text(&this.text) {
+                        match clipboard::write_in_app(&this.text, cx) {
                             Ok(()) => {
                                 this.copied = true;
                                 this.reset_task = Some(cx.spawn(async move |this, cx| {

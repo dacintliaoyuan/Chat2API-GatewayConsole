@@ -460,7 +460,7 @@ impl ModelsPage {
     }
 
     fn copy_model_id(&mut self, id: &str, cx: &mut Context<Self>) {
-        match clipboard::write_text(id) {
+        match clipboard::write_in_app(id, cx) {
             Ok(()) => {
                 self.copied_model = Some(id.to_string());
                 let copied = id.to_string();

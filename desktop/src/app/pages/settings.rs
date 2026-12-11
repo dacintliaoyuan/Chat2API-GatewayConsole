@@ -678,7 +678,7 @@ impl SettingsPage {
             .as_ref()
             .map(|view| view.address.clone())
             .unwrap_or_else(|| self.services.base_url());
-        self.copy_status = Some(match clipboard::write_text(&address) {
+        self.copy_status = Some(match clipboard::write_in_app(&address, cx) {
             Ok(()) => ("地址已复制".to_string(), Tone::Good),
             Err(error) => (format!("复制失败：{error}"), Tone::Bad),
         });

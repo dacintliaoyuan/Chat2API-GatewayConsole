@@ -77,6 +77,24 @@ pub fn write_text(_text: &str) -> Result<(), String> {
     Err("剪贴板只在 Windows 上可用".to_string())
 }
 
+/// Writes text to the clipboard from a GPUI app context.
+///
+/// Windows keeps the explicit Win32 path so clipboard contention surfaces as a
+/// real error; non-Windows hosts (such as Linux CI running `#[gpui_kit::test]`)
+/// use GPUI's native platform/test clipboard instead of failing unconditionally.
+pub fn write_in_app(text: &str, cx: &mut gpui_kit::App) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let _ = cx;
+        write_text(text)
+    }
+    #[cfg(not(windows))]
+    {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.to_string()));
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::utf16_with_nul;
