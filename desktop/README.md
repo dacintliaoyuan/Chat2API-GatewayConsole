@@ -12,6 +12,8 @@ CARGO_INCREMENTAL=0 cargo test -j 2 --manifest-path Cargo.toml --lib --tests
 
 窗口级测试在 `desktop/tests/gpui_shell.rs`，用 `#[gpui_kit::test]` 的 headless 窗口检查六页导航、侧栏收起、540×420 + 150% 缩放、主题切换、关闭收起托盘与首启「尚未登录」。
 
+编辑后跑 `python scripts/check_line_endings.py`，保持文件原有 LF；只格式化本票改动的文件，不跑全仓 `cargo fmt --all`。桌面 UI 规则与测试隔离见 `CODING_STANDARDS.md` §桌面 UI、§桌面测试。
+
 ## 外观
 
 - 自定义标题栏由 `gpui_component::TitleBar` 提供，拖动、最小化、最大化、关闭走 Windows 原生窗口控制。

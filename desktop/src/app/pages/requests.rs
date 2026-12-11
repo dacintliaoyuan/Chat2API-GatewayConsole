@@ -298,7 +298,7 @@ impl RequestsPage {
             if paused {
                 continue;
             }
-            this.update(cx, |this, cx| this.refresh_now(cx));
+            this.update(cx, |this, cx| this.refresh_at(this.now, cx));
         }));
     }
 

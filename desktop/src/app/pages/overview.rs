@@ -117,6 +117,8 @@ enum RestartState {
 pub struct OverviewPage {
     services: Arc<Services>,
     sources: OverviewSources,
+    /// The page clock; a test pins it with [`Self::refresh_at`].
+    now: i64,
     started: bool,
     reading: bool,
     pending: bool,
@@ -170,6 +172,7 @@ impl OverviewPage {
         Self {
             services,
             sources,
+            now: chrono::Utc::now().timestamp_millis(),
             started: false,
             reading: false,
             pending: false,
@@ -237,7 +240,7 @@ impl OverviewPage {
                 if due {
                     was_paused = false;
                     ticks = 0;
-                    entity.update(cx, |page, cx| page.refresh_now(cx));
+                    entity.update(cx, |page, cx| page.refresh_at(page.now, cx));
                 } else {
                     ticks = ticks.saturating_add(1);
                 }
@@ -255,6 +258,7 @@ impl OverviewPage {
     /// Reads once at the given epoch. The usage trend and the recent issues
     /// share the same `now`, so a page read cannot straddle Beijing midnight.
     pub fn refresh_at(&mut self, now: i64, cx: &mut Context<Self>) {
+        self.now = now;
         let base = self.services.base_url();
         self.copy_base.update(cx, |button, cx| {
             button.set_text(base.clone(), cx);

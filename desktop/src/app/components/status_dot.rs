@@ -5,7 +5,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, App, Hsla, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window,
+    div, px, App, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window,
 };
 
 use crate::overview::Tone;
@@ -62,13 +62,9 @@ impl StatusDot {
     }
 }
 
-fn tone_color(tone: StatusTone, cx: &App) -> Hsla {
-    crate::app::theme::tone_color(tone.into(), cx.theme())
-}
-
 impl RenderOnce for StatusDot {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let color = tone_color(self.tone, cx);
+        let color = crate::app::theme::tone_color(self.tone.into(), cx.theme());
         let label = self.label.clone().unwrap_or_default();
         h_flex()
             .id(self.id)

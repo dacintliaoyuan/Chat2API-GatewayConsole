@@ -20,7 +20,7 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Si
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, relative, App, Context, Entity, EventEmitter, Hsla, IntoElement, ParentElement,
+    div, px, relative, Context, Entity, EventEmitter, IntoElement, ParentElement,
     Render, Styled, Subscription, Window,
 };
 
@@ -155,10 +155,6 @@ pub fn switch_message(outcome: &PortSwitch) -> (String, Tone) {
             Tone::Bad,
         ),
     }
-}
-
-fn tone_color(tone: Tone, cx: &App) -> Hsla {
-    theme::tone_color(tone, cx.theme())
 }
 
 fn save_message(applied: &str, result: Result<(), String>) -> (String, Tone) {
@@ -1125,7 +1121,7 @@ impl SettingsPage {
                             .id("settings-account-state")
                             .test_support()
                             .aria_label(view.state_value.clone())
-                            .child(div().size(px(8.)).rounded_full().bg(tone_color(tone, cx))),
+                            .child(div().size(px(8.)).rounded_full().bg(theme::tone_color(tone, cx.theme()))),
                     )
                     .child(
                         div()
@@ -1278,7 +1274,7 @@ impl SettingsPage {
                         .test_support()
                         .aria_label(message.clone())
                         .text_sm()
-                        .text_color(tone_color(*tone, cx))
+                        .text_color(theme::tone_color(*tone, cx.theme()))
                         .child(message.clone()),
                 )
             })
@@ -1337,7 +1333,7 @@ impl SettingsPage {
                                 .test_support()
                                 .aria_label(status.clone())
                                 .text_xs()
-                                .text_color(tone_color(tone, cx))
+                                .text_color(theme::tone_color(tone, cx.theme()))
                                 .child(status),
                         )
                     })
@@ -1348,7 +1344,7 @@ impl SettingsPage {
                                 .test_support()
                                 .aria_label(message.clone())
                                 .text_xs()
-                                .text_color(tone_color(*tone, cx))
+                                .text_color(theme::tone_color(*tone, cx.theme()))
                                 .child(message.clone()),
                         )
                     }),
@@ -1424,7 +1420,7 @@ impl SettingsPage {
                         .test_support()
                         .aria_label(message.clone())
                         .text_sm()
-                        .text_color(tone_color(*tone, cx))
+                        .text_color(theme::tone_color(*tone, cx.theme()))
                         .child(message.clone()),
                 )
             })
@@ -1463,7 +1459,7 @@ impl SettingsPage {
                         .test_support()
                         .aria_label(message.clone())
                         .text_sm()
-                        .text_color(tone_color(*tone, cx))
+                        .text_color(theme::tone_color(*tone, cx.theme()))
                         .child(message.clone()),
                 )
             })
@@ -1628,7 +1624,7 @@ impl SettingsPage {
                         .test_support()
                         .aria_label(message.clone())
                         .text_sm()
-                        .text_color(tone_color(*tone, cx))
+                        .text_color(theme::tone_color(*tone, cx.theme()))
                         .child(message.clone()),
                 )
             })
@@ -1744,7 +1740,7 @@ impl SettingsPage {
                         .test_support()
                         .aria_label(message.clone())
                         .text_sm()
-                        .text_color(tone_color(*tone, cx))
+                        .text_color(theme::tone_color(*tone, cx.theme()))
                         .child(message.clone()),
                 )
             })

@@ -12,6 +12,9 @@
 - **验证**：`web/` 下 `npm run check:cloud-console`、`npm run check:um`；Python 回归 `python -m unittest discover -s tests -p "test_*.py"`。Rust 全量测试用 `bash scripts/check-rust.sh`（串行，避开既有 login flake），真实 Edge 回归用 `bash scripts/check-rust.sh --edge`（`#[ignore]`，隔离 profile + loopback 夹具，不访问真实 UM）；`scripts/check.sh` 在缺 `web/node_modules` 时先 `npm ci`；`web/package.json` 的 `esbuild` 是前端契约门禁的 devDependency。两者只服务门禁环境，不改变产品行为。
 - **契约夹具**：改 `usagesrv.py`/`console/adapters.py`/`console/model_actions.py`/`share/metering.py`/`console/stats.py`/`console/log_reader.py` 后运行 `python tests/generate_frontend_contract_fixture.py`；`check-generated` 会因夹具过期失败。
 - **implement-spec 分派**：implement-spec 用 `Agent` 直接分派 subagent，不用 `CreateWorkflow`/`AmendWorkflow`/`ResumeWorkflowRun`。每张票一个独立 worktree/branch，先读 `tdd-mattpocock`；合并、评审、切流也用 subagent。
+- **subagent 汇报带真实提交**：implementer 完成前运行 `git log --oneline -1` 与 `git status --short`，把真实输出贴进汇报；提交失败先修 hook 再重试，不报不存在的 SHA。merger 合并前运行 `git merge-base --is-ancestor <sha> integration/168-gpui-console` 确认提交存在。
+- **等待 subagent**：总控用后台 `until` 循环或完成通知等待，不逐秒轮询 `git log`/`sleep`。
+- **票枝测试范围**：票枝只跑 `CARGO_INCREMENTAL=0 cargo test -j 2 --manifest-path desktop/Cargo.toml --lib --tests`；`bash scripts/check-rust.sh` 只在集成枝跑。改文件后跑 `python scripts/check_line_endings.py`，保持原行尾，不跑全仓格式化。
 
 ## 2. 导航
 
@@ -31,6 +34,8 @@
 | Colab 补充验证（Linux/长任务/网络视角） | [docs/agents/colab.md](docs/agents/colab.md) |
 | 当前前端 worktree 路径 | `git worktree list`；`integration/desktop-122` 在 `.worktrees/122-acceptance`（`.worktrees` 是旧目录，不要用） |
 | 提交前检查 | [scripts/check.sh](scripts/check.sh)；首次运行 `bash scripts/install-hooks.sh` |
+| 桌面 UI 规则与测试隔离 | [CODING_STANDARDS.md](CODING_STANDARDS.md) §桌面 UI、§桌面测试；`python scripts/check_desktop_ui.py`、`python scripts/check_process_test_isolation.py` |
+| 行尾与格式化 | `python scripts/check_line_endings.py`；只格式化本票文件，不跑全仓 `cargo fmt --all` |
 | GitHub 红叉、按 SHA 查 CI、合入门禁 | [CI 排障](docs/agents/ci.md) |
 | Review 判断规则 | [CODING_STANDARDS.md](CODING_STANDARDS.md) |
 | 操作 issue | [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md) |

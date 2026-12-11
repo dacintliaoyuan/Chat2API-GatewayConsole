@@ -90,6 +90,45 @@ def main() -> int:
     if not (DESKTOP / "tests" / "gpui_shell.rs").is_file():
         problems.append("desktop/tests/gpui_shell.rs: 缺少 GPUI 窗口级测试")
 
+    # Tests that build ledger rows read "today"; a wall-clock there crosses
+    # midnight and turns a green suite red. A fixed Beijing noon keeps the test
+    # deterministic. The settings export runs over Range::All, so its rows may use
+    # the current instant.
+    for test_name in ("requests_page.rs", "overview_page.rs"):
+        test_path = DESKTOP / "tests" / test_name
+        if not test_path.is_file():
+            continue
+        source = read(test_path)
+        for match in re.finditer(r"(?:Utc|Local)::now\(\)", source):
+            line = source.count("\n", 0, match.start()) + 1
+            problems.append(
+                f"desktop/tests/{test_name}:{line}: 测试账本行必须用固定时钟，不要用 Utc::now()/Local::now()"
+            )
+
+    # The standards file must describe the current UI, not the retired Slint one.
+    standards = read(ROOT / "CODING_STANDARDS.md")
+    for retired in ("slint", ".slint", "cross-fade", "page-out-timer"):
+        if retired in standards:
+            problems.append(f"CODING_STANDARDS.md: 仍描述已退役的 Slint 规则（{retired}）")
+
+    # An empty request list must not render a visible footer bar that only
+    # occupies layout; the child subtree is skipped instead.
+    requests = sources.get(Path("src/app/pages/requests.rs"), "")
+    footer = requests.find("requests-pagination")
+    if footer != -1 and ".invisible()" in requests[footer:]:
+        problems.append("src/app/pages/requests.rs: 空态 footer 不要用 .invisible() 占位")
+
+    # The semantic color map has one source in app/theme.rs.
+    tone_functions = sum(
+        len(re.findall(r"fn tone_color\(", source)) for source in sources.values()
+    )
+    if tone_functions > 1:
+        problems.append(
+            f"desktop/src/app: tone_color 有 {tone_functions} 份；语义色映射只保留 theme.rs 一份"
+        )
+    if "fn tone_color" not in sources.get(Path("src/app/theme.rs"), ""):
+        problems.append("src/app/theme.rs: 缺少 tone_color 语义色映射")
+
     if problems:
         print("desktop UI rules violated:", file=sys.stderr)
         for problem in problems:

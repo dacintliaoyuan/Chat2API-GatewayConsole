@@ -72,10 +72,6 @@ impl StatusCard {
     }
 }
 
-fn tone_color(tone: StatusTone, cx: &App) -> gpui_kit::Hsla {
-    crate::app::theme::tone_color(tone.into(), cx.theme())
-}
-
 impl RenderOnce for StatusCard {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = self.id.clone();
@@ -83,7 +79,7 @@ impl RenderOnce for StatusCard {
             .dot_id
             .clone()
             .unwrap_or_else(|| SharedString::from(format!("{id}-dot")));
-        let color = tone_color(self.tone, cx);
+        let color = crate::app::theme::tone_color(self.tone.into(), cx.theme());
         let value = self.value.clone();
         let detail = self.detail.clone();
         let mono = cx.theme().mono_font_family.clone();

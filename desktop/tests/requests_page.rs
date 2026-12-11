@@ -511,7 +511,7 @@ fn auto_refresh_off_stops_refreshing_and_re_enabling_resumes(cx: &mut TestAppCon
     write_rows(
         &ledger,
         &[ledger_row(
-            &chrono::Utc::now().to_rfc3339(),
+            &beijing(noon_ms(), 0),
             "fixture-model",
             "ok",
             REQUEST_A,
@@ -528,6 +528,7 @@ fn auto_refresh_off_stops_refreshing_and_re_enabling_resumes(cx: &mut TestAppCon
         );
     });
 
+    page.update(cx, |page, cx| page.refresh_at(noon_ms(), cx));
     let mut config = services.config_snapshot();
     config.settings.auto_refresh = AutoRefresh::Five;
     services.store_config(&config);

@@ -44,6 +44,7 @@ run python scripts/check_retired_features.py
 run python scripts/check_line_endings.py
 run python scripts/check_process_kills.py
 run python scripts/check_desktop_ui.py
+run python scripts/check_process_test_isolation.py
 run python scripts/check_docs_references.py
 run node web/scripts/backend-contract/check-generated.mjs
 # Vendored third-party skill content keeps its upstream whitespace; the gate
