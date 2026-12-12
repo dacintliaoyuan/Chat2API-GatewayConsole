@@ -7,6 +7,9 @@
 //! through the injected [`SettingsSources`], so the GPUI window tests never touch
 //! a live gateway or the real startup registry.
 
+mod navigation;
+
+use navigation::Navigation;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -169,6 +172,7 @@ fn save_message(applied: &str, result: Result<(), String>) -> (String, Tone) {
 pub struct SettingsPage {
     services: Arc<Services>,
     sources: SettingsSources,
+    navigation: Navigation,
     started: bool,
     saved: LoadOutcome,
     auth: Option<AuthRead>,
@@ -188,7 +192,7 @@ pub struct SettingsPage {
     port_audit_open: bool,
     launch_enabled: Option<bool>,
     launch_status: Option<(String, Tone)>,
-    appearance_status: Option<(String, Tone)>,
+    preference_status: Option<(String, Tone)>,
     exporting: bool,
     export_status: Option<(String, Tone)>,
     port_input_state: Option<Entity<InputState>>,
@@ -219,6 +223,7 @@ impl SettingsPage {
         Self {
             services,
             sources,
+            navigation: Navigation::new(cx),
             started: false,
             saved,
             auth: None,
@@ -238,7 +243,7 @@ impl SettingsPage {
             port_audit_open: false,
             launch_enabled: None,
             launch_status: None,
-            appearance_status: None,
+            preference_status: None,
             exporting: false,
             export_status: None,
             port_input_state: None,
@@ -747,7 +752,7 @@ impl SettingsPage {
         if config.settings.accent == AccentMode::System {
             theme::apply_accent_mode(config.settings.accent, Some(window), cx);
         }
-        self.appearance_status = Some(save_message("主题已切换", result));
+        self.preference_status = Some(save_message("主题已切换", result));
         cx.emit(SettingsEvent::AppearanceChanged);
         cx.notify();
     }
@@ -757,7 +762,7 @@ impl SettingsPage {
         let result = config::apply_accent(self.services.config_path.as_deref(), &mut config, mode);
         self.services.store_config(&config);
         theme::apply_accent_mode(mode, Some(window), cx);
-        self.appearance_status = Some(save_message("强调色已切换", result));
+        self.preference_status = Some(save_message("强调色已切换", result));
         cx.emit(SettingsEvent::AppearanceChanged);
         cx.notify();
     }
@@ -776,7 +781,7 @@ impl SettingsPage {
         );
         self.services.store_config(&config);
         window.set_background_appearance(theme::window_background(reduce));
-        self.appearance_status = Some(save_message("透明度设置已更新", result));
+        self.preference_status = Some(save_message("透明度设置已更新", result));
         cx.emit(SettingsEvent::AppearanceChanged);
         cx.notify();
     }
@@ -785,7 +790,7 @@ impl SettingsPage {
         let mut config = self.services.config_snapshot();
         let result = config::apply_sidebar(self.services.config_path.as_deref(), &mut config, mode);
         self.services.store_config(&config);
-        self.appearance_status = Some(save_message("侧栏默认已更新", result));
+        self.preference_status = Some(save_message("侧栏默认已更新", result));
         cx.emit(SettingsEvent::SidebarMode(mode));
         cx.notify();
     }
@@ -803,7 +808,7 @@ impl SettingsPage {
         } else {
             format!("自动刷新已设为 {} 秒", mode.seconds())
         };
-        self.appearance_status = Some(save_message(&label, result));
+        self.preference_status = Some(save_message(&label, result));
         cx.notify();
     }
 
@@ -1089,9 +1094,7 @@ impl SettingsPage {
             .access
             .as_ref()
             .map(|view| (view.status.clone(), view.tone));
-        let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
-        let launch = self.launch_enabled;
         let switching = self.switching_port;
         let copy_status = self.copy_status.clone();
 
@@ -1231,6 +1234,18 @@ impl SettingsPage {
                         .child(message.clone()),
                 )
             })
+    }
+
+    fn general_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let launch = self.launch_enabled;
+        let refresh = self.services.config_snapshot().settings.auto_refresh;
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .id("settings-general-card")
+            .test_support()
+            .w_full()
+            .gap(px(6.))
+            .child(setting_group_title("常规", cx))
             .child(setting_row_card(
                 "settings-launch-row",
                 IconName::LayoutDashboard,
@@ -1268,6 +1283,50 @@ impl SettingsPage {
                         .child(message.clone()),
                 )
             })
+            .child(choice_row(
+                "settings-auto-refresh",
+                IconName::Info,
+                "控制台自动刷新",
+                "总览状态与用量的自动拉取周期，也可在底栏快捷切换。",
+                [
+                    (
+                        "settings-auto-refresh-5",
+                        "5 秒",
+                        refresh == AutoRefresh::Five,
+                    ),
+                    (
+                        "settings-auto-refresh-15",
+                        "15 秒",
+                        refresh == AutoRefresh::Fifteen,
+                    ),
+                    (
+                        "settings-auto-refresh-30",
+                        "30 秒",
+                        refresh == AutoRefresh::Thirty,
+                    ),
+                    (
+                        "settings-auto-refresh-60",
+                        "60 秒",
+                        refresh == AutoRefresh::Sixty,
+                    ),
+                    (
+                        "settings-auto-refresh-off",
+                        "关闭",
+                        refresh == AutoRefresh::Off,
+                    ),
+                ],
+                cx,
+                |this, index, _, cx| {
+                    let mode = match index {
+                        1 => AutoRefresh::Fifteen,
+                        2 => AutoRefresh::Thirty,
+                        3 => AutoRefresh::Sixty,
+                        4 => AutoRefresh::Off,
+                        _ => AutoRefresh::Five,
+                    };
+                    this.set_auto_refresh(mode, cx);
+                },
+            ))
     }
 
     fn appearance_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1276,16 +1335,15 @@ impl SettingsPage {
         let theme = config.theme;
         let accent = config.settings.accent;
         let sidebar = config.settings.sidebar;
-        let refresh = config.settings.auto_refresh;
         let reduce = config.settings.reduce_transparency;
 
         v_flex()
             .id("settings-appearance-card")
             .test_support()
-            .aria_label("外观与刷新")
+            .aria_label("外观")
             .w_full()
             .gap(px(6.))
-            .child(setting_group_title("外观与刷新", cx))
+            .child(setting_group_title("外观", cx))
             .child(choice_row(
                 "settings-theme",
                 IconName::Moon,
@@ -1388,66 +1446,9 @@ impl SettingsPage {
                     this.set_sidebar(mode, cx);
                 },
             ))
-            .child(choice_row(
-                "settings-auto-refresh",
-                IconName::Info,
-                "控制台自动刷新",
-                "总览状态与用量的自动拉取周期，也可在底栏快捷切换。",
-                [
-                    (
-                        "settings-auto-refresh-5",
-                        "5 秒",
-                        refresh == AutoRefresh::Five,
-                    ),
-                    (
-                        "settings-auto-refresh-15",
-                        "15 秒",
-                        refresh == AutoRefresh::Fifteen,
-                    ),
-                    (
-                        "settings-auto-refresh-30",
-                        "30 秒",
-                        refresh == AutoRefresh::Thirty,
-                    ),
-                    (
-                        "settings-auto-refresh-60",
-                        "60 秒",
-                        refresh == AutoRefresh::Sixty,
-                    ),
-                    (
-                        "settings-auto-refresh-off",
-                        "关闭",
-                        refresh == AutoRefresh::Off,
-                    ),
-                ],
-                cx,
-                |this, index, _, cx| {
-                    let mode = match index {
-                        1 => AutoRefresh::Fifteen,
-                        2 => AutoRefresh::Thirty,
-                        3 => AutoRefresh::Sixty,
-                        4 => AutoRefresh::Off,
-                        _ => AutoRefresh::Five,
-                    };
-                    this.set_auto_refresh(mode, cx);
-                },
-            ))
-            .when_some(self.appearance_status.as_ref(), |this, (message, tone)| {
-                this.child(
-                    div()
-                        .id("settings-appearance-status")
-                        .test_support()
-                        .aria_label(message.clone())
-                        .px_2()
-                        .text_xs()
-                        .text_color(theme::tone_color(*tone, cx.theme()))
-                        .child(message.clone()),
-                )
-            })
     }
 
-    fn data_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let config = self.services.config_snapshot();
+    fn paths_card(&self, cx: &App) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
         let instance_dir = self.services.paths.instance_dir.display().to_string();
@@ -1457,16 +1458,10 @@ impl SettingsPage {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "不可用（无法定位配置文件）".to_string());
-        let export_path = config::usage_export_path(&config, &self.services.paths.instance_dir);
-        let exporting = self.exporting;
-
         v_flex()
-            .id("settings-data-card")
-            .test_support()
-            .aria_label("数据与导出")
             .w_full()
             .gap(px(6.))
-            .child(setting_group_title("数据与导出", cx))
+            .child(setting_group_title("高级", cx))
             .child(setting_row_card(
                 "settings-data-paths-row",
                 IconName::Folder,
@@ -1497,6 +1492,22 @@ impl SettingsPage {
                     ),
                 cx,
             ))
+    }
+
+    fn data_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let config = self.services.config_snapshot();
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
+        let export_path = config::usage_export_path(&config, &self.services.paths.instance_dir);
+        let exporting = self.exporting;
+
+        v_flex()
+            .id("settings-data-card")
+            .test_support()
+            .aria_label("数据与导出")
+            .w_full()
+            .gap(px(6.))
+            .child(setting_group_title("数据与导出", cx))
             .child(setting_row_card(
                 "settings-export-dir-row",
                 IconName::File,
@@ -1562,10 +1573,6 @@ impl SettingsPage {
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(window, cx);
-        let account_card = self.account_card(cx);
-        let gateway_card = self.gateway_card(cx);
-        let appearance_card = self.appearance_card(cx);
-        let data_card = self.data_card(cx);
         let access_modal = self.access_modal_open.then(|| {
             div()
                 .id("settings-access-modal-overlay")
@@ -1650,25 +1657,19 @@ impl Render for SettingsPage {
             .child(
                 div().px_5().pt_4().pb_2().child(PageHeader::new("page-settings-header", "设置")),
             )
-            .child(
-                div()
-                    .id("page-settings-scroll")
-                    .test_support()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .px_5()
-                    .pb_5()
-                    .pt_2()
-                    .flex()
-                    .flex_col()
-                    .gap_5()
-                    .child(account_card)
-                    .child(gateway_card)
-                    .child(appearance_card)
-                    .child(data_card),
-            )
+            .child(self.settings_body(window, cx))
+            .when_some(self.preference_status.as_ref(), |this, (message, tone)| {
+                this.child(
+                    div()
+                        .id("settings-preference-status")
+                        .test_support()
+                        .aria_label(message.clone())
+                        .px_2()
+                        .text_xs()
+                        .text_color(theme::tone_color(*tone, cx.theme()))
+                        .child(message.clone()),
+                )
+            })
             .when_some(access_modal, |this, modal| this.child(modal))
             .when_some(port_audit, |this, modal| this.child(modal))
     }
