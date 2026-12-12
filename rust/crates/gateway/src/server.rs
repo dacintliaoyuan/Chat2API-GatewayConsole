@@ -1372,8 +1372,15 @@ fn handle_post(state: &AppState, request: &Request) -> Response {
                     return GatewayError::invalid_request("visible must be a boolean").response()
                 }
             };
+            let supplied = match (body.get("account"), body.get("password")) {
+                (None, None) => None,
+                (Some(Value::String(name)),Some(Value::String(password)))
+                    if state.config.desktop_instance && !name.trim().is_empty() && !password.is_empty() =>
+                    Some((name.trim().to_owned(), password.to_owned())),
+                _ => return GatewayError::invalid_request("invalid desktop login").response(),
+            };
             match &state.login {
-                Some(login) => Response::json(202, &login.start_explicit(visible)).closing(),
+                Some(login) => Response::json(202, &login.start_desktop_login(visible, supplied)).closing(),
                 None => GatewayError::not_implemented("login_unassembled").response(),
             }
         }

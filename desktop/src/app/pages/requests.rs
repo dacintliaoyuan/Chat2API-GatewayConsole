@@ -64,7 +64,8 @@ pub enum QueryState {
 }
 
 struct DetailState {
-    read: RequestDetailRead,
+    opened: std::time::Instant,
+    read: Arc<RequestDetailRead>,
     logs: Option<RequestLogs>,
     copy: Option<Entity<CopyButton>>,
 }
@@ -290,6 +291,7 @@ pub struct RequestsPage {
     query: QueryState,
     view: RequestPage,
     detail: Option<DetailState>,
+    leaving: Option<(std::time::Instant, DetailState)>,
     chart_open: bool,
     notice: Option<String>,
     exporting: bool,
@@ -337,6 +339,7 @@ impl RequestsPage {
             query: QueryState::Idle,
             view: empty_page(),
             detail: None,
+            leaving: None,
             chart_open: true,
             notice: None,
             exporting: false,
@@ -558,8 +561,11 @@ impl RequestsPage {
         let copy = request_id.as_ref().map(|request_id| {
             cx.new(|cx| CopyButton::new("requests-detail-copy", request_id.clone(), cx))
         });
+        let read = Arc::new(read);
+        self.leaving = None;
         self.detail = Some(DetailState {
-            read,
+            opened: std::time::Instant::now(),
+            read: Arc::clone(&read),
             logs: None,
             copy,
         });
@@ -572,7 +578,7 @@ impl RequestsPage {
                     async move { read_request_logs(&log, log_request_id.as_deref(), now) },
                 )
                 .await;
-            this.update(cx, |this, cx| this.apply_detail_logs(logs, cx))
+            this.update(cx, |this, cx| this.apply_detail_logs(&read, logs, cx))
                 .ok();
         })
         .detach();
@@ -581,7 +587,28 @@ impl RequestsPage {
 
     pub fn close_detail(&mut self, cx: &mut Context<Self>) {
         self.sources.nav.close_detail();
-        self.detail = None;
+        self.leaving = self
+            .detail
+            .take()
+            .map(|detail| (std::time::Instant::now(), detail));
+        if self.leaving.is_some() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                let _ = this.update(cx, |page, cx| {
+                    if page
+                        .leaving
+                        .as_ref()
+                        .is_some_and(|(start, _)| start.elapsed().as_millis() >= 200)
+                    {
+                        page.leaving = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         if let Some(table) = &self.table {
             table.update(cx, |table, cx| table.clear_selection(cx));
         }
@@ -647,11 +674,16 @@ impl RequestsPage {
         cx.notify();
     }
 
-    fn apply_detail_logs(&mut self, logs: RequestLogs, cx: &mut Context<Self>) {
+    fn apply_detail_logs(
+        &mut self,
+        read: &RequestDetailRead,
+        logs: RequestLogs,
+        cx: &mut Context<Self>,
+    ) {
         let Some(detail) = self.detail.as_mut() else {
             return;
         };
-        if !self.sources.nav.accepts_detail(&detail.read) {
+        if !self.sources.nav.accepts_detail(read) {
             // The drawer closed or moved to another request after this read
             // started; the old request's events are dropped.
             return;
@@ -899,8 +931,8 @@ impl RequestsPage {
                     .child(state_label),
             )
             .child(toggle);
-        let mut card = SectionCard::new("requests-analysis", "分析（所选范围）")
-            .header_right(header_controls);
+        let mut card =
+            SectionCard::new("requests-analysis", "分析（所选范围）").header_right(header_controls);
         if chart_open {
             card = card.child(self.chart_body(cx)).child(self.model_speeds(cx));
         } else {
@@ -1283,8 +1315,16 @@ impl RequestsPage {
             .into_any_element()
     }
 
-    fn drawer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let detail = self.detail.as_ref()?;
+    fn drawer(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (detail, id, exit) = if let Some(detail) = &self.detail {
+            (detail, "requests-drawer", None)
+        } else {
+            let (start, detail) = self.leaving.as_ref()?;
+            if crate::app::theme::progress(Some(*start), 200, window, cx) >= 1. {
+                return None;
+            }
+            (detail, "requests-drawer-leaving", Some(*start))
+        };
         let row = &detail.read.row;
         let detail_view = request_detail(row, detail.logs.as_ref());
         let mut children: Vec<AnyElement> = Vec::new();
@@ -1352,7 +1392,8 @@ impl RequestsPage {
         children.push(logs.into_any_element());
         let weak = cx.entity().downgrade();
         Some(
-            Drawer::new("requests-drawer", "请求详情")
+            Drawer::new(id, "请求详情")
+                .opened(detail.opened, exit)
                 .on_close(move |_, _, cx| {
                     if let Some(this) = weak.upgrade() {
                         this.update(cx, |this, cx| this.close_detail(cx));
@@ -1471,7 +1512,7 @@ impl Render for RequestsPage {
                             }),
                     ),
             );
-        if let Some(drawer) = self.drawer(cx) {
+        if let Some(drawer) = self.drawer(window, cx) {
             root = root.child(drawer);
         }
         root
