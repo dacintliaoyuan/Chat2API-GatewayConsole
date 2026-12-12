@@ -445,3 +445,46 @@ fn keyboard_zoom_changes_logical_size_and_restores_default(cx: &mut TestAppConte
         assert_eq!(window.rem_size(), normal);
     });
 }
+
+#[gpui_kit::test]
+fn recovery_banner_follows_the_round_and_preserves_navigation(cx: &mut TestAppContext) {
+    use um_desktop::account::AuthStatus;
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("notice");
+    let (mut w, app, _) = open_window(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        size(px(1060.), px(720.)),
+    );
+    w.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("nav-help", cx);
+        let mut s = AuthStatus::parse(
+            &serde_json::json!({"state":"logging_in","login":{"phase":"awaiting_duo"}}),
+        )
+        .unwrap();
+        app.update(cx, |app, cx| {
+            assert!(app.handle_auth_notification(&s, true, cx).is_none())
+        });
+        window.render_frame(cx);
+        assert!(window.find("login-banner").label().unwrap().contains("Duo"));
+        assert!(window.try_find("login-banner-continue").is_none());
+        s.manual_reason = Some("duo_prompt_waiting".into());
+        app.update(cx, |app, cx| {
+            assert!(app.handle_auth_notification(&s, true, cx).is_some())
+        });
+        window.render_frame(cx);
+        assert!(window
+            .find("login-banner")
+            .label()
+            .unwrap()
+            .contains("手机"));
+        let ok = AuthStatus::parse(&serde_json::json!({"state":"valid"})).unwrap();
+        app.update(cx, |app, cx| {
+            app.handle_auth_notification(&ok, false, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("login-banner").is_none());
+        assert_eq!(app.read(cx).page(), Page::Help);
+    });
+}

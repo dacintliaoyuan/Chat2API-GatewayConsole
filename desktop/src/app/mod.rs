@@ -50,6 +50,8 @@ pub struct ConsoleApp {
     login: Option<login::Dialog>,
     login_result: Option<String>,
     signed_in: bool,
+    pub(super) auth_status: Option<AuthStatus>,
+    login_generation: u64,
     account_menu: bool,
     page_changed: Option<std::time::Instant>,
     rail_changed: Option<std::time::Instant>,
@@ -94,6 +96,8 @@ impl ConsoleApp {
             login: None,
             login_result: None,
             signed_in: false,
+            auth_status: None,
+            login_generation: 0,
             account_menu: false,
             services,
             page: Page::Overview,
@@ -354,14 +358,19 @@ impl ConsoleApp {
         &mut self,
         auth: &AuthStatus,
         paused: bool,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) -> Option<notify::Notification> {
+        self.auth_status = Some(auth.clone());
+        self.signed_in = auth.state == crate::account::AuthState::Valid;
+        self.settings
+            .update(cx, |page, cx| page.accept_status(auth, cx));
+        cx.notify();
         let notification = self.notifications.update(auth, paused)?;
         cx.show_system_notification(notification.system());
         Some(notification)
     }
 
-    /// Polls the auth state at a low frequency while the window is hidden.
+    /// Share one status snapshot between the shell, settings and tray.
     fn start_notifications(&mut self, cx: &mut Context<Self>) {
         let services = Arc::clone(&self.services);
         cx.spawn(async move |this, cx| loop {
@@ -370,24 +379,34 @@ impl ConsoleApp {
                 break;
             };
 
+            let generation = entity.update(cx, |app, _| app.login_generation);
             let token = match services.control_token() {
                 Ok(token) => token,
                 Err(_) => continue,
             };
             let base = services.base_url();
+            let base_at_read = base.clone();
             let auth = HttpAuthAdmin::new();
             let read = cx
                 .background_spawn(async move { auth.read_status(&base, &token) })
                 .await;
-            let Ok(status) = read else {
-                continue;
-            };
             let _ = entity.update(cx, |app, cx| {
-                if app.login.is_none() {
-                    app.signed_in = status.state == crate::account::AuthState::Valid;
-                    cx.notify();
+                if app.login_generation != generation
+                    || services.base_url() != base_at_read
+                    || app.login.is_some()
+                {
+                    return;
                 }
-                app.handle_auth_notification(&status, services.paused(), cx);
+                match read {
+                    Ok(status) => {
+                        app.handle_auth_notification(&status, services.paused(), cx);
+                    }
+                    Err(_) => {
+                        app.auth_status = None;
+                        app.signed_in = false;
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();
@@ -507,6 +526,7 @@ impl Render for ConsoleApp {
             .min_h_0()
             .bg(surface)
             .child(shell::render_title_bar(collapsed, surface, on_toggle, cx))
+            .children(self.login_banner(cx))
             .child(
                 h_flex()
                     .flex_1()
