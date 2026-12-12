@@ -40,6 +40,7 @@ pub(super) struct Dialog {
 
 impl ConsoleApp {
     pub(super) fn open_login(&mut self, first: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.login_generation = self.login_generation.wrapping_add(1);
         self.account_menu = false;
         self.login_result = None;
         let saved = self.saved_name().unwrap_or_default();
@@ -235,6 +236,7 @@ impl ConsoleApp {
                                     "已通过浏览器登录".into()
                                 };
                                 app.login_result = Some(msg);
+                                app.auth_status = Some(status);
                                 app.signed_in = true;
                                 app.dismiss_login(cx);
                                 app._overview.update(cx, |page, cx| page.refresh_now(cx));
@@ -259,6 +261,75 @@ impl ConsoleApp {
             }
         })
         .detach();
+    }
+
+    pub(super) fn login_banner(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let auth = self.auth_status.as_ref()?;
+        if self.login.is_some() {
+            return None;
+        }
+        let manual = account::manual_takeover_status(auth);
+        let update = matches!(
+            auth.manual_reason.as_deref(),
+            Some(
+                "umpass_account_mismatch"
+                    | "umpass_credentials_rejected"
+                    | "umpass_password_rejected"
+            )
+        );
+        let (message, action) = match auth.state {
+            AuthState::Valid => return None,
+            _ if auth.manual_reason.as_deref() == Some("duo_prompt_waiting") => (
+                "请在手机上确认 Duo 推送，确认后将自动继续".to_string(),
+                None,
+            ),
+            _ if manual => (
+                auth.manual_reason_label()
+                    .unwrap_or_else(|| "需要本人完成登录".into()),
+                Some(if update {
+                    "更新账号密码"
+                } else {
+                    "继续登录"
+                }),
+            ),
+            AuthState::LoggingIn if super::notify::duo_waiting(auth) => {
+                ("正在完成 Duo 验证".into(), None)
+            }
+            AuthState::LoggingIn => ("正在自动恢复 UM 登录…".into(), None),
+            AuthState::Unknown => ("暂时无法核验 UM 登录状态".into(), None),
+            AuthState::Cancelled => ("已取消登录".into(), Some("重新登录")),
+            AuthState::Failed => (auth.label.clone(), Some("继续登录")),
+            AuthState::NeedsLogin if self.saved_name().is_some() => {
+                ("UM 需要重新登录".into(), Some("继续登录"))
+            }
+            AuthState::NeedsLogin => return None,
+        };
+        Some(
+            h_flex()
+                .id("login-banner")
+                .test_support()
+                .aria_label(message.clone())
+                .px_4()
+                .py_2()
+                .gap_3()
+                .items_center()
+                .bg(cx.theme().warning.opacity(0.10))
+                .child(div().flex_1().min_w_0().child(message))
+                .when_some(action, |s, label| {
+                    s.child(
+                        Button::new("login-banner-continue")
+                            .compact()
+                            .label(label)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.open_login(false, window, cx);
+                                if manual && !update {
+                                    app.run_login(None, cx);
+                                }
+                            })),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     pub(super) fn render_account_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {

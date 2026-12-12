@@ -43,7 +43,7 @@ pub fn notification_for(auth: &AuthStatus, paused: bool) -> Option<Notification>
     if !paused {
         return None;
     }
-    if duo_waiting(auth) {
+    if auth.manual_reason.as_deref() == Some("duo_prompt_waiting") {
         return Some(Notification {
             tag: "um-desktop-duo-wait",
             title: "UM 登录等待 Duo 确认".to_string(),

@@ -320,6 +320,20 @@ impl SettingsPage {
         cx.notify();
     }
 
+    pub(crate) fn accept_status(
+        &mut self,
+        status: &crate::account::AuthStatus,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.account_busy && !self.reading_auth {
+            self.auth = Some(AuthRead::Status(status.clone()));
+            if status.state == crate::account::AuthState::Valid {
+                self.account_message = None;
+            }
+            cx.notify();
+        }
+    }
+
     fn refresh_auth(&mut self, cx: &mut Context<Self>) {
         if self.reading_auth {
             return;

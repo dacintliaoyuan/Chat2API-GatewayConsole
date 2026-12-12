@@ -617,9 +617,29 @@ impl OverviewPage {
                             Err(error) => Err(error),
                         },
                         Action::Login => match token {
-                            Ok(token) => auth
-                                .start_visible_login(&base, &token)
-                                .map(|status| status.label),
+                            Ok(token) => {
+                                let status = auth.read_status(&base, &token).ok();
+                                if let Some(current) = status
+                                    .as_ref()
+                                    .filter(|s| s.state == crate::account::AuthState::LoggingIn)
+                                {
+                                    Ok(current.label.clone())
+                                } else {
+                                    let outcome = crate::account::on_demand_login(
+                                        &*auth,
+                                        &base,
+                                        &token,
+                                        status.as_ref(),
+                                    );
+                                    let (message, tone) =
+                                        crate::account::on_demand_message(&outcome);
+                                    if tone == Tone::Bad {
+                                        Err(message)
+                                    } else {
+                                        Ok(message)
+                                    }
+                                }
+                            }
                             Err(error) => Err(error),
                         },
                         Action::Stop | Action::Restart => Err("请使用在途请求保护操作".into()),
