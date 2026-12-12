@@ -254,7 +254,7 @@ fn open_page(
 ) -> (VisualTestContext, Entity<ModelsPage>, AnyWindowHandle) {
     let mut content = None;
     let build = |window: &mut Window, cx: &mut Context<Root>| {
-        let page = cx.new(|cx| ModelsPage::new_with_sources(cx, services.clone(), sources));
+        let page = cx.new(|_| ModelsPage::with_clock(services.clone(), sources, || 1797062400000));
         content = Some(page.clone());
         Root::new(page, window, cx)
     };
@@ -488,4 +488,172 @@ fn a_failed_probe_read_keeps_the_reason_and_retry_recovers(cx: &mut TestAppConte
         try_find(&mut window, "models-probe-retry").is_none(),
         "恢复后不再显示重试"
     );
+}
+
+#[gpui_kit::test]
+fn catalog_sorts_numeric_declarations_separately_from_verified_floors(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("models-sort");
+    let probe = Arc::new(FakeProbe::new(history_probe_snapshot()));
+    let (mut w, _, _) = open_page(
+        cx,
+        services(&dir),
+        ModelSources {
+            catalog: Arc::new(FakeCatalog::new(catalog_payload())),
+            probe: probe.clone(),
+        },
+    );
+    assert_eq!(
+        find(&mut w, "model-context-fixture-model-a").label(),
+        Some("声明 128,000 Token")
+    );
+    assert_eq!(
+        find(&mut w, "model-probe-summary-fixture-model-a").label(),
+        Some("实测 ≥ 256,000 Token")
+    );
+    click(&mut w, "model-select-fixture-model-a");
+    click(&mut w, "models-sort-context");
+    w.update(|window, cx| window.render_frame(cx));
+    let y = |w: &mut VisualTestContext, id| find(w, id).bounds().origin.y;
+    assert!(y(&mut w, "model-row-fixture-model-b") < y(&mut w, "model-row-fixture-model-a"));
+    click(&mut w, "models-sort-context");
+    w.update(|window, cx| window.render_frame(cx));
+    assert!(y(&mut w, "model-row-fixture-model-b") > y(&mut w, "model-row-fixture-model-a"));
+    click(&mut w, "models-refresh");
+    w.cx.run_until_parked();
+    assert_eq!(probe.reads.load(Ordering::SeqCst), 1);
+    click(&mut w, "models-start-probe");
+    w.cx.run_until_parked();
+    assert_eq!(probe.batch(), ["fixture-model-a"]);
+}
+
+fn speed_fixture(dir: &TempDir, replies: Vec<String>) -> (Arc<Services>, Arc<Mutex<Vec<Value>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let service = services(dir);
+    service
+        .port
+        .store(listener.local_addr().unwrap().port(), Ordering::SeqCst);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for reply in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut head).unwrap() > 0);
+            }
+            let head = head.to_ascii_lowercase();
+            assert!(head.starts_with("post /v1/chat/completions "));
+            assert!(head.contains("x-model-test: speed"));
+            assert!(head.contains(&format!("x-admin-control: {}", "ab".repeat(32))));
+            let len = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap();
+            let mut bytes = vec![0; len.parse().unwrap()];
+            reader.read_exact(&mut bytes).unwrap();
+            log.lock()
+                .unwrap()
+                .push(serde_json::from_slice(&bytes).unwrap());
+            write!(stream, "HTTP/1.1 {reply}").unwrap();
+        }
+    });
+    (service, seen)
+}
+
+fn speed_reply(output: u64, id: usize) -> String {
+    let data = format!(
+        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"delta":{"role":"assistant"}}]}),
+        json!({"choices":[{"delta":{"content":"hello"}}]}),
+        json!({"choices":[],"usage":{"completion_tokens": output}})
+    );
+    format!("200 OK\r\nContent-Type: text/event-stream\r\nX-Request-Id: {id:032x}\r\nContent-Length: {}\r\n\r\n{data}",data.len())
+}
+
+fn speed_sources() -> ModelSources {
+    ModelSources {
+        catalog: Arc::new(FakeCatalog::new(catalog_payload())),
+        probe: Arc::new(FakeProbe::new(empty_probe_snapshot())),
+    }
+}
+
+fn render(w: &mut VisualTestContext) {
+    w.cx.run_until_parked();
+    w.update(|window, cx| window.render_frame(cx));
+}
+
+#[gpui_kit::test]
+fn speed_quick_streams_once_per_checked_model_and_reopens_history(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("speed-quick");
+    let (service, seen) = speed_fixture(&dir, vec![speed_reply(9, 1), speed_reply(17, 2)]);
+    let (mut w, _, _) = open_page(cx, service.clone(), speed_sources());
+    click(&mut w, "models-select-all");
+    render(&mut w);
+    click(&mut w, "models-start-speed");
+    render(&mut w);
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["model"], "fixture-model-a");
+    assert_eq!(requests[1]["model"], "fixture-model-b");
+    assert_eq!(requests[0]["stream"], true);
+    assert_eq!(requests[0]["messages"], requests[1]["messages"]);
+    assert!(
+        requests[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .len()
+            > 0
+    );
+    drop(requests);
+    assert_eq!(find(&mut w, "models-progress").label(), Some("已完成 2/2"));
+    assert!(find(&mut w, "model-first-fixture-model-b")
+        .label()
+        .unwrap()
+        .contains("ms"));
+    let (mut again, _, _) = open_page(cx, service, speed_sources());
+    click(&mut again, "models-history-toggle");
+    render(&mut again);
+    let row = find(&mut again, "models-history-row-0");
+    let label = row.label().unwrap();
+    for fact in [
+        "快速",
+        "fixture-model-b",
+        "成功",
+        "首字",
+        "生成",
+        "整次",
+        "总耗时",
+        "输出 17 Token",
+        "00000000000000000000000000000002",
+    ] {
+        assert!(label.contains(fact), "{label}");
+    }
+}
+
+#[gpui_kit::test]
+fn standard_speed_requires_three_samples_and_records_dispersion(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("standard-speed");
+    let (service, seen) = speed_fixture(&dir, (1..=6).map(|i| speed_reply(13, i)).collect());
+    let (mut w, _, _) = open_page(cx, service.clone(), speed_sources());
+    click(&mut w, "models-select-all");
+    render(&mut w);
+    click(&mut w, "models-speed-mode");
+    render(&mut w);
+    click(&mut w, "models-start-speed");
+    render(&mut w);
+    let rows = seen.lock().unwrap();
+    assert_eq!(rows.len(), 6);
+    assert!(rows.iter().take(3).all(|r| r["model"] == "fixture-model-a"));
+    drop(rows);
+    let (mut again, _, _) = open_page(cx, service, speed_sources());
+    click(&mut again, "models-history-toggle");
+    render(&mut again);
+    let row = find(&mut again, "models-history-row-0");
+    let text = row.label().unwrap();
+    assert!(text.contains("中位数") && text.contains("范围"), "{text}");
 }

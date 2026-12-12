@@ -14,23 +14,50 @@ use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{div, px, App, IntoElement, ParentElement, Styled, Window};
 
-use crate::app::components::status_dot::StatusDot;
-use crate::overview::Tone;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Column {
+    Name,
+    Declared,
+    Verified,
+    First,
+    Rate,
+}
+
+fn tokens(label: &str) -> Option<u64> {
+    label
+        .strip_suffix(" Token")?
+        .trim_start_matches("≥")
+        .trim()
+        .replace(',', "")
+        .parse()
+        .ok()
+}
+
+impl Column {
+    pub fn sort(self, entries: &mut [ModelTableEntry], descending: bool) {
+        entries.sort_by(|a, b| {
+            let (x, y) = if descending { (b, a) } else { (a, b) };
+            let cmp = match self {
+                Self::First => x.first.cmp(&y.first),
+                Self::Rate => x.rate.cmp(&y.rate),
+                Self::Name => x.name.cmp(&y.name),
+                Self::Declared => tokens(&x.context).cmp(&tokens(&y.context)),
+                Self::Verified => tokens(&x.probe_summary).cmp(&tokens(&y.probe_summary)),
+            };
+            cmp.then_with(|| a.id.cmp(&b.id))
+        });
+    }
+}
 
 /// One row the model table draws.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelTableEntry {
     pub id: String,
     pub name: String,
-    /// The catalog's context value, labelled as a lower bound in the UI.
     pub context: String,
-    /// 「下界」 for a known context, 「未测」 when the catalog has no value.
-    pub context_note: String,
-    pub availability: String,
-    pub availability_tone: Tone,
-    pub probe_state: String,
     pub probe_summary: String,
-    pub probe_tone: Tone,
+    pub first: Option<u64>,
+    pub rate: Option<u64>,
     pub selected: bool,
     pub copied: bool,
 }
@@ -100,7 +127,7 @@ impl ListDelegate for ModelTableDelegate {
 
         Some(
             ListItem::new(format!("model-row-{}", entry.id))
-                .h(px(64.))
+                .h(px(52.))
                 .accessibility_label(format!("模型 {}（{}）", entry.name, entry.id))
                 .child(
                     h_flex()
@@ -168,60 +195,34 @@ impl ListDelegate for ModelTableDelegate {
                                     )
                                 }),
                         )
-                        .child(
-                            div().w(px(64.)).flex_shrink_0().child(
-                                StatusDot::new(
-                                    format!("model-status-{}", entry.id),
-                                    entry.availability_tone.into(),
-                                )
-                                .label(entry.availability.clone()),
-                            ),
-                        )
-                        .child(
-                            v_flex()
-                                .w(px(88.))
-                                .flex_shrink_0()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .id(format!("model-context-{}", entry.id))
-                                        .test_support()
-                                        .aria_label(format!("上下文下界 {}", entry.context))
-                                        .font_family(mono.clone())
-                                        .text_xs()
-                                        .truncate()
-                                        .child(entry.context.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(entry.context_note.clone()),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .w(px(104.))
-                                .flex_shrink_0()
-                                .gap_1()
-                                .child(
-                                    StatusDot::new(
-                                        format!("model-probe-{}", entry.id),
-                                        entry.probe_tone.into(),
-                                    )
-                                    .label(entry.probe_state.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .id(format!("model-probe-summary-{}", entry.id))
-                                        .test_support()
-                                        .aria_label(entry.probe_summary.clone())
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .truncate()
-                                        .child(entry.probe_summary.clone()),
-                                ),
-                        ),
+                        .child(value_cell("context", &entry.id, "声明", entry.context, cx))
+                        .child(value_cell(
+                            "probe-summary",
+                            &entry.id,
+                            "实测",
+                            entry.probe_summary,
+                            cx,
+                        ))
+                        .child(value_cell(
+                            "first",
+                            &entry.id,
+                            "首字",
+                            entry
+                                .first
+                                .map(|v| format!("{v} ms"))
+                                .unwrap_or_else(|| "未知".into()),
+                            cx,
+                        ))
+                        .child(value_cell(
+                            "rate",
+                            &entry.id,
+                            "整次",
+                            entry
+                                .rate
+                                .map(|v| format!("{:.1} Token/s", v as f64 / 10.))
+                                .unwrap_or_else(|| "未知".into()),
+                            cx,
+                        )),
                 ),
         )
     }
@@ -250,22 +251,78 @@ impl ListDelegate for ModelTableDelegate {
     }
 }
 
-/// The column header above the virtual model table.
-pub fn table_header(cx: &gpui_kit::App) -> impl IntoElement {
-    let muted = cx.theme().muted_foreground;
+fn value_cell(key: &str, id: &str, title: &str, value: String, cx: &App) -> impl IntoElement {
+    div()
+        .id(format!("model-{key}-{id}"))
+        .test_support()
+        .aria_label(format!("{title} {value}"))
+        .font_family(cx.theme().mono_font_family.clone())
+        .w(px(if key == "first" || key == "rate" {
+            106.
+        } else {
+            136.
+        }))
+        .flex_shrink_0()
+        .text_right()
+        .text_xs()
+        .truncate()
+        .child(value)
+}
+
+pub fn table_header(
+    active: Option<Column>,
+    descending: bool,
+    sort: impl Fn(Column, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let header = |key: &str, label: &'static str, column| {
+        let sort = sort.clone();
+        Button::new(format!("models-sort-{key}"))
+            .ghost()
+            .compact()
+            .label(label)
+            .when(active == Some(column), |button| {
+                button.icon(if descending {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronUp
+                })
+            })
+            .on_click(move |_, _, cx| sort(column, cx))
+    };
     h_flex()
         .id("models-table-header")
         .test_support()
         .w_full()
         .px_3()
-        .py_2()
         .gap_2()
         .items_center()
-        .text_xs()
-        .text_color(muted)
         .child(div().w(px(24.)).flex_shrink_0())
-        .child(div().flex_1().min_w_0().child("模型 / ID"))
-        .child(div().w(px(64.)).flex_shrink_0().child("可用状态"))
-        .child(div().w(px(88.)).flex_shrink_0().child("上下文下界"))
-        .child(div().w(px(104.)).flex_shrink_0().child("最近探测"))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(header("name", "模型 / ID", Column::Name)),
+        )
+        .child(h_flex().justify_end().w(px(136.)).child(header(
+            "context",
+            "声明上下文",
+            Column::Declared,
+        )))
+        .child(h_flex().justify_end().w(px(136.)).child(header(
+            "floor",
+            "实测下界",
+            Column::Verified,
+        )))
+        .child(
+            h_flex()
+                .justify_end()
+                .w(px(106.))
+                .child(header("first", "首字", Column::First)),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .w(px(106.))
+                .child(header("rate", "整次速度", Column::Rate)),
+        )
 }

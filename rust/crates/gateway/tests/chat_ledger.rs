@@ -319,3 +319,41 @@ fn a_ledger_write_failure_never_blocks_the_proxy() {
     assert!(gateway.server.state().ledger.disabled());
     assert!(read_jsonl(&temp.path().join("blocker").join("usage.jsonl")).is_empty());
 }
+
+#[test]
+fn desktop_speed_stream_requires_control_and_links_one_test_row_to_the_http_id() {
+    let temp = TempDir::new("desktop-speed-ledger-");
+    let stub = ChatStub::start();
+    stub.push(ChatAttempt::Sse {
+        chunks: vec![
+            ChatChunk::now(b"data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n".to_vec()),
+            ChatChunk::now(
+                b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\n"
+                    .to_vec(),
+            ),
+            ChatChunk::now(b"data: [DONE]\n\n".to_vec()),
+        ],
+        hold: Duration::ZERO,
+    });
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway = start_chat_gateway(&stub, &temp, false, |config| {
+        config.role = um_gateway::Role::Local;
+        config.desktop_instance = true;
+        config.usage_log = Some(ledger.clone());
+    });
+    let speed = || request(true).header("X-Model-Test", "speed");
+    let denied = client_request(gateway.addr, &speed()).unwrap();
+    assert_eq!(denied.status, 403);
+    let authenticated = speed().header("X-Admin-Control", support::CONTROL_TOKEN);
+    let mut client = StreamingClient::send(gateway.addr, &authenticated).unwrap();
+    let raw = client.read_all(Duration::from_secs(5)).unwrap();
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row["request_source"], "speed_test");
+    assert_eq!(row["usage_source"], "upstream");
+    assert_eq!(row["total_tokens"], 18);
+    let id = row["request_id"].as_str().unwrap();
+    assert_eq!(id.len(), 32);
+    assert!(String::from_utf8_lossy(&raw).contains(&format!("X-Request-Id: {id}")));
+}

@@ -267,7 +267,7 @@ impl GatewayServer {
             .and_then(|path| ensure_control_token(path));
         let local_api_key = config.local_api_key.clone();
         let require_local_api_key = !local_api_key.is_empty();
-        let ledger = Arc::new(Ledger::new(config.usage_log.clone()));
+        let ledger = Arc::clone(&proxy.ledger);
         let event_log = Arc::clone(&proxy.event_log);
         let desktop_drain = config.desktop_instance.then(Mutex::<DesktopDrain>::default);
         let state = Arc::new(AppState {
@@ -1571,7 +1571,7 @@ fn local_key_allowed(state: &AppState, request: &Request) -> Result<(), GatewayE
     Ok(())
 }
 
-fn control_allowed(state: &AppState, request: &Request) -> Result<(), GatewayError> {
+pub(crate) fn control_allowed(state: &AppState, request: &Request) -> Result<(), GatewayError> {
     if !is_local_control_request(
         request.peer_ip,
         request.headers.get("Host").unwrap_or_default(),
