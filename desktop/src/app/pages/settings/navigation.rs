@@ -70,7 +70,6 @@ impl SettingsPage {
                         if narrow {
                             this.navigation.back.focus(window, cx);
                         }
-                        this.focus = SettingsFocus::None;
                         cx.notify();
                     })),
             );
@@ -120,7 +119,6 @@ impl SettingsPage {
 
     fn back_to_categories(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(category) = self.navigation.active.take() {
-            self.focus = SettingsFocus::None;
             self.navigation.buttons[category as usize].focus(window, cx);
             cx.notify();
         }
