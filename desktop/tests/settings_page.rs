@@ -289,13 +289,23 @@ fn open_page(
     services: Arc<Services>,
     sources: SettingsSources,
 ) -> (VisualTestContext, Entity<SettingsPage>) {
+    open_sized_page(cx, services, sources, 1060., 720.)
+}
+
+fn open_sized_page(
+    cx: &mut TestAppContext,
+    services: Arc<Services>,
+    sources: SettingsSources,
+    width: f32,
+    height: f32,
+) -> (VisualTestContext, Entity<SettingsPage>) {
     let mut page = None;
     let build = |window: &mut Window, cx: &mut Context<Root>| {
         let entity = cx.new(|cx| SettingsPage::new_with_sources(cx, services.clone(), sources));
         page = Some(entity.clone());
         Root::new(entity, window, cx)
     };
-    let window = cx.open_window(size(px(1060.), px(2400.)), build);
+    let window = cx.open_window(size(px(width), px(height)), build);
     let handle: AnyWindowHandle = window.into();
     let window = VisualTestContext::from_window(handle, cx);
     let page = page.expect("the window ran its page builder");
@@ -515,6 +525,8 @@ fn account_form_saves_updates_and_clears_with_confirmation(cx: &mut TestAppConte
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-login");
+    render(&mut window);
 
     assert_eq!(
         window
@@ -613,6 +625,8 @@ fn a_corrupt_credentials_file_is_explained_and_can_be_reentered(cx: &mut TestApp
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-login");
+    render(&mut window);
 
     let unavailable = label(&mut window, "settings-credential-unavailable").unwrap_or_default();
     assert!(unavailable.contains("凭据不可用"), "{unavailable}");
@@ -681,6 +695,8 @@ fn an_account_conflict_pauses_autofill_and_never_submits(cx: &mut TestAppContext
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-login");
+    render(&mut window);
 
     click(&mut window, "settings-account-input");
     window.update(|window, cx| window.press("ctrl-a", cx));
@@ -736,6 +752,8 @@ fn duo_wait_is_calm_and_has_no_manual_takeover(cx: &mut TestAppContext) {
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-login");
+    render(&mut window);
 
     assert_eq!(
         label(&mut window, "settings-account-state-label").as_deref(),
@@ -790,6 +808,8 @@ fn manual_takeover_opens_the_visible_window(cx: &mut TestAppContext) {
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-login");
+    render(&mut window);
 
     assert!(visible(&mut window, "settings-account-manual"));
     click(&mut window, "settings-account-manual");
@@ -840,6 +860,8 @@ fn on_demand_login_verifies_before_opening_the_visible_window(cx: &mut TestAppCo
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-login");
+    render(&mut window);
 
     assert!(visible(&mut window, "settings-account-on-demand"));
     assert!(window.update(|window, _| window.try_find("settings-account-manual").is_none()));
@@ -884,6 +906,8 @@ fn the_model_api_address_has_a_visible_copy_button(cx: &mut TestAppContext) {
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-gateway");
+    render(&mut window);
 
     assert_eq!(
         label(&mut window, "settings-gateway-address").as_deref(),
@@ -926,6 +950,8 @@ fn an_invalid_port_is_explained_before_the_switch(cx: &mut TestAppContext) {
             Arc::new(FakeLoginLaunch::new(false)),
         ),
     );
+    render(&mut window);
+    click(&mut window, "settings-nav-gateway");
     render(&mut window);
 
     click(&mut window, "settings-port-input");
@@ -981,6 +1007,8 @@ fn switching_a_port_updates_the_address_and_keeps_a_conflict_on_the_old_port(
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-gateway");
+    render(&mut window);
 
     click(&mut window, "settings-port-input");
     window.update(|window, cx| window.press("ctrl-a", cx));
@@ -1022,6 +1050,8 @@ fn switching_a_port_updates_the_address_and_keeps_a_conflict_on_the_old_port(
             Arc::new(FakeLoginLaunch::new(false)),
         ),
     );
+    render(&mut window);
+    click(&mut window, "settings-nav-gateway");
     render(&mut window);
     let another = free_port();
     click(&mut window, "settings-port-input");
@@ -1066,6 +1096,8 @@ fn an_occupied_port_is_rejected_before_the_switch_starts(cx: &mut TestAppContext
             Arc::new(FakeLoginLaunch::new(false)),
         ),
     );
+    render(&mut window);
+    click(&mut window, "settings-nav-gateway");
     render(&mut window);
 
     click(&mut window, "settings-port-input");
@@ -1115,6 +1147,8 @@ fn the_access_config_entry_reuses_the_client_access_modal(cx: &mut TestAppContex
             Arc::new(FakeLoginLaunch::new(false)),
         ),
     );
+    render(&mut window);
+    click(&mut window, "settings-nav-gateway");
     render(&mut window);
 
     click(&mut window, "settings-access-config");
@@ -1170,6 +1204,8 @@ fn the_inline_access_modal_follows_a_switched_port(cx: &mut TestAppContext) {
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-gateway");
+    render(&mut window);
 
     click(&mut window, "settings-access-config");
     render(&mut window);
@@ -1219,6 +1255,8 @@ fn the_port_audit_dialog_is_opened_on_demand(cx: &mut TestAppContext) {
             Arc::new(FakeLoginLaunch::new(false)),
         ),
     );
+    render(&mut window);
+    click(&mut window, "settings-nav-gateway");
     render(&mut window);
 
     assert!(
@@ -1333,6 +1371,8 @@ fn appearance_controls_apply_immediately_and_persist(cx: &mut TestAppContext) {
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-appearance");
+    render(&mut window);
 
     click(&mut window, "settings-theme-dark-button");
     render(&mut window);
@@ -1341,6 +1381,8 @@ fn appearance_controls_apply_immediately_and_persist(cx: &mut TestAppContext) {
     click(&mut window, "settings-accent-system-button");
     click(&mut window, "settings-reduce-transparency");
     click(&mut window, "settings-sidebar-icons-button");
+    click(&mut window, "settings-nav-general");
+    render(&mut window);
     click(&mut window, "settings-auto-refresh-15-button");
     window.cx.run_until_parked();
     render(&mut window);
@@ -1417,6 +1459,8 @@ fn exporting_usage_writes_the_default_csv(cx: &mut TestAppContext) {
             Arc::new(FakeLoginLaunch::new(false)),
         ),
     );
+    render(&mut window);
+    click(&mut window, "settings-nav-data");
     render(&mut window);
 
     click(&mut window, "settings-export-usage");
@@ -1504,6 +1548,8 @@ fn the_export_dir_input_persists_and_the_export_button_uses_it(cx: &mut TestAppC
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-data");
+    render(&mut window);
 
     let custom = dir.path().join("custom-exports");
     click(&mut window, "settings-export-dir-input");
@@ -1567,6 +1613,8 @@ fn an_unusable_export_dir_keeps_the_old_setting_and_shows_the_reason(cx: &mut Te
             Arc::new(FakeLoginLaunch::new(false)),
         ),
     );
+    render(&mut window);
+    click(&mut window, "settings-nav-data");
     render(&mut window);
 
     let unusable = blocked.join("child");
@@ -1690,4 +1738,84 @@ fn the_console_posts_a_system_notification_once_per_state(cx: &mut TestAppContex
 fn a_switch_to_the_same_port_is_unchanged() {
     let outcome = PortSwitch::Unchanged { port: 7999 };
     assert_eq!(switch_message(&outcome).0, "端口未变化（仍为 7999）");
+}
+
+fn isolated_sources() -> SettingsSources {
+    sources(
+        Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report()))),
+        Arc::new(FakeAccess { payload: Err("离线".into()) }),
+        Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+        Arc::new(FakePortProbe { occupied: HashSet::new() }),
+        Arc::new(FakeLoginLaunch::new(false)),
+    )
+}
+
+#[gpui_kit::test]
+fn settings_wide_categories_show_only_selected_rows_and_version(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-wide");
+    let (mut window, _) = open_page(
+        cx,
+        services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing),
+        isolated_sources(),
+    );
+    render(&mut window);
+    assert!(visible(&mut window, "settings-launch-at-login"));
+    assert!(window.update(|window, _| window.try_find("settings-port-input").is_none()));
+    for (category, title, row) in [
+        ("settings-nav-general", "常规", "settings-auto-refresh"),
+        ("settings-nav-appearance", "外观", "settings-theme"),
+        ("settings-nav-gateway", "本机网关", "settings-port-audit"),
+        ("settings-nav-login", "登录与恢复", "settings-account-input"),
+        ("settings-nav-notifications", "通知", "settings-notification-policy"),
+        ("settings-nav-data", "数据与隐私", "settings-export-dir-input"),
+        ("settings-nav-advanced", "高级", "settings-data-config-path"),
+        ("settings-nav-about", "关于", "settings-version"),
+    ] {
+        assert_eq!(label(&mut window, category).as_deref(), Some(title));
+        click(&mut window, category);
+        render(&mut window);
+        assert!(visible(&mut window, row), "{title}");
+        assert!(visible(&mut window, "settings-nav-general"));
+    }
+    assert_eq!(label(&mut window, "settings-version").as_deref(), Some(env!("CARGO_PKG_VERSION")));
+}
+
+fn press(window: &mut VisualTestContext, key: &str) {
+    window.update(|window, cx| window.press(key, cx));
+    render(window);
+}
+
+#[gpui_kit::test]
+fn settings_narrow_keyboard_and_back_preserve_gateway_draft(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-narrow");
+    let (mut window, _) = open_sized_page(
+        cx,
+        services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing),
+        isolated_sources(),
+        540., 420.,
+    );
+    render(&mut window);
+    assert!(visible(&mut window, "settings-nav-about"));
+    assert!(window.update(|window, _| window.try_find("settings-launch-at-login").is_none()));
+    for key in ["tab", "tab", "tab", "enter"] {
+        press(&mut window, key);
+    }
+    assert!(visible(&mut window, "settings-back"));
+    assert!(window.update(|window, _| window.try_find("settings-nav-general").is_none()));
+    click(&mut window, "settings-port-input");
+    press(&mut window, "ctrl-a");
+    window.update(|window, cx| window.input("0", cx));
+    click(&mut window, "settings-back");
+    render(&mut window);
+    assert!(visible(&mut window, "settings-nav-gateway"));
+    press(&mut window, "enter");
+    click(&mut window, "settings-port-switch");
+    render(&mut window);
+    assert!(label(&mut window, "settings-port-status").unwrap().contains("1-65535"));
+    press(&mut window, "escape");
+    assert!(visible(&mut window, "settings-nav-gateway"));
 }
