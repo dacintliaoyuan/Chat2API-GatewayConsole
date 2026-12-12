@@ -122,6 +122,8 @@ pub struct OverviewPage {
     sources: OverviewSources,
     /// The page clock; a test pins it with [`Self::refresh_at`].
     now: i64,
+    changed_usage: Option<(std::time::Instant, Vec<crate::usage::Bucket>)>,
+    last_refresh: Option<i64>,
     started: bool,
     reading: bool,
     pending: bool,
@@ -177,6 +179,8 @@ impl OverviewPage {
             services,
             sources,
             now: chrono::Utc::now().timestamp_millis(),
+            changed_usage: None,
+            last_refresh: None,
             started: false,
             reading: false,
             pending: false,
@@ -204,6 +208,10 @@ impl OverviewPage {
             records_open: false,
             records: None,
         }
+    }
+
+    pub(crate) fn last_refresh(&self) -> Option<i64> {
+        self.last_refresh
     }
 
     pub fn services(&self) -> Arc<Services> {
@@ -245,7 +253,7 @@ impl OverviewPage {
                 if due {
                     was_paused = false;
                     ticks = 0;
-                    entity.update(cx, |page, cx| page.refresh_at(page.now, cx));
+                    entity.update(cx, |page, cx| page.refresh_now(cx));
                 } else {
                     ticks = ticks.saturating_add(1);
                 }
@@ -331,8 +339,14 @@ impl OverviewPage {
     }
 
     fn finish_read(&mut self, read: OverviewRead, cx: &mut Context<Self>) {
+        self.last_refresh = Some(read.now);
         self.overview = Some(read.overview);
         self.health = read.health;
+        self.changed_usage = self
+            .usage
+            .as_ref()
+            .filter(|old| old.buckets != read.usage.buckets)
+            .map(|old| (std::time::Instant::now(), old.buckets.clone()));
         self.usage = Some(read.usage);
         self.summary = Some(read.summary);
         self.issues = Some(read.issues);
@@ -341,7 +355,7 @@ impl OverviewPage {
         self.reading = false;
         if self.pending {
             self.pending = false;
-            self.begin_read(read.now, cx);
+            self.begin_read(self.now, cx);
         }
         cx.notify();
     }
@@ -731,14 +745,16 @@ fn health_field<'a>(health: Option<&'a Value>, path: &[&str]) -> Option<&'a Valu
 }
 
 fn pulse_metric(
+    window: &mut Window,
     id: &'static str,
     label: &'static str,
     value: String,
     note: String,
     dot_color: gpui_kit::Hsla,
     mono: SharedString,
-    cx: &App,
+    cx: &mut App,
 ) -> impl IntoElement {
+    let changed = crate::app::theme::highlight(id.into(), &value, window, cx);
     let muted_val = matches!(value.as_str(), "未知" | "暂无");
     v_flex()
         .id(id)
@@ -749,7 +765,11 @@ fn pulse_metric(
         .gap(px(4.))
         .rounded_md()
         .border_1()
-        .border_color(cx.theme().border)
+        .border_color(if changed {
+            cx.theme().primary
+        } else {
+            cx.theme().border
+        })
         .bg(cx.theme().background.opacity(0.45))
         .px(px(12.))
         .py(px(10.))
@@ -1271,9 +1291,27 @@ impl Render for OverviewPage {
                     )),
             );
 
+        let mut plotted = usage_buckets.clone();
+        if let Some((started, old)) = &self.changed_usage {
+            let t = crate::app::theme::progress(Some(*started), 200, window, cx);
+            if t < 1. {
+                for bucket in &mut plotted {
+                    if let Some(prev) = old.iter().find(|b| b.label == bucket.label) {
+                        for (val, from) in [
+                            (&mut bucket.token_count, prev.token_count),
+                            (&mut bucket.request_count, prev.request_count),
+                        ] {
+                            if let (Some(v), Some(a)) = (val, from) {
+                                *v = (a as f64 + (*v as f64 - a as f64) * t as f64).round() as i64;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let chart = UsageChart::new(
             "overview-chart",
-            usage_buckets.clone(),
+            plotted,
             self.metric,
             self.mode,
             self.pinned,
@@ -1424,6 +1462,7 @@ impl Render for OverviewPage {
                                                 .gap_2()
                                                 .flex_wrap()
                                                 .child(pulse_metric(
+                                                    window,
                                                     "overview-pulse-inflight",
                                                     "在途并发",
                                                     pulse_inflight,
@@ -1433,6 +1472,7 @@ impl Render for OverviewPage {
                                                     cx,
                                                 ))
                                                 .child(pulse_metric(
+                                                    window,
                                                     "overview-pulse-first-token",
                                                     "最近首字耗时",
                                                     pulse_first_token,
@@ -1442,6 +1482,7 @@ impl Render for OverviewPage {
                                                     cx,
                                                 ))
                                                 .child(pulse_metric(
+                                                    window,
                                                     "overview-pulse-speed",
                                                     "整次平均输出速率",
                                                     pulse_speed,
@@ -1457,6 +1498,7 @@ impl Render for OverviewPage {
                                                 .gap_2()
                                                 .flex_wrap()
                                                 .child(pulse_metric(
+                                                    window,
                                                     "overview-pulse-recovery",
                                                     "自动重登",
                                                     recovery,
@@ -1466,6 +1508,7 @@ impl Render for OverviewPage {
                                                     cx,
                                                 ))
                                                 .child(pulse_metric(
+                                                    window,
                                                     "overview-pulse-watch",
                                                     "自动重登检查",
                                                     watch,
@@ -1475,6 +1518,7 @@ impl Render for OverviewPage {
                                                     cx,
                                                 ))
                                                 .child(pulse_metric(
+                                                    window,
                                                     "overview-pulse-queue",
                                                     "排队等待",
                                                     "暂无".to_string(),

@@ -19,9 +19,6 @@ use gpui_kit::{
 
 use crate::app::pages::{NavGroup, Page};
 use crate::app::theme;
-use crate::config::AutoRefresh;
-use crate::gateway::GatewayState;
-use crate::overview::Tone;
 
 /// A saved rail preference only expands when the window has room.
 pub fn effective_collapsed(preference: bool, window_width: Pixels) -> bool {
@@ -96,6 +93,7 @@ pub struct Sidebar {
     page: Page,
     collapsed: bool,
     surface: Hsla,
+    transition: f32,
     account: Option<gpui_kit::AnyElement>,
     on_select: Option<Rc<dyn Fn(Page, &mut Window, &mut App)>>,
 }
@@ -107,10 +105,15 @@ impl Sidebar {
             collapsed,
             surface,
             account: None,
+            transition: 1.,
             on_select: None,
         }
     }
 
+    pub fn transition(mut self, t: f32) -> Self {
+        self.transition = t;
+        self
+    }
     pub fn account(mut self, entry: impl IntoElement) -> Self {
         self.account = Some(entry.into_any_element());
         self
@@ -157,8 +160,8 @@ fn nav_item(
         .aria_label(label)
         .w_full()
         .h(px(34.))
-        .px(px(8.))
-        .gap(px(10.))
+        .px(px(if collapsed { 2. } else { 8. }))
+        .gap(px(if collapsed { 3. } else { 10. }))
         .items_center()
         .when(collapsed, |this| this.justify_center())
         .when(!collapsed, |this| this.justify_start())
@@ -240,17 +243,19 @@ fn nav_group(
 
 impl RenderOnce for Sidebar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let width = sidebar_width(self.collapsed);
+        let width = sidebar_width(!self.collapsed) * (1. - self.transition)
+            + sidebar_width(self.collapsed) * self.transition;
         let on_select = self.on_select.clone();
         v_flex()
             .id("console-sidebar")
             .test_support()
             .aria_label("侧栏导航")
             .w(width)
+            .overflow_hidden()
             .flex_shrink_0()
             .h_full()
             .gap_1()
-            .px(px(10.))
+            .px(px(if self.collapsed { 6. } else { 10. }))
             .py(px(10.))
             .bg(self.surface)
             .border_r_1()
@@ -274,97 +279,4 @@ impl RenderOnce for Sidebar {
             ))
             .children(self.account)
     }
-}
-
-/// Argus-inspired 28px bottom global status bar: version, gateway state, active
-/// loopback address, and a one-click auto-refresh interval switcher.
-pub fn render_status_bar(
-    gateway_state: GatewayState,
-    port: u16,
-    auto_refresh: AutoRefresh,
-    page: Page,
-    on_cycle_refresh: impl Fn(&mut Window, &mut App) + 'static,
-    cx: &App,
-) -> impl IntoElement {
-    let (state_text, state_tone) = match gateway_state {
-        GatewayState::Running { .. } => ("网关运行中", Tone::Good),
-        GatewayState::Starting => ("网关启动中", Tone::Warn),
-        GatewayState::Stopped => ("网关已停止", Tone::Neutral),
-        _ => ("网关异常", Tone::Bad),
-    };
-    let refresh_text = match auto_refresh {
-        AutoRefresh::Off => "自动刷新已关闭".to_string(),
-        other => format!("每 {} 秒刷新", other.seconds()),
-    };
-    let refresh_dot_color = if auto_refresh == AutoRefresh::Off {
-        cx.theme().muted_foreground.opacity(0.5)
-    } else {
-        cx.theme().primary
-    };
-    let muted = cx.theme().muted_foreground;
-    let mono = cx.theme().mono_font_family.clone();
-
-    h_flex()
-        .id("console-status-bar")
-        .test_support()
-        .aria_label("底部状态栏")
-        .h(px(28.))
-        .w_full()
-        .flex_shrink_0()
-        .px_3()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .bg(cx.theme().status_bar)
-        .border_t_1()
-        .border_color(cx.theme().status_bar_border)
-        .text_xs()
-        .text_color(muted)
-        .child(
-            h_flex()
-                .items_center()
-                .gap_3()
-                .min_w_0()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .font_family(mono.clone())
-                        .px(px(6.))
-                        .py(px(1.))
-                        .rounded_sm()
-                        .bg(cx.theme().muted.opacity(0.6))
-                        .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .size(px(7.))
-                                .rounded_full()
-                                .bg(theme::tone_color(state_tone, cx.theme())),
-                        )
-                        .child(div().text_color(cx.theme().foreground).child(state_text)),
-                )
-                .child(div().font_family(mono).child(format!("127.0.0.1:{port}")))
-                .child(div().opacity(0.5).child("·"))
-                .child(div().child(page.label())),
-        )
-        .child(
-            h_flex()
-                .id("status-bar-refresh-toggle")
-                .test_support()
-                .aria_label(refresh_text.clone())
-                .items_center()
-                .gap(px(6.))
-                .px_2()
-                .py(px(2.))
-                .rounded_sm()
-                .cursor_pointer()
-                .hover(|style| style.bg(cx.theme().secondary_hover))
-                .on_click(move |_, window, cx| on_cycle_refresh(window, cx))
-                .child(div().size(px(6.)).rounded_full().bg(refresh_dot_color))
-                .child(div().text_color(cx.theme().foreground).child(refresh_text)),
-        )
 }

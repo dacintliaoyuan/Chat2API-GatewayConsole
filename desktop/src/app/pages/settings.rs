@@ -30,9 +30,7 @@ use gpui_kit::{
 };
 
 use crate::access_info::{self, AccessInfoReader, AccessInfoView, HttpAccessInfoReader};
-use crate::account::{
-    self, AuthAdmin, AuthRead, HttpAuthAdmin, LoadOutcome,
-};
+use crate::account::{self, AuthAdmin, AuthRead, HttpAuthAdmin, LoadOutcome};
 use crate::app::components::{
     access_modal::{AccessModal, ConnectivityProbe, HttpConnectivityProbe},
     page_header::PageHeader,
@@ -809,6 +807,8 @@ impl SettingsPage {
             format!("自动刷新已设为 {} 秒", mode.seconds())
         };
         self.preference_status = Some(save_message(&label, result));
+        self.services.bump_refresh();
+        cx.emit(SettingsEvent::AppearanceChanged);
         cx.notify();
     }
 
@@ -978,7 +978,12 @@ impl SettingsPage {
                             .id("settings-account-state")
                             .test_support()
                             .aria_label(view.state_value.clone())
-                            .child(div().size(px(8.)).rounded_full().bg(theme::tone_color(tone, cx.theme()))),
+                            .child(
+                                div()
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .bg(theme::tone_color(tone, cx.theme())),
+                            ),
                     )
                     .child(
                         div()
@@ -1258,7 +1263,11 @@ impl SettingsPage {
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child(if launch.unwrap_or(false) { "开" } else { "关" }),
+                            .child(if launch.unwrap_or(false) {
+                                "开"
+                            } else {
+                                "关"
+                            }),
                     )
                     .child(
                         Switch::new("settings-launch-at-login")
@@ -1345,6 +1354,52 @@ impl SettingsPage {
             .gap(px(6.))
             .child(setting_group_title("外观", cx))
             .child(choice_row(
+                "settings-density",
+                IconName::Settings,
+                "信息密度",
+                "调整卡片与区块间距。",
+                [
+                    ("density-standard", "标准", !config.settings.compact),
+                    ("density-compact", "紧凑", config.settings.compact),
+                ],
+                cx,
+                |this, index, _, cx| {
+                    let mut cfg = this.services.config_snapshot();
+                    cfg.settings.compact = index == 1;
+                    this.preference_status = Some(save_message(
+                        "信息密度已更新",
+                        this.services.save_config(&cfg),
+                    ));
+                    cx.emit(SettingsEvent::AppearanceChanged);
+                    cx.notify();
+                },
+            ))
+            .child(choice_row(
+                "settings-zoom",
+                IconName::Settings,
+                "界面缩放",
+                "Ctrl 加减调整，Ctrl 0 还原。",
+                [
+                    ("zoom-90", "90%", 90),
+                    ("zoom-100", "100%", 100),
+                    ("zoom-110", "110%", 110),
+                    ("zoom-125", "125%", 125),
+                    ("zoom-150", "150%", 150),
+                ]
+                .map(|(id, label, v)| (id, label, v == config.settings.zoom.percent())),
+                cx,
+                |this, index, _, cx| {
+                    let mut cfg = this.services.config_snapshot();
+                    cfg.settings.zoom = config::Zoom::new(config::ZOOM_LEVELS[index]).unwrap();
+                    this.preference_status = Some(save_message(
+                        "界面缩放已更新",
+                        this.services.save_config(&cfg),
+                    ));
+                    cx.emit(SettingsEvent::AppearanceChanged);
+                    cx.notify();
+                },
+            ))
+            .child(choice_row(
                 "settings-theme",
                 IconName::Moon,
                 "控制台主题",
@@ -1403,12 +1458,11 @@ impl SettingsPage {
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(if reduce { "开" } else { "关" }),
-                    )
+                    .child(div().text_xs().text_color(muted).child(if reduce {
+                        "开"
+                    } else {
+                        "关"
+                    }))
                     .child(
                         Switch::new("settings-reduce-transparency")
                             .accessibility_label("降低透明")
@@ -1655,7 +1709,11 @@ impl Render for SettingsPage {
             .min_h_0()
             .relative()
             .child(
-                div().px_5().pt_4().pb_2().child(PageHeader::new("page-settings-header", "设置")),
+                div()
+                    .px_5()
+                    .pt_4()
+                    .pb_2()
+                    .child(PageHeader::new("page-settings-header", "设置")),
             )
             .child(self.settings_body(window, cx))
             .when_some(self.preference_status.as_ref(), |this, (message, tone)| {
@@ -1779,9 +1837,9 @@ where
                 .id(choice_id)
                 .test_support()
                 .aria_label(choice_label)
-                .child(button.on_click(cx.listener(move |this, _, window, cx| {
-                    on_click(this, index, window, cx)
-                }))),
+                .child(button.on_click(
+                    cx.listener(move |this, _, window, cx| on_click(this, index, window, cx)),
+                )),
         );
     }
     setting_row_card(id, icon, label, subtitle, row, cx)

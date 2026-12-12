@@ -318,6 +318,21 @@ fn unremembered_login_and_browser_do_not_persist_a_password(cx: &mut TestAppCont
         let upstream = Upstream::start();
         let edge = Arc::new(Edge::default());
         let svc = services(&dir, LoadOutcome::Missing);
+        // The fake browser does not need a real display. Use an isolated
+        // descriptor as in the gateway login tests on headless Linux.
+        #[cfg(unix)]
+        if browser {
+            let p = &svc.paths;
+            p.ensure_dirs().unwrap();
+            let auth = p.instance_dir.join("fixture-xauthority");
+            let socket = p.instance_dir.join("fixture-socket");
+            std::fs::write(&auth, b"").unwrap();
+            std::fs::write(&socket, b"").unwrap();
+            std::fs::write(
+                p.instance_dir.join("display"),
+                format!("UM_LOGIN_DISPLAY=:99\nUM_LOGIN_XAUTHORITY={}\nUM_LOGIN_DISPLAY_SOCKET={}\n",auth.display(),socket.display()),
+            ).unwrap();
+        }
         let _server = upstream.gateway(&svc, edge.clone(), Duration::from_secs(20));
         let (mut window, _, _) = open_window(cx, svc, size(px(1060.), px(720.)));
         if browser {

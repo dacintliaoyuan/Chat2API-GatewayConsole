@@ -25,6 +25,7 @@ use std::{
 };
 
 pub(super) struct Dialog {
+    opened: std::time::Instant,
     first: bool,
     progress: Option<String>,
     cancel: Arc<AtomicBool>,
@@ -70,6 +71,7 @@ impl ConsoleApp {
             .collect();
         account.update(cx, |input, cx| input.focus(window, cx));
         self.login = Some(Dialog {
+            opened: std::time::Instant::now(),
             first,
             progress: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -353,7 +355,12 @@ impl ConsoleApp {
 }
 
 impl Dialog {
-    pub(super) fn render(&self, cx: &mut Context<ConsoleApp>) -> impl IntoElement {
+    pub(super) fn render(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<ConsoleApp>,
+    ) -> impl IntoElement {
+        let t = super::theme::progress(Some(self.opened), 160, window, cx);
         let masked = self.masked;
         let storage = if self.remember {
             "账号和密码将在本机明文保存"
@@ -383,7 +390,8 @@ impl Dialog {
                     .id("login-dialog")
                     .test_support()
                     .aria_label("登录 UM 账号")
-                    .w(px(390.))
+                    .w(px(382. + 8. * t))
+                    .opacity(t)
                     .max_w_full()
                     .max_h_full()
                     .overflow_y_scroll()

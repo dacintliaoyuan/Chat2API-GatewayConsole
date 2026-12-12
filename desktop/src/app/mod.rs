@@ -7,6 +7,7 @@ pub mod notify;
 pub mod pages;
 pub mod services;
 pub mod shell;
+mod status;
 pub mod theme;
 
 use std::sync::Arc;
@@ -21,8 +22,7 @@ use gpui_kit::{
 };
 
 use crate::account::{AuthAdmin as _, AuthStatus, HttpAuthAdmin};
-use crate::config::{self, AutoRefresh, RequestResult, SidebarMode, TimeRange};
-
+use crate::config::{self, RequestResult, SidebarMode, TimeRange};
 use crate::shell::{ShellAction, ShellEvent, ShellState};
 use pages::{HelpPage, LogsPage, ModelsPage, OverviewPage, Page, RequestsPage, SettingsPage};
 use services::Services;
@@ -51,7 +51,11 @@ pub struct ConsoleApp {
     login_result: Option<String>,
     signed_in: bool,
     account_menu: bool,
+    page_changed: Option<std::time::Instant>,
+    rail_changed: Option<std::time::Instant>,
     sidebar_collapsed: bool,
+    popup: Option<status::Popup>,
+    save_error: Option<String>,
     pages: Vec<AnyView>,
     _overview: gpui_kit::Entity<OverviewPage>,
     requests: gpui_kit::Entity<RequestsPage>,
@@ -93,7 +97,11 @@ impl ConsoleApp {
             account_menu: false,
             services,
             page: Page::Overview,
+            page_changed: None,
+            rail_changed: None,
             sidebar_collapsed,
+            popup: None,
+            save_error: None,
             pages,
             _overview: overview.clone(),
             requests,
@@ -106,6 +114,8 @@ impl ConsoleApp {
             _subscriptions: Vec::new(),
         };
 
+        app._subscriptions
+            .push(cx.observe(&overview, |_, _, cx| cx.notify()));
         let first = crate::account::intro_visible(
             config.intro_dismissed,
             &app.services.credentials.lock().unwrap(),
@@ -131,6 +141,7 @@ impl ConsoleApp {
             &settings_page,
             window,
             |this, _, event: &SettingsEvent, _window, cx| {
+                theme::apply_metrics(&this.services.config_snapshot(), _window, cx);
                 if let SettingsEvent::SidebarMode(mode) = event {
                     this.sidebar_collapsed = *mode == SidebarMode::IconsOnly;
                 }
@@ -138,6 +149,22 @@ impl ConsoleApp {
             },
         );
         app._subscriptions.push(settings_events);
+        app._subscriptions
+            .push(cx.observe_keystrokes(|this, event, window, cx| {
+                let key = &event.keystroke;
+                if !key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
+                    return;
+                }
+                let mut cfg = this.services.config_snapshot();
+                cfg.settings.zoom = match key.key.as_str() {
+                    "=" | "+" | "add" => cfg.settings.zoom.step(1),
+                    "-" | "subtract" => cfg.settings.zoom.step(-1),
+                    "0" => Default::default(),
+                    _ => return,
+                };
+                theme::apply_metrics(&cfg, window, cx);
+                this.persist_preferences(cfg, cx);
+            }));
 
         let weak = cx.entity().downgrade();
         let appearance = window.observe_window_appearance(move |window, cx| {
@@ -145,7 +172,7 @@ impl ConsoleApp {
                 this.update(cx, |this, cx| {
                     let config = this.services.config_snapshot();
                     if config.theme == crate::config::ThemeMode::System {
-                        theme::apply_theme_mode(config.theme, Some(window), cx);
+                        theme::apply_appearance(&config, window, cx);
                     }
                 });
             }
@@ -189,6 +216,9 @@ impl ConsoleApp {
     }
 
     fn set_page_inner(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page_changed = Some(std::time::Instant::now());
+        }
         self.page = page;
         self.services.bump_refresh();
         // The settings page is constructed before the supervised gateway has
@@ -234,24 +264,20 @@ impl ConsoleApp {
     }
 
     fn toggle_sidebar_inner(&mut self, cx: &mut Context<Self>) {
+        let mut config = self.services.config_snapshot();
+        self.rail_changed = Some(std::time::Instant::now());
         self.sidebar_collapsed = !self.sidebar_collapsed;
-        cx.notify();
+        config.settings.sidebar = if self.sidebar_collapsed {
+            SidebarMode::IconsOnly
+        } else {
+            SidebarMode::Expanded
+        };
+        self.persist_preferences(config, cx);
     }
 
-    fn cycle_auto_refresh(&mut self, cx: &mut Context<Self>) {
-        let mut config = self.services.config_snapshot();
-        config.settings.auto_refresh = match config.settings.auto_refresh {
-            AutoRefresh::Five => AutoRefresh::Fifteen,
-            AutoRefresh::Fifteen => AutoRefresh::Thirty,
-            AutoRefresh::Thirty => AutoRefresh::Sixty,
-            AutoRefresh::Sixty => AutoRefresh::Off,
-            AutoRefresh::Off => AutoRefresh::Five,
-        };
-        if let Some(path) = self.services.config_path.as_deref() {
-            let _ = config::save_to(path, &config);
-        }
-        self.services.store_config(&config);
-        self.services.bump_refresh();
+    fn persist_preferences(&mut self, config: config::DesktopConfig, cx: &mut Context<Self>) {
+        self.save_error = self.services.save_config(&config).err();
+        self.settings.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
@@ -455,6 +481,8 @@ fn native_window_visibility(_visible: bool) {}
 impl Render for ConsoleApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let collapsed = self.effective_collapsed(window);
+        let opacity = theme::progress(self.page_changed, 150, window, cx);
+        let rail = theme::progress(self.rail_changed, 180, window, cx);
         let config = self.services.config_snapshot();
         let surface = theme::shell_surface(&config, cx);
         let weak = cx.entity().downgrade();
@@ -470,21 +498,9 @@ impl Render for ConsoleApp {
             }
         };
 
-        let weak = cx.entity().downgrade();
-        let on_cycle_refresh = move |_window: &mut Window, cx: &mut App| {
-            if let Some(this) = weak.upgrade() {
-                this.update(cx, |this, cx| this.cycle_auto_refresh(cx));
-            }
-        };
-        let gw_status = self
-            .services
-            .gateway
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-
         v_flex()
             .id("console-root")
+            .relative()
             .test_support()
             .size_full()
             .min_w_0()
@@ -499,6 +515,7 @@ impl Render for ConsoleApp {
                     .items_stretch()
                     .child(
                         Sidebar::new(self.page, collapsed, surface)
+                            .transition(rail)
                             .on_select(on_select)
                             .account(self.account_entry(collapsed, cx)),
                     )
@@ -508,17 +525,12 @@ impl Render for ConsoleApp {
                             .min_w_0()
                             .min_h_0()
                             .bg(surface)
+                            .opacity(opacity)
                             .child(self.pages[self.page.index()].clone()),
                     ),
             )
-            .child(shell::render_status_bar(
-                gw_status.state,
-                gw_status.port,
-                config.settings.auto_refresh,
-                self.page,
-                on_cycle_refresh,
-                cx,
-            ))
+            .child(self.status_bar(config.settings.auto_refresh, window, cx))
+            .children(self.status_popup(cx))
             .when_some(self.login_result.as_ref(), |root, msg| {
                 root.child(
                     h_flex()
@@ -546,7 +558,7 @@ impl Render for ConsoleApp {
                 root.child(self.render_account_menu(cx))
             })
             .when_some(self.login.as_ref(), |root, dialog| {
-                root.child(dialog.render(cx))
+                root.child(dialog.render(window, cx))
             })
     }
 }

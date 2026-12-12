@@ -20,6 +20,7 @@ fn open(
         None,
         DesktopConfig {
             model_api_port: supervisor.port(),
+            intro_dismissed: true,
             ..Default::default()
         },
         LoadOutcome::Missing,

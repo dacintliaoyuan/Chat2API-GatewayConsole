@@ -94,7 +94,7 @@ impl RenderOnce for StatusCard {
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().secondary)
-            .p_4()
+            .p(crate::app::theme::metric(cx,16.,10.))
             .child(
                 h_flex()
                     .w_full()
