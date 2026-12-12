@@ -150,6 +150,17 @@ pub(crate) fn handle_chat_with_dispatch(
         .unwrap_or_default()
         .to_string();
     let client_stream = body.get("stream").is_some_and(truthy);
+    let source = if state.config.desktop_instance
+        && client_stream
+        && request.headers.get("X-Model-Test") == Some("speed")
+    {
+        if let Err(error) = crate::server::control_allowed(state, request) {
+            return ChatResult::Response(error.response());
+        }
+        "speed_test"
+    } else {
+        "daily"
+    };
     let started_at = Instant::now();
     let deadline = started_at + state.config.request_total;
     let mut upstream_body = body.clone();
@@ -165,6 +176,7 @@ pub(crate) fn handle_chat_with_dispatch(
         .filter(|origin| state.config.allowed_origins.contains(*origin))
         .map(str::to_string);
     let context = ChatContext {
+        source,
         state,
         dispatch,
         model: &model,
@@ -186,6 +198,7 @@ pub(crate) fn handle_chat_with_dispatch(
 }
 
 struct ChatContext<'a, 'dispatch> {
+    source: &'static str,
     state: &'a AppState,
     dispatch: &'a crate::server::ModelDispatch<'dispatch>,
     model: &'a str,
@@ -198,6 +211,12 @@ struct ChatContext<'a, 'dispatch> {
     attribution: &'a str,
     upstream_body: Map<String, Value>,
     origin: Option<String>,
+}
+
+impl ChatContext<'_, '_> {
+    fn record(&self, record: UsageRecord<'_>) {
+        self.state.ledger.record_from(record, self.source);
+    }
 }
 
 fn post_chat_attempt(
@@ -431,7 +450,7 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
             .and_then(Value::as_str)
             .map(estimate_tokens)
             .unwrap_or(0);
-        context.state.ledger.record(UsageRecord {
+        context.record(UsageRecord {
             model: context.model,
             stream: false,
             started_at: context.started_at,
@@ -485,7 +504,7 @@ fn record_desktop_failure(context: &ChatContext<'_, '_>, stream: bool, result: &
     let Some(status) = result.final_failure_status() else {
         return;
     };
-    context.state.ledger.record(UsageRecord {
+    context.record(UsageRecord {
         model: context.model,
         stream,
         started_at: context.started_at,
@@ -636,7 +655,7 @@ fn forward_stream_inner(
             ) {
                 context.state.proxy.observe_business_failure(None);
                 if outcome.reasoning_chars > 0 {
-                    context.state.ledger.record(UsageRecord {
+                    context.record(UsageRecord {
                         model: context.model,
                         stream: true,
                         started_at: context.started_at,
@@ -1054,7 +1073,7 @@ fn record_stream_usage(context: &ChatContext<'_, '_>, outcome: &StreamOutcome) {
     } else {
         output_chars / 4
     };
-    context.state.ledger.record(UsageRecord {
+    context.record(UsageRecord {
         model: context.model,
         stream: true,
         started_at: context.started_at,
@@ -1173,7 +1192,7 @@ fn json_type_name(value: &Value) -> &'static str {
     }
 }
 
-fn random_request_id() -> String {
+pub(crate) fn random_request_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut hasher = Sha256::new();
     let nanos = SystemTime::now()
