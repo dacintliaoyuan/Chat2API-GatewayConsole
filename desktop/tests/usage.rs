@@ -601,7 +601,8 @@ fn range_indices_match_the_segmented_control_order() {
     assert_eq!(Range::from_index(2), Range::Week);
     assert_eq!(Range::from_index(3), Range::Month);
     assert_eq!(Range::from_index(4), Range::All);
-    assert_eq!(Range::from_index(5), Range::Today);
+    assert_eq!(Range::from_index(5), Range::Yesterday);
+    assert_eq!(Range::from_index(6), Range::Today);
 }
 
 #[test]

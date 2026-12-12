@@ -93,11 +93,12 @@ impl RenderOnce for Drawer {
             .child(
                 v_flex()
                     .relative()
-                    .left(px(48. * (1. - t)))
                     .opacity(t)
                     .when(self.exit.is_none(), |s| s.occlude())
                     .h_full()
-                    .w(px(430.))
+                    // Keep the close button anchored at the right edge while
+                    // the leading edge of the drawer slides into view.
+                    .w(px(382. + 48. * t))
                     .max_w(relative(0.92))
                     .bg(cx.theme().tokens.background)
                     .border_l_1()
