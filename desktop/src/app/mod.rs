@@ -21,7 +21,7 @@ use gpui_kit::{
 
 use crate::account::{AuthAdmin as _, AuthStatus, HttpAuthAdmin};
 use crate::config::{self, AutoRefresh, RequestResult, SidebarMode, TimeRange};
-use crate::gateway::StopReason;
+
 use crate::shell::{ShellAction, ShellEvent, ShellState};
 use pages::{HelpPage, LogsPage, ModelsPage, OverviewPage, Page, RequestsPage, SettingsPage};
 use services::Services;
@@ -298,6 +298,10 @@ impl ConsoleApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ShellAction {
+        if matches!(event, ShellEvent::TrayQuit) {
+            self.request_quit(_window, cx);
+            return ShellAction::Quit;
+        }
         let action = self.shell_action(event);
         self.apply_shell_pause(action);
         match action {
@@ -309,37 +313,18 @@ impl ConsoleApp {
                 cx.activate(true);
                 native_window_visibility(true);
             }
-            ShellAction::Quit => self.request_quit(cx),
+            ShellAction::Quit => self.request_quit(_window, cx),
         }
         action
     }
 
-    /// Stops this instance's gateway before quitting the app.
-    pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+    fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shell.quitting() {
             return;
         }
-        let supervisor = Arc::clone(&self.services.supervisor);
-        let status = Arc::clone(&self.services.gateway);
-        cx.spawn(async move |this, cx| {
-            let stopped = cx
-                .background_spawn(async move {
-                    let mut guard = supervisor
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard
-                        .as_mut()
-                        .map(|supervisor| supervisor.stop(StopReason::UserRequested))
-                })
-                .await;
-            if let Some(stopped) = stopped {
-                *status
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = stopped;
-            }
-            this.update(cx, |_, cx| cx.quit()).ok();
-        })
-        .detach();
+        self._overview.update(cx, |page, cx| {
+            page.protect(pages::overview::Operation::Quit, window, cx)
+        });
     }
 
     /// Posts one auth notification when the hidden window needs the operator.
@@ -433,7 +418,7 @@ impl ConsoleApp {
                     });
                 }
                 crate::tray::QUIT => {
-                    this.update(cx, |this, cx| this.request_quit(cx));
+                    this.update(cx, |this, cx| this.request_quit(window, cx));
                 }
                 _ => {}
             });

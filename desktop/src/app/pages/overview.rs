@@ -9,6 +9,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod protection;
+pub(crate) use protection::Operation;
+
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{h_flex, v_flex};
@@ -139,6 +142,7 @@ pub struct OverviewPage {
     copy_base: Entity<CopyButton>,
     copy_v1: Entity<CopyButton>,
     access_modal: Entity<AccessModal>,
+    protection: Option<protection::Protection>,
     maintenance_open: bool,
     maintenance_confirm: Option<i32>,
     maintenance_result: Option<String>,
@@ -193,6 +197,7 @@ impl OverviewPage {
             copy_base,
             copy_v1,
             access_modal,
+            protection: None,
             maintenance_open: false,
             maintenance_confirm: None,
             maintenance_result: None,
@@ -341,9 +346,10 @@ impl OverviewPage {
         cx.notify();
     }
 
-    fn restart_gateway(&mut self, cx: &mut Context<Self>) {
+    fn restart_gateway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.restart, RestartState::Confirming { .. }) {
-            self.begin_restart(cx);
+            self.restart = RestartState::Restarting;
+            self.protect(Operation::Restart, window, cx);
             return;
         }
         if matches!(self.restart, RestartState::Restarting) {
@@ -380,46 +386,6 @@ impl OverviewPage {
     fn cancel_restart(&mut self, cx: &mut Context<Self>) {
         self.restart = RestartState::Idle;
         cx.notify();
-    }
-
-    fn begin_restart(&mut self, cx: &mut Context<Self>) {
-        self.restart = RestartState::Restarting;
-        cx.notify();
-        let services = Arc::clone(&self.services);
-        cx.spawn(async move |this, cx| {
-            let supervisor = Arc::clone(&services.supervisor);
-            let gateway = Arc::clone(&services.gateway);
-            let status = cx
-                .background_spawn(async move {
-                    let mut guard = supervisor
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard
-                        .as_mut()
-                        .map(|supervisor| supervisor.restart(StopReason::UserRequested))
-                })
-                .await;
-            let next = match status {
-                None => RestartState::Failed("网关监督不可用，无法重启本机网关".to_string()),
-                Some(status) => {
-                    *gateway
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
-                    if matches!(status.state, GatewayState::Running { .. }) {
-                        RestartState::Idle
-                    } else {
-                        RestartState::Failed(format!("重启失败：{}", status.state.detail()))
-                    }
-                }
-            };
-            this.update(cx, |page, cx| {
-                page.restart = next;
-                page.refresh_now(cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
     fn toggle_maintenance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -506,10 +472,23 @@ impl OverviewPage {
                                     .compact()
                                     .label(label)
                                     .on_click(
-                                        move |_, _, cx| {
+                                        move |_, window, cx| {
                                             if let Some(this) = weak_confirm.upgrade() {
                                                 this.update(cx, |page, cx| {
-                                                    page.execute_maintenance(action, cx)
+                                                    if action.danger() {
+                                                        page.maintenance_confirm = None;
+                                                        page.protect(
+                                                            if action == Action::Stop {
+                                                                Operation::Stop
+                                                            } else {
+                                                                Operation::Restart
+                                                            },
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        page.execute_maintenance(action, cx)
+                                                    }
                                                 });
                                             }
                                         },
@@ -629,7 +608,8 @@ impl OverviewPage {
                                 .map(|status| status.label),
                             Err(error) => Err(error),
                         },
-                        Action::Start | Action::Stop | Action::Restart => {
+                        Action::Stop | Action::Restart => Err("请使用在途请求保护操作".into()),
+                        Action::Start => {
                             let supervisor = Arc::clone(&services.supervisor);
                             let gateway = Arc::clone(&services.gateway);
                             let mut guard = supervisor
@@ -638,21 +618,11 @@ impl OverviewPage {
                             let Some(supervisor) = guard.as_mut() else {
                                 return Err("网关监督不可用".to_string());
                             };
-                            let status = match action {
-                                Action::Start => supervisor.start_or_attach(),
-                                Action::Stop => supervisor.stop(StopReason::UserRequested),
-                                _ => supervisor.restart(StopReason::UserRequested),
-                            };
+                            let status = supervisor.start_or_attach();
                             *gateway
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
-                            let succeeded = match action {
-                                Action::Start | Action::Restart => {
-                                    matches!(status.state, GatewayState::Running { .. })
-                                }
-                                Action::Stop => matches!(status.state, GatewayState::Stopped),
-                                _ => false,
-                            };
+                            let succeeded = matches!(status.state, GatewayState::Running { .. });
                             if succeeded {
                                 Ok(status.state.value().to_string())
                             } else {
@@ -896,7 +866,7 @@ fn restart_controls(state: &RestartState, cx: &mut Context<OverviewPage>) -> Any
                     .danger()
                     .compact()
                     .label("重启网关")
-                    .on_click(cx.listener(|this, _, _, cx| this.restart_gateway(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.restart_gateway(window, cx))),
             )
             .into_any_element(),
         RestartState::Confirming { remaining } => v_flex()
@@ -921,7 +891,9 @@ fn restart_controls(state: &RestartState, cx: &mut Context<OverviewPage>) -> Any
                             .danger()
                             .compact()
                             .label("确认重启")
-                            .on_click(cx.listener(|this, _, _, cx| this.restart_gateway(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.restart_gateway(window, cx)),
+                            ),
                     )
                     .child(
                         Button::new("overview-restart-cancel-button")
@@ -961,7 +933,9 @@ fn restart_controls(state: &RestartState, cx: &mut Context<OverviewPage>) -> Any
                             .danger()
                             .compact()
                             .label("重启网关")
-                            .on_click(cx.listener(|this, _, _, cx| this.restart_gateway(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.restart_gateway(window, cx)),
+                            ),
                     ),
             )
             .into_any_element(),
@@ -1348,9 +1322,11 @@ impl Render for OverviewPage {
             .min_w_0()
             .min_h_0()
             .child(
-                div().px_5().pt_4().pb_2().child(
-                    PageHeader::new("page-overview-header", "总览").actions(header_actions),
-                ),
+                div()
+                    .px_5()
+                    .pt_4()
+                    .pb_2()
+                    .child(PageHeader::new("page-overview-header", "总览").actions(header_actions)),
             )
             .child(
                 div()
@@ -1537,37 +1513,36 @@ impl Render for OverviewPage {
                                 )
                             })
                             .when(!loading, |this| {
-                                this.child(chart)
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .flex_wrap()
-                                            .child(
+                                this.child(chart).child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .id("overview-chart-readout")
+                                                .test_support()
+                                                .aria_label(chart_readout.clone())
+                                                .font_family(mono.clone())
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(chart_readout),
+                                        )
+                                        .when_some(pinned_readout, |this, pinned| {
+                                            this.child(
                                                 div()
-                                                    .id("overview-chart-readout")
+                                                    .id("overview-chart-pinned")
                                                     .test_support()
-                                                    .aria_label(chart_readout.clone())
+                                                    .aria_label(pinned.clone())
                                                     .font_family(mono.clone())
                                                     .text_xs()
-                                                    .text_color(muted)
-                                                    .child(chart_readout),
+                                                    .text_color(cx.theme().primary)
+                                                    .child(pinned),
                                             )
-                                            .when_some(pinned_readout, |this, pinned| {
-                                                this.child(
-                                                    div()
-                                                        .id("overview-chart-pinned")
-                                                        .test_support()
-                                                        .aria_label(pinned.clone())
-                                                        .font_family(mono.clone())
-                                                        .text_xs()
-                                                        .text_color(cx.theme().primary)
-                                                        .child(pinned),
-                                                )
-                                            }),
-                                    )
+                                        }),
+                                )
                             })
                             .when_some(usage_message, |this, message| {
                                 this.child(
