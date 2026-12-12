@@ -1812,3 +1812,6 @@ fn a_start_failure_redacts_the_saved_credentials_from_stderr_and_log() {
     assert!(!log.contains("super-secret"), "{log}");
     assert!(!log.contains("someone@um.edu.mo"), "{log}");
 }
+
+#[path = "gateway/maintenance.rs"]
+mod maintenance;
