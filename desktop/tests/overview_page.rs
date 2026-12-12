@@ -88,7 +88,7 @@ fn services(dir: &TempDir, credentials: LoadOutcome) -> Arc<Services> {
     Arc::new(Services::new(
         paths,
         None,
-        DesktopConfig::default(),
+        DesktopConfig { intro_dismissed: true, ..Default::default() },
         credentials,
         Arc::new(Mutex::new(status)),
         Arc::new(Mutex::new(None)),
@@ -544,6 +544,7 @@ fn the_recent_issue_evidence_opens_requests_with_the_preset(cx: &mut TestAppCont
         )],
     );
     let services = services(&dir, LoadOutcome::Missing);
+    services.set_port(0);
     let (mut window, app) = open_console(cx, services);
     window.cx.run_until_parked();
     window.update(|_, cx| app.update(cx, |app, cx| app.refresh_overview_at(noon_ms(), cx)));
@@ -595,6 +596,7 @@ fn the_upstream_fault_rows_open_requests_with_the_failed_preset(cx: &mut TestApp
         .to_string(),
     )
     .expect("write fault record");
+    services.set_port(0);
     let (mut window, app) = open_console(cx, services);
     window.cx.run_until_parked();
     window.update(|_, cx| app.update(cx, |app, cx| app.refresh_overview_at(noon_ms(), cx)));

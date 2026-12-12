@@ -7,6 +7,9 @@
 //! through the injected [`SettingsSources`], so the GPUI window tests never touch
 //! a live gateway or the real startup registry.
 
+mod navigation;
+
+use navigation::Navigation;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -27,9 +30,7 @@ use gpui_kit::{
 };
 
 use crate::access_info::{self, AccessInfoReader, AccessInfoView, HttpAccessInfoReader};
-use crate::account::{
-    self, AccountForm, AuthAdmin, AuthRead, Credentials, HttpAuthAdmin, LoadOutcome, PasswordInput,
-};
+use crate::account::{self, AuthAdmin, AuthRead, HttpAuthAdmin, LoadOutcome};
 use crate::app::components::{
     access_modal::{AccessModal, ConnectivityProbe, HttpConnectivityProbe},
     page_header::PageHeader,
@@ -38,7 +39,7 @@ use crate::app::components::{
 use crate::app::notify;
 use crate::app::services::Services;
 use crate::app::theme;
-use crate::app::{SettingsEvent, SettingsFocus};
+use crate::app::SettingsEvent;
 use crate::clipboard;
 use crate::config::{self, AccentMode, AutoRefresh, SidebarMode, ThemeMode};
 use crate::gateway::{self, GatewayState, PortSwitch, PortSwitchProgress, StopReason};
@@ -169,13 +170,11 @@ fn save_message(applied: &str, result: Result<(), String>) -> (String, Tone) {
 pub struct SettingsPage {
     services: Arc<Services>,
     sources: SettingsSources,
-    focus: SettingsFocus,
+    navigation: Navigation,
     started: bool,
     saved: LoadOutcome,
     auth: Option<AuthRead>,
     reading_auth: bool,
-    form: AccountForm,
-    last_saved_account: Option<String>,
     account_message: Option<(String, Tone)>,
     account_busy: bool,
     clear_confirm: bool,
@@ -191,11 +190,9 @@ pub struct SettingsPage {
     port_audit_open: bool,
     launch_enabled: Option<bool>,
     launch_status: Option<(String, Tone)>,
-    appearance_status: Option<(String, Tone)>,
+    preference_status: Option<(String, Tone)>,
     exporting: bool,
     export_status: Option<(String, Tone)>,
-    account_input: Option<Entity<InputState>>,
-    password_input: Option<Entity<InputState>>,
     port_input_state: Option<Entity<InputState>>,
     export_dir_input: Option<Entity<InputState>>,
     subscriptions: Vec<Subscription>,
@@ -216,11 +213,6 @@ impl SettingsPage {
         sources: SettingsSources,
     ) -> Self {
         let saved = account::load_from(&account::credentials_path(&services.paths.app_data));
-        let saved_account = match &saved {
-            LoadOutcome::Loaded(credentials) => Some(credentials.account.clone()),
-            _ => None,
-        };
-        let form = AccountForm::new(saved_account.as_deref());
         let port = services.port.load(Ordering::SeqCst);
         let access_modal = cx.new(|cx| {
             AccessModal::new(cx, services.clone(), Arc::clone(&sources.connectivity))
@@ -229,13 +221,11 @@ impl SettingsPage {
         Self {
             services,
             sources,
-            focus: SettingsFocus::None,
+            navigation: Navigation::new(cx),
             started: false,
             saved,
             auth: None,
             reading_auth: false,
-            form,
-            last_saved_account: saved_account,
             account_message: None,
             account_busy: false,
             clear_confirm: false,
@@ -251,11 +241,9 @@ impl SettingsPage {
             port_audit_open: false,
             launch_enabled: None,
             launch_status: None,
-            appearance_status: None,
+            preference_status: None,
             exporting: false,
             export_status: None,
-            account_input: None,
-            password_input: None,
             port_input_state: None,
             export_dir_input: None,
             subscriptions: Vec::new(),
@@ -265,19 +253,6 @@ impl SettingsPage {
 
     pub fn services(&self) -> Arc<Services> {
         Arc::clone(&self.services)
-    }
-
-    pub fn focus_account(&mut self, cx: &mut Context<Self>) {
-        self.focus = SettingsFocus::Account;
-        cx.notify();
-    }
-
-    pub fn focus(&self) -> SettingsFocus {
-        self.focus
-    }
-
-    pub fn account_form(&self) -> &AccountForm {
-        &self.form
     }
 
     pub fn saved(&self) -> &LoadOutcome {
@@ -290,15 +265,6 @@ impl SettingsPage {
 
     pub fn access(&self) -> Option<&AccessInfoView> {
         self.access.as_ref()
-    }
-
-    pub fn account_conflict(&self) -> bool {
-        let saved = match &self.saved {
-            LoadOutcome::Loaded(credentials) => Some(credentials.account.trim()),
-            _ => None,
-        };
-        let form = self.form.account().trim();
-        saved.is_some_and(|saved| !form.is_empty() && form != saved)
     }
 
     pub fn port_input(&self) -> &str {
@@ -337,6 +303,7 @@ impl SettingsPage {
     }
 
     pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
+        self.reload_saved(cx);
         self.refresh_auth(cx);
         self.refresh_access(cx);
         cx.notify();
@@ -348,21 +315,6 @@ impl SettingsPage {
 
     fn reload_saved(&mut self, cx: &mut Context<Self>) {
         let outcome = account::load_from(&self.credentials_path());
-        let saved_account = match &outcome {
-            LoadOutcome::Loaded(credentials) => Some(credentials.account.clone()),
-            _ => None,
-        };
-        let form_account = self.form.account().trim().to_string();
-        let prefill = form_account.is_empty()
-            || self.last_saved_account.as_deref() == Some(form_account.as_str())
-            || saved_account.as_deref() == Some(form_account.as_str());
-        if prefill {
-            match &saved_account {
-                Some(account) => self.form.set_account(account),
-                None => self.form.set_account(""),
-            }
-        }
-        self.last_saved_account = saved_account;
         self.services.set_credentials(outcome.clone());
         self.saved = outcome;
         cx.notify();
@@ -445,51 +397,9 @@ impl SettingsPage {
         cx.notify();
     }
 
-    fn save_credentials(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.account_busy {
-            return;
-        }
-        let credentials = match self.form.validate() {
-            Ok(credentials) => credentials,
-            Err(error) => {
-                self.account_message = Some((error.message().to_string(), Tone::Bad));
-                cx.notify();
-                return;
-            }
-        };
-        let path = self.credentials_path();
-        match account::save_to(&path, &credentials) {
-            Ok(()) => {
-                self.saved = LoadOutcome::Loaded(credentials.clone());
-                self.last_saved_account = Some(credentials.account.clone());
-                self.form.set_password("");
-                if let Some(input) = &self.password_input {
-                    input.update(cx, |input, cx| {
-                        input.set_value("", window, cx);
-                    });
-                }
-                self.services
-                    .set_credentials(LoadOutcome::Loaded(credentials.clone()));
-                self.account_message = Some((
-                    "账号密码已保存，正在应用到本机网关…".to_string(),
-                    Tone::Good,
-                ));
-                self.apply_credentials(Some(credentials), cx);
-            }
-            Err(error) => {
-                self.account_message = Some((format!("保存失败：{error}"), Tone::Bad));
-            }
-        }
-        cx.notify();
-    }
-
-    fn apply_credentials(&mut self, credentials: Option<Credentials>, cx: &mut Context<Self>) {
+    fn apply_clear(&mut self, cx: &mut Context<Self>) {
         let services = Arc::clone(&self.services);
-        let applied = if credentials.is_some() {
-            "账号密码已保存"
-        } else {
-            "已清除已保存的账号密码"
-        };
+        let applied = "已清除已保存的账号密码";
         cx.spawn(async move |this, cx| {
             let restarted = cx
                 .background_spawn(async move {
@@ -498,7 +408,7 @@ impl SettingsPage {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     let supervisor = guard.as_mut()?;
-                    supervisor.set_credentials(credentials);
+                    supervisor.set_credentials(None);
                     Some(supervisor.restart(StopReason::CredentialsChanged))
                 })
                 .await;
@@ -545,19 +455,11 @@ impl SettingsPage {
         cx.notify();
     }
 
-    fn confirm_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_clear(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.clear_confirm = false;
         match account::clear(&self.credentials_path()) {
             Ok(cleared) => {
                 self.saved = LoadOutcome::Missing;
-                self.last_saved_account = None;
-                self.form = AccountForm::new(None);
-                if let Some(input) = &self.account_input {
-                    input.update(cx, |input, cx| input.set_value("", window, cx));
-                }
-                if let Some(input) = &self.password_input {
-                    input.update(cx, |input, cx| input.set_value("", window, cx));
-                }
                 self.services.set_credentials(LoadOutcome::Missing);
                 self.account_message = Some((
                     if cleared {
@@ -567,7 +469,7 @@ impl SettingsPage {
                     },
                     if cleared { Tone::Good } else { Tone::Warn },
                 ));
-                self.apply_credentials(None, cx);
+                self.apply_clear(cx);
             }
             Err(error) => {
                 self.account_message = Some((format!("清除失败：{error}"), Tone::Bad));
@@ -660,15 +562,6 @@ impl SettingsPage {
             .ok();
         })
         .detach();
-        cx.notify();
-    }
-
-    fn toggle_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.form.toggle_password_visible();
-        let masked = self.form.password_input_type() == PasswordInput::Masked;
-        if let Some(input) = &self.password_input {
-            input.update(cx, |input, cx| input.set_masked(masked, window, cx));
-        }
         cx.notify();
     }
 
@@ -857,7 +750,7 @@ impl SettingsPage {
         if config.settings.accent == AccentMode::System {
             theme::apply_accent_mode(config.settings.accent, Some(window), cx);
         }
-        self.appearance_status = Some(save_message("主题已切换", result));
+        self.preference_status = Some(save_message("主题已切换", result));
         cx.emit(SettingsEvent::AppearanceChanged);
         cx.notify();
     }
@@ -867,7 +760,7 @@ impl SettingsPage {
         let result = config::apply_accent(self.services.config_path.as_deref(), &mut config, mode);
         self.services.store_config(&config);
         theme::apply_accent_mode(mode, Some(window), cx);
-        self.appearance_status = Some(save_message("强调色已切换", result));
+        self.preference_status = Some(save_message("强调色已切换", result));
         cx.emit(SettingsEvent::AppearanceChanged);
         cx.notify();
     }
@@ -886,7 +779,7 @@ impl SettingsPage {
         );
         self.services.store_config(&config);
         window.set_background_appearance(theme::window_background(reduce));
-        self.appearance_status = Some(save_message("透明度设置已更新", result));
+        self.preference_status = Some(save_message("透明度设置已更新", result));
         cx.emit(SettingsEvent::AppearanceChanged);
         cx.notify();
     }
@@ -895,7 +788,7 @@ impl SettingsPage {
         let mut config = self.services.config_snapshot();
         let result = config::apply_sidebar(self.services.config_path.as_deref(), &mut config, mode);
         self.services.store_config(&config);
-        self.appearance_status = Some(save_message("侧栏默认已更新", result));
+        self.preference_status = Some(save_message("侧栏默认已更新", result));
         cx.emit(SettingsEvent::SidebarMode(mode));
         cx.notify();
     }
@@ -913,7 +806,7 @@ impl SettingsPage {
         } else {
             format!("自动刷新已设为 {} 秒", mode.seconds())
         };
-        self.appearance_status = Some(save_message(&label, result));
+        self.preference_status = Some(save_message(&label, result));
         self.services.bump_refresh();
         cx.emit(SettingsEvent::AppearanceChanged);
         cx.notify();
@@ -990,40 +883,9 @@ impl SettingsPage {
     }
 
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.account_input.is_some() {
+        if self.port_input_state.is_some() {
             return;
         }
-        let account = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("UM 账号")
-                .default_value(self.form.account().to_string())
-        });
-        let account_subscription = cx.subscribe_in(
-            &account,
-            window,
-            |this, input, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let account = input.read(cx).value().to_string();
-                    this.form.set_account(&account);
-                    cx.notify();
-                }
-            },
-        );
-        let password = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("UM 密码")
-                .masked(true)
-        });
-        let password_subscription = cx.subscribe_in(
-            &password,
-            window,
-            |this, input, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let password = input.read(cx).value().to_string();
-                    this.form.set_password(&password);
-                }
-            },
-        );
         let port = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("7999")
@@ -1048,12 +910,8 @@ impl SettingsPage {
                 .placeholder("留空使用默认导出目录")
                 .default_value(export_dir)
         });
-        self.account_input = Some(account);
-        self.password_input = Some(password);
         self.port_input_state = Some(port);
         self.export_dir_input = Some(export_dir_input);
-        self.subscriptions.push(account_subscription);
-        self.subscriptions.push(password_subscription);
         self.subscriptions.push(port_subscription);
     }
 
@@ -1072,15 +930,10 @@ impl SettingsPage {
             LoadOutcome::Unusable(reason) => Some(reason.clone()),
             _ => None,
         };
-        let conflict = self.account_conflict();
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
-        let account_input = self.account_input.clone();
-        let password_input = self.password_input.clone();
-        let password_visible = self.form.password_visible();
-
         SectionCard::new("settings-account-card", "UM 账号")
-            .description("凭据只保存在本机；密码打开时为空并遮挡。")
+            .description("通过侧栏底部的账号入口登录或更新密码。")
             .child(
                 v_flex()
                     .id("settings-account-saved")
@@ -1125,7 +978,12 @@ impl SettingsPage {
                             .id("settings-account-state")
                             .test_support()
                             .aria_label(view.state_value.clone())
-                            .child(div().size(px(8.)).rounded_full().bg(theme::tone_color(tone, cx.theme()))),
+                            .child(
+                                div()
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .bg(theme::tone_color(tone, cx.theme())),
+                            ),
                     )
                     .child(
                         div()
@@ -1157,64 +1015,10 @@ impl SettingsPage {
                         .child(view.state_detail.clone()),
                 )
             })
-            .when_some(account_input, |this, input| {
-                this.child(
-                    div().child(
-                        Input::new(&input)
-                            .id("settings-account-input")
-                            .small()
-                            .aria_label("UM 账号"),
-                    ),
-                )
-            })
-            .when_some(password_input, |this, input| {
-                this.child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&input)
-                                    .id("settings-password-input")
-                                    .small()
-                                    .aria_label("UM 密码"),
-                            ),
-                        )
-                        .child(
-                            Button::new("settings-password-toggle")
-                                .ghost()
-                                .compact()
-                                .label(if password_visible { "隐藏密码" } else { "显示密码" })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_password(window, cx)
-                                })),
-                        ),
-                )
-            })
-            .when(conflict, |this| {
-                this.child(
-                    div()
-                        .id("settings-account-conflict")
-                        .test_support()
-                        .aria_label("表单账号与已保存账号不一致")
-                        .text_sm()
-                        .text_color(cx.theme().warning)
-                        .child("表单账号与已保存账号不一致：自动补填已暂停，请确认要使用的账号后再保存。"),
-                )
-            })
             .child(
                 h_flex()
                     .gap_2()
                     .flex_wrap()
-                    .child(
-                        Button::new("settings-account-save")
-                            .primary()
-                            .compact()
-                            .label("保存账号密码")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.save_credentials(window, cx)
-                            })),
-                    )
                     .when(view.can_clear, |this| {
                         this.child(
                             Button::new("settings-account-clear")
@@ -1295,9 +1099,7 @@ impl SettingsPage {
             .access
             .as_ref()
             .map(|view| (view.status.clone(), view.tone));
-        let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
-        let launch = self.launch_enabled;
         let switching = self.switching_port;
         let copy_status = self.copy_status.clone();
 
@@ -1437,6 +1239,18 @@ impl SettingsPage {
                         .child(message.clone()),
                 )
             })
+    }
+
+    fn general_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let launch = self.launch_enabled;
+        let refresh = self.services.config_snapshot().settings.auto_refresh;
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .id("settings-general-card")
+            .test_support()
+            .w_full()
+            .gap(px(6.))
+            .child(setting_group_title("常规", cx))
             .child(setting_row_card(
                 "settings-launch-row",
                 IconName::LayoutDashboard,
@@ -1449,7 +1263,11 @@ impl SettingsPage {
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child(if launch.unwrap_or(false) { "开" } else { "关" }),
+                            .child(if launch.unwrap_or(false) {
+                                "开"
+                            } else {
+                                "关"
+                            }),
                     )
                     .child(
                         Switch::new("settings-launch-at-login")
@@ -1474,6 +1292,50 @@ impl SettingsPage {
                         .child(message.clone()),
                 )
             })
+            .child(choice_row(
+                "settings-auto-refresh",
+                IconName::Info,
+                "控制台自动刷新",
+                "总览状态与用量的自动拉取周期，也可在底栏快捷切换。",
+                [
+                    (
+                        "settings-auto-refresh-5",
+                        "5 秒",
+                        refresh == AutoRefresh::Five,
+                    ),
+                    (
+                        "settings-auto-refresh-15",
+                        "15 秒",
+                        refresh == AutoRefresh::Fifteen,
+                    ),
+                    (
+                        "settings-auto-refresh-30",
+                        "30 秒",
+                        refresh == AutoRefresh::Thirty,
+                    ),
+                    (
+                        "settings-auto-refresh-60",
+                        "60 秒",
+                        refresh == AutoRefresh::Sixty,
+                    ),
+                    (
+                        "settings-auto-refresh-off",
+                        "关闭",
+                        refresh == AutoRefresh::Off,
+                    ),
+                ],
+                cx,
+                |this, index, _, cx| {
+                    let mode = match index {
+                        1 => AutoRefresh::Fifteen,
+                        2 => AutoRefresh::Thirty,
+                        3 => AutoRefresh::Sixty,
+                        4 => AutoRefresh::Off,
+                        _ => AutoRefresh::Five,
+                    };
+                    this.set_auto_refresh(mode, cx);
+                },
+            ))
     }
 
     fn appearance_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1482,31 +1344,61 @@ impl SettingsPage {
         let theme = config.theme;
         let accent = config.settings.accent;
         let sidebar = config.settings.sidebar;
-        let refresh = config.settings.auto_refresh;
         let reduce = config.settings.reduce_transparency;
 
         v_flex()
             .id("settings-appearance-card")
             .test_support()
-            .aria_label("外观与刷新")
+            .aria_label("外观")
             .w_full()
             .gap(px(6.))
-            .child(setting_group_title("外观与刷新", cx))
-            .child(choice_row("settings-density",IconName::Settings,"信息密度","调整卡片与区块间距。",[
-                ("density-standard","标准",!config.settings.compact),("density-compact","紧凑",config.settings.compact)
-            ],cx,|this,index,_,cx|{
-                let mut cfg=this.services.config_snapshot();cfg.settings.compact=index==1;
-                this.appearance_status=Some(save_message("信息密度已更新",this.services.save_config(&cfg)));
-                cx.emit(SettingsEvent::AppearanceChanged);cx.notify();
-            }))
-            .child(choice_row("settings-zoom",IconName::Settings,"界面缩放","Ctrl 加减调整，Ctrl 0 还原。",[
-                ("zoom-90","90%",90),("zoom-100","100%",100),("zoom-110","110%",110),("zoom-125","125%",125),("zoom-150","150%",150)
-            ].map(|(id,label,v)|(id,label,v==config.settings.zoom.percent())),cx,|this,index,_,cx|{
-                let mut cfg=this.services.config_snapshot();
-                cfg.settings.zoom=config::Zoom::new(config::ZOOM_LEVELS[index]).unwrap();
-                this.appearance_status=Some(save_message("界面缩放已更新",this.services.save_config(&cfg)));
-                cx.emit(SettingsEvent::AppearanceChanged);cx.notify();
-            }))
+            .child(setting_group_title("外观", cx))
+            .child(choice_row(
+                "settings-density",
+                IconName::Settings,
+                "信息密度",
+                "调整卡片与区块间距。",
+                [
+                    ("density-standard", "标准", !config.settings.compact),
+                    ("density-compact", "紧凑", config.settings.compact),
+                ],
+                cx,
+                |this, index, _, cx| {
+                    let mut cfg = this.services.config_snapshot();
+                    cfg.settings.compact = index == 1;
+                    this.preference_status = Some(save_message(
+                        "信息密度已更新",
+                        this.services.save_config(&cfg),
+                    ));
+                    cx.emit(SettingsEvent::AppearanceChanged);
+                    cx.notify();
+                },
+            ))
+            .child(choice_row(
+                "settings-zoom",
+                IconName::Settings,
+                "界面缩放",
+                "Ctrl 加减调整，Ctrl 0 还原。",
+                [
+                    ("zoom-90", "90%", 90),
+                    ("zoom-100", "100%", 100),
+                    ("zoom-110", "110%", 110),
+                    ("zoom-125", "125%", 125),
+                    ("zoom-150", "150%", 150),
+                ]
+                .map(|(id, label, v)| (id, label, v == config.settings.zoom.percent())),
+                cx,
+                |this, index, _, cx| {
+                    let mut cfg = this.services.config_snapshot();
+                    cfg.settings.zoom = config::Zoom::new(config::ZOOM_LEVELS[index]).unwrap();
+                    this.preference_status = Some(save_message(
+                        "界面缩放已更新",
+                        this.services.save_config(&cfg),
+                    ));
+                    cx.emit(SettingsEvent::AppearanceChanged);
+                    cx.notify();
+                },
+            ))
             .child(choice_row(
                 "settings-theme",
                 IconName::Moon,
@@ -1566,12 +1458,11 @@ impl SettingsPage {
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(if reduce { "开" } else { "关" }),
-                    )
+                    .child(div().text_xs().text_color(muted).child(if reduce {
+                        "开"
+                    } else {
+                        "关"
+                    }))
                     .child(
                         Switch::new("settings-reduce-transparency")
                             .accessibility_label("降低透明")
@@ -1609,66 +1500,9 @@ impl SettingsPage {
                     this.set_sidebar(mode, cx);
                 },
             ))
-            .child(choice_row(
-                "settings-auto-refresh",
-                IconName::Info,
-                "控制台自动刷新",
-                "总览状态与用量的自动拉取周期，也可在底栏快捷切换。",
-                [
-                    (
-                        "settings-auto-refresh-5",
-                        "5 秒",
-                        refresh == AutoRefresh::Five,
-                    ),
-                    (
-                        "settings-auto-refresh-15",
-                        "15 秒",
-                        refresh == AutoRefresh::Fifteen,
-                    ),
-                    (
-                        "settings-auto-refresh-30",
-                        "30 秒",
-                        refresh == AutoRefresh::Thirty,
-                    ),
-                    (
-                        "settings-auto-refresh-60",
-                        "60 秒",
-                        refresh == AutoRefresh::Sixty,
-                    ),
-                    (
-                        "settings-auto-refresh-off",
-                        "关闭",
-                        refresh == AutoRefresh::Off,
-                    ),
-                ],
-                cx,
-                |this, index, _, cx| {
-                    let mode = match index {
-                        1 => AutoRefresh::Fifteen,
-                        2 => AutoRefresh::Thirty,
-                        3 => AutoRefresh::Sixty,
-                        4 => AutoRefresh::Off,
-                        _ => AutoRefresh::Five,
-                    };
-                    this.set_auto_refresh(mode, cx);
-                },
-            ))
-            .when_some(self.appearance_status.as_ref(), |this, (message, tone)| {
-                this.child(
-                    div()
-                        .id("settings-appearance-status")
-                        .test_support()
-                        .aria_label(message.clone())
-                        .px_2()
-                        .text_xs()
-                        .text_color(theme::tone_color(*tone, cx.theme()))
-                        .child(message.clone()),
-                )
-            })
     }
 
-    fn data_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let config = self.services.config_snapshot();
+    fn paths_card(&self, cx: &App) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
         let instance_dir = self.services.paths.instance_dir.display().to_string();
@@ -1678,16 +1512,10 @@ impl SettingsPage {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "不可用（无法定位配置文件）".to_string());
-        let export_path = config::usage_export_path(&config, &self.services.paths.instance_dir);
-        let exporting = self.exporting;
-
         v_flex()
-            .id("settings-data-card")
-            .test_support()
-            .aria_label("数据与导出")
             .w_full()
             .gap(px(6.))
-            .child(setting_group_title("数据与导出", cx))
+            .child(setting_group_title("高级", cx))
             .child(setting_row_card(
                 "settings-data-paths-row",
                 IconName::Folder,
@@ -1718,6 +1546,22 @@ impl SettingsPage {
                     ),
                 cx,
             ))
+    }
+
+    fn data_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let config = self.services.config_snapshot();
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
+        let export_path = config::usage_export_path(&config, &self.services.paths.instance_dir);
+        let exporting = self.exporting;
+
+        v_flex()
+            .id("settings-data-card")
+            .test_support()
+            .aria_label("数据与导出")
+            .w_full()
+            .gap(px(6.))
+            .child(setting_group_title("数据与导出", cx))
             .child(setting_row_card(
                 "settings-export-dir-row",
                 IconName::File,
@@ -1783,15 +1627,6 @@ impl SettingsPage {
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(window, cx);
-        let account_card = self.account_card(cx);
-        let gateway_card = self.gateway_card(cx);
-        let appearance_card = self.appearance_card(cx);
-        let data_card = self.data_card(cx);
-        let description = if self.focus == SettingsFocus::Account {
-            Some("已定位到 UM 账号。")
-        } else {
-            None
-        };
         let access_modal = self.access_modal_open.then(|| {
             div()
                 .id("settings-access-modal-overlay")
@@ -1874,38 +1709,25 @@ impl Render for SettingsPage {
             .min_h_0()
             .relative()
             .child(
-                div().px_5().pt_4().pb_2().child({
-                    let header = PageHeader::new("page-settings-header", "设置");
-                    match description {
-                        Some(text) => header.description(text),
-                        None => header,
-                    }
-                }),
-            )
-            .child(
                 div()
-                    .id("page-settings-scroll")
-                    .test_support()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
                     .px_5()
-                    .pb_5()
-                    .pt_2()
-                    .flex()
-                    .flex_col()
-                    .gap_5()
-                    .child(account_card)
-                    .child(gateway_card)
-                    .child(appearance_card)
-                    .child(data_card)
-                    .child(setting_group_title("关于", cx))
-                    .child(div().id("settings-about-version").test_support()
-                        .aria_label(concat!("版本 ",env!("CARGO_PKG_VERSION")))
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .child(concat!("AI 网关控制台 v",env!("CARGO_PKG_VERSION")))) ,
+                    .pt_4()
+                    .pb_2()
+                    .child(PageHeader::new("page-settings-header", "设置")),
             )
+            .child(self.settings_body(window, cx))
+            .when_some(self.preference_status.as_ref(), |this, (message, tone)| {
+                this.child(
+                    div()
+                        .id("settings-preference-status")
+                        .test_support()
+                        .aria_label(message.clone())
+                        .px_2()
+                        .text_xs()
+                        .text_color(theme::tone_color(*tone, cx.theme()))
+                        .child(message.clone()),
+                )
+            })
             .when_some(access_modal, |this, modal| this.child(modal))
             .when_some(port_audit, |this, modal| this.child(modal))
     }
@@ -2015,9 +1837,9 @@ where
                 .id(choice_id)
                 .test_support()
                 .aria_label(choice_label)
-                .child(button.on_click(cx.listener(move |this, _, window, cx| {
-                    on_click(this, index, window, cx)
-                }))),
+                .child(button.on_click(
+                    cx.listener(move |this, _, window, cx| on_click(this, index, window, cx)),
+                )),
         );
     }
     setting_row_card(id, icon, label, subtitle, row, cx)

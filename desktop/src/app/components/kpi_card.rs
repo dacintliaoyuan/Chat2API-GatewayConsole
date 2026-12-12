@@ -46,6 +46,7 @@ impl KpiCard {
 
 impl RenderOnce for KpiCard {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let changed = theme::highlight(self.id.clone(), &self.card.value, _window, cx);
         let danger = tone(&self.card) == KpiTone::Danger;
         let detail_color = if danger {
             cx.theme().danger
@@ -57,7 +58,9 @@ impl RenderOnce for KpiCard {
         } else {
             cx.theme().secondary
         };
-        let border_color = if danger {
+        let border_color = if changed && !danger {
+            cx.theme().primary
+        } else if danger {
             cx.theme().danger.opacity(0.32)
         } else {
             cx.theme().border
@@ -77,8 +80,8 @@ impl RenderOnce for KpiCard {
             .border_1()
             .border_color(border_color)
             .bg(card_bg)
-            .px(crate::app::theme::metric(cx,14.,10.))
-            .py(crate::app::theme::metric(cx,14.,10.))
+            .px(crate::app::theme::metric(cx, 14., 10.))
+            .py(crate::app::theme::metric(cx, 14., 10.))
             .child(
                 h_flex()
                     .items_center()
@@ -103,7 +106,9 @@ impl RenderOnce for KpiCard {
                         cx.theme().foreground
                     })
                     .when(long_value, |this| this.text_lg())
-                    .when(!long_value, |this| this.text_size(crate::app::theme::metric(cx,24.,21.)))
+                    .when(!long_value, |this| {
+                        this.text_size(crate::app::theme::metric(cx, 24., 21.))
+                    })
                     .child(self.card.value.clone()),
             )
             .child(

@@ -11,7 +11,7 @@
 //! output and the supervision log only records events and paths.
 //!
 //! Port changes first drain admitted model requests through the desktop-only
-//! control route. A normal exit still uses immediate shutdown.
+//! control route. Explicit maintenance shares this admission mechanism.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -26,7 +26,7 @@ pub const GOVERNED_PORTS: [u16; 4] = [8000, 8001, 8002, 8003];
 pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(20);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub const GATEWAY_BIN_ENV: &str = "UM_DESKTOP_GATEWAY_BIN";
@@ -1588,3 +1588,6 @@ pub fn quit_app(supervisor: &mut GatewaySupervisor, quit: &mut dyn FnMut()) -> G
     quit();
     status
 }
+
+mod protection;
+pub(crate) use protection::Drain;

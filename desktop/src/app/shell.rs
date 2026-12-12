@@ -13,7 +13,9 @@ use gpui_kit::component::{
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, px, App, Hsla, IntoElement, ParentElement, Pixels, RenderOnce, Styled, Window};
+use gpui_kit::{
+    div, px, App, Hsla, IntoElement, ParentElement, Pixels, RenderOnce, Styled, Window,
+};
 
 use crate::app::pages::{NavGroup, Page};
 use crate::app::theme;
@@ -91,20 +93,30 @@ pub struct Sidebar {
     page: Page,
     collapsed: bool,
     surface: Hsla,
-    account: String,
-    on_account: Rc<dyn Fn(&mut Window, &mut App)>,
+    transition: f32,
+    account: Option<gpui_kit::AnyElement>,
     on_select: Option<Rc<dyn Fn(Page, &mut Window, &mut App)>>,
 }
 
 impl Sidebar {
-    pub fn new(page: Page, collapsed: bool, surface: Hsla, account: String, on_account: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+    pub fn new(page: Page, collapsed: bool, surface: Hsla) -> Self {
         Self {
             page,
             collapsed,
             surface,
-            account, on_account: Rc::new(on_account),
+            account: None,
+            transition: 1.,
             on_select: None,
         }
+    }
+
+    pub fn transition(mut self, t: f32) -> Self {
+        self.transition = t;
+        self
+    }
+    pub fn account(mut self, entry: impl IntoElement) -> Self {
+        self.account = Some(entry.into_any_element());
+        self
     }
 
     pub fn on_select(mut self, on_select: impl Fn(Page, &mut Window, &mut App) + 'static) -> Self {
@@ -218,20 +230,28 @@ fn nav_group(
 ) -> impl IntoElement {
     let mut rows = v_flex().w_full().gap(px(3.));
     for item in Page::ALL.into_iter().filter(|item| item.group() == group) {
-        rows = rows.child(nav_item(item, item == page, collapsed, on_select.clone(), cx));
+        rows = rows.child(nav_item(
+            item,
+            item == page,
+            collapsed,
+            on_select.clone(),
+            cx,
+        ));
     }
     rows
 }
 
 impl RenderOnce for Sidebar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let width = sidebar_width(self.collapsed);
+        let width = sidebar_width(!self.collapsed) * (1. - self.transition)
+            + sidebar_width(self.collapsed) * self.transition;
         let on_select = self.on_select.clone();
         v_flex()
             .id("console-sidebar")
             .test_support()
             .aria_label("侧栏导航")
             .w(width)
+            .overflow_hidden()
             .flex_shrink_0()
             .h_full()
             .gap_1()
@@ -257,21 +277,6 @@ impl RenderOnce for Sidebar {
                 on_select,
                 cx,
             ))
-            .child({
-                let mut row = h_flex()
-                    .id("sidebar-account")
-                    .test_support()
-                    .aria_label(self.account.clone())
-                    .w_full().h(px(34.)).items_center().gap_2().rounded_md()
-                    .cursor_pointer().hover(|s| s.bg(cx.theme().secondary_hover))
-                    .on_click(move |_, window, cx| (self.on_account)(window,cx))
-                    .child(Icon::from(IconName::User).size(px(16.)).flex_shrink_0());
-                if self.collapsed {
-                    row = row.justify_center().tooltip(move |window,cx| Tooltip::new(self.account.clone()).build(window,cx));
-                } else {
-                    row = row.px_2().child(div().text_sm().truncate().child(self.account));
-                }
-                row
-            })
+            .children(self.account)
     }
 }
