@@ -383,6 +383,7 @@ pub(crate) fn post_compat(
     deadline: Instant,
     extra_headers: &[(String, String)],
 ) -> Result<(UpstreamResponse, crate::readonly::UpstreamCredential), PostError> {
+    dispatch.begin_attempt();
     let config = dispatch.config();
     let (host, port) = parse_upstream_base_url(&config.upstream_base_url)
         .map_err(|_| UpstreamFailure::ConnectionError)?;
@@ -472,6 +473,7 @@ pub(crate) fn post_compat(
             .and_then(|_| upstream.write_all(body))
             .and_then(|_| upstream.flush())
             .map_err(|_| UpstreamFailure::ConnectionError)?;
+        dispatch.mark("sent");
         break (upstream, credential);
     };
     let (status, headers, leftover) = read_head(&mut upstream)?;

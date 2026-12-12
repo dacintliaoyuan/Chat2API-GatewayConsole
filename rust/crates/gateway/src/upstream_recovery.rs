@@ -144,6 +144,7 @@ impl Recovery {
         bytes: u64,
         deadline: Instant,
         mut cancelled: impl FnMut() -> bool,
+        on_queue: impl FnOnce(),
     ) -> Result<Option<Permit<'a>>, AdmissionError> {
         let mut state = self.state.lock().expect("upstream recovery state");
         if matches!(state.phase, Phase::Open | Phase::Checking) && state.queue.is_empty() {
@@ -157,6 +158,7 @@ impl Recovery {
         let ticket = state.next_ticket;
         state.next_ticket = state.next_ticket.wrapping_add(1);
         state.queue.push_back(ticket);
+        on_queue();
         state.bytes += bytes;
         let result = loop {
             drop(state);

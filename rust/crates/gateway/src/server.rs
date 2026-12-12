@@ -511,9 +511,12 @@ impl std::fmt::Display for ServerError {
 
 impl std::error::Error for ServerError {}
 
+mod desktop_trace;
+
 /// Request-scoped upstream admission. A successful trial only releases its
 /// slot after dispatch has delivered the response to the client.
 pub(crate) struct ModelDispatch<'a> {
+    trace: Option<desktop_trace::DesktopTrace>,
     state: &'a AppState,
     request: &'a Request,
     client: Option<TcpStream>,
@@ -532,6 +535,9 @@ impl<'a> ModelDispatch<'a> {
         Self {
             state,
             request,
+            trace: (state.config.desktop_instance && state.config.role == Role::Local
+                && request.method == "POST" && is_model_path(request.path()))
+                .then(desktop_trace::DesktopTrace::start),
             client,
             permit: std::cell::RefCell::new(None),
             sent: std::cell::Cell::new(false),
@@ -556,7 +562,7 @@ impl<'a> ModelDispatch<'a> {
             _ => 0,
         };
         let started = Instant::now();
-        let result = recovery.admit(&self.request.request_id, bytes, deadline, || self.cancelled());
+        let result = recovery.admit(&self.request.request_id, bytes, deadline, || self.cancelled(), || self.mark("queued"));
         self.waiting.set(self.waiting.get() + started.elapsed());
         let error = match result {
             Ok(permit) => {

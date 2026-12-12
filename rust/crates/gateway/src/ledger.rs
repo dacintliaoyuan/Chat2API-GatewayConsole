@@ -323,6 +323,10 @@ impl Ledger {
     }
 
     pub(crate) fn record_from(&self, record: UsageRecord<'_>, source: &str) {
+        self.record_with_trace(record,source,&[]);
+    }
+
+    pub(crate) fn record_with_trace(&self, record: UsageRecord<'_>, source:&str, trace:&[Value]) {
         if self.disabled.load(Ordering::SeqCst) {
             return;
         }
@@ -368,6 +372,9 @@ impl Ledger {
         });
         if self.desktop {
             row["request_source"] = json!(source);
+            if !trace.is_empty() {
+                row["desktop_trace"] = json!(trace);
+            }
         }
         if let Some(first_token_ms) = record.first_token_ms {
             row["first_token_ms"] = json!(first_token_ms);

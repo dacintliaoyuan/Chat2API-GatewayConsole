@@ -215,7 +215,7 @@ struct ChatContext<'a, 'dispatch> {
 
 impl ChatContext<'_, '_> {
     fn record(&self, record: UsageRecord<'_>) {
-        self.state.ledger.record_from(record, self.source);
+        self.dispatch.record_sourced_usage(record, self.source);
     }
 }
 
@@ -389,6 +389,7 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
         if status != 200 {
             match reauth::handle_non_success(
                 context.state,
+                context.dispatch,
                 &mut retry_state,
                 &mut last,
                 response,
@@ -598,6 +599,7 @@ fn forward_stream_inner(
         if response.status != 200 {
             match reauth::handle_non_success(
                 context.state,
+                context.dispatch,
                 &mut retry_state,
                 &mut last,
                 response,
