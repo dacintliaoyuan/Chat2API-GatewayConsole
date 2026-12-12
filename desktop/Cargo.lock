@@ -7542,6 +7542,7 @@ dependencies = [
  "gpui-kit",
  "serde_json",
  "um-console",
+ "um-gateway",
  "ureq",
  "windows 0.62.2",
 ]

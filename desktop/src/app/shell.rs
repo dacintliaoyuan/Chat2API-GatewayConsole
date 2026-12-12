@@ -13,7 +13,9 @@ use gpui_kit::component::{
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, px, App, Hsla, IntoElement, ParentElement, Pixels, RenderOnce, Styled, Window};
+use gpui_kit::{
+    div, px, App, Hsla, IntoElement, ParentElement, Pixels, RenderOnce, Styled, Window,
+};
 
 use crate::app::pages::{NavGroup, Page};
 use crate::app::theme;
@@ -94,6 +96,7 @@ pub struct Sidebar {
     page: Page,
     collapsed: bool,
     surface: Hsla,
+    account: Option<gpui_kit::AnyElement>,
     on_select: Option<Rc<dyn Fn(Page, &mut Window, &mut App)>>,
 }
 
@@ -103,8 +106,14 @@ impl Sidebar {
             page,
             collapsed,
             surface,
+            account: None,
             on_select: None,
         }
+    }
+
+    pub fn account(mut self, entry: impl IntoElement) -> Self {
+        self.account = Some(entry.into_any_element());
+        self
     }
 
     pub fn on_select(mut self, on_select: impl Fn(Page, &mut Window, &mut App) + 'static) -> Self {
@@ -218,7 +227,13 @@ fn nav_group(
 ) -> impl IntoElement {
     let mut rows = v_flex().w_full().gap(px(3.));
     for item in Page::ALL.into_iter().filter(|item| item.group() == group) {
-        rows = rows.child(nav_item(item, item == page, collapsed, on_select.clone(), cx));
+        rows = rows.child(nav_item(
+            item,
+            item == page,
+            collapsed,
+            on_select.clone(),
+            cx,
+        ));
     }
     rows
 }
@@ -257,6 +272,7 @@ impl RenderOnce for Sidebar {
                 on_select,
                 cx,
             ))
+            .children(self.account)
     }
 }
 
@@ -331,11 +347,7 @@ pub fn render_status_bar(
                         )
                         .child(div().text_color(cx.theme().foreground).child(state_text)),
                 )
-                .child(
-                    div()
-                        .font_family(mono)
-                        .child(format!("127.0.0.1:{port}")),
-                )
+                .child(div().font_family(mono).child(format!("127.0.0.1:{port}")))
                 .child(div().opacity(0.5).child("·"))
                 .child(div().child(page.label())),
         )

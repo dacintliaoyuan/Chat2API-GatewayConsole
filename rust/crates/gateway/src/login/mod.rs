@@ -524,6 +524,7 @@ struct LoginState {
 }
 
 struct LoginSession {
+    supplied: Option<(String,String)>,
     deadline: Instant,
     cancel: AtomicBool,
     result: Mutex<Option<LoginOutcome>>,
@@ -717,6 +718,10 @@ impl LoginService {
 
     /// The explicit `/admin/auth/login` entry: start or join the ONE round.
     pub fn start_explicit(&self, visible: bool) -> Value {
+        self.start_desktop_login(visible, None)
+    }
+
+    pub(crate) fn start_desktop_login(&self, visible: bool, supplied: Option<(String,String)>) -> Value {
         {
             let mut state = self.inner.state.lock().expect("login state poisoned");
             if self.inner.config.browser_disabled {
@@ -736,6 +741,9 @@ impl LoginService {
             // through and re-check the budget so a released window accepts the
             // explicit request directly.
             if active_round(&state) && state.session.is_some() {
+                if supplied.is_some() {
+                    return json!({"state":"failed","label":"已有登录正在进行，请等待本轮结束"});
+                }
                 if visible && !state.recovery.visible {
                     state.recovery.visible = true;
                     self.inner.history.note_visible(state.round);
@@ -757,6 +765,7 @@ impl LoginService {
                 &mut state,
                 visible,
                 Some(ReauthTrigger::Explicit),
+                supplied,
             );
         }
         self.status()
@@ -1002,7 +1011,7 @@ impl LoginService {
                         retry_after: Some(quota_retry_after(release)),
                     };
                 }
-                begin_round_locked(&self.inner, &mut state, false, trigger)
+                begin_round_locked(&self.inner, &mut state, false, trigger, None)
             }
         };
         let mut result = session.result.lock().expect("login session poisoned");
@@ -1181,6 +1190,7 @@ fn begin_round_locked(
     state: &mut LoginState,
     visible: bool,
     trigger: Option<ReauthTrigger>,
+    supplied: Option<(String,String)>,
 ) -> Arc<LoginSession> {
     inner.clear_quota_recheck(state);
     state.openwebui_retry.on_begin();
@@ -1223,6 +1233,7 @@ fn begin_round_locked(
         "checked_epoch": profile::epoch_now(),
     }));
     let session = Arc::new(LoginSession {
+        supplied,
         deadline,
         cancel: AtomicBool::new(false),
         result: Mutex::new(None),
@@ -1917,6 +1928,10 @@ fn drive_login(
     request: &mut LaunchRequest,
     mut visible: bool,
 ) -> LoginOutcome {
+    let (um_account,um_password) = match &session.supplied {
+        Some((name,password)) => (name,password),
+        None => (&inner.config.um_account,&inner.config.um_password),
+    };
     let page = browser.as_ref().expect("active login browser").page();
     navigate_login_page(inner, round, page);
     let deadline = session.deadline;
@@ -2219,7 +2234,9 @@ fn drive_login(
                             Some("请在 Duo 页面确认本次登录"),
                         );
                     }
-                    if !visible {
+                    // The desktop form owns this round. Keep its browser alive for
+                    // phone approval instead of starting a second sign-in.
+                    if !visible && session.supplied.is_none() {
                         return LoginOutcome::Manual {
                             reason: "duo_prompt_waiting".to_string(),
                         };
@@ -2328,10 +2345,10 @@ fn drive_login(
             // #125: a browser-prefilled account is never overwritten or
             // submitted when it differs from the account the app saved. Pause
             // the automatic round and ask the user which account to use.
-            if auto_submissions == 0 && !inner.config.um_account.is_empty() {
+            if auto_submissions == 0 && !um_account.is_empty() {
                 let account_problem = match page.credential_value(&UMPASS_ACCOUNT_SELECTORS) {
                     Ok(Some(account))
-                        if !account.eq_ignore_ascii_case(inner.config.um_account.trim()) =>
+                        if !account.eq_ignore_ascii_case(um_account.trim()) =>
                     {
                         Some(("umpass_account_mismatch", FORM_ACCOUNT_MISMATCH, ACCOUNT_MISMATCH_HINT))
                     }
@@ -2441,7 +2458,7 @@ fn drive_login(
                         };
                     }
                     let protected_autofill = fields.contains(&CredentialField::ProtectedAutofill);
-                    if inner.config.um_account.is_empty() || inner.config.um_password.is_empty() {
+                    if um_account.is_empty() || um_password.is_empty() {
                         note_umpass_fields(inner, round, fields, "not_attempted_no_credentials");
                         let (reason, form, detail) = if protected_autofill {
                             (
@@ -2475,12 +2492,12 @@ fn drive_login(
                         // Explicit environment credentials are a pair. Never combine a
                         // browser-prefilled account with another password.
                         let failure = if page
-                            .fill(&UMPASS_ACCOUNT_SELECTORS, &inner.config.um_account)
+                            .fill(&UMPASS_ACCOUNT_SELECTORS, um_account)
                             .is_err()
                         {
                             Some("account_fill_failed")
                         } else if page
-                            .fill(&UMPASS_PASSWORD_SELECTORS, &inner.config.um_password)
+                            .fill(&UMPASS_PASSWORD_SELECTORS, um_password)
                             .is_err()
                         {
                             Some("password_fill_failed")

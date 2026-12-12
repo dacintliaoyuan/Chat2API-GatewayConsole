@@ -1,5 +1,7 @@
 //! Window-level tests for the GPUI Kit console base (#169).
 
+#[path = "common/account_dialog.rs"]
+mod account_dialog;
 mod common;
 
 use std::sync::{Arc, Mutex};
@@ -17,7 +19,7 @@ use um_desktop::account::LoadOutcome;
 use um_desktop::app::pages::Page;
 use um_desktop::app::services::Services;
 use um_desktop::app::theme::{self, shell_background, window_background};
-use um_desktop::app::{ConsoleApp, SettingsFocus};
+use um_desktop::app::ConsoleApp;
 use um_desktop::config::{DesktopConfig, Settings, ThemeMode};
 use um_desktop::gateway::{GatewayState, GatewayStatus, InstancePaths};
 use um_desktop::shell::{ShellAction, ShellEvent};
@@ -33,7 +35,11 @@ fn services(dir: &TempDir, credentials: LoadOutcome) -> Arc<Services> {
     Arc::new(Services::new(
         paths,
         None,
-        DesktopConfig::default(),
+        DesktopConfig {
+            model_api_port: 0,
+            intro_dismissed: true,
+            ..Default::default()
+        },
         credentials,
         Arc::new(Mutex::new(status)),
         Arc::new(Mutex::new(None)),
@@ -265,13 +271,20 @@ fn closing_hides_to_the_tray_and_tray_events_map_to_actions(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-fn a_first_open_shows_not_logged_in_without_opening_a_login(cx: &mut TestAppContext) {
+fn account_dialog_first_open_skip_and_both_entries(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("gpui-first-open");
     let services = services(&dir, LoadOutcome::Missing);
-    let (mut window, app, _) = open_window(cx, services, size(px(1060.), px(720.)));
+    let mut config = services.config_snapshot();
+    config.intro_dismissed = false;
+    services.store_config(&config);
+    let (mut window, app, _) = open_window(cx, services.clone(), size(px(1060.), px(720.)));
     window.update(|window, cx| {
         window.render_frame(cx);
+        assert!(window.find("login-dialog").visible());
+        window.click("login-skip", cx);
+        assert!(services.config_snapshot().intro_dismissed);
+        assert!(window.try_find("login-dialog").is_none());
         let login = window.find("overview-login-dot");
         assert!(login.visible());
         assert_eq!(login.label(), Some("尚未登录"));
@@ -284,8 +297,67 @@ fn a_first_open_shows_not_logged_in_without_opening_a_login(cx: &mut TestAppCont
     });
     window.cx.run_until_parked();
     window.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("login-dialog").visible());
+        assert!(window.try_find("login-skip").is_none());
+        window.click("login-close", cx);
+        window.click("nav-settings", cx);
+        assert!(window.try_find("settings-account-input").is_none());
+        assert!(window.try_find("settings-password-input").is_none());
+        window.click("sidebar-account", cx);
+        assert!(window.find("login-dialog").visible());
+        window.click("login-close", cx);
         assert_eq!(app.read(cx).page(), Page::Settings);
-        assert_eq!(app.read(cx).settings_focus(cx), SettingsFocus::Account);
-        assert!(window.find("settings-account-card").visible());
+    });
+}
+
+#[gpui_kit::test]
+fn account_dialog_keyboard_validation_and_privacy(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("gpui-login-keyboard");
+    let (mut window, _, _) = open_window(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        size(px(540.), px(420.)),
+    );
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        assert!(w
+            .find("login-storage")
+            .label()
+            .unwrap()
+            .contains("本机明文"));
+        w.click("login-submit", cx);
+        assert_eq!(
+            w.find("login-account-error").label(),
+            Some("请输入 UM 账号")
+        );
+        w.click("login-account", cx);
+        w.input("student", cx);
+        w.press("tab", cx);
+        w.press("enter", cx);
+    });
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("login-password-error").label(),
+            Some("请输入 UM 密码")
+        );
+        w.input("fixture-secret", cx);
+        w.click("login-toggle", cx);
+        assert_eq!(w.find("login-password").label(), Some("UM 密码，已显示"));
+        w.click("login-toggle", cx);
+        assert_eq!(w.find("login-password").label(), Some("UM 密码，已隐藏"));
+        w.click("login-remember", cx);
+        assert!(w
+            .find("login-storage")
+            .label()
+            .unwrap()
+            .contains("不保存密码"));
+        w.click("login-submit", cx);
+        assert!(w.find("login-error").label().unwrap().contains("网关"));
+        assert!(!um_desktop::account::credentials_path(dir.path()).exists());
     });
 }

@@ -483,10 +483,11 @@ fn every_switch_progress_and_result_has_visible_copy() {
 }
 
 #[gpui_kit::test]
-fn account_form_saves_updates_and_clears_with_confirmation(cx: &mut TestAppContext) {
+fn saved_account_clears_with_confirmation(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(true));
     let dir = TempDir::new("settings-account-save");
+    write_credentials(&dir, ACCOUNT, PASSWORD);
     let config_path = dir.path().join("desktop.json");
     let services = services(
         &dir,
@@ -516,20 +517,6 @@ fn account_form_saves_updates_and_clears_with_confirmation(cx: &mut TestAppConte
     );
     render(&mut window);
 
-    assert_eq!(
-        window
-            .cx
-            .update(|cx| page.read(cx).account_form().password_input_type()),
-        um_desktop::account::PasswordInput::Masked
-    );
-    click(&mut window, "settings-account-input");
-    window.update(|window, cx| window.input(ACCOUNT, cx));
-    click(&mut window, "settings-password-input");
-    window.update(|window, cx| window.input(PASSWORD, cx));
-    click(&mut window, "settings-account-save");
-    window.cx.run_until_parked();
-    render(&mut window);
-
     let credentials_path = account::credentials_path(dir.path());
     assert_eq!(
         account::load_from(&credentials_path),
@@ -537,13 +524,6 @@ fn account_form_saves_updates_and_clears_with_confirmation(cx: &mut TestAppConte
             account: ACCOUNT.to_string(),
             password: PASSWORD.to_string(),
         })
-    );
-    assert_eq!(
-        window
-            .cx
-            .update(|cx| page.read(cx).account_form().password().to_string()),
-        "",
-        "保存后密码栏必须清空"
     );
     assert!(
         window.cx.update(|cx| page.read(cx).saved().clone())
@@ -581,7 +561,7 @@ fn account_form_saves_updates_and_clears_with_confirmation(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-fn a_corrupt_credentials_file_is_explained_and_can_be_reentered(cx: &mut TestAppContext) {
+fn a_corrupt_credentials_file_is_explained_without_overwriting_it(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(true));
     let dir = TempDir::new("settings-account-corrupt");
@@ -618,88 +598,8 @@ fn a_corrupt_credentials_file_is_explained_and_can_be_reentered(cx: &mut TestApp
     assert!(unavailable.contains("凭据不可用"), "{unavailable}");
     assert!(unavailable.contains("JSON"), "{unavailable}");
 
-    click(&mut window, "settings-account-input");
-    window.update(|window, cx| window.input(ACCOUNT, cx));
-    click(&mut window, "settings-password-input");
-    window.update(|window, cx| window.input(PASSWORD, cx));
-    click(&mut window, "settings-account-save");
-    window.cx.run_until_parked();
-    render(&mut window);
-
-    assert_eq!(
-        account::load_from(&credentials_path),
-        LoadOutcome::Loaded(Credentials {
-            account: ACCOUNT.to_string(),
-            password: PASSWORD.to_string(),
-        })
-    );
-    assert!(
-        window.update(|window, _| window.try_find("settings-credential-unavailable").is_none()),
-        "重新录入后不再显示凭据不可用"
-    );
-    assert_eq!(
-        window.cx.update(|cx| page.read(cx).saved().clone()),
-        LoadOutcome::Loaded(Credentials {
-            account: ACCOUNT.to_string(),
-            password: PASSWORD.to_string(),
-        })
-    );
-}
-
-#[gpui_kit::test]
-fn an_account_conflict_pauses_autofill_and_never_submits(cx: &mut TestAppContext) {
-    cx.update(gpui_kit::init);
-    cx.update(|cx| cx.set_reduce_motion(true));
-    let dir = TempDir::new("settings-account-conflict");
-    write_credentials(&dir, ACCOUNT, PASSWORD);
-    let credentials_path = account::credentials_path(dir.path());
-    let services = services(
-        &dir,
-        None,
-        DesktopConfig::default(),
-        LoadOutcome::Loaded(Credentials {
-            account: ACCOUNT.to_string(),
-            password: PASSWORD.to_string(),
-        }),
-    );
-    let (mut window, page) = open_page(
-        cx,
-        services,
-        sources(
-            Arc::new(FakeAuth::new(
-                Err("fixture: 认证状态不参与本测试".into()),
-                Err("fixture: 核验不参与本测试".into()),
-            )),
-            Arc::new(FakeAccess {
-                payload: Err("fixture: 接入信息不参与本测试".into()),
-            }),
-            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
-            Arc::new(FakePortProbe {
-                occupied: HashSet::new(),
-            }),
-            Arc::new(FakeLoginLaunch::new(false)),
-        ),
-    );
-    render(&mut window);
-
-    click(&mut window, "settings-account-input");
-    window.update(|window, cx| window.press("ctrl-a", cx));
-    window.update(|window, cx| window.input("other@um.edu.mo", cx));
-    render(&mut window);
-
-    assert!(window.cx.update(|cx| page.read(cx).account_conflict()));
-    assert!(
-        window.update(|window, _| window.try_find("settings-account-conflict").is_some()),
-        "账号不一致必须提示确认"
-    );
-    assert_eq!(
-        account::load_from(&credentials_path),
-        LoadOutcome::Loaded(Credentials {
-            account: ACCOUNT.to_string(),
-            password: PASSWORD.to_string(),
-        }),
-        "账号冲突时不能自动提交"
-    );
+    assert!(window.update(|window, _| window.try_find("settings-account-input").is_none()));
+    assert!(matches!(window.cx.update(|cx| page.read(cx).saved().clone()), LoadOutcome::Unusable(_)));
 }
 
 #[gpui_kit::test]
@@ -774,7 +674,7 @@ fn manual_takeover_opens_the_visible_window(cx: &mut TestAppContext) {
         Ok(auth_status("umpass_prefill_missing", None)),
         Ok(valid_report()),
     ));
-    let (mut window, page) = open_page(
+    let (mut window, _page) = open_page(
         cx,
         services,
         sources(
@@ -799,12 +699,7 @@ fn manual_takeover_opens_the_visible_window(cx: &mut TestAppContext) {
     assert!(label(&mut window, "settings-account-message")
         .unwrap_or_default()
         .contains("已打开可见登录窗口"));
-    assert_eq!(
-        window
-            .cx
-            .update(|cx| page.read(cx).account_form().password().to_string()),
-        ""
-    );
+    assert!(window.update(|window, _| window.try_find("settings-password-input").is_none()));
 }
 
 #[gpui_kit::test]
@@ -824,7 +719,7 @@ fn on_demand_login_verifies_before_opening_the_visible_window(cx: &mut TestAppCo
         }),
     );
     let auth = Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report())));
-    let (mut window, page) = open_page(
+    let (mut window, _page) = open_page(
         cx,
         services,
         sources(
@@ -851,12 +746,7 @@ fn on_demand_login_verifies_before_opening_the_visible_window(cx: &mut TestAppCo
     assert!(label(&mut window, "settings-account-message")
         .unwrap_or_default()
         .contains("核验通过"));
-    assert_eq!(
-        window
-            .cx
-            .update(|cx| page.read(cx).account_form().password().to_string()),
-        ""
-    );
+    assert!(window.update(|window, _| window.try_find("settings-password-input").is_none()));
 }
 
 #[gpui_kit::test]
@@ -1659,6 +1549,7 @@ fn the_console_posts_a_system_notification_once_per_state(cx: &mut TestAppContex
     cx.update(|cx| cx.set_app_identity("Chat2API.UmDesktop", "Chat2API 本机控制台"));
     let dir = TempDir::new("settings-notify");
     let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    services.set_port(0);
     let mut app = None;
     let build = |window: &mut Window, cx: &mut Context<Root>| {
         let entity = cx.new(|cx| um_desktop::app::ConsoleApp::new(window, cx, services.clone()));
