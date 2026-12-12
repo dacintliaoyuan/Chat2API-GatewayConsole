@@ -119,6 +119,7 @@ pub struct OverviewPage {
     sources: OverviewSources,
     /// The page clock; a test pins it with [`Self::refresh_at`].
     now: i64,
+    last_refresh: Option<i64>,
     started: bool,
     reading: bool,
     pending: bool,
@@ -173,6 +174,7 @@ impl OverviewPage {
             services,
             sources,
             now: chrono::Utc::now().timestamp_millis(),
+            last_refresh: None,
             started: false,
             reading: false,
             pending: false,
@@ -198,6 +200,18 @@ impl OverviewPage {
             maintenance_result: None,
             records_open: false,
             records: None,
+        }
+    }
+
+    pub(crate) fn last_refresh(&self) -> Option<i64> {
+        self.last_refresh
+    }
+
+    pub(crate) fn account_label(&self) -> String {
+        match self.overview.as_ref() {
+            Some(view) if view.auth.tone == Tone::Good => format!("UM · {}", view.auth.value),
+            Some(view) if view.auth.tone == Tone::Warn && view.auth.value != "尚未登录" => view.auth.value.clone(),
+            _ => "登录 UM 账号".into(),
         }
     }
 
@@ -240,7 +254,7 @@ impl OverviewPage {
                 if due {
                     was_paused = false;
                     ticks = 0;
-                    entity.update(cx, |page, cx| page.refresh_at(page.now, cx));
+                    entity.update(cx, |page, cx| page.refresh_now(cx));
                 } else {
                     ticks = ticks.saturating_add(1);
                 }
@@ -326,6 +340,7 @@ impl OverviewPage {
     }
 
     fn finish_read(&mut self, read: OverviewRead, cx: &mut Context<Self>) {
+        self.last_refresh = Some(read.now);
         self.overview = Some(read.overview);
         self.health = read.health;
         self.usage = Some(read.usage);
@@ -336,7 +351,7 @@ impl OverviewPage {
         self.reading = false;
         if self.pending {
             self.pending = false;
-            self.begin_read(read.now, cx);
+            self.begin_read(self.now, cx);
         }
         cx.notify();
     }

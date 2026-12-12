@@ -914,6 +914,8 @@ impl SettingsPage {
             format!("自动刷新已设为 {} 秒", mode.seconds())
         };
         self.appearance_status = Some(save_message(&label, result));
+        self.services.bump_refresh();
+        cx.emit(SettingsEvent::AppearanceChanged);
         cx.notify();
     }
 
@@ -1490,6 +1492,21 @@ impl SettingsPage {
             .w_full()
             .gap(px(6.))
             .child(setting_group_title("外观与刷新", cx))
+            .child(choice_row("settings-density",IconName::Settings,"信息密度","调整卡片与区块间距。",[
+                ("density-standard","标准",!config.settings.compact),("density-compact","紧凑",config.settings.compact)
+            ],cx,|this,index,_,cx|{
+                let mut cfg=this.services.config_snapshot();cfg.settings.compact=index==1;
+                this.appearance_status=Some(save_message("信息密度已更新",this.services.save_config(&cfg)));
+                cx.emit(SettingsEvent::AppearanceChanged);cx.notify();
+            }))
+            .child(choice_row("settings-zoom",IconName::Settings,"界面缩放","Ctrl 加减调整，Ctrl 0 还原。",[
+                ("zoom-90","90%",90),("zoom-100","100%",100),("zoom-110","110%",110),("zoom-125","125%",125),("zoom-150","150%",150)
+            ].map(|(id,label,v)|(id,label,v==config.settings.zoom.percent())),cx,|this,index,_,cx|{
+                let mut cfg=this.services.config_snapshot();
+                cfg.settings.zoom=config::Zoom::new(config::ZOOM_LEVELS[index]).unwrap();
+                this.appearance_status=Some(save_message("界面缩放已更新",this.services.save_config(&cfg)));
+                cx.emit(SettingsEvent::AppearanceChanged);cx.notify();
+            }))
             .child(choice_row(
                 "settings-theme",
                 IconName::Moon,
@@ -1882,7 +1899,12 @@ impl Render for SettingsPage {
                     .child(account_card)
                     .child(gateway_card)
                     .child(appearance_card)
-                    .child(data_card),
+                    .child(data_card)
+                    .child(setting_group_title("关于", cx))
+                    .child(div().id("settings-about-version").test_support()
+                        .aria_label(concat!("版本 ",env!("CARGO_PKG_VERSION")))
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .child(concat!("AI 网关控制台 v",env!("CARGO_PKG_VERSION")))) ,
             )
             .when_some(access_modal, |this, modal| this.child(modal))
             .when_some(port_audit, |this, modal| this.child(modal))

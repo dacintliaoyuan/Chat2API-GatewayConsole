@@ -9,10 +9,10 @@ use crate::config::{
 };
 use crate::overview::Tone;
 
-/// Expanded rail width, kept in step with the old Slint shell (#148).
-pub const SIDEBAR_EXPANDED_WIDTH: f32 = 196.;
-/// Icon-only rail width, kept in step with the old Slint shell (#148).
-pub const SIDEBAR_ICON_WIDTH: f32 = 84.;
+/// Expanded rail width.
+pub const SIDEBAR_EXPANDED_WIDTH: f32 = 180.;
+/// Icon-only rail width.
+pub const SIDEBAR_ICON_WIDTH: f32 = 56.;
 /// Below this width the rail always uses icons only.
 pub const SIDEBAR_COLLAPSE_WIDTH: f32 = 800.;
 
@@ -401,6 +401,7 @@ pub fn apply_appearance(config: &DesktopConfig, window: &mut Window, cx: &mut Ap
     if config.settings.accent == AccentMode::System {
         apply_accent_mode(config.settings.accent, Some(window), cx);
     }
+    apply_metrics(config,window,cx);
     window.set_background_appearance(window_background(config.settings.reduce_transparency));
 }
 
@@ -412,4 +413,20 @@ pub fn auto_refresh_seconds(config: &DesktopConfig) -> u64 {
 /// Whether the saved motion choice allows functional transitions.
 pub fn allows_motion(config: &DesktopConfig, system_allows: bool) -> bool {
     config.settings.reduced_motion.allows(system_allows)
+}
+
+#[derive(Clone,Copy)]
+struct Metrics { base:gpui_kit::Pixels, compact:bool, scale:f32 }
+impl gpui_kit::Global for Metrics {}
+pub fn apply_metrics(cfg:&DesktopConfig,window:&mut Window,cx:&mut App) {
+    let base=cx.try_global::<Metrics>().map(|m|m.base).unwrap_or_else(||Theme::global(cx).font_size);
+    let scale=cfg.settings.zoom.percent() as f32/100.;
+    cx.set_global(Metrics{base,compact:cfg.settings.compact,scale});
+    Theme::update(cx,|theme|theme.font_size=base*scale);
+    window.set_rem_size(base*scale);
+    window.refresh();
+}
+pub fn metric(cx:&App,standard:f32,compact:f32)->gpui_kit::Pixels {
+    let Some(m)=cx.try_global::<Metrics>() else{return gpui_kit::px(standard)};
+    gpui_kit::px(if m.compact {compact}else{standard})*m.scale
 }

@@ -6,6 +6,7 @@ pub mod notify;
 pub mod pages;
 pub mod services;
 pub mod shell;
+mod status;
 pub mod theme;
 
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use gpui_kit::{
 };
 
 use crate::account::{AuthAdmin as _, AuthStatus, HttpAuthAdmin};
-use crate::config::{self, AutoRefresh, RequestResult, SidebarMode, TimeRange};
+use crate::config::{self, RequestResult, SidebarMode, TimeRange};
 use crate::gateway::StopReason;
 use crate::shell::{ShellAction, ShellEvent, ShellState};
 use pages::{HelpPage, LogsPage, ModelsPage, OverviewPage, Page, RequestsPage, SettingsPage};
@@ -54,6 +55,8 @@ pub struct ConsoleApp {
     services: Arc<Services>,
     page: Page,
     sidebar_collapsed: bool,
+    popup: Option<status::Popup>,
+    save_error: Option<String>,
     pages: Vec<AnyView>,
     _overview: gpui_kit::Entity<OverviewPage>,
     requests: gpui_kit::Entity<RequestsPage>,
@@ -92,6 +95,8 @@ impl ConsoleApp {
             services,
             page: Page::Overview,
             sidebar_collapsed,
+            popup: None,
+            save_error: None,
             pages,
             _overview: overview.clone(),
             requests,
@@ -104,6 +109,7 @@ impl ConsoleApp {
             _subscriptions: Vec::new(),
         };
 
+        app._subscriptions.push(cx.observe(&overview, |_, _, cx| cx.notify()));
         let configure = cx.subscribe_in(
             &overview,
             window,
@@ -122,6 +128,7 @@ impl ConsoleApp {
             &settings_page,
             window,
             |this, _, event: &SettingsEvent, _window, cx| {
+                theme::apply_metrics(&this.services.config_snapshot(),_window,cx);
                 if let SettingsEvent::SidebarMode(mode) = event {
                     this.sidebar_collapsed = *mode == SidebarMode::IconsOnly;
                 }
@@ -129,6 +136,19 @@ impl ConsoleApp {
             },
         );
         app._subscriptions.push(settings_events);
+        app._subscriptions.push(cx.observe_keystrokes(|this,event,window,cx|{
+            let key=&event.keystroke;
+            if !key.modifiers.control || key.modifiers.alt || key.modifiers.platform{return;}
+            let mut cfg=this.services.config_snapshot();
+            cfg.settings.zoom=match key.key.as_str(){
+                "="|"+"|"add"=>cfg.settings.zoom.step(1),
+                "-"|"subtract"=>cfg.settings.zoom.step(-1),
+                "0"=>Default::default(),
+                _=>return,
+            };
+            theme::apply_metrics(&cfg,window,cx);
+            this.persist_preferences(cfg,cx);
+        }));
 
         let weak = cx.entity().downgrade();
         let appearance = window.observe_window_appearance(move |window, cx| {
@@ -136,7 +156,7 @@ impl ConsoleApp {
                 this.update(cx, |this, cx| {
                     let config = this.services.config_snapshot();
                     if config.theme == crate::config::ThemeMode::System {
-                        theme::apply_theme_mode(config.theme, Some(window), cx);
+                        theme::apply_appearance(&config, window, cx);
                     }
                 });
             }
@@ -238,24 +258,15 @@ impl ConsoleApp {
     }
 
     fn toggle_sidebar_inner(&mut self, cx: &mut Context<Self>) {
+        let mut config = self.services.config_snapshot();
         self.sidebar_collapsed = !self.sidebar_collapsed;
-        cx.notify();
+        config.settings.sidebar = if self.sidebar_collapsed { SidebarMode::IconsOnly } else {SidebarMode::Expanded};
+        self.persist_preferences(config,cx);
     }
 
-    fn cycle_auto_refresh(&mut self, cx: &mut Context<Self>) {
-        let mut config = self.services.config_snapshot();
-        config.settings.auto_refresh = match config.settings.auto_refresh {
-            AutoRefresh::Five => AutoRefresh::Fifteen,
-            AutoRefresh::Fifteen => AutoRefresh::Thirty,
-            AutoRefresh::Thirty => AutoRefresh::Sixty,
-            AutoRefresh::Sixty => AutoRefresh::Off,
-            AutoRefresh::Off => AutoRefresh::Five,
-        };
-        if let Some(path) = self.services.config_path.as_deref() {
-            let _ = config::save_to(path, &config);
-        }
-        self.services.store_config(&config);
-        self.services.bump_refresh();
+    fn persist_preferences(&mut self, config: config::DesktopConfig,cx: &mut Context<Self>) {
+        self.save_error = self.services.save_config(&config).err();
+        self.settings.update(cx,|_,cx| cx.notify());
         cx.notify();
     }
 
@@ -492,20 +503,15 @@ impl Render for ConsoleApp {
         };
 
         let weak = cx.entity().downgrade();
-        let on_cycle_refresh = move |_window: &mut Window, cx: &mut App| {
+        let on_account = move |window: &mut Window, cx: &mut App| {
             if let Some(this) = weak.upgrade() {
-                this.update(cx, |this, cx| this.cycle_auto_refresh(cx));
+                this.update(cx, |this, cx| this.navigate_to_settings(SettingsFocus::Account,window,cx));
             }
         };
-        let gw_status = self
-            .services
-            .gateway
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-
+        let account = self._overview.read(cx).account_label();
         v_flex()
             .id("console-root")
+            .relative()
             .test_support()
             .size_full()
             .min_w_0()
@@ -518,7 +524,7 @@ impl Render for ConsoleApp {
                     .min_h_0()
                     .w_full()
                     .items_stretch()
-                    .child(Sidebar::new(self.page, collapsed, surface).on_select(on_select))
+                    .child(Sidebar::new(self.page, collapsed, surface, account, on_account).on_select(on_select))
                     .child(
                         div()
                             .flex_1()
@@ -528,13 +534,7 @@ impl Render for ConsoleApp {
                             .child(self.pages[self.page.index()].clone()),
                     ),
             )
-            .child(shell::render_status_bar(
-                gw_status.state,
-                gw_status.port,
-                config.settings.auto_refresh,
-                self.page,
-                on_cycle_refresh,
-                cx,
-            ))
+            .child(self.status_bar(config.settings.auto_refresh,window,cx))
+            .children(self.status_popup(cx))
     }
 }
