@@ -319,3 +319,35 @@ fn a_ledger_write_failure_never_blocks_the_proxy() {
     assert!(gateway.server.state().ledger.disabled());
     assert!(read_jsonl(&temp.path().join("blocker").join("usage.jsonl")).is_empty());
 }
+
+#[test]
+fn desktop_retry_records_each_send_without_double_counting_usage() {
+    let temp = TempDir::new("desktop-retry-trace-");
+    let stub = ChatStub::start();
+    stub.push(ChatAttempt::HttpStatus {
+        status: 502,
+        body: "upstream failed".to_string(),
+        retry_after: None,
+    });
+    stub.push(ChatAttempt::Json { status: 200, body: usage_body(None) });
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway = start_chat_gateway(&stub, &temp, false, |config| {
+        config.role = um_gateway::Role::Local;
+        config.desktop_instance = true;
+        config.usage_log = Some(ledger.clone());
+        config.retry_delay_base = Duration::ZERO;
+        config.max_fast_retries = 1;
+        config.request_total = Duration::from_secs(5);
+    });
+    let response = client_request(gateway.addr, &request(false)).expect("desktop retry");
+    assert_eq!(response.status, 200);
+    assert_eq!(stub.attempts(), 2);
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1);
+    let trace = rows[0]["desktop_trace"].as_array().expect("desktop events");
+    let events: Vec<_> = trace.iter().map(|step| {
+        assert!(step["at"].is_i64());
+        step["event"].as_str().unwrap()
+    }).collect();
+    assert_eq!(events, ["received", "sent", "retry", "sent", "finished"]);
+}

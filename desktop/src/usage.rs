@@ -14,6 +14,7 @@ use crate::tail::read_tail;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Range {
     Today,
+    Yesterday,
     Day,
     Week,
     Month,
@@ -27,13 +28,14 @@ impl Range {
             2 => Self::Week,
             3 => Self::Month,
             4 => Self::All,
+            5 => Self::Yesterday,
             _ => Self::Today,
         }
     }
 
     fn key(self) -> &'static str {
         match self {
-            Self::Today => "today",
+            Self::Today | Self::Yesterday => "today",
             Self::Day => "24h",
             Self::Week => "7d",
             Self::Month => "30d",
@@ -41,10 +43,20 @@ impl Range {
         }
     }
 
+    // 北京时间没有夏令时，复用自然日查询及其小时桶。
+    fn query_time(self, now: i64) -> f64 {
+        if self == Self::Yesterday {
+            now.saturating_sub(86_400_000) as f64
+        } else {
+            now as f64
+        }
+    }
+
     /// The visible range name used in the export copy.
     pub fn label(self) -> &'static str {
         match self {
             Self::Today => "今天",
+            Self::Yesterday => "昨天",
             Self::Day => "24 小时",
             Self::Week => "7 天",
             Self::Month => "30 天",
@@ -82,8 +94,26 @@ pub struct UsageView {
     pub scanned: u64,
 }
 
+impl RequestRow {
+    pub fn measure(&self, col: usize) -> String {
+        match col {
+            4 => self.duration_ms.map(|v| format!("{v} ms")),
+            5 => self.speed_raw.map(|v| format!("{:.1}", v as f64 / 10.)),
+            _ => self.tokens_raw.map(exact_grouped),
+        }
+        .unwrap_or_else(|| "—".into())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestRow {
+    pub timeline: Vec<(i64, String)>,
+    pub stream: Option<bool>,
+    pub at_ms: Option<i64>,
+    pub first_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub speed_raw: Option<i64>,
+    pub tokens_raw: Option<i64>,
     pub key: String,
     pub request_id: Option<String>,
     pub at: String,
@@ -134,6 +164,8 @@ pub struct ReadingView {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RequestSummary {
+    pub average_ms: Option<i64>,
+    pub duration_samples: u64,
     pub token_total: String,
     pub token_input: String,
     pub token_output: String,
@@ -154,6 +186,8 @@ pub struct RequestSummary {
 impl Default for RequestSummary {
     fn default() -> Self {
         Self {
+            average_ms: None,
+            duration_samples: 0,
             token_total: "—".into(),
             token_input: "—".into(),
             token_output: "—".into(),
@@ -179,6 +213,39 @@ pub struct MetricCard {
 }
 
 impl RequestSummary {
+    pub fn diagnostics(&self) -> Vec<MetricCard> {
+        let cards = self.cards();
+        let mut requests = cards[1].clone();
+        requests.label = "请求总数".into();
+        requests.detail_tone = 0;
+        requests.detail = self
+            .request_total_exact
+            .map(|n| format!("所选范围 · 共 {}", exact_grouped(n)))
+            .unwrap_or_else(|| "所选范围".into());
+        let failed = MetricCard {
+            label: "失败请求".into(),
+            value: self.request_failed.clone(),
+            detail: cards[1].detail.clone(),
+            detail_tone: cards[1].detail_tone,
+        };
+        let duration = MetricCard {
+            label: "平均耗时".into(),
+            value: self
+                .average_ms
+                .map(|n| format!("{n} ms"))
+                .unwrap_or_else(|| "—".into()),
+            detail: format!("{} 条有效耗时", self.duration_samples),
+            detail_tone: 0,
+        };
+        vec![
+            requests,
+            failed,
+            duration,
+            cards[4].clone(),
+            cards[3].clone(),
+        ]
+    }
+
     /// The five metric cards the request page shows. Missing values keep the
     /// summary's `—` instead of being folded into zero.
     pub fn cards(&self) -> Vec<MetricCard> {
@@ -446,7 +513,7 @@ impl RequestNav {
     pub fn refresh(&mut self, now: i64) -> Option<RequestRead> {
         let displayed = self.idle_page()?;
         let beijing_day = |ms: i64| ms.saturating_add(28_800_000).div_euclid(86_400_000);
-        let anchors = if displayed.filters.range == Range::Today
+        let anchors = if matches!(displayed.filters.range, Range::Today | Range::Yesterday)
             && beijing_day(displayed.now) != beijing_day(now)
         {
             Vec::new()
@@ -844,7 +911,7 @@ fn coverage(value: &Value, empty: bool, empty_message: &str) -> (Coverage, Strin
 }
 
 pub fn read_usage(ledger: &Path, range: Range, now_ms: i64) -> UsageView {
-    let value = match desktop_trend(ledger, range.key(), now_ms as f64) {
+    let value = match desktop_trend(ledger, range.key(), range.query_time(now_ms)) {
         Ok(value) => value,
         Err(error) => {
             return UsageView {
@@ -1044,15 +1111,7 @@ pub fn read_requests(
     cursor: Option<&str>,
     now_ms: i64,
 ) -> RequestPage {
-    let result = match result_index {
-        1 => "success",
-        2 => "failed",
-        3 => "truncated",
-        4 => "client_disconnected",
-        5 => "cancelled",
-        6 => "unknown",
-        _ => "all",
-    };
+    let result = crate::config::RequestResult::from_index(result_index).key();
     let model = model.filter(|model| !model.is_empty());
     let value = match desktop_requests(
         ledger,
@@ -1062,7 +1121,7 @@ pub fn read_requests(
         search,
         cursor,
         60,
-        now_ms as f64,
+        range.query_time(now_ms),
     ) {
         Ok(value) => value,
         Err(error) => {
@@ -1128,6 +1187,8 @@ pub fn read_requests(
 
 fn request_summary(value: &Value) -> RequestSummary {
     RequestSummary {
+        average_ms: value["averageDurationMs"].as_i64(),
+        duration_samples: value["durationSamples"].as_u64().unwrap_or(0),
         token_total: amount_display(&value["tokens"]["total"]),
         token_input: amount_display(&value["tokens"]["input"]),
         token_output: amount_display(&value["tokens"]["output"]),
@@ -1220,6 +1281,24 @@ fn request_row(row: &Value) -> RequestRow {
         None
     };
     RequestRow {
+        timeline: row["timeline"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|step| Some((step[0].as_i64()?, step[1].as_str()?.to_owned())))
+            .collect(),
+        stream: row["stream"].as_bool(),
+        at_ms: row["at"].as_i64(),
+        first_ms: row["firstTokenMs"]["value"]
+            .as_f64()
+            .map(|v| v.round() as i64),
+        duration_ms: amount(&row["durationMs"]),
+        speed_raw: row["speed"]["value"]
+            .as_f64()
+            .map(|v| (v * 10.).round() as i64),
+        tokens_raw: amount(&row["input"])
+            .zip(amount(&row["output"]))
+            .and_then(|(a, b)| a.checked_add(b)),
         key: text(&row["key"], ""),
         request_id: row["requestId"].as_str().map(str::to_string),
         at: format_at(row["at"].as_i64()),
@@ -1336,7 +1415,7 @@ pub fn request_detail(row: &RequestRow, logs: Option<&RequestLogs>) -> RequestDe
     } else {
         format!("  结果说明  {result_detail}\n")
     };
-    let body = format!(
+    let mut body = format!(
         "结果\n  时间  {}\n  结果  {}\n  模型  {}\n  {}\n{}{}\n\n{}\n错误\n{}\n\n{}\n耗时\n  {}\n  {}\n  {}\n  {}\n\n{}\nToken\n  {}\n  {}\n  {}\n  {}",
         row.at,
         row.result,
@@ -1357,6 +1436,34 @@ pub fn request_detail(row: &RequestRow, logs: Option<&RequestLogs>) -> RequestDe
         reading_line("缓存读取", &row.cache_read, " Token", "（已含在输入中）"),
         reading_line("思考 Token", &row.reasoning, "", "（已计入输出）"),
     );
+    let delivery = match row.stream {
+        Some(true) => "流式",
+        Some(false) => "非流式",
+        None => "未知",
+    };
+    body.push_str(&format!("\n\n请求方式  {delivery}\n请求时间线"));
+    let mut events = row.timeline.clone();
+    events.sort_by_key(|e| e.0);
+    if events.is_empty() {
+        body.push_str("\n  账本没有阶段记录");
+    }
+    for (at, stage) in events {
+        let name = match stage.as_str() {
+            "received" => "收到请求",
+            "sent" => "发往上游",
+            "first_token" => "收到首个 Token",
+            "retry" => "重试",
+            "queued" => "排队等待",
+            "reauth" => "重新登录",
+            "finished" => "请求结束",
+            _ => continue,
+        };
+        body.push_str(&format!(
+            "\n  {}.{:03}  {name}",
+            format_at(Some(at)),
+            at.rem_euclid(1000)
+        ));
+    }
     let (log_label, log_note, log_text) = match logs {
         Some(logs) => (
             format!("原始日志（{} 条）", logs.lines.len()),

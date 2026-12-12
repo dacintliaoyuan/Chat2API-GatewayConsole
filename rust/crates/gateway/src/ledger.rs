@@ -311,6 +311,10 @@ impl Ledger {
 
     /// Append one row; a failure disables accounting and never blocks.
     pub fn record(&self, record: UsageRecord<'_>) {
+        self.record_with_trace(record, &[]);
+    }
+
+    pub(crate) fn record_with_trace(&self, record: UsageRecord<'_>, trace: &[Value]) {
         if self.disabled.load(Ordering::SeqCst) {
             return;
         }
@@ -354,6 +358,9 @@ impl Ledger {
             "request_id": record.request_id,
             "attribution": record.attribution,
         });
+        if !trace.is_empty() {
+            row["desktop_trace"] = json!(trace);
+        }
         if let Some(first_token_ms) = record.first_token_ms {
             row["first_token_ms"] = json!(first_token_ms);
         }

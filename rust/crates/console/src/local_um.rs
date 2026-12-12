@@ -310,6 +310,8 @@ pub struct Event {
     /// Time from request start to the first streamed byte, as written by the
     /// desktop gateway. Old rows and non-stream requests leave it absent.
     pub first_token_ms: Option<i64>,
+    pub stream: Option<bool>,
+    pub desktop_trace: Vec<(i64, String)>,
     pub status: Option<Value>,
     pub cache_tokens: Option<i64>,
     pub reasoning_tokens: Option<i64>,
@@ -400,6 +402,12 @@ fn event_from_record(record: &Map<String, Value>) -> Event {
         duration_ms,
         duration_state,
         first_token_ms: first_int(record, &["first_token_ms"]),
+        stream: record.get("stream").and_then(Value::as_bool),
+        desktop_trace: record.get("desktop_trace")
+            .and_then(Value::as_array)
+            .into_iter().flatten()
+            .filter_map(|item| Some((item["at"].as_i64()?, item["event"].as_str()?.to_owned())))
+            .collect(),
         status: record.get("status").cloned(),
         cache_tokens: first_int(record, &["cached_input_tokens", "cache_tokens"]),
         reasoning_tokens: first_int(record, &["reasoning_tokens"]),
@@ -1063,6 +1071,8 @@ fn cache_hit_rate_reading(events: &[&Event]) -> Reading {
 /// One summary block over every request matching the current filters, not just
 /// the visible page.
 fn requests_summary(filtered: &[&Event]) -> Value {
+    let durations:Vec<_>=filtered.iter().filter_map(|e|e.duration_ms.filter(|ms|*ms>0)).collect();
+    let average=(!durations.is_empty()).then(||(durations.iter().map(|v|*v as f64).sum::<f64>()/durations.len() as f64).round() as i64);
     let input = sum_readings(
         &filtered
             .iter()
@@ -1088,6 +1098,7 @@ fn requests_summary(filtered: &[&Event]) -> Value {
             "failed": failed.to_json(),
             "counts": counts,
         },
+        "averageDurationMs":average,"durationSamples":durations.len(),
         "cache": {"hitRate": cache_hit_rate_reading(filtered).to_json()},
         "speed": speed_payload(filtered, "所选时间没有请求"),
         "firstTokenMs": first_token_reading(filtered).to_json(),
@@ -1992,6 +2003,8 @@ fn request_row(event: &Event, key: String, retries: &[&Event]) -> Value {
         "output": output_reading.to_json(),
         "cacheRead": cache_reading.to_json(),
         "reasoning": reasoning_reading.to_json(),
+        "stream":event.stream,
+        "timeline":event.desktop_trace,
         "durationMs": duration_reading.to_json(),
         "firstTokenMs": first_token_reading.to_json(),
         "speed": speed_reading.to_json(),
@@ -2139,7 +2152,8 @@ fn read_request_page(
             UM_WINDOWS.join(", ")
         )));
     }
-    if result != "all" && !UM_RESULTS.contains(&result) {
+    let retried = desktop_analytics && result == "retried";
+    if !retried && result != "all" && !UM_RESULTS.contains(&result) {
         return Err(UmQueryError(format!(
             "invalid result {result:?}: expected all or one of {}",
             UM_RESULTS.join(", ")
@@ -2230,7 +2244,7 @@ fn read_request_page(
         if model.is_some_and(|model| event.model != model) {
             continue;
         }
-        if result != "all" && row_result != result {
+        if !retried && result != "all" && row_result != result {
             continue;
         }
         let event_request_id = valid_request_id(event.request_id.as_deref());
@@ -2239,6 +2253,11 @@ fn read_request_page(
             .and_then(|id| retry_map.get(id))
             .cloned()
             .unwrap_or_default();
+        if retried && attached.is_empty()
+            && !event.desktop_trace.iter().any(|(_, stage)| stage == "retry")
+        {
+            continue;
+        }
         if !search.is_empty() {
             let haystack = format!(
                 "{} {} {} {}",

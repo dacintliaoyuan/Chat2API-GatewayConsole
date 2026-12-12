@@ -460,7 +460,8 @@ fn kpis_mark_failures_in_the_error_tone_and_the_chart_collapses(cx: &mut TestApp
     window.update(|window, cx| {
         let cards = page.read(cx).kpi_cards();
         assert_eq!(cards.len(), 5);
-        assert_eq!(cards[1].label, "请求");
+        assert_eq!(cards[0].label, "请求总数");
+        assert_eq!(cards[1].label, "失败请求");
         assert_eq!(cards[1].detail, "失败 1 · 共 2");
         assert_eq!(
             cards[1].detail_tone, 2,
@@ -470,9 +471,12 @@ fn kpis_mark_failures_in_the_error_tone_and_the_chart_collapses(cx: &mut TestApp
             cards[0].detail_tone, 2,
             "only the failure count uses the error tone"
         );
-        assert_eq!(window.find("requests-kpi-requests").label(), Some("请求"));
         assert_eq!(
-            window.find("requests-kpi-requests").description(),
+            window.find("requests-kpi-requests").label(),
+            Some("请求总数")
+        );
+        assert_eq!(
+            window.find("requests-kpi-failed").description(),
             Some("失败 1 · 共 2")
         );
         assert!(window.find("requests-chart-body").visible());
@@ -590,5 +594,173 @@ fn export_csv_writes_every_page_of_the_current_filter(cx: &mut TestAppContext) {
             "{:?}",
             window.find("requests-notice").label()
         );
+    });
+}
+
+#[gpui_kit::test]
+fn diagnostics_yesterday_is_the_previous_beijing_day(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-yesterday");
+    let data = sources(&dir);
+    let rows = [0, 720, 721, 1440, 1441, 2160, 2161].map(|minute| {
+        ledger_row(
+            &beijing(noon_ms(), minute),
+            "alpha",
+            "ok",
+            &format!("{minute:032x}"),
+        )
+    });
+    write_rows(&data.ledger, &rows);
+    let (mut window, page, _) = open_page(cx, services(&dir), data);
+    refresh(&mut window, &page);
+    click(&mut window, "requests-range-yesterday");
+    render(&mut window);
+    window.update(|window, _| {
+        assert_eq!(window.find("requests-status").label(), Some("本页 4 条"));
+        assert_eq!(
+            window.find("requests-cell-0-0").label(),
+            Some("12-09 23:59:00")
+        );
+        assert_eq!(
+            window.find("requests-cell-3-0").label(),
+            Some("12-09 00:00:00")
+        );
+    });
+    click(&mut window, "requests-range-24h");
+    render(&mut window);
+    window.update(|window, _| {
+        assert_eq!(
+            window.find("requests-cell-0-0").label(),
+            Some("12-10 12:00:00")
+        )
+    });
+}
+
+#[gpui_kit::test]
+fn diagnostics_retry_filter_includes_successful_retries_across_pages(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-retried");
+    let data = sources(&dir);
+    let now = noon_ms();
+    let mut rows: Vec<_> = (0..61)
+        .map(|i| ledger_row(&beijing(now, i), "normal", "ok", &format!("{i:032x}")))
+        .collect();
+    let mut recovered = ledger_row(&beijing(now, 61), "recovered", "ok", REQUEST_A);
+    recovered["desktop_trace"] = json!([
+        {"event":"sent","at":now-3_661_000},
+        {"event":"retry","at":now-3_660_500},
+        {"event":"sent","at":now-3_660_400}
+    ]);
+    rows.push(recovered);
+    rows.push(ledger_row(
+        &beijing(now, 62),
+        "legacy",
+        "upstream_eof_without_done",
+        REQUEST_B,
+    ));
+    rows.push(ledger_row(
+        &beijing(now, 63),
+        "legacy",
+        "upstream_transient_retried",
+        REQUEST_B,
+    ));
+    write_rows(&data.ledger, &rows);
+    let (mut window, page, _) = open_page(cx, services(&dir), data);
+    refresh(&mut window, &page);
+    click(&mut window, "requests-result-retried");
+    render(&mut window);
+    window.update(|window, cx| {
+        assert_eq!(window.find("requests-status").label(), Some("本页 2 条"));
+        assert_eq!(page.read(cx).rows()[0].model, "recovered");
+        assert_eq!(page.read(cx).rows()[1].result, "截断");
+    });
+    click(&mut window, "requests-result-truncated");
+    render(&mut window);
+    window.update(|window, cx| {
+        assert_eq!(window.find("requests-status").label(), Some("本页 1 条"));
+        assert_eq!(
+            page.read(cx).rows()[0].request_id.as_deref(),
+            Some(REQUEST_B)
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn diagnostics_metrics_cover_the_whole_filter_and_ignore_missing_durations(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-metrics");
+    let data = sources(&dir);
+    let mut rows: Vec<_> = (0..62)
+        .map(|i| ledger_row(&beijing(noon_ms(), i), "alpha", "ok", &format!("{i:032x}")))
+        .collect();
+    rows[60]["duration_ms"] = json!(null);
+    rows[61]["duration_ms"] = json!(7100);
+    rows[61]["status"] = json!("upstream_unavailable");
+    write_rows(&data.ledger, &rows);
+    let (mut window, page, _) = open_page(cx, services(&dir), data);
+    refresh(&mut window, &page);
+    window.update(|window, cx| {
+        assert_eq!(window.find("requests-status").label(), Some("本页 60 条"));
+        let cards = page.read(cx).kpi_cards();
+        assert_eq!(
+            cards
+                .iter()
+                .map(|card| card.label.as_str())
+                .collect::<Vec<_>>(),
+            ["请求总数", "失败请求", "平均耗时", "首字耗时", "输出速度"]
+        );
+        assert_eq!(cards[0].value, "62");
+        assert_eq!(cards[1].value, "1");
+        assert_eq!(cards[2].value, "1100 ms");
+        assert!(cards[2].detail.contains("61"));
+        assert_eq!(
+            window.find("requests-kpi-duration").label(),
+            Some("平均耗时")
+        );
+        assert!(window.find("requests-model-speeds").visible());
+        assert_eq!(
+            window.find("requests-trend-title").label(),
+            Some("请求趋势")
+        );
+    });
+    click(&mut window, "requests-result-failed");
+    render(&mut window);
+    window.update(|_, cx| assert_eq!(page.read(cx).kpi_cards()[2].value, "7100 ms"));
+}
+
+#[gpui_kit::test]
+fn sorted_request_opens_its_own_recorded_timeline(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("request-timeline");
+    let data = sources(&dir);
+    let now = noon_ms();
+    let mut earlier = ledger_row(&beijing(now, 2), "alpha", "ok", REQUEST_B);
+    earlier["desktop_trace"] = json!([{"at":now-120500,"event":"sent"},{"at":now-120800,"event":"received"},{"at":now-120000,"event":"finished"}]);
+    earlier["stream"] = json!(true);
+    write_rows(
+        &data.ledger,
+        &[
+            ledger_row(&beijing(now, 1), "beta", "ok", REQUEST_A),
+            earlier,
+        ],
+    );
+    let (mut window, page, _) = open_page(cx, services(&dir), data);
+    refresh(&mut window, &page);
+    click(&mut window, "requests-sort-1");
+    render(&mut window);
+    click(&mut window, "requests-row-0");
+    render(&mut window);
+    window.update(|window, cx| {
+        assert_eq!(page.read(cx).detail_request_id(), Some(REQUEST_B));
+        let detail = window.find("requests-drawer-metrics");
+        let text = detail.label().unwrap();
+        assert!(
+            text.contains("流式") && text.contains("请求时间线"),
+            "{text}"
+        );
+        assert!(text.find("收到请求").unwrap() < text.find("发往上游").unwrap());
+        assert!(text.contains("请求结束") && !text.contains("排队等待"));
     });
 }

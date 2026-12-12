@@ -62,6 +62,7 @@ impl AutoRefresh {
 pub enum TimeRange {
     #[default]
     Today,
+    Yesterday,
     Day,
     Week,
     Month,
@@ -72,6 +73,7 @@ impl TimeRange {
     pub fn index(self) -> i32 {
         match self {
             Self::Today => 0,
+            Self::Yesterday => 5,
             Self::Day => 1,
             Self::Week => 2,
             Self::Month => 3,
@@ -85,6 +87,7 @@ impl TimeRange {
             2 => Self::Week,
             3 => Self::Month,
             4 => Self::All,
+            5 => Self::Yesterday,
             _ => Self::Today,
         }
     }
@@ -92,6 +95,7 @@ impl TimeRange {
     pub fn key(self) -> &'static str {
         match self {
             Self::Today => "today",
+            Self::Yesterday => "yesterday",
             Self::Day => "24h",
             Self::Week => "7d",
             Self::Month => "30d",
@@ -102,6 +106,7 @@ impl TimeRange {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "today" => Some(Self::Today),
+            "yesterday" => Some(Self::Yesterday),
             "24h" => Some(Self::Day),
             "7d" => Some(Self::Week),
             "30d" => Some(Self::Month),
@@ -123,6 +128,7 @@ pub enum RequestResult {
     ClientDisconnected,
     Cancelled,
     Unknown,
+    Retried,
 }
 
 impl RequestResult {
@@ -135,6 +141,7 @@ impl RequestResult {
             Self::ClientDisconnected => 4,
             Self::Cancelled => 5,
             Self::Unknown => 6,
+            Self::Retried => 7,
         }
     }
 
@@ -146,6 +153,7 @@ impl RequestResult {
             4 => Self::ClientDisconnected,
             5 => Self::Cancelled,
             6 => Self::Unknown,
+            7 => Self::Retried,
             _ => Self::All,
         }
     }
@@ -159,6 +167,7 @@ impl RequestResult {
             Self::ClientDisconnected => "client_disconnected",
             Self::Cancelled => "cancelled",
             Self::Unknown => "unknown",
+            Self::Retried => "retried",
         }
     }
 
@@ -171,6 +180,7 @@ impl RequestResult {
             "client_disconnected" => Some(Self::ClientDisconnected),
             "cancelled" => Some(Self::Cancelled),
             "unknown" => Some(Self::Unknown),
+            "retried" => Some(Self::Retried),
             _ => None,
         }
     }

@@ -70,12 +70,42 @@ struct DetailState {
 }
 
 struct RequestsTableDelegate {
+    order: Option<(usize, bool)>,
     rows: Vec<RequestRow>,
+}
+
+impl RequestsTableDelegate {
+    fn sort(&mut self) {
+        let Some((col, descending)) = self.order else {
+            return;
+        };
+        self.rows.sort_by(|left, right| {
+            let (a, b) = if descending {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            match col {
+                0 => a.at_ms.cmp(&b.at_ms),
+                1 => a.model.cmp(&b.model),
+                2 => a.result.cmp(&b.result),
+                3 => a.first_ms.cmp(&b.first_ms),
+                4 => a.duration_ms.cmp(&b.duration_ms),
+                5 => a
+                    .speed_raw
+                    .partial_cmp(&b.speed_raw)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                6 => a.tokens_raw.cmp(&b.tokens_raw),
+                _ => a.request_id.cmp(&b.request_id),
+            }
+            .then_with(|| a.key.cmp(&b.key))
+        });
+    }
 }
 
 impl TableDelegate for RequestsTableDelegate {
     fn columns_count(&self, _: &App) -> usize {
-        5
+        8
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -88,6 +118,9 @@ impl TableDelegate for RequestsTableDelegate {
             1 => Column::new("model", "模型").width(px(180.)),
             2 => Column::new("result", "结果").width(px(92.)),
             3 => Column::new("first_token", "首字耗时").width(px(112.)),
+            4 => Column::new("duration", "耗时").width(px(100.)),
+            5 => Column::new("rate", "速度").width(px(86.)),
+            6 => Column::new("tokens", "Token").width(px(106.)),
             _ => Column::new("request_id", "请求 ID").width(px(300.)),
         };
         column.resizable(false).movable(false)
@@ -112,6 +145,17 @@ impl TableDelegate for RequestsTableDelegate {
             let column = self.column(col_ix, cx);
             header = header.child(
                 div()
+                    .id(format!("requests-sort-{col_ix}"))
+                    .test_support()
+                    .aria_label(column.name.clone())
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |table, _, _, cx| {
+                        let d = table.delegate_mut();
+                        d.order = Some((col_ix, d.order == Some((col_ix, false))));
+                        d.sort();
+                        table.clear_selection(cx);
+                        cx.notify();
+                    }))
                     .w(column.width)
                     .flex_shrink_0()
                     .px_2()
@@ -145,6 +189,7 @@ impl TableDelegate for RequestsTableDelegate {
             0 => div()
                 .id(format!("requests-cell-{row_ix}-{col_ix}"))
                 .test_support()
+                .aria_label(row.at.clone())
                 .w_full()
                 .overflow_hidden()
                 .text_ellipsis()
@@ -232,6 +277,14 @@ impl TableDelegate for RequestsTableDelegate {
                 }
                 cell
             }
+            4..=6 => div()
+                .id(format!("requests-cell-{row_ix}-{col_ix}"))
+                .test_support()
+                .w_full()
+                .text_right()
+                .text_xs()
+                .font_family(mono)
+                .child(row.measure(col_ix)),
             _ => div()
                 .id(format!("requests-cell-{row_ix}-{col_ix}"))
                 .test_support()
@@ -254,24 +307,27 @@ impl TableDelegate for RequestsTableDelegate {
             1 => row.model.clone().into(),
             2 => row.result.clone().into(),
             3 => row.first_token.clone().into(),
+            4..=6 => row.measure(col_ix).into(),
             _ => row.request_id.clone().unwrap_or_else(|| "—".into()).into(),
         })
     }
 }
 
-const RANGES: [(Range, &str, &str); 5] = [
+const RANGES: [(Range, &str, &str); 6] = [
     (Range::Today, "今天", "today"),
-    (Range::Day, "24 小时", "24h"),
-    (Range::Week, "7 天", "7d"),
-    (Range::Month, "30 天", "30d"),
+    (Range::Yesterday, "昨天", "yesterday"),
+    (Range::Day, "最近 24 小时", "24h"),
+    (Range::Week, "近 7 天", "7d"),
+    (Range::Month, "近 30 天", "30d"),
     (Range::All, "全部", "all"),
 ];
 
-const RESULTS: [(RequestResult, &str, &str); 7] = [
+const RESULTS: [(RequestResult, &str, &str); 8] = [
     (RequestResult::All, "全部", "all"),
     (RequestResult::Success, "成功", "success"),
     (RequestResult::Failed, "失败", "failed"),
     (RequestResult::Truncated, "截断", "truncated"),
+    (RequestResult::Retried, "有重试", "retried"),
     (
         RequestResult::ClientDisconnected,
         "客户端断开",
@@ -286,6 +342,7 @@ pub struct RequestsPage {
     sources: RequestSources,
     filters: RequestFilters,
     now: i64,
+    fixed_clock: bool,
     preset: Option<RequestPreset>,
     query: QueryState,
     view: RequestPage,
@@ -333,6 +390,7 @@ impl RequestsPage {
             sources,
             filters,
             now: Utc::now().timestamp_millis(),
+            fixed_clock: false,
             preset: None,
             query: QueryState::Idle,
             view: empty_page(),
@@ -393,20 +451,39 @@ impl RequestsPage {
             if paused {
                 continue;
             }
-            this.update(cx, |this, cx| this.refresh_at(this.now, cx));
+            this.update(cx, |this, cx| {
+                if this.detail.is_none() {
+                    this.refresh_clock(cx);
+                }
+            });
         }));
     }
 
     /// Reads the displayed page again. The overview failure signal calls this
     /// before navigating; tests use it to drive one read at a time.
     pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
-        self.refresh_at(Utc::now().timestamp_millis(), cx);
+        self.fixed_clock = false;
+        self.refresh_clock(cx);
+    }
+
+    fn refresh_clock(&mut self, cx: &mut Context<Self>) {
+        let now = if self.fixed_clock {
+            self.now
+        } else {
+            Utc::now().timestamp_millis()
+        };
+        self.refresh_snapshot(now, cx);
     }
 
     /// Reads the displayed page at an explicit instant. The page clock is fixed
     /// at this instant for later filter changes, so a test can pin it to a
     /// Beijing noon and a filter change never crosses midnight on its own.
     pub fn refresh_at(&mut self, now: i64, cx: &mut Context<Self>) {
+        self.fixed_clock = true;
+        self.refresh_snapshot(now, cx);
+    }
+
+    fn refresh_snapshot(&mut self, now: i64, cx: &mut Context<Self>) {
         self.now = now;
         let read = match &self.query {
             QueryState::Failed => self.sources.nav.retry(),
@@ -449,7 +526,7 @@ impl RequestsPage {
     }
 
     pub fn kpi_cards(&self) -> Vec<MetricCard> {
-        self.view.summary.cards()
+        self.view.summary.diagnostics()
     }
 
     pub fn chart_open(&self) -> bool {
@@ -667,7 +744,10 @@ impl RequestsPage {
         let rows = self.sources.nav.rows().to_vec();
         if let Some(table) = &self.table {
             table.update(cx, |table, _| {
-                table.delegate_mut().rows = rows;
+                if table.delegate().order.is_some() || table.delegate().rows != rows {
+                    table.delegate_mut().rows = rows;
+                    table.delegate_mut().sort();
+                }
             });
         }
     }
@@ -691,6 +771,7 @@ impl RequestsPage {
     fn ensure_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.table.is_none() {
             let delegate = RequestsTableDelegate {
+                order: None,
                 rows: self.sources.nav.rows().to_vec(),
             };
             let table = cx.new(|cx| {
@@ -702,12 +783,12 @@ impl RequestsPage {
                     .col_resizable(false)
             });
             let subscription =
-                cx.subscribe_in(&table, window, |this, _, event: &TableEvent, _, cx| {
+                cx.subscribe_in(&table, window, |this, table, event: &TableEvent, _, cx| {
                     if let TableEvent::SelectRow(row_ix) = event {
-                        if let Some(key) = this
-                            .sources
-                            .nav
-                            .rows()
+                        if let Some(key) = table
+                            .read(cx)
+                            .delegate()
+                            .rows
                             .get(*row_ix)
                             .map(|row| row.key.clone())
                         {
@@ -721,7 +802,10 @@ impl RequestsPage {
         let rows = self.sources.nav.rows().to_vec();
         if let Some(table) = &self.table {
             table.update(cx, |table, _| {
-                table.delegate_mut().rows = rows;
+                if table.delegate().order.is_some() || table.delegate().rows != rows {
+                    table.delegate_mut().rows = rows;
+                    table.delegate_mut().sort();
+                }
             });
         }
     }
@@ -858,7 +942,7 @@ impl RequestsPage {
     }
 
     fn kpi_row(&self) -> AnyElement {
-        let cards = self.view.summary.cards();
+        let cards = self.view.summary.diagnostics();
         h_flex()
             .id("requests-kpis")
             .test_support()
@@ -867,7 +951,7 @@ impl RequestsPage {
             .items_stretch()
             .w_full()
             .children(cards.into_iter().enumerate().map(|(index, card)| {
-                let key = ["token", "requests", "cache", "speed", "first-token"][index.min(4)];
+                let key = ["requests", "failed", "duration", "first-token", "speed"][index.min(4)];
                 KpiCard::new(format!("requests-kpi-{key}"), card)
             }))
             .into_any_element()
@@ -899,8 +983,8 @@ impl RequestsPage {
                     .child(state_label),
             )
             .child(toggle);
-        let mut card = SectionCard::new("requests-analysis", "分析（所选范围）")
-            .header_right(header_controls);
+        let mut card =
+            SectionCard::new("requests-analysis", "分析（所选范围）").header_right(header_controls);
         if chart_open {
             card = card.child(self.chart_body(cx)).child(self.model_speeds(cx));
         } else {
@@ -937,7 +1021,10 @@ impl RequestsPage {
                             .text_xs()
                             .font_medium()
                             .text_color(cx.theme().foreground)
-                            .child("Token 趋势"),
+                            .id("requests-trend-title")
+                            .test_support()
+                            .aria_label("请求趋势")
+                            .child("请求趋势 · 所选范围"),
                     ),
             );
         if chart.points.is_empty() {
@@ -970,14 +1057,14 @@ impl RequestsPage {
                     .child(
                         AreaChart::new(chart.points)
                             .id("requests-chart-bars")
-                            .accessibility_label("所选范围 Token 趋势")
+                            .accessibility_label("所选范围请求趋势")
                             .x(|point: &crate::usage::RequestPoint| {
                                 SharedString::from(point.label.clone())
                             })
                             .y(|point: &crate::usage::RequestPoint| {
-                                point.token_count.unwrap_or(0) as f64
+                                point.request_count.unwrap_or(0) as f64
                             })
-                            .name("Token")
+                            .name("请求数")
                             .stroke(series_color)
                             .fill(linear_gradient(
                                 0.,
@@ -1313,6 +1400,7 @@ impl RequestsPage {
         children.push(
             div()
                 .id("requests-drawer-metrics")
+                .aria_label(detail_view.body.clone())
                 .test_support()
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_sm()

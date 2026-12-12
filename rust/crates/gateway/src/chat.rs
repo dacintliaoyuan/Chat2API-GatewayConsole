@@ -370,6 +370,7 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
         if status != 200 {
             match reauth::handle_non_success(
                 context.state,
+                context.dispatch,
                 &mut retry_state,
                 &mut last,
                 response,
@@ -431,7 +432,7 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
             .and_then(Value::as_str)
             .map(estimate_tokens)
             .unwrap_or(0);
-        context.state.ledger.record(UsageRecord {
+        context.dispatch.record_usage(UsageRecord {
             model: context.model,
             stream: false,
             started_at: context.started_at,
@@ -485,7 +486,7 @@ fn record_desktop_failure(context: &ChatContext<'_, '_>, stream: bool, result: &
     let Some(status) = result.final_failure_status() else {
         return;
     };
-    context.state.ledger.record(UsageRecord {
+    context.dispatch.record_usage(UsageRecord {
         model: context.model,
         stream,
         started_at: context.started_at,
@@ -579,6 +580,7 @@ fn forward_stream_inner(
         if response.status != 200 {
             match reauth::handle_non_success(
                 context.state,
+                context.dispatch,
                 &mut retry_state,
                 &mut last,
                 response,
@@ -1054,7 +1056,7 @@ fn record_stream_usage(context: &ChatContext<'_, '_>, outcome: &StreamOutcome) {
     } else {
         output_chars / 4
     };
-    context.state.ledger.record(UsageRecord {
+    context.dispatch.record_usage(UsageRecord {
         model: context.model,
         stream: true,
         started_at: context.started_at,

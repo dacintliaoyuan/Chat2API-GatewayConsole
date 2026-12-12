@@ -225,7 +225,7 @@ fn record_usage_with_first_token(
     output_estimate: u64,
     first_token_ms: Option<u64>,
 ) {
-    context.state.ledger.record(UsageRecord {
+    context.dispatch.record_usage(UsageRecord {
         model: context.model,
         stream: context.client_stream,
         started_at: context.started_at,
@@ -327,6 +327,7 @@ fn forward_json_inner(context: &MessagesContext<'_, '_>, stats: &mut AttemptStat
         if status != 200 {
             match reauth::handle_non_success(
                 context.state,
+                context.dispatch,
                 &mut retry_state,
                 &mut last,
                 response,
@@ -459,6 +460,7 @@ fn forward_stream_inner(
         if status != 200 {
             match reauth::handle_non_success(
                 context.state,
+                context.dispatch,
                 &mut retry_state,
                 &mut last,
                 response,
