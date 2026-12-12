@@ -1,5 +1,7 @@
 //! Window-level tests for the GPUI Kit console base (#169).
 
+#[path = "common/account_dialog.rs"]
+mod account_dialog;
 mod common;
 
 use std::sync::{Arc, Mutex};
@@ -17,7 +19,7 @@ use um_desktop::account::LoadOutcome;
 use um_desktop::app::pages::Page;
 use um_desktop::app::services::Services;
 use um_desktop::app::theme::{self, shell_background, window_background};
-use um_desktop::app::{ConsoleApp, SettingsFocus};
+use um_desktop::app::ConsoleApp;
 use um_desktop::config::{DesktopConfig, Settings, ThemeMode};
 use um_desktop::gateway::{GatewayState, GatewayStatus, InstancePaths};
 use um_desktop::shell::{ShellAction, ShellEvent};
@@ -30,14 +32,20 @@ fn services(dir: &TempDir, credentials: LoadOutcome) -> Arc<Services> {
         base_url: paths.base_url(7999),
         supervision_log: paths.supervision_log.clone(),
     };
-    Arc::new(Services::new(
+    let services = Arc::new(Services::new(
         paths,
-        None,
-        DesktopConfig::default(),
+        Some(dir.path().join("desktop.json")),
+        DesktopConfig {
+            intro_dismissed: true,
+            ..DesktopConfig::default()
+        },
         credentials,
         Arc::new(Mutex::new(status)),
         Arc::new(Mutex::new(None)),
-    ))
+    ));
+    // 不向任何运行中的网关探测。
+    services.set_port(0);
+    services
 }
 
 fn open_window(
@@ -104,6 +112,7 @@ fn the_six_page_sidebar_navigates_every_page(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn collapsing_the_sidebar_keeps_icons_and_navigation(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
     let dir = TempDir::new("gpui-sidebar");
     let services = services(&dir, LoadOutcome::Missing);
     let (mut window, app, _) = open_window(cx, services, size(px(1060.), px(720.)));
@@ -111,18 +120,25 @@ fn collapsing_the_sidebar_keeps_icons_and_navigation(cx: &mut TestAppContext) {
         window.render_frame(cx);
         let expanded = window.find("console-sidebar");
         assert!(
-            expanded.bounds().size.width >= px(195.) && expanded.bounds().size.width <= px(197.),
-            "展开侧栏保持 196px，实际 {:?}",
+            expanded.bounds().size.width >= px(179.) && expanded.bounds().size.width <= px(181.),
+            "展开侧栏保持 180px，实际 {:?}",
             expanded.bounds().size.width
         );
         window.click("sidebar-toggle", cx);
         assert!(app.read(cx).sidebar_collapsed());
         let collapsed = window.find("console-sidebar");
         assert!(
-            collapsed.bounds().size.width >= px(83.) && collapsed.bounds().size.width <= px(85.),
-            "仅图标侧栏保持 84px，实际 {:?}",
+            collapsed.bounds().size.width >= px(55.) && collapsed.bounds().size.width <= px(57.),
+            "仅图标侧栏保持 56px，实际 {:?}",
             collapsed.bounds().size.width
         );
+        let account = window.find("sidebar-account");
+        assert!(account.visible());
+        assert_eq!(account.label(), Some("登录 UM 账号"));
+        assert!(account.bounds().top() >= window.find("nav-help").bounds().bottom());
+        window.click("sidebar-account", cx);
+        assert!(window.find("login-dialog").visible());
+        window.click("login-close", cx);
         window.click("nav-logs", cx);
         assert_eq!(app.read(cx).page(), Page::Logs);
         assert!(window.find("page-logs").visible());
@@ -148,8 +164,8 @@ fn the_narrow_window_uses_the_icon_rail_and_keeps_the_page_reachable(cx: &mut Te
         window.render_frame(cx);
         let sidebar = window.find("console-sidebar");
         assert!(
-            sidebar.bounds().size.width >= px(83.) && sidebar.bounds().size.width <= px(85.),
-            "540×420 窄窗自动收起为 84px，实际 {:?}",
+            sidebar.bounds().size.width >= px(55.) && sidebar.bounds().size.width <= px(57.),
+            "540×420 窄窗自动收起为 56px，实际 {:?}",
             sidebar.bounds().size.width
         );
         assert!(!app.read(cx).sidebar_collapsed(), "偏好仍为展开");
@@ -265,13 +281,20 @@ fn closing_hides_to_the_tray_and_tray_events_map_to_actions(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-fn a_first_open_shows_not_logged_in_without_opening_a_login(cx: &mut TestAppContext) {
+fn account_dialog_first_open_skip_and_both_entries(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("gpui-first-open");
     let services = services(&dir, LoadOutcome::Missing);
-    let (mut window, app, _) = open_window(cx, services, size(px(1060.), px(720.)));
+    let mut config = services.config_snapshot();
+    config.intro_dismissed = false;
+    services.store_config(&config);
+    let (mut window, app, _) = open_window(cx, services.clone(), size(px(1060.), px(720.)));
     window.update(|window, cx| {
         window.render_frame(cx);
+        assert!(window.find("login-dialog").visible());
+        window.click("login-skip", cx);
+        assert!(services.config_snapshot().intro_dismissed);
+        assert!(window.try_find("login-dialog").is_none());
         let login = window.find("overview-login-dot");
         assert!(login.visible());
         assert_eq!(login.label(), Some("尚未登录"));
@@ -284,8 +307,141 @@ fn a_first_open_shows_not_logged_in_without_opening_a_login(cx: &mut TestAppCont
     });
     window.cx.run_until_parked();
     window.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("login-dialog").visible());
+        assert!(window.try_find("login-skip").is_none());
+        window.click("login-close", cx);
+        window.click("nav-settings", cx);
+        assert!(window.try_find("settings-account-input").is_none());
+        assert!(window.try_find("settings-password-input").is_none());
+        window.click("sidebar-account", cx);
+        assert!(window.find("login-dialog").visible());
+        window.click("login-close", cx);
         assert_eq!(app.read(cx).page(), Page::Settings);
-        assert_eq!(app.read(cx).settings_focus(cx), SettingsFocus::Account);
-        assert!(window.find("settings-account-card").visible());
+    });
+}
+
+#[gpui_kit::test]
+fn account_dialog_keyboard_validation_and_privacy(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("gpui-login-keyboard");
+    let (mut window, _, _) = open_window(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        size(px(540.), px(420.)),
+    );
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        assert!(w
+            .find("login-storage")
+            .label()
+            .unwrap()
+            .contains("本机明文"));
+        w.click("login-submit", cx);
+        assert_eq!(
+            w.find("login-account-error").label(),
+            Some("请输入 UM 账号")
+        );
+        w.click("login-account", cx);
+        w.input("student", cx);
+        w.press("tab", cx);
+        w.press("enter", cx);
+    });
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("login-password-error").label(),
+            Some("请输入 UM 密码")
+        );
+        w.input("fixture-secret", cx);
+        w.click("login-toggle", cx);
+        assert_eq!(w.find("login-password").label(), Some("UM 密码，已显示"));
+        w.click("login-toggle", cx);
+        assert_eq!(w.find("login-password").label(), Some("UM 密码，已隐藏"));
+        w.click("login-remember", cx);
+        assert!(w
+            .find("login-storage")
+            .label()
+            .unwrap()
+            .contains("不保存密码"));
+        w.click("login-submit", cx);
+        assert!(w.find("login-error").label().unwrap().contains("网关"));
+        assert!(!um_desktop::account::credentials_path(dir.path()).exists());
+    });
+}
+
+#[gpui_kit::test]
+fn shell_preferences_and_refresh_survive_reopening(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("shell-preferences");
+    let size = size(px(1060.), px(720.));
+    let (mut window, app, _) = open_window(cx, services(&dir, LoadOutcome::Missing), size);
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-toggle", cx);
+        assert_eq!(
+            window.find("console-status-bar").bounds().size.height,
+            px(28.)
+        );
+        assert_eq!(window.find("status-port").label(), Some("7999"));
+        window.click("status-gateway", cx);
+        assert!(window.find("gateway-details").visible());
+        window.click("gateway-details-close", cx);
+        window.click("status-bar-refresh-toggle", cx);
+        window.click("status-refresh-30", cx);
+        assert_eq!(
+            window.find("status-bar-refresh-toggle").label(),
+            Some("每 30 秒刷新")
+        );
+        app.update(cx, |app, cx| app.refresh_overview_at(1_735_704_000_000, cx));
+    });
+    window.cx.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("status-last-refresh").label(),
+            Some("最近刷新 12:00:00")
+        );
+        window.click("nav-settings", cx);
+        window.click("settings-nav-about", cx);
+        window.render_frame(cx);
+        assert!(window.find("settings-version").visible());
+    });
+    let reopened = services(&dir, LoadOutcome::Missing);
+    let um_desktop::config::LoadOutcome::Loaded(config) =
+        um_desktop::config::load_from(&dir.path().join("desktop.json"))
+    else {
+        panic!("外观偏好未保存")
+    };
+    reopened.store_config(&config);
+    let (mut window, _, _) = open_window(cx, reopened, size);
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("console-sidebar").bounds().size.width, px(56.));
+        assert_eq!(
+            window.find("status-bar-refresh-toggle").label(),
+            Some("每 30 秒刷新")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn keyboard_zoom_changes_logical_size_and_restores_default(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("app-zoom");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let (mut w, _, _) = open_window(cx, svc.clone(), size(px(1060.), px(720.)));
+    w.update(|window, cx| {
+        window.render_frame(cx);
+        let normal = window.rem_size();
+        window.press("ctrl-=", cx);
+        window.render_frame(cx);
+        assert!(window.rem_size() > normal);
+        window.press("ctrl-0", cx);
+        window.render_frame(cx);
+        assert_eq!(window.rem_size(), normal);
     });
 }

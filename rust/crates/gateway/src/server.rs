@@ -267,7 +267,7 @@ impl GatewayServer {
             .and_then(|path| ensure_control_token(path));
         let local_api_key = config.local_api_key.clone();
         let require_local_api_key = !local_api_key.is_empty();
-        let ledger = Arc::new(Ledger::new(config.usage_log.clone()));
+        let ledger = Arc::clone(&proxy.ledger);
         let event_log = Arc::clone(&proxy.event_log);
         let desktop_drain = config.desktop_instance.then(Mutex::<DesktopDrain>::default);
         let state = Arc::new(AppState {
@@ -1378,8 +1378,15 @@ fn handle_post(state: &AppState, request: &Request) -> Response {
                     return GatewayError::invalid_request("visible must be a boolean").response()
                 }
             };
+            let supplied = match (body.get("account"), body.get("password")) {
+                (None, None) => None,
+                (Some(Value::String(name)),Some(Value::String(password)))
+                    if state.config.desktop_instance && !name.trim().is_empty() && !password.is_empty() =>
+                    Some((name.trim().to_owned(), password.to_owned())),
+                _ => return GatewayError::invalid_request("invalid desktop login").response(),
+            };
             match &state.login {
-                Some(login) => Response::json(202, &login.start_explicit(visible)).closing(),
+                Some(login) => Response::json(202, &login.start_desktop_login(visible, supplied)).closing(),
                 None => GatewayError::not_implemented("login_unassembled").response(),
             }
         }
@@ -1577,7 +1584,7 @@ fn local_key_allowed(state: &AppState, request: &Request) -> Result<(), GatewayE
     Ok(())
 }
 
-fn control_allowed(state: &AppState, request: &Request) -> Result<(), GatewayError> {
+pub(crate) fn control_allowed(state: &AppState, request: &Request) -> Result<(), GatewayError> {
     if !is_local_control_request(
         request.peer_ip,
         request.headers.get("Host").unwrap_or_default(),

@@ -46,6 +46,9 @@ impl ModelDispatch<'_> {
     }
 
     pub(crate) fn record_usage(&self, record: UsageRecord<'_>) {
+        self.record_sourced_usage(record, "daily");
+    }
+    pub(crate) fn record_sourced_usage(&self, record: UsageRecord<'_>, source:&str) {
         if let Some(trace) = &self.trace {
             if let Some(ms) = record.first_token_ms {
                 let elapsed = record.started_at.elapsed().as_millis() as i64;
@@ -61,9 +64,9 @@ impl ModelDispatch<'_> {
             trace.events.borrow_mut().sort_by_key(|v| v["at"].as_i64());
             self.state
                 .ledger
-                .record_with_trace(record, &trace.events.borrow());
+                .record_with_trace(record, source, &trace.events.borrow());
         } else {
-            self.state.ledger.record(record);
+            self.state.ledger.record_from(record,source);
         }
     }
 }
