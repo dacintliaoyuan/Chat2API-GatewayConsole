@@ -9,6 +9,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod protection;
+pub(crate) use protection::Operation;
+
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{h_flex, v_flex};
@@ -119,6 +122,8 @@ pub struct OverviewPage {
     sources: OverviewSources,
     /// The page clock; a test pins it with [`Self::refresh_at`].
     now: i64,
+    changed_usage: Option<(std::time::Instant, Vec<crate::usage::Bucket>)>,
+    last_refresh: Option<i64>,
     started: bool,
     reading: bool,
     pending: bool,
@@ -139,6 +144,7 @@ pub struct OverviewPage {
     copy_base: Entity<CopyButton>,
     copy_v1: Entity<CopyButton>,
     access_modal: Entity<AccessModal>,
+    protection: Option<protection::Protection>,
     maintenance_open: bool,
     maintenance_confirm: Option<i32>,
     maintenance_result: Option<String>,
@@ -173,6 +179,8 @@ impl OverviewPage {
             services,
             sources,
             now: chrono::Utc::now().timestamp_millis(),
+            changed_usage: None,
+            last_refresh: None,
             started: false,
             reading: false,
             pending: false,
@@ -193,12 +201,17 @@ impl OverviewPage {
             copy_base,
             copy_v1,
             access_modal,
+            protection: None,
             maintenance_open: false,
             maintenance_confirm: None,
             maintenance_result: None,
             records_open: false,
             records: None,
         }
+    }
+
+    pub(crate) fn last_refresh(&self) -> Option<i64> {
+        self.last_refresh
     }
 
     pub fn services(&self) -> Arc<Services> {
@@ -240,7 +253,7 @@ impl OverviewPage {
                 if due {
                     was_paused = false;
                     ticks = 0;
-                    entity.update(cx, |page, cx| page.refresh_at(page.now, cx));
+                    entity.update(cx, |page, cx| page.refresh_now(cx));
                 } else {
                     ticks = ticks.saturating_add(1);
                 }
@@ -326,8 +339,14 @@ impl OverviewPage {
     }
 
     fn finish_read(&mut self, read: OverviewRead, cx: &mut Context<Self>) {
+        self.last_refresh = Some(read.now);
         self.overview = Some(read.overview);
         self.health = read.health;
+        self.changed_usage = self
+            .usage
+            .as_ref()
+            .filter(|old| old.buckets != read.usage.buckets)
+            .map(|old| (std::time::Instant::now(), old.buckets.clone()));
         self.usage = Some(read.usage);
         self.summary = Some(read.summary);
         self.issues = Some(read.issues);
@@ -336,14 +355,15 @@ impl OverviewPage {
         self.reading = false;
         if self.pending {
             self.pending = false;
-            self.begin_read(read.now, cx);
+            self.begin_read(self.now, cx);
         }
         cx.notify();
     }
 
-    fn restart_gateway(&mut self, cx: &mut Context<Self>) {
+    fn restart_gateway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.restart, RestartState::Confirming { .. }) {
-            self.begin_restart(cx);
+            self.restart = RestartState::Restarting;
+            self.protect(Operation::Restart, window, cx);
             return;
         }
         if matches!(self.restart, RestartState::Restarting) {
@@ -380,46 +400,6 @@ impl OverviewPage {
     fn cancel_restart(&mut self, cx: &mut Context<Self>) {
         self.restart = RestartState::Idle;
         cx.notify();
-    }
-
-    fn begin_restart(&mut self, cx: &mut Context<Self>) {
-        self.restart = RestartState::Restarting;
-        cx.notify();
-        let services = Arc::clone(&self.services);
-        cx.spawn(async move |this, cx| {
-            let supervisor = Arc::clone(&services.supervisor);
-            let gateway = Arc::clone(&services.gateway);
-            let status = cx
-                .background_spawn(async move {
-                    let mut guard = supervisor
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard
-                        .as_mut()
-                        .map(|supervisor| supervisor.restart(StopReason::UserRequested))
-                })
-                .await;
-            let next = match status {
-                None => RestartState::Failed("网关监督不可用，无法重启本机网关".to_string()),
-                Some(status) => {
-                    *gateway
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
-                    if matches!(status.state, GatewayState::Running { .. }) {
-                        RestartState::Idle
-                    } else {
-                        RestartState::Failed(format!("重启失败：{}", status.state.detail()))
-                    }
-                }
-            };
-            this.update(cx, |page, cx| {
-                page.restart = next;
-                page.refresh_now(cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
     fn toggle_maintenance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -506,10 +486,23 @@ impl OverviewPage {
                                     .compact()
                                     .label(label)
                                     .on_click(
-                                        move |_, _, cx| {
+                                        move |_, window, cx| {
                                             if let Some(this) = weak_confirm.upgrade() {
                                                 this.update(cx, |page, cx| {
-                                                    page.execute_maintenance(action, cx)
+                                                    if action.danger() {
+                                                        page.maintenance_confirm = None;
+                                                        page.protect(
+                                                            if action == Action::Stop {
+                                                                Operation::Stop
+                                                            } else {
+                                                                Operation::Restart
+                                                            },
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        page.execute_maintenance(action, cx)
+                                                    }
                                                 });
                                             }
                                         },
@@ -624,12 +617,33 @@ impl OverviewPage {
                             Err(error) => Err(error),
                         },
                         Action::Login => match token {
-                            Ok(token) => auth
-                                .start_visible_login(&base, &token)
-                                .map(|status| status.label),
+                            Ok(token) => {
+                                let status = auth.read_status(&base, &token).ok();
+                                if let Some(current) = status
+                                    .as_ref()
+                                    .filter(|s| s.state == crate::account::AuthState::LoggingIn)
+                                {
+                                    Ok(current.label.clone())
+                                } else {
+                                    let outcome = crate::account::on_demand_login(
+                                        &*auth,
+                                        &base,
+                                        &token,
+                                        status.as_ref(),
+                                    );
+                                    let (message, tone) =
+                                        crate::account::on_demand_message(&outcome);
+                                    if tone == Tone::Bad {
+                                        Err(message)
+                                    } else {
+                                        Ok(message)
+                                    }
+                                }
+                            }
                             Err(error) => Err(error),
                         },
-                        Action::Start | Action::Stop | Action::Restart => {
+                        Action::Stop | Action::Restart => Err("请使用在途请求保护操作".into()),
+                        Action::Start => {
                             let supervisor = Arc::clone(&services.supervisor);
                             let gateway = Arc::clone(&services.gateway);
                             let mut guard = supervisor
@@ -638,21 +652,11 @@ impl OverviewPage {
                             let Some(supervisor) = guard.as_mut() else {
                                 return Err("网关监督不可用".to_string());
                             };
-                            let status = match action {
-                                Action::Start => supervisor.start_or_attach(),
-                                Action::Stop => supervisor.stop(StopReason::UserRequested),
-                                _ => supervisor.restart(StopReason::UserRequested),
-                            };
+                            let status = supervisor.start_or_attach();
                             *gateway
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
-                            let succeeded = match action {
-                                Action::Start | Action::Restart => {
-                                    matches!(status.state, GatewayState::Running { .. })
-                                }
-                                Action::Stop => matches!(status.state, GatewayState::Stopped),
-                                _ => false,
-                            };
+                            let succeeded = matches!(status.state, GatewayState::Running { .. });
                             if succeeded {
                                 Ok(status.state.value().to_string())
                             } else {
@@ -761,14 +765,16 @@ fn health_field<'a>(health: Option<&'a Value>, path: &[&str]) -> Option<&'a Valu
 }
 
 fn pulse_metric(
+    window: &mut Window,
     id: &'static str,
     label: &'static str,
     value: String,
     note: String,
     dot_color: gpui_kit::Hsla,
     mono: SharedString,
-    cx: &App,
+    cx: &mut App,
 ) -> impl IntoElement {
+    let changed = crate::app::theme::highlight(id.into(), &value, window, cx);
     let muted_val = matches!(value.as_str(), "未知" | "暂无");
     v_flex()
         .id(id)
@@ -779,7 +785,11 @@ fn pulse_metric(
         .gap(px(4.))
         .rounded_md()
         .border_1()
-        .border_color(cx.theme().border)
+        .border_color(if changed {
+            cx.theme().primary
+        } else {
+            cx.theme().border
+        })
         .bg(cx.theme().background.opacity(0.45))
         .px(px(12.))
         .py(px(10.))
@@ -896,7 +906,7 @@ fn restart_controls(state: &RestartState, cx: &mut Context<OverviewPage>) -> Any
                     .danger()
                     .compact()
                     .label("重启网关")
-                    .on_click(cx.listener(|this, _, _, cx| this.restart_gateway(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.restart_gateway(window, cx))),
             )
             .into_any_element(),
         RestartState::Confirming { remaining } => v_flex()
@@ -921,7 +931,9 @@ fn restart_controls(state: &RestartState, cx: &mut Context<OverviewPage>) -> Any
                             .danger()
                             .compact()
                             .label("确认重启")
-                            .on_click(cx.listener(|this, _, _, cx| this.restart_gateway(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.restart_gateway(window, cx)),
+                            ),
                     )
                     .child(
                         Button::new("overview-restart-cancel-button")
@@ -961,7 +973,9 @@ fn restart_controls(state: &RestartState, cx: &mut Context<OverviewPage>) -> Any
                             .danger()
                             .compact()
                             .label("重启网关")
-                            .on_click(cx.listener(|this, _, _, cx| this.restart_gateway(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.restart_gateway(window, cx)),
+                            ),
                     ),
             )
             .into_any_element(),
@@ -1297,9 +1311,27 @@ impl Render for OverviewPage {
                     )),
             );
 
+        let mut plotted = usage_buckets.clone();
+        if let Some((started, old)) = &self.changed_usage {
+            let t = crate::app::theme::progress(Some(*started), 200, window, cx);
+            if t < 1. {
+                for bucket in &mut plotted {
+                    if let Some(prev) = old.iter().find(|b| b.label == bucket.label) {
+                        for (val, from) in [
+                            (&mut bucket.token_count, prev.token_count),
+                            (&mut bucket.request_count, prev.request_count),
+                        ] {
+                            if let (Some(v), Some(a)) = (val, from) {
+                                *v = (a as f64 + (*v as f64 - a as f64) * t as f64).round() as i64;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let chart = UsageChart::new(
             "overview-chart",
-            usage_buckets.clone(),
+            plotted,
             self.metric,
             self.mode,
             self.pinned,
@@ -1348,9 +1380,11 @@ impl Render for OverviewPage {
             .min_w_0()
             .min_h_0()
             .child(
-                div().px_5().pt_4().pb_2().child(
-                    PageHeader::new("page-overview-header", "总览").actions(header_actions),
-                ),
+                div()
+                    .px_5()
+                    .pt_4()
+                    .pb_2()
+                    .child(PageHeader::new("page-overview-header", "总览").actions(header_actions)),
             )
             .child(
                 div()
@@ -1448,6 +1482,7 @@ impl Render for OverviewPage {
                                                 .gap_2()
                                                 .flex_wrap()
                                                 .child(pulse_metric(
+                                                    window,
                                                     "overview-pulse-inflight",
                                                     "在途并发",
                                                     pulse_inflight,
@@ -1457,6 +1492,7 @@ impl Render for OverviewPage {
                                                     cx,
                                                 ))
                                                 .child(pulse_metric(
+                                                    window,
                                                     "overview-pulse-first-token",
                                                     "最近首字耗时",
                                                     pulse_first_token,
@@ -1466,6 +1502,7 @@ impl Render for OverviewPage {
                                                     cx,
                                                 ))
                                                 .child(pulse_metric(
+                                                    window,
                                                     "overview-pulse-speed",
                                                     "整次平均输出速率",
                                                     pulse_speed,
@@ -1481,6 +1518,7 @@ impl Render for OverviewPage {
                                                 .gap_2()
                                                 .flex_wrap()
                                                 .child(pulse_metric(
+                                                    window,
                                                     "overview-pulse-recovery",
                                                     "自动重登",
                                                     recovery,
@@ -1490,6 +1528,7 @@ impl Render for OverviewPage {
                                                     cx,
                                                 ))
                                                 .child(pulse_metric(
+                                                    window,
                                                     "overview-pulse-watch",
                                                     "自动重登检查",
                                                     watch,
@@ -1499,6 +1538,7 @@ impl Render for OverviewPage {
                                                     cx,
                                                 ))
                                                 .child(pulse_metric(
+                                                    window,
                                                     "overview-pulse-queue",
                                                     "排队等待",
                                                     "暂无".to_string(),
@@ -1537,37 +1577,36 @@ impl Render for OverviewPage {
                                 )
                             })
                             .when(!loading, |this| {
-                                this.child(chart)
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .flex_wrap()
-                                            .child(
+                                this.child(chart).child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .id("overview-chart-readout")
+                                                .test_support()
+                                                .aria_label(chart_readout.clone())
+                                                .font_family(mono.clone())
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(chart_readout),
+                                        )
+                                        .when_some(pinned_readout, |this, pinned| {
+                                            this.child(
                                                 div()
-                                                    .id("overview-chart-readout")
+                                                    .id("overview-chart-pinned")
                                                     .test_support()
-                                                    .aria_label(chart_readout.clone())
+                                                    .aria_label(pinned.clone())
                                                     .font_family(mono.clone())
                                                     .text_xs()
-                                                    .text_color(muted)
-                                                    .child(chart_readout),
+                                                    .text_color(cx.theme().primary)
+                                                    .child(pinned),
                                             )
-                                            .when_some(pinned_readout, |this, pinned| {
-                                                this.child(
-                                                    div()
-                                                        .id("overview-chart-pinned")
-                                                        .test_support()
-                                                        .aria_label(pinned.clone())
-                                                        .font_family(mono.clone())
-                                                        .text_xs()
-                                                        .text_color(cx.theme().primary)
-                                                        .child(pinned),
-                                                )
-                                            }),
-                                    )
+                                        }),
+                                )
                             })
                             .when_some(usage_message, |this, message| {
                                 this.child(

@@ -267,7 +267,7 @@ impl GatewayServer {
             .and_then(|path| ensure_control_token(path));
         let local_api_key = config.local_api_key.clone();
         let require_local_api_key = !local_api_key.is_empty();
-        let ledger = Arc::new(Ledger::new(config.usage_log.clone()));
+        let ledger = Arc::clone(&proxy.ledger);
         let event_log = Arc::clone(&proxy.event_log);
         let desktop_drain = config.desktop_instance.then(Mutex::<DesktopDrain>::default);
         let state = Arc::new(AppState {
@@ -511,9 +511,12 @@ impl std::fmt::Display for ServerError {
 
 impl std::error::Error for ServerError {}
 
+mod desktop_trace;
+
 /// Request-scoped upstream admission. A successful trial only releases its
 /// slot after dispatch has delivered the response to the client.
 pub(crate) struct ModelDispatch<'a> {
+    trace: Option<desktop_trace::DesktopTrace>,
     state: &'a AppState,
     request: &'a Request,
     client: Option<TcpStream>,
@@ -532,6 +535,9 @@ impl<'a> ModelDispatch<'a> {
         Self {
             state,
             request,
+            trace: (state.config.desktop_instance && state.config.role == Role::Local
+                && request.method == "POST" && is_model_path(request.path()))
+                .then(desktop_trace::DesktopTrace::start),
             client,
             permit: std::cell::RefCell::new(None),
             sent: std::cell::Cell::new(false),
@@ -556,7 +562,7 @@ impl<'a> ModelDispatch<'a> {
             _ => 0,
         };
         let started = Instant::now();
-        let result = recovery.admit(&self.request.request_id, bytes, deadline, || self.cancelled());
+        let result = recovery.admit(&self.request.request_id, bytes, deadline, || self.cancelled(), || self.mark("queued"));
         self.waiting.set(self.waiting.get() + started.elapsed());
         let error = match result {
             Ok(permit) => {
@@ -1372,8 +1378,15 @@ fn handle_post(state: &AppState, request: &Request) -> Response {
                     return GatewayError::invalid_request("visible must be a boolean").response()
                 }
             };
+            let supplied = match (body.get("account"), body.get("password")) {
+                (None, None) => None,
+                (Some(Value::String(name)),Some(Value::String(password)))
+                    if state.config.desktop_instance && !name.trim().is_empty() && !password.is_empty() =>
+                    Some((name.trim().to_owned(), password.to_owned())),
+                _ => return GatewayError::invalid_request("invalid desktop login").response(),
+            };
             match &state.login {
-                Some(login) => Response::json(202, &login.start_explicit(visible)).closing(),
+                Some(login) => Response::json(202, &login.start_desktop_login(visible, supplied)).closing(),
                 None => GatewayError::not_implemented("login_unassembled").response(),
             }
         }
@@ -1571,7 +1584,7 @@ fn local_key_allowed(state: &AppState, request: &Request) -> Result<(), GatewayE
     Ok(())
 }
 
-fn control_allowed(state: &AppState, request: &Request) -> Result<(), GatewayError> {
+pub(crate) fn control_allowed(state: &AppState, request: &Request) -> Result<(), GatewayError> {
     if !is_local_control_request(
         request.peer_ip,
         request.headers.get("Host").unwrap_or_default(),

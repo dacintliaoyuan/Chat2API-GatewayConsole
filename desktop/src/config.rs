@@ -62,6 +62,7 @@ impl AutoRefresh {
 pub enum TimeRange {
     #[default]
     Today,
+    Yesterday,
     Day,
     Week,
     Month,
@@ -72,6 +73,7 @@ impl TimeRange {
     pub fn index(self) -> i32 {
         match self {
             Self::Today => 0,
+            Self::Yesterday => 5,
             Self::Day => 1,
             Self::Week => 2,
             Self::Month => 3,
@@ -85,6 +87,7 @@ impl TimeRange {
             2 => Self::Week,
             3 => Self::Month,
             4 => Self::All,
+            5 => Self::Yesterday,
             _ => Self::Today,
         }
     }
@@ -92,6 +95,7 @@ impl TimeRange {
     pub fn key(self) -> &'static str {
         match self {
             Self::Today => "today",
+            Self::Yesterday => "yesterday",
             Self::Day => "24h",
             Self::Week => "7d",
             Self::Month => "30d",
@@ -102,6 +106,7 @@ impl TimeRange {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "today" => Some(Self::Today),
+            "yesterday" => Some(Self::Yesterday),
             "24h" => Some(Self::Day),
             "7d" => Some(Self::Week),
             "30d" => Some(Self::Month),
@@ -123,6 +128,7 @@ pub enum RequestResult {
     ClientDisconnected,
     Cancelled,
     Unknown,
+    Retried,
 }
 
 impl RequestResult {
@@ -135,6 +141,7 @@ impl RequestResult {
             Self::ClientDisconnected => 4,
             Self::Cancelled => 5,
             Self::Unknown => 6,
+            Self::Retried => 7,
         }
     }
 
@@ -146,6 +153,7 @@ impl RequestResult {
             4 => Self::ClientDisconnected,
             5 => Self::Cancelled,
             6 => Self::Unknown,
+            7 => Self::Retried,
             _ => Self::All,
         }
     }
@@ -159,6 +167,7 @@ impl RequestResult {
             Self::ClientDisconnected => "client_disconnected",
             Self::Cancelled => "cancelled",
             Self::Unknown => "unknown",
+            Self::Retried => "retried",
         }
     }
 
@@ -171,6 +180,7 @@ impl RequestResult {
             "client_disconnected" => Some(Self::ClientDisconnected),
             "cancelled" => Some(Self::Cancelled),
             "unknown" => Some(Self::Unknown),
+            "retried" => Some(Self::Retried),
             _ => None,
         }
     }
@@ -442,9 +452,33 @@ impl MotionPreference {
     }
 }
 
+pub const ZOOM_LEVELS: [u16; 5] = [90, 100, 110, 125, 150];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Zoom(u16);
+impl Default for Zoom {
+    fn default() -> Self {
+        Self(100)
+    }
+}
+impl Zoom {
+    pub fn new(percent: u16) -> Option<Self> {
+        ZOOM_LEVELS.contains(&percent).then_some(Self(percent))
+    }
+    pub fn percent(self) -> u16 {
+        self.0
+    }
+    pub fn step(self, direction: i32) -> Self {
+        let index = ZOOM_LEVELS.iter().position(|&p| p == self.0).unwrap_or(1);
+        Self(ZOOM_LEVELS[(index as i32 + direction).clamp(0, 4) as usize])
+    }
+}
+
 /// Every page setting that survives a restart.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Settings {
+    pub compact: bool,
+    pub zoom: Zoom,
     pub auto_refresh: AutoRefresh,
     pub usage_range: TimeRange,
     pub request_range: TimeRange,
@@ -637,6 +671,27 @@ fn parse_settings(body: &Value) -> (Settings, Vec<String>) {
     let mut settings = Settings::default();
     let mut warnings = Vec::new();
 
+    if let Some(value) = body.get("compact") {
+        if let Some(v) = value.as_bool() {
+            settings.compact = v;
+        } else {
+            warnings.push(invalid_setting("compact", "布尔值", "标准"));
+        }
+    }
+    if let Some(value) = body.get("zoom_percent") {
+        match value
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .and_then(Zoom::new)
+        {
+            Some(v) => settings.zoom = v,
+            None => warnings.push(invalid_setting(
+                "zoom_percent",
+                "90、100、110、125、150",
+                "100%",
+            )),
+        }
+    }
     if let Some(value) = body.get("auto_refresh") {
         match value
             .as_i64()
@@ -817,6 +872,8 @@ pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
         "intro_dismissed": config.intro_dismissed,
         "theme": config.theme.key(),
         "auto_refresh": settings.auto_refresh.seconds(),
+        "compact":settings.compact,
+        "zoom_percent":settings.zoom.percent(),
         "usage_range": settings.usage_range.key(),
         "request_range": settings.request_range.key(),
         "request_result": settings.request_result.key(),

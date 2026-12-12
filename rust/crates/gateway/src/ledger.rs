@@ -291,6 +291,7 @@ pub fn mark_first_token(started_at: Instant, first_token_ms: &mut Option<u64>) {
 
 /// The append-only share ledger.
 pub struct Ledger {
+    desktop: bool,
     path: Option<PathBuf>,
     disabled: AtomicBool,
     lock: Mutex<()>,
@@ -298,12 +299,19 @@ pub struct Ledger {
 
 impl Ledger {
     pub fn new(path: Option<PathBuf>) -> Self {
+        Self::for_gateway(path, false)
+    }
+
+    pub(crate) fn for_gateway(path: Option<PathBuf>, desktop: bool) -> Self {
         Self {
+            desktop,
             path,
             disabled: AtomicBool::new(false),
             lock: Mutex::new(()),
         }
     }
+
+    pub(crate) fn is_desktop(&self) -> bool { self.desktop }
 
     pub fn disabled(&self) -> bool {
         self.disabled.load(Ordering::SeqCst)
@@ -311,6 +319,14 @@ impl Ledger {
 
     /// Append one row; a failure disables accounting and never blocks.
     pub fn record(&self, record: UsageRecord<'_>) {
+        self.record_from(record, "daily");
+    }
+
+    pub(crate) fn record_from(&self, record: UsageRecord<'_>, source: &str) {
+        self.record_with_trace(record,source,&[]);
+    }
+
+    pub(crate) fn record_with_trace(&self, record: UsageRecord<'_>, source:&str, trace:&[Value]) {
         if self.disabled.load(Ordering::SeqCst) {
             return;
         }
@@ -354,6 +370,12 @@ impl Ledger {
             "request_id": record.request_id,
             "attribution": record.attribution,
         });
+        if self.desktop {
+            row["request_source"] = json!(source);
+            if !trace.is_empty() {
+                row["desktop_trace"] = json!(trace);
+            }
+        }
         if let Some(first_token_ms) = record.first_token_ms {
             row["first_token_ms"] = json!(first_token_ms);
         }

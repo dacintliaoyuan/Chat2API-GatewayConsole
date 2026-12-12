@@ -32,6 +32,8 @@ fn assert_default_settings(settings: &Settings) {
 
 fn non_default_settings() -> Settings {
     Settings {
+        compact:true,
+        zoom:um_desktop::config::Zoom::new(125).unwrap(),
         auto_refresh: AutoRefresh::Fifteen,
         usage_range: TimeRange::Month,
         request_range: TimeRange::Week,

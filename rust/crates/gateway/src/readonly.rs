@@ -424,6 +424,7 @@ pub struct ProxyState {
     local_recovery: bool,
     bearer_rejection: Mutex<Option<BearerRejection>>,
     verified_bearers: Mutex<VecDeque<VerifiedBearer>>,
+    pub(crate) ledger: Arc<crate::ledger::Ledger>,
     pub(crate) event_log: Arc<EventLog>,
     api_key: Mutex<Option<String>>,
     api_key_rejected: AtomicBool,
@@ -469,6 +470,10 @@ impl ProxyState {
             local_recovery: config.role == Role::Local,
             bearer_rejection: Mutex::new(None),
             verified_bearers: Mutex::new(VecDeque::new()),
+            ledger: Arc::new(crate::ledger::Ledger::for_gateway(
+                config.usage_log.clone(),
+                config.desktop_instance,
+            )),
             event_log: Arc::new(EventLog::new(config.service_log.clone())),
             api_key: Mutex::new(None),
             api_key_rejected: AtomicBool::new(false),
@@ -1388,6 +1393,7 @@ impl ProxyState {
         input_chars: i64,
         max_tokens: i64,
     ) -> crate::admin::ProbeCall {
+        let started_at=std::time::Instant::now();
         let credential = self.upstream_credential();
         let content = format!(
             "The user message below contains numbered anchor lines. Reply with ONLY the text of the FINAL anchor line, verbatim, nothing else.\n\n{}anchor-{input_chars}",
@@ -1430,9 +1436,18 @@ impl ProxyState {
                 };
             }
         }
+        let body:Value=serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        if self.ledger.is_desktop() {
+            self.ledger.record_from(crate::ledger::UsageRecord{
+                model:model_id, stream:false, started_at, usage:body.get("usage"),
+                input_estimate:crate::ledger::estimate_tokens(&content),
+                output_estimate:body["choices"][0]["message"]["content"].as_str().map(crate::ledger::estimate_tokens).unwrap_or(0),
+                status:if response.status==200 {"ok"}else{"failed"},protocol:Some("chat"),key_id:None,
+                request_id:Some(&crate::chat::random_request_id()),attribution:"absent",first_token_ms:None,
+            },"context_probe");
+        }
         crate::admin::ProbeCall::Response {
-            status: response.status,
-            body: serde_json::from_slice(&response.body).unwrap_or(Value::Null),
+            status: response.status, body,
         }
     }
 }

@@ -2,10 +2,12 @@
 //! services. Later tickets replace the placeholder page bodies only.
 
 pub mod components;
+mod login;
 pub mod notify;
 pub mod pages;
 pub mod services;
 pub mod shell;
+mod status;
 pub mod theme;
 
 use std::sync::Arc;
@@ -20,8 +22,7 @@ use gpui_kit::{
 };
 
 use crate::account::{AuthAdmin as _, AuthStatus, HttpAuthAdmin};
-use crate::config::{self, AutoRefresh, RequestResult, SidebarMode, TimeRange};
-use crate::gateway::StopReason;
+use crate::config::{self, RequestResult, SidebarMode, TimeRange};
 use crate::shell::{ShellAction, ShellEvent, ShellState};
 use pages::{HelpPage, LogsPage, ModelsPage, OverviewPage, Page, RequestsPage, SettingsPage};
 use services::Services;
@@ -32,13 +33,6 @@ use shell::Sidebar;
 pub struct RequestPreset {
     pub result: RequestResult,
     pub range: TimeRange,
-}
-
-/// Where the settings page should put its initial focus.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsFocus {
-    None,
-    Account,
 }
 
 /// One appearance change the settings page made.
@@ -53,7 +47,17 @@ pub enum SettingsEvent {
 pub struct ConsoleApp {
     services: Arc<Services>,
     page: Page,
+    login: Option<login::Dialog>,
+    login_result: Option<String>,
+    signed_in: bool,
+    pub(super) auth_status: Option<AuthStatus>,
+    login_generation: u64,
+    account_menu: bool,
+    page_changed: Option<std::time::Instant>,
+    rail_changed: Option<std::time::Instant>,
     sidebar_collapsed: bool,
+    popup: Option<status::Popup>,
+    save_error: Option<String>,
     pages: Vec<AnyView>,
     _overview: gpui_kit::Entity<OverviewPage>,
     requests: gpui_kit::Entity<RequestsPage>,
@@ -89,9 +93,19 @@ impl ConsoleApp {
 
         let sidebar_collapsed = config.settings.sidebar == crate::config::SidebarMode::IconsOnly;
         let mut app = Self {
+            login: None,
+            login_result: None,
+            signed_in: false,
+            auth_status: None,
+            login_generation: 0,
+            account_menu: false,
             services,
             page: Page::Overview,
+            page_changed: None,
+            rail_changed: None,
             sidebar_collapsed,
+            popup: None,
+            save_error: None,
             pages,
             _overview: overview.clone(),
             requests,
@@ -104,12 +118,21 @@ impl ConsoleApp {
             _subscriptions: Vec::new(),
         };
 
+        app._subscriptions
+            .push(cx.observe(&overview, |_, _, cx| cx.notify()));
+        let first = crate::account::intro_visible(
+            config.intro_dismissed,
+            &app.services.credentials.lock().unwrap(),
+        );
+        if first {
+            app.open_login(true, window, cx);
+        }
         let configure = cx.subscribe_in(
             &overview,
             window,
             |this, _, event: &pages::overview::PageEvent, window, cx| match event {
                 pages::overview::PageEvent::ConfigureAccount => {
-                    this.navigate_to_settings(SettingsFocus::Account, window, cx);
+                    this.open_login(false, window, cx);
                 }
                 pages::overview::PageEvent::OpenRequests(preset) => {
                     this.navigate_to_requests(Some(*preset), window, cx);
@@ -122,6 +145,7 @@ impl ConsoleApp {
             &settings_page,
             window,
             |this, _, event: &SettingsEvent, _window, cx| {
+                theme::apply_metrics(&this.services.config_snapshot(), _window, cx);
                 if let SettingsEvent::SidebarMode(mode) = event {
                     this.sidebar_collapsed = *mode == SidebarMode::IconsOnly;
                 }
@@ -129,6 +153,22 @@ impl ConsoleApp {
             },
         );
         app._subscriptions.push(settings_events);
+        app._subscriptions
+            .push(cx.observe_keystrokes(|this, event, window, cx| {
+                let key = &event.keystroke;
+                if !key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
+                    return;
+                }
+                let mut cfg = this.services.config_snapshot();
+                cfg.settings.zoom = match key.key.as_str() {
+                    "=" | "+" | "add" => cfg.settings.zoom.step(1),
+                    "-" | "subtract" => cfg.settings.zoom.step(-1),
+                    "0" => Default::default(),
+                    _ => return,
+                };
+                theme::apply_metrics(&cfg, window, cx);
+                this.persist_preferences(cfg, cx);
+            }));
 
         let weak = cx.entity().downgrade();
         let appearance = window.observe_window_appearance(move |window, cx| {
@@ -136,7 +176,7 @@ impl ConsoleApp {
                 this.update(cx, |this, cx| {
                     let config = this.services.config_snapshot();
                     if config.theme == crate::config::ThemeMode::System {
-                        theme::apply_theme_mode(config.theme, Some(window), cx);
+                        theme::apply_appearance(&config, window, cx);
                     }
                 });
             }
@@ -180,6 +220,9 @@ impl ConsoleApp {
     }
 
     fn set_page_inner(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page_changed = Some(std::time::Instant::now());
+        }
         self.page = page;
         self.services.bump_refresh();
         // The settings page is constructed before the supervised gateway has
@@ -220,42 +263,25 @@ impl ConsoleApp {
         self.set_page(Page::Requests, window, cx);
     }
 
-    pub fn navigate_to_settings(
-        &mut self,
-        focus: SettingsFocus,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.settings.update(cx, |page, cx| match focus {
-            SettingsFocus::None => {}
-            SettingsFocus::Account => page.focus_account(cx),
-        });
-        self.set_page(Page::Settings, window, cx);
-    }
-
     pub fn toggle_sidebar(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_sidebar_inner(cx);
     }
 
     fn toggle_sidebar_inner(&mut self, cx: &mut Context<Self>) {
+        let mut config = self.services.config_snapshot();
+        self.rail_changed = Some(std::time::Instant::now());
         self.sidebar_collapsed = !self.sidebar_collapsed;
-        cx.notify();
+        config.settings.sidebar = if self.sidebar_collapsed {
+            SidebarMode::IconsOnly
+        } else {
+            SidebarMode::Expanded
+        };
+        self.persist_preferences(config, cx);
     }
 
-    fn cycle_auto_refresh(&mut self, cx: &mut Context<Self>) {
-        let mut config = self.services.config_snapshot();
-        config.settings.auto_refresh = match config.settings.auto_refresh {
-            AutoRefresh::Five => AutoRefresh::Fifteen,
-            AutoRefresh::Fifteen => AutoRefresh::Thirty,
-            AutoRefresh::Thirty => AutoRefresh::Sixty,
-            AutoRefresh::Sixty => AutoRefresh::Off,
-            AutoRefresh::Off => AutoRefresh::Five,
-        };
-        if let Some(path) = self.services.config_path.as_deref() {
-            let _ = config::save_to(path, &config);
-        }
-        self.services.store_config(&config);
-        self.services.bump_refresh();
+    fn persist_preferences(&mut self, config: config::DesktopConfig, cx: &mut Context<Self>) {
+        self.save_error = self.services.save_config(&config).err();
+        self.settings.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
@@ -287,10 +313,6 @@ impl ConsoleApp {
         }
     }
 
-    pub fn settings_focus(&self, cx: &App) -> SettingsFocus {
-        self.settings.read(cx).focus()
-    }
-
     /// The close/show/quit side effects for one shell event.
     pub fn handle_shell_event(
         &mut self,
@@ -298,6 +320,10 @@ impl ConsoleApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ShellAction {
+        if matches!(event, ShellEvent::TrayQuit) {
+            self.request_quit(_window, cx);
+            return ShellAction::Quit;
+        }
         let action = self.shell_action(event);
         self.apply_shell_pause(action);
         match action {
@@ -309,37 +335,18 @@ impl ConsoleApp {
                 cx.activate(true);
                 native_window_visibility(true);
             }
-            ShellAction::Quit => self.request_quit(cx),
+            ShellAction::Quit => self.request_quit(_window, cx),
         }
         action
     }
 
-    /// Stops this instance's gateway before quitting the app.
-    pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+    fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shell.quitting() {
             return;
         }
-        let supervisor = Arc::clone(&self.services.supervisor);
-        let status = Arc::clone(&self.services.gateway);
-        cx.spawn(async move |this, cx| {
-            let stopped = cx
-                .background_spawn(async move {
-                    let mut guard = supervisor
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard
-                        .as_mut()
-                        .map(|supervisor| supervisor.stop(StopReason::UserRequested))
-                })
-                .await;
-            if let Some(stopped) = stopped {
-                *status
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = stopped;
-            }
-            this.update(cx, |_, cx| cx.quit()).ok();
-        })
-        .detach();
+        self._overview.update(cx, |page, cx| {
+            page.protect(pages::overview::Operation::Quit, window, cx)
+        });
     }
 
     /// Posts one auth notification when the hidden window needs the operator.
@@ -351,14 +358,19 @@ impl ConsoleApp {
         &mut self,
         auth: &AuthStatus,
         paused: bool,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) -> Option<notify::Notification> {
+        self.auth_status = Some(auth.clone());
+        self.signed_in = auth.state == crate::account::AuthState::Valid;
+        self.settings
+            .update(cx, |page, cx| page.accept_status(auth, cx));
+        cx.notify();
         let notification = self.notifications.update(auth, paused)?;
         cx.show_system_notification(notification.system());
         Some(notification)
     }
 
-    /// Polls the auth state at a low frequency while the window is hidden.
+    /// Share one status snapshot between the shell, settings and tray.
     fn start_notifications(&mut self, cx: &mut Context<Self>) {
         let services = Arc::clone(&self.services);
         cx.spawn(async move |this, cx| loop {
@@ -366,23 +378,35 @@ impl ConsoleApp {
             let Some(entity) = this.upgrade() else {
                 break;
             };
-            if !services.paused() {
-                continue;
-            }
+
+            let generation = entity.update(cx, |app, _| app.login_generation);
             let token = match services.control_token() {
                 Ok(token) => token,
                 Err(_) => continue,
             };
             let base = services.base_url();
+            let base_at_read = base.clone();
             let auth = HttpAuthAdmin::new();
             let read = cx
                 .background_spawn(async move { auth.read_status(&base, &token) })
                 .await;
-            let Ok(status) = read else {
-                continue;
-            };
             let _ = entity.update(cx, |app, cx| {
-                app.handle_auth_notification(&status, true, cx);
+                if app.login_generation != generation
+                    || services.base_url() != base_at_read
+                    || app.login.is_some()
+                {
+                    return;
+                }
+                match read {
+                    Ok(status) => {
+                        app.handle_auth_notification(&status, services.paused(), cx);
+                    }
+                    Err(_) => {
+                        app.auth_status = None;
+                        app.signed_in = false;
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();
@@ -433,7 +457,7 @@ impl ConsoleApp {
                     });
                 }
                 crate::tray::QUIT => {
-                    this.update(cx, |this, cx| this.request_quit(cx));
+                    this.update(cx, |this, cx| this.request_quit(window, cx));
                 }
                 _ => {}
             });
@@ -476,6 +500,8 @@ fn native_window_visibility(_visible: bool) {}
 impl Render for ConsoleApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let collapsed = self.effective_collapsed(window);
+        let opacity = theme::progress(self.page_changed, 150, window, cx);
+        let rail = theme::progress(self.rail_changed, 180, window, cx);
         let config = self.services.config_snapshot();
         let surface = theme::shell_surface(&config, cx);
         let weak = cx.entity().downgrade();
@@ -491,50 +517,68 @@ impl Render for ConsoleApp {
             }
         };
 
-        let weak = cx.entity().downgrade();
-        let on_cycle_refresh = move |_window: &mut Window, cx: &mut App| {
-            if let Some(this) = weak.upgrade() {
-                this.update(cx, |this, cx| this.cycle_auto_refresh(cx));
-            }
-        };
-        let gw_status = self
-            .services
-            .gateway
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-
         v_flex()
             .id("console-root")
+            .relative()
             .test_support()
             .size_full()
             .min_w_0()
             .min_h_0()
             .bg(surface)
             .child(shell::render_title_bar(collapsed, surface, on_toggle, cx))
+            .children(self.login_banner(cx))
             .child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .items_stretch()
-                    .child(Sidebar::new(self.page, collapsed, surface).on_select(on_select))
+                    .child(
+                        Sidebar::new(self.page, collapsed, surface)
+                            .transition(rail)
+                            .on_select(on_select)
+                            .account(self.account_entry(collapsed, cx)),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
                             .bg(surface)
+                            .opacity(opacity)
                             .child(self.pages[self.page.index()].clone()),
                     ),
             )
-            .child(shell::render_status_bar(
-                gw_status.state,
-                gw_status.port,
-                config.settings.auto_refresh,
-                self.page,
-                on_cycle_refresh,
-                cx,
-            ))
+            .child(self.status_bar(config.settings.auto_refresh, window, cx))
+            .children(self.status_popup(cx))
+            .when_some(self.login_result.as_ref(), |root, msg| {
+                root.child(
+                    h_flex()
+                        .gap_2()
+                        .px_3()
+                        .child(
+                            div()
+                                .id("login-result")
+                                .test_support()
+                                .aria_label(msg.clone())
+                                .text_sm()
+                                .child(msg.clone()),
+                        )
+                        .child(
+                            gpui_kit::component::button::Button::new("login-result-close")
+                                .label("关闭")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.login_result = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when(self.account_menu, |root| {
+                root.child(self.render_account_menu(cx))
+            })
+            .when_some(self.login.as_ref(), |root, dialog| {
+                root.child(dialog.render(window, cx))
+            })
     }
 }

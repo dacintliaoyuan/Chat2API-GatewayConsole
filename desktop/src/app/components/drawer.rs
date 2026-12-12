@@ -22,6 +22,8 @@ use gpui_kit::{
 
 #[derive(IntoElement)]
 pub struct Drawer {
+    opened: Option<std::time::Instant>,
+    exit: Option<std::time::Instant>,
     id: SharedString,
     title: SharedString,
     on_close: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
@@ -29,8 +31,15 @@ pub struct Drawer {
 }
 
 impl Drawer {
+    pub fn opened(mut self, at: std::time::Instant, exit: Option<std::time::Instant>) -> Self {
+        self.opened = Some(at);
+        self.exit = exit;
+        self
+    }
     pub fn new(id: impl Into<SharedString>, title: impl Into<SharedString>) -> Self {
         Self {
+            opened: None,
+            exit: None,
             id: id.into(),
             title: title.into(),
             on_close: Rc::new(|_, _, _| {}),
@@ -55,6 +64,11 @@ impl ParentElement for Drawer {
 
 impl RenderOnce for Drawer {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = if self.exit.is_some() {
+            1. - crate::app::theme::progress(self.exit, 200, _window, cx)
+        } else {
+            crate::app::theme::progress(self.opened, 200, _window, cx)
+        };
         let on_overlay_close = self.on_close.clone();
         let on_button_close = self.on_close.clone();
         let close_id = format!("{}-close", self.id);
@@ -71,15 +85,20 @@ impl RenderOnce for Drawer {
                     .test_support()
                     .absolute()
                     .inset_0()
-                    .bg(gpui_kit::black().opacity(0.28))
-                    .on_click(move |event, window, cx| on_overlay_close(event, window, cx)),
+                    .bg(gpui_kit::black().opacity(0.28 * t))
+                    .when(self.exit.is_none(), |s| {
+                        s.on_click(move |event, window, cx| on_overlay_close(event, window, cx))
+                    }),
             )
             .child(
                 v_flex()
                     .relative()
-                    .occlude()
+                    .opacity(t)
+                    .when(self.exit.is_none(), |s| s.occlude())
                     .h_full()
-                    .w(px(430.))
+                    // Keep the close button anchored at the right edge while
+                    // the leading edge of the drawer slides into view.
+                    .w(px(382. + 48. * t))
                     .max_w(relative(0.92))
                     .bg(cx.theme().tokens.background)
                     .border_l_1()

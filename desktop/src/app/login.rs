@@ -1,0 +1,610 @@
+//! 账号入口和登录窗口由壳层持有，跨页使用同一轮登录。
+use super::{ConsoleApp, Page};
+use crate::account::{self, AuthAdmin as _, AuthState, Credentials, HttpAuthAdmin};
+use crate::account::{AccountForm, FormError, LoadOutcome};
+use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::{
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    tooltip::Tooltip,
+    v_flex, ActiveTheme as _, Icon, IconName,
+};
+use gpui_kit::component::{
+    checkbox::Checkbox,
+    input::{Input, InputEvent, InputState},
+};
+use gpui_kit::prelude::*;
+use gpui_kit::{div, px, Context, IntoElement, TestSupportExt as _, Window};
+use gpui_kit::{Entity, Subscription};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+pub(super) struct Dialog {
+    opened: std::time::Instant,
+    first: bool,
+    progress: Option<String>,
+    cancel: Arc<AtomicBool>,
+    account: Entity<InputState>,
+    password: Entity<InputState>,
+    masked: bool,
+    remember: bool,
+    field: Option<FormError>,
+    error: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ConsoleApp {
+    pub(super) fn open_login(&mut self, first: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.login_generation = self.login_generation.wrapping_add(1);
+        self.account_menu = false;
+        self.login_result = None;
+        let saved = self.saved_name().unwrap_or_default();
+        let account = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("UM 账号")
+                .default_value(saved)
+        });
+        let password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("UM 密码")
+                .masked(true)
+        });
+        let subscriptions = [&account, &password]
+            .into_iter()
+            .map(|input| {
+                cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.submit_login(cx);
+                    } else if matches!(event, InputEvent::Change) {
+                        if let Some(dialog) = this.login.as_mut() {
+                            dialog.field = None;
+                            dialog.error = None;
+                            cx.notify();
+                        }
+                    }
+                })
+            })
+            .collect();
+        account.update(cx, |input, cx| input.focus(window, cx));
+        self.login = Some(Dialog {
+            opened: std::time::Instant::now(),
+            first,
+            progress: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            account,
+            password,
+            masked: true,
+            remember: true,
+            field: None,
+            error: None,
+            _subscriptions: subscriptions,
+        });
+        cx.notify();
+    }
+
+    fn saved_name(&self) -> Option<String> {
+        match &*self.services.credentials.lock().unwrap() {
+            LoadOutcome::Loaded(pair) => Some(pair.account.clone()),
+            _ => None,
+        }
+    }
+
+    fn submit_login(&mut self, cx: &mut Context<Self>) {
+        let saved = self.saved_name();
+        let Some(dialog) = self.login.as_mut() else {
+            return;
+        };
+        let mut form = AccountForm::new(None);
+        form.set_account(&dialog.account.read(cx).value());
+        form.set_password(&dialog.password.read(cx).value());
+        if dialog.progress.is_some() {
+            return;
+        }
+        let pair = match form.validate() {
+            Ok(pair) => pair,
+            Err(e) => {
+                dialog.field = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        if saved.is_some_and(|name| !name.eq_ignore_ascii_case(&pair.account)) {
+            dialog.error = Some("账号与本实例不一致，请使用更换账号".into());
+            cx.notify();
+            return;
+        }
+        self.run_login(Some(pair), cx);
+    }
+
+    fn run_login(&mut self, pair: Option<Credentials>, cx: &mut Context<Self>) {
+        let Some(dialog) = self.login.as_mut() else {
+            return;
+        };
+        if dialog.progress.is_some() {
+            return;
+        }
+        let Ok(token) = self.services.control_token() else {
+            dialog.error = Some("本机网关尚未就绪，请启动网关后重试".into());
+            cx.notify();
+            return;
+        };
+        let base = self.services.base_url();
+        let remember = dialog.remember;
+        dialog.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = dialog.cancel.clone();
+        dialog.progress = Some("正在登录…".into());
+        dialog.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let admin = Arc::new(HttpAuthAdmin::new());
+            let token = Arc::new(token);
+            let mut first = true;
+            loop {
+                let (a, b, t, input, stop) = (
+                    admin.clone(),
+                    base.clone(),
+                    token.clone(),
+                    pair.clone(),
+                    cancel.clone(),
+                );
+                let result = cx
+                    .background_spawn(async move {
+                        if stop.load(Ordering::Acquire) {
+                            if !first {
+                                a.cancel(&b, &t)?;
+                            }
+                            return Err("登录已取消".to_string());
+                        }
+                        if first {
+                            a.submit(&b, &t, input.as_ref())
+                        } else {
+                            a.read_status(&b, &t)
+                        }
+                    })
+                    .await;
+                first = false;
+                let again = this
+                    .update(cx, |app, cx| {
+                        let Some(d) = app.login.as_mut() else {
+                            return false;
+                        };
+                        if !Arc::ptr_eq(&cancel, &d.cancel) {
+                            return false;
+                        }
+                        cx.notify();
+                        if cancel.load(Ordering::Acquire) && result.is_ok() {
+                            return true;
+                        }
+                        let status = match result {
+                            Ok(status) => status,
+                            Err(e) => {
+                                d.progress = None;
+                                d.error = Some(e);
+                                return false;
+                            }
+                        };
+                        match status.state {
+                            AuthState::LoggingIn => {
+                                d.progress = Some(
+                                    if status.manual_reason.as_deref() == Some("duo_prompt_waiting")
+                                    {
+                                        "正在完成 Duo 验证，请在手机上确认".into()
+                                    } else {
+                                        status.label
+                                    },
+                                );
+                                true
+                            }
+                            AuthState::Valid => {
+                                let path = account::credentials_path(&app.services.paths.app_data);
+                                let msg = if let Some(c) = pair.as_ref() {
+                                    let saved = if remember {
+                                        account::save_to(&path, c)
+                                    } else {
+                                        account::clear(&path).map(|_| ())
+                                    };
+                                    match saved {
+                                        Ok(()) => {
+                                            let credentials = remember.then(|| c.clone());
+                                            let mut supervisor = app
+                                                .services
+                                                .supervisor
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            if let Some(sup) = supervisor.as_mut() {
+                                                sup.set_credentials(credentials.clone());
+                                            }
+                                            app.services.set_credentials(
+                                                credentials
+                                                    .map(LoadOutcome::Loaded)
+                                                    .unwrap_or(LoadOutcome::Missing),
+                                            );
+                                            if remember {
+                                                "已登录，账号密码已保存".to_string()
+                                            } else {
+                                                "已登录，未保存密码".to_string()
+                                            }
+                                        }
+                                        Err(e) => format!("已登录，本机凭据更新失败：{e}"),
+                                    }
+                                } else {
+                                    "已通过浏览器登录".into()
+                                };
+                                app.login_result = Some(msg);
+                                app.auth_status = Some(status);
+                                app.signed_in = true;
+                                app.dismiss_login(cx);
+                                app._overview.update(cx, |page, cx| page.refresh_now(cx));
+                                app.set_page_inner(Page::Overview, cx);
+                                false
+                            }
+                            _ => {
+                                d.progress = None;
+                                d.error =
+                                    Some(status.manual_reason_label().unwrap_or(status.label));
+                                false
+                            }
+                        }
+                    })
+                    .unwrap_or(false);
+                if !again {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn login_banner(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let auth = self.auth_status.as_ref()?;
+        if self.login.is_some() {
+            return None;
+        }
+        let manual = account::manual_takeover_status(auth);
+        let update = matches!(
+            auth.manual_reason.as_deref(),
+            Some(
+                "umpass_account_mismatch"
+                    | "umpass_credentials_rejected"
+                    | "umpass_password_rejected"
+            )
+        );
+        let (message, action) = match auth.state {
+            AuthState::Valid => return None,
+            _ if auth.manual_reason.as_deref() == Some("duo_prompt_waiting") => (
+                "请在手机上确认 Duo 推送，确认后将自动继续".to_string(),
+                None,
+            ),
+            _ if manual => (
+                auth.manual_reason_label()
+                    .unwrap_or_else(|| "需要本人完成登录".into()),
+                Some(if update {
+                    "更新账号密码"
+                } else {
+                    "继续登录"
+                }),
+            ),
+            AuthState::LoggingIn if super::notify::duo_waiting(auth) => {
+                ("正在完成 Duo 验证".into(), None)
+            }
+            AuthState::LoggingIn => ("正在自动恢复 UM 登录…".into(), None),
+            AuthState::Unknown => ("暂时无法核验 UM 登录状态".into(), None),
+            AuthState::Cancelled => ("已取消登录".into(), Some("重新登录")),
+            AuthState::Failed => (auth.label.clone(), Some("继续登录")),
+            AuthState::NeedsLogin if self.saved_name().is_some() => {
+                ("UM 需要重新登录".into(), Some("继续登录"))
+            }
+            AuthState::NeedsLogin => return None,
+        };
+        Some(
+            h_flex()
+                .id("login-banner")
+                .test_support()
+                .aria_label(message.clone())
+                .px_4()
+                .py_2()
+                .gap_3()
+                .items_center()
+                .bg(cx.theme().warning.opacity(0.10))
+                .child(div().flex_1().min_w_0().child(message))
+                .when_some(action, |s, label| {
+                    s.child(
+                        Button::new("login-banner-continue")
+                            .compact()
+                            .label(label)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.open_login(false, window, cx);
+                                if manual && !update {
+                                    app.run_login(None, cx);
+                                }
+                            })),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_account_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("account-menu")
+            .test_support()
+            .absolute()
+            .left(px(8.))
+            .bottom(px(84.))
+            .w(px(210.))
+            .p_2()
+            .gap_1()
+            .rounded_md()
+            .occlude()
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .text_sm()
+                    .child(self.saved_name().unwrap_or_else(|| "UM 账号".into())),
+            )
+            .child(
+                Button::new("account-relogin")
+                    .label("重新登录")
+                    .on_click(cx.listener(|app, _, w, cx| {
+                        app.open_login(false, w, cx);
+                        app.run_login(None, cx);
+                    })),
+            )
+            .child(
+                Button::new("account-update")
+                    .label("更新账号密码")
+                    .on_click(cx.listener(|app, _, w, cx| app.open_login(false, w, cx))),
+            )
+    }
+
+    fn dismiss_login(&mut self, cx: &mut Context<Self>) {
+        if self.login.take().is_some_and(|dialog| dialog.first) {
+            let mut config = self.services.config_snapshot();
+            config.intro_dismissed = true;
+            if let Err(reason) = self.services.save_config(&config) {
+                self.login_result = Some(format!(
+                    "{} · 首次登录偏好保存失败：{reason}",
+                    self.login_result.as_deref().unwrap_or("已跳过")
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn account_entry(
+        &self,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let label = if self.signed_in {
+            format!(
+                "{}，已登录",
+                self.saved_name().unwrap_or_else(|| "UM 账号".into())
+            )
+        } else {
+            "登录 UM 账号".to_string()
+        };
+        h_flex()
+            .id("sidebar-account")
+            .test_support()
+            .aria_label(label.clone())
+            .items_center()
+            .gap_2()
+            .px_2()
+            .h(px(44.))
+            .flex_shrink_0()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|s| s.bg(cx.theme().secondary_hover))
+            .child(Icon::from(IconName::User).size(px(18.)))
+            .when(!collapsed, |s| {
+                s.child(div().text_sm().child(label.clone()))
+            })
+            .when(collapsed, |s| {
+                s.justify_center()
+                    .tooltip(move |w, c| Tooltip::new(label.clone()).build(w, c))
+            })
+            .on_click(cx.listener(|this, _, w, cx| {
+                if this.signed_in {
+                    this.account_menu = !this.account_menu;
+                    cx.notify();
+                } else {
+                    this.open_login(false, w, cx);
+                }
+            }))
+    }
+}
+
+impl Dialog {
+    pub(super) fn render(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<ConsoleApp>,
+    ) -> impl IntoElement {
+        let t = super::theme::progress(Some(self.opened), 160, window, cx);
+        let masked = self.masked;
+        let storage = if self.remember {
+            "账号和密码将在本机明文保存"
+        } else {
+            "不保存密码，仍可复用有效登录态"
+        };
+        let hint = |id: &'static str, text: String| {
+            div()
+                .id(id)
+                .test_support()
+                .aria_label(text.clone())
+                .text_xs()
+                .text_color(cx.theme().danger)
+                .child(text)
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(gpui_kit::black().opacity(0.24))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_3()
+            .child(
+                v_flex()
+                    .id("login-dialog")
+                    .test_support()
+                    .aria_label("登录 UM 账号")
+                    .w(px(382. + 8. * t))
+                    .opacity(t)
+                    .max_w_full()
+                    .max_h_full()
+                    .overflow_y_scroll()
+                    .bg(cx.theme().background)
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .p_4()
+                    .gap_2()
+                    .text_sm()
+                    .when_some(self.progress.clone(), |s, msg| {
+                        s.child(
+                            div()
+                                .id("login-progress")
+                                .test_support()
+                                .aria_label(msg.clone())
+                                .child(msg),
+                        )
+                        .child(
+                            Button::new("login-cancel")
+                                .label("取消")
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    if let Some(d) = app.login.as_mut() {
+                                        d.cancel.store(true, Ordering::Release);
+                                        d.progress = Some("正在取消…".into());
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
+                    .when(self.progress.is_none(), |s| {
+                        s.child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().font_semibold().child("登录 UM 账号"))
+                                .child(
+                                    Button::new("login-close")
+                                        .ghost()
+                                        .compact()
+                                        .icon(IconName::Close)
+                                        .accessibility_label("关闭")
+                                        .tooltip("关闭")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.dismiss_login(cx)),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            Input::new(&self.account)
+                                .id("login-account")
+                                .aria_label("UM 账号")
+                                .tab_index(1),
+                        )
+                        .when(self.field == Some(FormError::AccountRequired), |s| {
+                            s.child(hint(
+                                "login-account-error",
+                                FormError::AccountRequired.message().into(),
+                            ))
+                        })
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&self.password)
+                                            .id("login-password")
+                                            .tab_index(2)
+                                            .aria_label(if masked {
+                                                "UM 密码，已隐藏"
+                                            } else {
+                                                "UM 密码，已显示"
+                                            }),
+                                    ),
+                                )
+                                .child(
+                                    Button::new("login-toggle")
+                                        .ghost()
+                                        .label(if masked {
+                                            "显示密码"
+                                        } else {
+                                            "隐藏密码"
+                                        })
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            if let Some(d) = &mut this.login {
+                                                d.masked = !d.masked;
+                                                d.password.update(cx, |input, cx| {
+                                                    input.set_masked(d.masked, w, cx)
+                                                });
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                        .when(self.field == Some(FormError::PasswordRequired), |s| {
+                            s.child(hint(
+                                "login-password-error",
+                                FormError::PasswordRequired.message().into(),
+                            ))
+                        })
+                        .child(
+                            Checkbox::new("login-remember")
+                                .checked(self.remember)
+                                .label("记住账号和密码")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Some(d) = this.login.as_mut() {
+                                        d.remember = *checked;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("login-storage")
+                                .test_support()
+                                .aria_label(storage)
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(storage),
+                        )
+                        .when_some(self.error.clone(), |s, e| s.child(hint("login-error", e)))
+                        .child(
+                            Button::new("login-submit")
+                                .primary()
+                                .label("登录")
+                                .on_click(cx.listener(|this, _, _, cx| this.submit_login(cx))),
+                        )
+                        .child(
+                            Button::new("login-browser")
+                                .ghost()
+                                .label("使用浏览器登录")
+                                .on_click(cx.listener(|this, _, _, cx| this.run_login(None, cx))),
+                        )
+                        .when(self.first, |s| {
+                            s.child(
+                                Button::new("login-skip")
+                                    .ghost()
+                                    .label("暂时跳过")
+                                    .on_click(cx.listener(|this, _, _, cx| this.dismiss_login(cx))),
+                            )
+                        })
+                    }),
+            )
+    }
+}

@@ -65,7 +65,7 @@ pub(crate) fn handle_embeddings_with_dispatch(
     };
     let final_failure = result.final_failure_status();
     if let Some(model) = model {
-        state.ledger.record(UsageRecord {
+        dispatch.record_usage(UsageRecord {
             model: &model,
             stream: false,
             started_at,
@@ -156,6 +156,7 @@ fn handle_embeddings_inner(
         if status != 200 {
             match reauth::handle_non_success(
                 state,
+                dispatch,
                 &mut retry_state,
                 &mut last,
                 response,

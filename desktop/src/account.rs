@@ -776,6 +776,38 @@ impl HttpAuthAdmin {
         parse_response(&url, response)
     }
 
+    pub fn submit(
+        &self,
+        base: &str,
+        token: &ControlToken,
+        pair: Option<&Credentials>,
+    ) -> Result<AuthStatus, String> {
+        let url = format!("{base}/admin/auth/login");
+        let body = match pair {
+            Some(c) => {
+                serde_json::json!({"visible":false,"account":c.account,"password":c.password})
+            }
+            None => serde_json::json!({"visible":true}),
+        };
+        let response = self
+            .agent
+            .post(&url)
+            .set("X-Admin-Control", token.expose())
+            .send_json(body)
+            .map_err(|e| admin_error(&url, e))?;
+        parse_response(&url, response)
+    }
+
+    pub fn cancel(&self, base: &str, token: &ControlToken) -> Result<(), String> {
+        let url = format!("{base}/admin/auth/cancel");
+        self.agent
+            .post(&url)
+            .set("X-Admin-Control", token.expose())
+            .send_json(serde_json::json!({}))
+            .map(|_| ())
+            .map_err(|e| admin_error(&url, e))
+    }
+
     fn start(&self, base_url: &str, token: &ControlToken) -> Result<AuthStatus, String> {
         let url = format!("{}/admin/auth/login", base_url.trim_end_matches('/'));
         let response = self

@@ -1,0 +1,83 @@
+use super::*;
+
+pub(crate) struct Drain {
+    lease: String,
+    base: String,
+    token: ControlToken,
+    started: Instant,
+}
+
+impl GatewaySupervisor {
+    pub(crate) fn begin_drain(&mut self) -> Result<Option<Drain>, String> {
+        if self.child.is_none() && !matches!(self.state, GatewayState::Running { .. }) {
+            return Ok(None);
+        }
+        let token = self
+            .token
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(|| load_control_token(&self.paths.control_token))?;
+        let mut bytes = [0u8; 16];
+        getrandom::getrandom(&mut bytes).map_err(|e| format!("创建维护租约失败：{e}"))?;
+        Ok(Some(Drain {
+            lease: bytes.iter().map(|v| format!("{v:02x}")).collect(),
+            base: self.base_url(),
+            token,
+            started: Instant::now(),
+        }))
+    }
+    pub(crate) fn poll_drain(
+        &mut self,
+        drain: &Drain,
+        preview: bool,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<usize, String> {
+        let send = |action| {
+            self.http
+                .port_switch_drain(&drain.base, &drain.token, &drain.lease, action)
+        };
+        let cancel = || send(DrainAction::Cancel).map_err(|e| format!("无法确认恢复接单：{e}"));
+        if self.base_url() != drain.base {
+            cancel()?;
+            return Err("网关端口已变更，已取消维护".into());
+        }
+        let result = send(DrainAction::Wait);
+        if cancelled.load(std::sync::atomic::Ordering::Acquire)
+            || drain.started.elapsed() >= DRAIN_TIMEOUT
+        {
+            cancel()?;
+            return Err(if drain.started.elapsed() >= DRAIN_TIMEOUT {
+                "等待请求完成超时，已取消维护"
+            } else {
+                "已取消维护"
+            }
+            .into());
+        }
+        match result {
+            Err(e) => {
+                cancel()?;
+                Err(format!("无法确认在途请求数：{e}"))
+            }
+            Ok(0) => {
+                let commit = send(DrainAction::Commit);
+                if commit.is_err() {
+                    let _ = cancel();
+                }
+                let committed = commit.is_ok();
+                let status =
+                    self.wait_until_stopped(StopReason::UserRequested, commit.err(), committed);
+                if matches!(status.state, GatewayState::Stopped) {
+                    Ok(0)
+                } else {
+                    Err(status.state.detail())
+                }
+            }
+            Ok(n) => {
+                if preview {
+                    cancel()?;
+                }
+                Ok(n)
+            }
+        }
+    }
+}

@@ -32,6 +32,7 @@ pub struct ProbePanel {
     selection_count: usize,
     history: Vec<ProbeHistoryRow>,
     history_expanded: bool,
+    on_speed: Option<Callback>,
     on_start: Option<Callback>,
     on_stop: Option<Callback>,
     on_select_all: Option<Callback>,
@@ -63,6 +64,7 @@ impl ProbePanel {
             selection_count,
             history,
             history_expanded,
+            on_speed: None,
             on_start: None,
             on_stop: None,
             on_select_all: None,
@@ -70,6 +72,11 @@ impl ProbePanel {
             on_toggle_history: None,
             on_retry: None,
         }
+    }
+
+    pub fn on_speed(mut self, callback: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_speed = Some(Rc::new(callback));
+        self
     }
 
     pub fn on_start(mut self, callback: impl Fn(&mut Window, &mut App) + 'static) -> Self {
@@ -116,6 +123,7 @@ impl RenderOnce for ProbePanel {
         let selection_count = self.selection_count;
         let history_expanded = self.history_expanded;
 
+        let speed = self.on_speed;
         let start = self.on_start.clone();
         let stop = self.on_stop.clone();
         let select_all = self.on_select_all.clone();
@@ -126,7 +134,8 @@ impl RenderOnce for ProbePanel {
         v_flex()
             .id("models-probe-panel")
             .test_support()
-            .aria_label("上下文探测")
+            .aria_label("模型测试")
+            .flex_shrink_0()
             .w_full()
             .min_w_0()
             .gap_3()
@@ -139,6 +148,7 @@ impl RenderOnce for ProbePanel {
                 h_flex()
                     .w_full()
                     .min_w_0()
+                    .flex_col()
                     .items_start()
                     .justify_between()
                     .gap_3()
@@ -160,7 +170,7 @@ impl RenderOnce for ProbePanel {
                     )
                     .child(
                         h_flex()
-                            .flex_shrink_0()
+                            .flex_wrap()
                             .gap_2()
                             .child(
                                 Button::new("models-select-all")
@@ -187,10 +197,22 @@ impl RenderOnce for ProbePanel {
                                     }),
                             )
                             .child(
+                                Button::new("models-start-speed")
+                                    .primary()
+                                    .compact()
+                                    .label("测速")
+                                    .disabled(running || selection_count == 0)
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(action) = &speed {
+                                            action(window, cx)
+                                        }
+                                    }),
+                            )
+                            .child(
                                 Button::new("models-start-probe")
                                     .primary()
                                     .compact()
-                                    .label("开始探测")
+                                    .label("上下文探测")
                                     .disabled(running || selection_count == 0)
                                     .on_click(move |_, window, cx| {
                                         if let Some(start) = start.as_ref() {
@@ -203,7 +225,7 @@ impl RenderOnce for ProbePanel {
                                     Button::new("models-stop-probe")
                                         .ghost()
                                         .compact()
-                                        .label("停止探测")
+                                        .label("停止")
                                         .disabled(stop_requested)
                                         .on_click(move |_, window, cx| {
                                             if let Some(stop) = stop.as_ref() {
@@ -219,6 +241,7 @@ impl RenderOnce for ProbePanel {
                     .w_full()
                     .min_w_0()
                     .items_center()
+                    .flex_wrap()
                     .gap_3()
                     .child(
                         div()
@@ -275,7 +298,7 @@ impl RenderOnce for ProbePanel {
                     } else {
                         IconName::ChevronRight
                     })
-                    .label("历史探测记录")
+                    .label("测试历史")
                     .on_click(move |_, window, cx| {
                         if let Some(toggle_history) = toggle_history.as_ref() {
                             toggle_history(window, cx);
@@ -287,7 +310,7 @@ impl RenderOnce for ProbePanel {
                     v_flex()
                         .id("models-history-body")
                         .test_support()
-                        .aria_label("历史探测记录")
+                        .aria_label("测试历史")
                         .w_full()
                         .min_w_0()
                         .gap_2()
@@ -306,7 +329,10 @@ impl RenderOnce for ProbePanel {
                             h_flex()
                                 .id(format!("models-history-row-{index}"))
                                 .test_support()
-                                .aria_label(format!("{} {} {}", row.time, row.model, row.result))
+                                .aria_label(format!(
+                                    "{} {} {} {}",
+                                    row.time, row.model, row.result, row.summary
+                                ))
                                 .w_full()
                                 .min_w_0()
                                 .items_center()
@@ -340,7 +366,7 @@ impl RenderOnce for ProbePanel {
                                         .min_w_0()
                                         .text_xs()
                                         .text_color(muted)
-                                        .truncate()
+                                        .font_family(mono.clone())
                                         .child(row.summary.clone()),
                                 )
                         })),
