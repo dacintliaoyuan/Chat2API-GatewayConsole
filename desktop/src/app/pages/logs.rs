@@ -109,6 +109,13 @@ impl LogSources {
 }
 
 struct LiveState {
+    keyword: String,
+    input: Option<Entity<InputState>>,
+    selected: std::collections::HashSet<logstream::LineId>,
+    hidden: std::collections::HashSet<logstream::LineId>,
+    level: usize,
+    source: Option<String>,
+    feedback: Option<String>,
     stream: Option<LogStream>,
     rows: Vec<StreamLine>,
     follow: bool,
@@ -120,7 +127,41 @@ struct LiveState {
     expanded: Option<logstream::LineId>,
 }
 
+const LEVELS: [(&str, &str); 6] = [
+    ("", "全部级别"),
+    ("error", "错误"),
+    ("warn", "警告"),
+    ("info", "信息"),
+    ("debug", "调试"),
+    ("raw", "原始"),
+];
+fn live_source(line: &StreamLine) -> String {
+    serde_json::from_str::<serde_json::Value>(&line.detail)
+        .ok()
+        .and_then(|v| {
+            v.get("source")
+                .or_else(|| v.get("category"))
+                .or_else(|| v.get("event"))
+                .and_then(|s| s.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "本机".into())
+}
+impl LiveState {
+    fn matches(&self, line: &StreamLine) -> bool {
+        let level = LEVELS[self.level].0;
+        (level.is_empty()
+            || line.entry.level.eq_ignore_ascii_case(level)
+            || (level == "warn" && line.entry.level.eq_ignore_ascii_case("warning")))
+            && self.source.as_ref().is_none_or(|s| live_source(line) == *s)
+            && (self.keyword.is_empty()
+                || line.detail.to_lowercase().contains(&self.keyword)
+                || line.entry.text.to_lowercase().contains(&self.keyword))
+    }
+}
+
 struct HistoryState {
+    searched: std::collections::HashSet<String>,
     query: HistoryQuery,
     view: Option<HistoryView>,
     loading: bool,
@@ -168,6 +209,13 @@ impl LogsPage {
             sources,
             tab: LogsTab::Live,
             live: LiveState {
+                keyword: String::new(),
+                input: None,
+                selected: Default::default(),
+                hidden: Default::default(),
+                level: 0,
+                source: None,
+                feedback: None,
                 stream: None,
                 rows: Vec::new(),
                 follow: true,
@@ -179,6 +227,7 @@ impl LogsPage {
                 expanded: None,
             },
             history: HistoryState {
+                searched: Default::default(),
                 query: HistoryQuery {
                     range: HistoryRange::from_log_range(config.settings.log_range),
                     levels: config.settings.log_level,
@@ -345,9 +394,15 @@ impl LogsPage {
     pub fn follow_latest(&mut self, cx: &mut Context<Self>) {
         self.live.follow = true;
         self.live.new_count = 0;
-        self.live
-            .scroll
-            .scroll_to_item(self.live.rows.len().saturating_sub(1), ScrollStrategy::Top);
+        self.live.scroll.scroll_to_item(
+            self.live
+                .rows
+                .iter()
+                .filter(|r| self.live.matches(r))
+                .count()
+                .saturating_sub(1),
+            ScrollStrategy::Top,
+        );
         cx.notify();
     }
 
@@ -381,7 +436,35 @@ impl LogsPage {
 
     pub fn set_history_keyword(&mut self, keyword: String, cx: &mut Context<Self>) {
         self.history.query.keyword = keyword;
+        self.continue_search(cx);
         cx.notify();
+    }
+
+    fn continue_search(&mut self, cx: &mut Context<Self>) {
+        if self.history.loading
+            || self.history.query.keyword.trim().is_empty()
+            || self.tab != LogsTab::History
+        {
+            return;
+        }
+        let Some(view) = self.history.view.as_mut() else {
+            return;
+        };
+        if view.tone == Tone::Bad
+            || filter_history_rows(&view.rows, &self.history.query.keyword).len()
+                >= HISTORY_LIMIT as usize
+        {
+            return;
+        }
+        let Some(cursor) = view.earlier.clone() else {
+            return;
+        };
+        if !self.history.searched.insert(cursor.clone()) {
+            view.tone = Tone::Bad;
+            view.status = "检索未完成，历史游标重复".into();
+            return;
+        }
+        self.load_history(Some(cursor), true, cx);
     }
 
     pub fn set_history_range(&mut self, range: HistoryRange, cx: &mut Context<Self>) {
@@ -470,7 +553,12 @@ impl LogsPage {
                     self.live.new_count = 0;
                     self.live.status = self.live_status_text();
                     self.live.scroll.scroll_to_item(
-                        self.live.rows.len().saturating_sub(1),
+                        self.live
+                            .rows
+                            .iter()
+                            .filter(|r| self.live.matches(r))
+                            .count()
+                            .saturating_sub(1),
                         ScrollStrategy::Top,
                     );
                 }
@@ -513,6 +601,17 @@ impl LogsPage {
         let Some(outcome) = outcome else {
             return;
         };
+        if outcome.reset {
+            self.live.hidden.clear();
+            self.live.selected.clear();
+        }
+        let current: std::collections::HashSet<_> = entries.iter().map(|line| line.id).collect();
+        self.live.hidden.retain(|id| current.contains(id));
+        let entries: Vec<_> = entries
+            .into_iter()
+            .filter(|e| !self.live.hidden.contains(&e.id))
+            .collect();
+        self.live.selected.retain(|id| current.contains(id));
         let plan = plan_log_page(
             &self.live.rows,
             &entries,
@@ -536,9 +635,15 @@ impl LogsPage {
             self.live.scroll_y = y;
         }
         if self.live.follow {
-            self.live
-                .scroll
-                .scroll_to_item(self.live.rows.len().saturating_sub(1), ScrollStrategy::Top);
+            self.live.scroll.scroll_to_item(
+                self.live
+                    .rows
+                    .iter()
+                    .filter(|r| self.live.matches(r))
+                    .count()
+                    .saturating_sub(1),
+                ScrollStrategy::Top,
+            );
         }
         self.live.failure = None;
         self.live.status = self.live_status_text();
@@ -593,6 +698,9 @@ impl LogsPage {
         };
         self.history.epoch = self.history.epoch.wrapping_add(1);
         let epoch = self.history.epoch;
+        if !append {
+            self.history.searched.clear();
+        }
         self.history.query.cursor = cursor.clone();
         self.history.loading = true;
         cx.notify();
@@ -652,6 +760,7 @@ impl LogsPage {
             }
         };
         self.history.view = Some(view);
+        self.continue_search(cx);
         cx.notify();
     }
 
@@ -705,11 +814,23 @@ impl LogsPage {
     }
 
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live.input.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("筛选实时日志"));
+            let subscription =
+                cx.subscribe_in(&input, window, |page, input, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        page.live.keyword = input.read(cx).value().trim().to_lowercase();
+                        page.filter_changed(cx);
+                    }
+                });
+            self.live.input = Some(input);
+            self.subscriptions.push(subscription);
+        }
         if self.history_keyword_input.is_none() {
             let keyword = self.services.config_snapshot().settings.log_keyword;
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("搜索日志文本（客户端过滤）")
+                    .placeholder("搜索所选时段的日志")
                     .default_value(keyword)
             });
             let subscription = cx.subscribe_in(
@@ -786,6 +907,125 @@ impl LogsPage {
             }))
     }
 
+    fn filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.live.selected.clear();
+        self.live.feedback = None;
+        self.live.expanded = None;
+        self.live.new_count = 0;
+        if self.live.follow {
+            self.follow_latest(cx);
+        }
+        cx.notify();
+    }
+
+    fn live_controls(&self, count: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = self
+            .live
+            .source
+            .clone()
+            .unwrap_or_else(|| "全部来源".into());
+        h_flex()
+            .gap_1()
+            .flex_wrap()
+            .when_some(self.live.input.clone(), |bar, input| {
+                bar.child(
+                    Input::new(&input)
+                        .id("logs-live-keyword")
+                        .w(px(154.))
+                        .cleanable(true),
+                )
+            })
+            .child(
+                Button::new("logs-live-level")
+                    .compact()
+                    .label(LEVELS[self.live.level].1)
+                    .on_click(cx.listener(|page, _, _, cx| {
+                        page.live.level = (page.live.level + 1) % LEVELS.len();
+                        page.filter_changed(cx);
+                    })),
+            )
+            .child(
+                Button::new("logs-live-source")
+                    .compact()
+                    .label(label)
+                    .on_click(cx.listener(|page, _, _, cx| {
+                        let sources: std::collections::BTreeSet<_> =
+                            page.live.rows.iter().map(live_source).collect();
+                        page.live.source = sources
+                            .into_iter()
+                            .find(|s| page.live.source.as_ref().is_none_or(|prev| s > prev));
+                        page.filter_changed(cx);
+                    })),
+            )
+            .child(
+                Button::new("logs-pause")
+                    .compact()
+                    .label(if self.live.follow {
+                        "暂停跟随"
+                    } else {
+                        "恢复跟随"
+                    })
+                    .on_click(cx.listener(|page, _, _, cx| {
+                        if page.live.follow {
+                            page.pause_follow(cx);
+                        } else {
+                            page.follow_latest(cx);
+                        }
+                        page.live.status = page.live_status_text();
+                    })),
+            )
+            .child(
+                Button::new("logs-live-copy")
+                    .compact()
+                    .label(format!("复制所选 ({})", self.live.selected.len()))
+                    .on_click(cx.listener(|page, _, _, cx| {
+                        let lines: Vec<_> = page
+                            .live
+                            .rows
+                            .iter()
+                            .filter(|r| page.live.selected.contains(&r.id) && page.live.matches(r))
+                            .map(|r| crate::logs::sanitize_text(&r.detail))
+                            .collect();
+                        page.live.feedback = Some(if lines.is_empty() {
+                            "请先选择日志".into()
+                        } else {
+                            match crate::clipboard::write_in_app(&lines.join("\n"), cx) {
+                                Ok(()) => format!("已复制 {} 条", lines.len()),
+                                Err(e) => format!("复制失败：{e}"),
+                            }
+                        });
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("logs-clear")
+                    .compact()
+                    .label("清空显示")
+                    .on_click(cx.listener(|page, _, _, cx| {
+                        page.live
+                            .hidden
+                            .extend(page.live.rows.drain(..).map(|r| r.id));
+                        page.live.selected.clear();
+                        page.live.expanded = None;
+                        page.live.new_count = 0;
+                        page.live.feedback = None;
+                        page.live.status = page.live_status_text();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("logs-match-count")
+                    .test_support()
+                    .aria_label(count.to_string())
+                    .text_xs()
+                    .child(format!("匹配 {count} 条")),
+            )
+            .when_some(self.live.feedback.clone(), |bar, text| {
+                bar.child(div().text_xs().child(text))
+            })
+    }
+
     fn render_live(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let tone = if self.live.failure.is_some() {
@@ -796,7 +1036,14 @@ impl LogsPage {
             Tone::Good
         };
         let status_color = crate::app::theme::tone_color(tone, &theme);
-        let rows = self.live.rows.clone();
+        let rows: Vec<_> = self
+            .live
+            .rows
+            .iter()
+            .filter(|r| self.live.matches(r))
+            .cloned()
+            .collect();
+        let count = rows.len();
         let sizes = rows
             .iter()
             .map(|line| {
@@ -814,21 +1061,48 @@ impl LogsPage {
             move |page, range, _window, cx| {
                 let mut elements = Vec::new();
                 for index in range {
-                    let Some(line) = page.live.rows.get(index).cloned() else {
+                    let Some(line) = rows.get(index).cloned() else {
                         continue;
                     };
                     let expanded = page.live.expanded == Some(line.id);
                     let click = cx.listener(move |this, _: &ClickEvent, _window, cx| {
                         this.toggle_live_row(line.id, cx);
                     });
-                    elements.push(log_list::render_live_row(
+                    let id = line.id;
+                    let selected = page.live.selected.contains(&id);
+                    let item = log_list::render_live_row(
                         &line,
                         now,
                         expanded,
                         mono.clone(),
                         &theme,
                         click,
-                    ));
+                    );
+                    elements.push(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_1()
+                            .when(!page.live.keyword.is_empty(), |e| {
+                                e.bg(theme.warning.opacity(0.12))
+                            })
+                            .child(
+                                Checkbox::new(format!("logs-select-{}", id.offset))
+                                    .checked(selected)
+                                    .label("选择")
+                                    .on_click(cx.listener(move |page, v: &bool, _, cx| {
+                                        if *v {
+                                            page.live.selected.insert(id);
+                                        } else {
+                                            page.live.selected.remove(&id);
+                                        }
+                                        page.live.feedback = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().flex_1().min_w_0().child(item))
+                            .into_any_element(),
+                    );
                 }
                 elements
             },
@@ -844,6 +1118,7 @@ impl LogsPage {
             .size_full()
             .min_h_0()
             .gap_2()
+            .child(self.live_controls(count, cx))
             .child(
                 h_flex()
                     .id("logs-live-status")
