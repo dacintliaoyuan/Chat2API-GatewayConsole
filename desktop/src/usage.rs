@@ -164,6 +164,10 @@ pub struct ReadingView {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RequestSummary {
+    pub success_rate: String,
+    pub unknown_count: u64,
+    pub cached: String,
+    pub shares: Vec<(String, u64)>,
     pub average_ms: Option<i64>,
     pub duration_samples: u64,
     pub token_total: String,
@@ -186,6 +190,10 @@ pub struct RequestSummary {
 impl Default for RequestSummary {
     fn default() -> Self {
         Self {
+            success_rate: "暂无".into(),
+            unknown_count: 0,
+            cached: "未报告".into(),
+            shares: Vec::new(),
             average_ms: None,
             duration_samples: 0,
             token_total: "—".into(),
@@ -1208,7 +1216,7 @@ pub fn read_requests(
         earlier: page["earlier"].as_str().map(str::to_owned),
         coverage,
         message,
-        summary: request_summary(&value["summary"]),
+        summary: request_summary(&value["summary"], &value["modelSpeeds"]),
         model_speeds: value["modelSpeeds"]
             .as_array()
             .map(Vec::as_slice)
@@ -1221,8 +1229,39 @@ pub fn read_requests(
     }
 }
 
-fn request_summary(value: &Value) -> RequestSummary {
+fn request_summary(value: &Value, models: &Value) -> RequestSummary {
+    let count = |name: &str| {
+        value["requests"]["counts"][name]
+            .as_u64()
+            .unwrap_or_default()
+    };
+    let total = count("success") + count("failed") + count("truncated");
+    let mut shares: Vec<_> = models
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            Some((
+                m["model"].as_str()?.to_owned(),
+                m["requests"]["value"].as_u64()?,
+            ))
+        })
+        .collect();
+    shares.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let cache = &value["cache"]["read"];
     RequestSummary {
+        shares,
+        unknown_count: count("unknown"),
+        success_rate: if total == 0 {
+            "暂无".into()
+        } else {
+            format!("{:.2}%", count("success") as f64 * 100. / total as f64)
+        },
+        cached: if amount(cache).is_some() {
+            amount_display(cache)
+        } else {
+            "未报告".into()
+        },
         average_ms: value["averageDurationMs"].as_i64(),
         duration_samples: value["durationSamples"].as_u64().unwrap_or(0),
         token_total: amount_display(&value["tokens"]["total"]),

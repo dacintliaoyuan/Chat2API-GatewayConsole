@@ -1099,7 +1099,8 @@ fn requests_summary(filtered: &[&Event]) -> Value {
             "counts": counts,
         },
         "averageDurationMs":average,"durationSamples":durations.len(),
-        "cache": {"hitRate": cache_hit_rate_reading(filtered).to_json()},
+        "cache": {"hitRate": cache_hit_rate_reading(filtered).to_json(),
+            "read":sum_readings(&filtered.iter().map(|e| cache_reading(e)).collect::<Vec<_>>()).to_json()},
         "speed": speed_payload(filtered, "所选时间没有请求"),
         "firstTokenMs": first_token_reading(filtered).to_json(),
     })

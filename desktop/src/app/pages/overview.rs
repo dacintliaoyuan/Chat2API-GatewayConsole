@@ -9,6 +9,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod analytics;
 mod protection;
 pub(crate) use protection::Operation;
 
@@ -107,6 +108,7 @@ struct OverviewRead {
     health: Option<Value>,
     usage: UsageView,
     summary: RequestSummary,
+    scope: RequestSummary,
     issues: RecentIssues,
     faults: FaultHistory,
 }
@@ -133,6 +135,9 @@ pub struct OverviewPage {
     health: Option<Value>,
     usage: Option<UsageView>,
     summary: Option<RequestSummary>,
+    scope: RequestSummary,
+    hidden_models: std::collections::HashSet<String>,
+    scope_error: Option<String>,
     issues: Option<RecentIssues>,
     faults: Option<FaultHistory>,
     range: Range,
@@ -191,11 +196,14 @@ impl OverviewPage {
             health: None,
             usage: None,
             summary: None,
+            scope: Default::default(),
+            hidden_models: Default::default(),
+            scope_error: None,
             issues: None,
             faults: None,
             range: Range::Today,
             metric: ChartMetric::Tokens,
-            mode: ChartMode::Bar,
+            mode: ChartMode::Line,
             hovered: None,
             pinned: None,
             chart_focus,
@@ -330,6 +338,11 @@ impl OverviewPage {
                         overview,
                         health,
                         usage,
+                        scope: if range == Range::Today {
+                            summary.clone()
+                        } else {
+                            read_requests(&ledger, range, None, 0, "", None, now).summary
+                        },
                         summary,
                         issues,
                         faults,
@@ -342,6 +355,14 @@ impl OverviewPage {
     }
 
     fn finish_read(&mut self, read: OverviewRead, cx: &mut Context<Self>) {
+        if self.pending
+            && self.range
+                != Range::from_index(self.services.config_snapshot().settings.usage_range.index())
+        {
+            self.pending = false;
+            self.begin_read(self.now, cx);
+            return;
+        }
         self.last_refresh = Some(read.now);
         self.overview = Some(read.overview);
         self.health = read.health;
@@ -351,6 +372,7 @@ impl OverviewPage {
             .filter(|old| old.buckets != read.usage.buckets)
             .map(|old| (std::time::Instant::now(), old.buckets.clone()));
         self.usage = Some(read.usage);
+        self.scope = read.scope;
         self.summary = Some(read.summary);
         self.issues = Some(read.issues);
         self.faults = Some(read.faults);
@@ -1591,6 +1613,7 @@ impl Render for OverviewPage {
                                 )
                             }),
                     )
+                    .child(self.scope_panel(cx))
                     .child(
                         SectionCard::new("overview-usage-card", "用量趋势")
                             .header_right(chart_controls)
@@ -1606,7 +1629,22 @@ impl Render for OverviewPage {
                                 )
                             })
                             .when(!loading, |this| {
-                                this.child(chart).child(
+                                this.child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_3()
+                                        .items_stretch()
+                                        .when(narrow, |r| r.flex_col())
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .when(narrow, |d| d.flex_none().w_full())
+                                                .child(chart),
+                                        )
+                                        .child(self.model_share(narrow, cx)),
+                                )
+                                .child(
                                     h_flex()
                                         .w_full()
                                         .items_center()
