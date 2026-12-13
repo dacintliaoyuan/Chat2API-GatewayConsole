@@ -657,9 +657,81 @@ fn filtering_resets_the_copy_selection(cx: &mut TestAppContext) {
         w.input("after", cx);
     });
     w.cx.run_until_parked();
-    w.update(|w,cx| {
+    w.update(|w, cx| {
         w.render_frame(cx);
         assert_eq!(w.find("logs-match-count").label(), Some("1"));
         assert_eq!(w.find("logs-live-copy").label(), Some("复制所选 (0)"));
     });
+}
+
+#[gpui_kit::test]
+fn history_export_reads_unloaded_pages_and_does_not_overwrite(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-export");
+    let svc = services(&dir);
+    let out = dir.path().join("custom");
+    let mut config = svc.config_snapshot();
+    config.settings.export_dir = Some(out.clone());
+    svc.store_config(&config);
+    let history = Arc::new(FakeHistory::new(vec![
+        Ok(history_page(
+            vec![history_line("1", "info", "first")],
+            json!("20"),
+        )),
+        Ok(history_page(
+            vec![history_line("1", "info", "first")],
+            json!("20"),
+        )),
+        Ok(history_page(
+            vec![history_line("2", "error", "second")],
+            Value::Null,
+        )),
+    ]));
+    let (mut window, _) = open_logs_window(
+        cx,
+        svc,
+        sources(history, Arc::new(FakeRounds::new(Vec::new()))),
+    );
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("logs-tab-history", cx);
+    });
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("logs-export", cx);
+    });
+    window.cx.run_until_parked();
+    let text = fs::read_to_string(out.join("logs.txt")).unwrap();
+    assert!(text.contains("first") && text.contains("second"), "{text}");
+}
+
+#[test]
+fn exports_preserve_existing_files_and_exclude_sensitive_fields() {
+    let dir = TempDir::new("export-collision");
+    let original = dir.path().join("logs.txt");
+    fs::write(&original, "existing").unwrap();
+    let output = um_desktop::usage::write_export(&original, b"new").unwrap();
+    assert_ne!(output, original);
+    assert_eq!(fs::read_to_string(original).unwrap(), "existing");
+    assert_eq!(fs::read_to_string(output).unwrap(), "new");
+    for key in [
+        "account",
+        "email",
+        "password",
+        "authorization",
+        "api_key",
+        "token",
+        "messages",
+        "content",
+        "body",
+        "arguments",
+        "cookie",
+    ] {
+        let line = format!(r#"{{"{key}":"private-fixture"}}"#);
+        assert!(
+            !um_desktop::logs::diagnostic_text(&line).contains("private-fixture"),
+            "{key}"
+        );
+    }
 }

@@ -177,6 +177,8 @@ struct RoundsState {
 }
 
 pub struct LogsPage {
+    export_status: Option<String>,
+    exporting: bool,
     services: Arc<Services>,
     sources: LogSources,
     tab: LogsTab,
@@ -208,6 +210,8 @@ impl LogsPage {
             services,
             sources,
             tab: LogsTab::Live,
+            export_status: None,
+            exporting: false,
             live: LiveState {
                 keyword: String::new(),
                 input: None,
@@ -984,7 +988,7 @@ impl LogsPage {
                             .rows
                             .iter()
                             .filter(|r| page.live.selected.contains(&r.id) && page.live.matches(r))
-                            .map(|r| crate::logs::sanitize_text(&r.detail))
+                            .map(|r| crate::logs::diagnostic_text(&r.detail))
                             .collect();
                         page.live.feedback = Some(if lines.is_empty() {
                             "请先选择日志".into()
@@ -1024,6 +1028,86 @@ impl LogsPage {
             .when_some(self.live.feedback.clone(), |bar, text| {
                 bar.child(div().text_xs().child(text))
             })
+    }
+
+    fn export_logs(&mut self, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
+        let mut query = self.history.query.clone();
+        query.cursor = None;
+        let live = self.tab == LogsTab::Live;
+        let mut lines: Vec<_> = if live {
+            self.live
+                .rows
+                .iter()
+                .filter(|line| self.live.matches(line))
+                .map(|line| crate::logs::diagnostic_text(&line.detail))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let path = crate::config::usage_export_path(
+            &self.services.config_snapshot(),
+            &self.services.paths.instance_dir,
+        )
+        .with_file_name("logs.txt");
+        let client = self.sources.history.clone();
+        let token = self.services.control_token();
+        let base = self.services.base_url();
+        self.exporting = true;
+        self.export_status = Some("正在导出…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result: Result<String, String> = cx
+                .background_spawn(async move {
+                    if !live {
+                        let token = token?;
+                        let mut cursors = std::collections::HashSet::new();
+                        let mut seen = std::collections::HashSet::new();
+                        loop {
+                            let page = parse_history_payload(
+                                &client.read_history(&base, &token, &query)?,
+                            )?;
+                            if page.tone == Tone::Bad
+                                || (!page.note.is_empty() && page.tone == Tone::Warn)
+                            {
+                                return Err("读取未完成，未导出部分记录".into());
+                            }
+                            for row in filter_history_rows(&page.rows, &query.keyword) {
+                                if seen.insert(row.key) {
+                                    lines.push(format!(
+                                        "{} {} {} {}",
+                                        row.at.map(|v| v.to_string()).unwrap_or_default(),
+                                        crate::logs::diagnostic_text(&row.level),
+                                        crate::logs::diagnostic_text(&row.source),
+                                        crate::logs::diagnostic_text(&row.text)
+                                    ));
+                                }
+                            }
+                            let Some(next) = page.earlier else { break };
+                            if !cursors.insert(next.clone()) {
+                                return Err("历史游标重复，已停止导出".into());
+                            }
+                            query.cursor = Some(next);
+                        }
+                    }
+                    if lines.is_empty() {
+                        return Err("没有可导出的日志".into());
+                    }
+                    let file = crate::usage::write_export(&path, lines.join("\n").as_bytes())?;
+                    Ok(format!("已导出 {} 条至 {}", lines.len(), file.display()))
+                })
+                .await;
+            this.update(cx, |page, cx| {
+                page.exporting = false;
+                page.export_status =
+                    Some(result.unwrap_or_else(|e| crate::logs::diagnostic_text(&e)));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn render_live(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1747,9 +1831,19 @@ impl Render for LogsPage {
             .child(
                 div().px_6().pt_6().pb_2().child(
                     PageHeader::new("page-logs-header", "运行日志")
+                        .actions(h_flex().when(self.tab != LogsTab::LoginRounds, |bar| {
+                            bar.child(
+                                Button::new("logs-export")
+                                    .label("导出日志")
+                                    .on_click(cx.listener(|page, _, _, cx| page.export_logs(cx))),
+                            )
+                        }))
                         .description("实时流、历史检索与本机 UM 登录轮次；只呈现运行事件。"),
                 ),
             )
+            .when_some(self.export_status.clone(), |root, msg| {
+                root.child(div().px_6().text_sm().child(msg))
+            })
             .child(div().px_6().pb_3().child(self.render_tabs(cx)))
             .child(
                 div()
