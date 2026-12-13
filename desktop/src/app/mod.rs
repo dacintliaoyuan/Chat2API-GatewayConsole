@@ -131,6 +131,14 @@ impl ConsoleApp {
             &overview,
             window,
             |this, _, event: &pages::overview::PageEvent, window, cx| match event {
+                pages::overview::PageEvent::SignedOut => {
+                    this.login_generation = this.login_generation.wrapping_add(1);
+                    this.auth_status = None;
+                    this.signed_in = false;
+                    this.login_result = Some("已退出本实例的 UM 登录".into());
+                    this.settings.update(cx, |page, cx| page.refresh_now(cx));
+                    cx.notify();
+                }
                 pages::overview::PageEvent::ConfigureAccount => {
                     this.open_login(false, window, cx);
                 }

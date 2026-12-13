@@ -603,6 +603,7 @@ impl ProcessLauncher for SystemLauncher {
         })?;
         let mut command = Command::new(&program.program);
         command.args(&program.prefix_args).args(args);
+        command.env_remove(crate::account::ACCOUNT_ENV).env_remove(crate::account::PASSWORD_ENV).env_remove("CHAT2API_UPSTREAM_TOKEN");
         for (key, value) in envs {
             command.env(key, value);
         }

@@ -141,3 +141,38 @@ fn explicit_interrupt_stops_the_owned_gateway(cx: &mut TestAppContext) {
         [DrainAction::Wait, DrainAction::Cancel]
     );
 }
+
+#[gpui_kit::test]
+fn sign_out_removes_only_local_login_and_keeps_history(cx: &mut TestAppContext) {
+    let dir = TempDir::new("sign-out");
+    let world = FakeWorld::new();
+    let supervisor = running(&world, &dir);
+    let paths = supervisor.paths().clone();
+    let other = dir.path().join("other-profile");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(&paths.profile_dir).unwrap();
+    let files = [
+        paths.token.clone(),
+        paths.profile_dir.join("fixture-session"),
+        um_desktop::account::credentials_path(&paths.app_data),
+        paths.usage_log.clone(),
+        other.join("unrelated"),
+    ];
+    for file in &files {
+        std::fs::write(file, "fixture").unwrap();
+    }
+    let (mut window, app) = open(cx, supervisor);
+    let valid =
+        um_desktop::account::AuthStatus::parse(&serde_json::json!({"state":"valid"})).unwrap();
+    app.update(cx, |app, cx| {
+        app.handle_auth_notification(&valid, false, cx);
+    });
+    render(&mut window);
+    click(&mut window, "sidebar-account");
+    click(&mut window, "account-signout");
+    assert!(files[..3].iter().all(|p| !p.exists()));
+    assert!(files[3..].iter().all(|p| p.exists()));
+    assert!(paths.instance_dir.join("signed-out").is_file());
+    assert_eq!(label(&mut window, "sidebar-account"), "登录 UM 账号");
+    assert!(window.update(|_, cx| app.read(cx).services().gateway_running()));
+}

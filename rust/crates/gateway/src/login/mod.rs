@@ -371,6 +371,7 @@ pub fn default_token_file() -> PathBuf {
 /// startup, even when a test injects a scripted re-authentication provider.
 pub fn load_saved_token(config: &GatewayConfig) -> Option<TokenDocument> {
     let path = config.token_file.clone().unwrap_or_else(default_token_file);
+    if config.desktop_instance && signed_out(&path){return None;}
     TokenStore::new(path, config.upstream_base_url.clone()).load()
 }
 
@@ -552,7 +553,15 @@ pub struct LoginService {
     inner: Arc<LoginInner>,
 }
 
+fn signed_out(path:&std::path::Path)->bool {
+    path.with_file_name("signed-out").try_exists().unwrap_or(true)
+}
+
 impl LoginService {
+    pub(crate) fn signed_out(&self)->bool{
+        self.inner.config.desktop_instance && signed_out(&self.inner.config.token_file)
+    }
+
     pub fn new(
         config: LoginConfig,
         factory: Arc<dyn LoginBrowserFactory>,
@@ -577,7 +586,7 @@ impl LoginService {
         watch: Arc<WatchStatus>,
     ) -> Self {
         let token_store = TokenStore::new(config.token_file.clone(), config.base_url.clone());
-        let saved = token_store.load();
+        let saved = if config.desktop_instance && signed_out(&config.token_file) {None}else{token_store.load()};
         let mut auth_state = if saved
             .as_ref()
             .is_some_and(|document| !document.token.is_empty())
@@ -959,6 +968,7 @@ impl LoginService {
         deadline: Instant,
         trigger: Option<ReauthTrigger>,
     ) -> ReauthProviderResult {
+        if self.signed_out(){return ReauthProviderResult::Unavailable{reason:"signed_out".into(),retry_after:None};}
         let session = {
             let mut state = self.inner.state.lock().expect("login state poisoned");
             if self.inner.config.browser_disabled {
@@ -2689,6 +2699,11 @@ fn commit_token(
             }
         }
     };
+    if inner.config.desktop_instance && signed_out(&inner.config.token_file) {
+        if std::fs::remove_file(inner.config.token_file.with_file_name("signed-out")).is_err(){
+            return LoginOutcome::Terminal{reason:"sign_in_state_write_failed".into()};
+        }
+    }
     inner.credentials.publish_verified_credential(
         &document.token,
         document.api_key.as_deref(),

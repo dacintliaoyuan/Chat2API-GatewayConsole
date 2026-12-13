@@ -330,8 +330,13 @@ fn unremembered_login_and_browser_do_not_persist_a_password(cx: &mut TestAppCont
             std::fs::write(&socket, b"").unwrap();
             std::fs::write(
                 p.instance_dir.join("display"),
-                format!("UM_LOGIN_DISPLAY=:99\nUM_LOGIN_XAUTHORITY={}\nUM_LOGIN_DISPLAY_SOCKET={}\n",auth.display(),socket.display()),
-            ).unwrap();
+                format!(
+                    "UM_LOGIN_DISPLAY=:99\nUM_LOGIN_XAUTHORITY={}\nUM_LOGIN_DISPLAY_SOCKET={}\n",
+                    auth.display(),
+                    socket.display()
+                ),
+            )
+            .unwrap();
         }
         let _server = upstream.gateway(&svc, edge.clone(), Duration::from_secs(20));
         let (mut window, _, _) = open_window(cx, svc, size(px(1060.), px(720.)));
@@ -369,4 +374,29 @@ fn cancelled_duo_does_not_save_login(cx: &mut TestAppContext) {
     until(&mut window, |w| w.try_find("login-error").is_some());
     assert!(!account::credentials_path(dir.path()).exists());
     assert_eq!(edge.launches.load(SeqCst), 1);
+}
+
+#[gpui_kit::test]
+fn signed_out_gateway_rejects_inference_until_verified_login(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("login-after-signout");
+    let upstream = Upstream::start();
+    let edge = Arc::new(Edge::default());
+    let svc = services(&dir, LoadOutcome::Missing);
+    svc.paths.ensure_dirs().unwrap();
+    let marker = svc.paths.instance_dir.join("signed-out");
+    std::fs::write(&marker, b"1").unwrap();
+    let _server = upstream.gateway(&svc, edge.clone(), Duration::from_secs(20));
+    let response = ureq::post(&format!("{}/v1/chat/completions", svc.base_url())).send_json(
+        serde_json::json!({"model":"fixture","messages":[{"role":"user","content":"test"}]}),
+    );
+    assert!(matches!(response, Err(ureq::Error::Status(401, _))));
+    assert_eq!(edge.launches.load(SeqCst), 0);
+    assert!(marker.exists());
+    let (mut window, _, _) = open_window(cx, svc, size(px(1060.), px(720.)));
+    submit(&mut window, false);
+    edge.allow_session.store(true, SeqCst);
+    until(&mut window, |w| w.try_find("login-dialog").is_none());
+    assert!(!marker.exists());
+    assert!(upstream.checks.load(SeqCst) > 0);
 }

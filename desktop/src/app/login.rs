@@ -361,6 +361,17 @@ impl ConsoleApp {
                     })),
             )
             .child(
+                Button::new("account-signout")
+                    .label("退出登录")
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.account_menu = false;
+                        app._overview.update(cx, |page, cx| {
+                            page.protect(super::pages::overview::Operation::SignOut, window, cx)
+                        });
+                        cx.notify();
+                    })),
+            )
+            .child(
                 Button::new("account-update")
                     .label("更新账号密码")
                     .on_click(cx.listener(|app, _, w, cx| app.open_login(false, w, cx))),

@@ -7,12 +7,14 @@ pub(crate) enum Operation {
     Stop,
     Restart,
     Quit,
+    SignOut,
 }
 impl Operation {
     fn title(self) -> &'static str {
         match self {
             Self::Stop => "停止网关",
             Self::Restart => "重启网关",
+            Self::SignOut => "退出登录",
             Self::Quit => "退出并停止网关",
         }
     }
@@ -165,7 +167,11 @@ impl OverviewPage {
                                     }
                                 }
                             }
-                            if op == Operation::Restart {
+                            if op == Operation::SignOut {
+                                sup.clear_login()?;
+                                services.set_credentials(LoadOutcome::Missing);
+                            }
+                            if matches!(op, Operation::Restart | Operation::SignOut) {
                                 let status = sup.start_or_attach();
                                 if !matches!(status.state, GatewayState::Running { .. }) {
                                     return Err(status.state.detail());
@@ -202,6 +208,9 @@ impl OverviewPage {
                             page.protection = match result {
                                 Ok(0) => {
                                     window.close_dialog(cx);
+                                    if op == Operation::SignOut {
+                                        cx.emit(PageEvent::SignedOut);
+                                    }
                                     if op == Operation::Quit {
                                         cx.quit();
                                     } else {
