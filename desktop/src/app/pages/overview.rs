@@ -49,7 +49,10 @@ use crate::recent_issues::{
     RecentIssues,
 };
 use crate::um_service::ServiceView;
-use crate::usage::{read_requests, read_usage, Coverage, Range, RequestSummary, UsageView};
+use crate::usage::{
+    read_requests, read_scoped_requests, scoped_usage, Coverage, Range, RequestSource,
+    RequestSummary, UsageView,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageEvent {
@@ -108,6 +111,7 @@ struct OverviewRead {
     health: Option<Value>,
     usage: UsageView,
     summary: RequestSummary,
+    source: RequestSource,
     scope: RequestSummary,
     issues: RecentIssues,
     faults: FaultHistory,
@@ -135,6 +139,7 @@ pub struct OverviewPage {
     health: Option<Value>,
     usage: Option<UsageView>,
     summary: Option<RequestSummary>,
+    source: RequestSource,
     scope: RequestSummary,
     hidden_models: std::collections::HashSet<String>,
     scope_error: Option<String>,
@@ -196,6 +201,7 @@ impl OverviewPage {
             health: None,
             usage: None,
             summary: None,
+            source: RequestSource::All,
             scope: Default::default(),
             hidden_models: Default::default(),
             scope_error: None,
@@ -223,6 +229,17 @@ impl OverviewPage {
 
     pub(crate) fn last_refresh(&self) -> Option<i64> {
         self.last_refresh
+    }
+
+    pub(crate) fn sync_source(&mut self, cx: &mut Context<Self>) {
+        let next = self.services.request_source();
+        if next != self.source {
+            self.source = next;
+            self.pinned = None;
+            self.hovered = None;
+            self.hidden_models.clear();
+            self.refresh_at(self.now, cx);
+        }
     }
 
     pub fn services(&self) -> Arc<Services> {
@@ -308,6 +325,7 @@ impl OverviewPage {
         let faults_path = services.paths.upstream_faults.clone();
         let range = Range::from_index(services.config_snapshot().settings.usage_range.index());
         self.range = range;
+        let source = self.source;
         let supervision = services
             .gateway
             .lock()
@@ -320,7 +338,7 @@ impl OverviewPage {
                     let probe = CapturingProbe::new(sources.probe.clone());
                     let overview = read_overview(&probe, &base, supervision);
                     let health = probe.last();
-                    let usage = read_usage(&ledger, range, now);
+                    let usage = scoped_usage(&ledger, range, now, source);
                     let summary =
                         read_requests(&ledger, Range::Today, None, 0, "", None, now).summary;
                     let login = match &token {
@@ -338,10 +356,12 @@ impl OverviewPage {
                         overview,
                         health,
                         usage,
-                        scope: if range == Range::Today {
+                        source,
+                        scope: if source == RequestSource::All && range == Range::Today {
                             summary.clone()
                         } else {
-                            read_requests(&ledger, range, None, 0, "", None, now).summary
+                            read_scoped_requests(&ledger, range, None, 0, "", None, now, source)
+                                .summary
                         },
                         summary,
                         issues,
@@ -355,9 +375,12 @@ impl OverviewPage {
     }
 
     fn finish_read(&mut self, read: OverviewRead, cx: &mut Context<Self>) {
-        if self.pending
-            && self.range
-                != Range::from_index(self.services.config_snapshot().settings.usage_range.index())
+        if self.source != read.source
+            || self.pending
+                && self.range
+                    != Range::from_index(
+                        self.services.config_snapshot().settings.usage_range.index(),
+                    )
         {
             self.pending = false;
             self.begin_read(self.now, cx);

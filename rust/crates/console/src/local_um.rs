@@ -311,6 +311,7 @@ pub struct Event {
     /// desktop gateway. Old rows and non-stream requests leave it absent.
     pub first_token_ms: Option<i64>,
     pub stream: Option<bool>,
+    pub request_source:Option<String>,
     pub desktop_trace: Vec<(i64, String)>,
     pub status: Option<Value>,
     pub cache_tokens: Option<i64>,
@@ -403,6 +404,7 @@ fn event_from_record(record: &Map<String, Value>) -> Event {
         duration_state,
         first_token_ms: first_int(record, &["first_token_ms"]),
         stream: record.get("stream").and_then(Value::as_bool),
+        request_source:record.get("request_source").and_then(Value::as_str).map(str::to_owned),
         desktop_trace: record.get("desktop_trace")
             .and_then(Value::as_array)
             .into_iter().flatten()
@@ -1555,13 +1557,39 @@ fn empty_trend(
 /// console. Today and the rolling 24h window use Beijing hours, the other
 /// periods use calendar days. `all` starts at the earliest dated event so the
 /// bucket count stays proportional to the ledger instead of reaching 1970.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum RequestSource {
+    #[default]
+    All,
+    Daily,
+    Test,
+}
+
+impl RequestSource {
+    pub const CHOICES:[(Self,&'static str,&'static str);3]=[
+        (Self::All,"all","全部用量"),(Self::Daily,"daily","日常调用"),(Self::Test,"test","测试用量")
+    ];
+    fn read(self,path:&Path)->LedgerRead {
+        let mut read=read_ledger(path);
+        read.events.retain(|e|match self{
+            Self::All=>true,
+            Self::Daily=>e.request_source.as_deref()==Some("daily"),
+            Self::Test=>matches!(e.request_source.as_deref(),Some("speed_test"|"context_probe")),
+        });
+        read
+    }
+}
+
 pub fn desktop_trend(ledger: &Path, range: &str, now_ms: f64) -> Result<Value, UmQueryError> {
+    scoped_trend(ledger,range,now_ms,RequestSource::All)
+}
+pub fn scoped_trend(ledger:&Path,range:&str,now_ms:f64,source:RequestSource)->Result<Value,UmQueryError>{
     if !matches!(range, "today" | "24h" | "7d" | "30d" | "all") || !now_ms.is_finite() {
         return Err(UmQueryError(
             "invalid desktop usage range or time".to_string(),
         ));
     }
-    let read = read_ledger(ledger);
+    let read = source.read(ledger);
     let (status, note) = ledger_status(&read);
     let hourly = range == "today" || range == "24h";
     let step = if hourly { 3_600_000.0 } else { 86_400_000.0 };
@@ -2005,6 +2033,7 @@ fn request_row(event: &Event, key: String, retries: &[&Event]) -> Value {
         "cacheRead": cache_reading.to_json(),
         "reasoning": reasoning_reading.to_json(),
         "stream":event.stream,
+        "requestSource":event.request_source,
         "timeline":event.desktop_trace,
         "durationMs": duration_reading.to_json(),
         "firstTokenMs": first_token_reading.to_json(),
@@ -2119,7 +2148,7 @@ pub fn um_requests(
     limit: i64,
     now_ms: f64,
 ) -> Result<Value, UmQueryError> {
-    read_request_page(ledger, window, model, result, search, cursor, limit, now_ms, false)
+    read_request_page(ledger, window, model, result, search, cursor, limit, now_ms, false, RequestSource::All)
 }
 
 /// Desktop summary and charts cover the filtered window across all pages.
@@ -2133,7 +2162,13 @@ pub fn desktop_requests(
     limit: i64,
     now_ms: f64,
 ) -> Result<Value, UmQueryError> {
-    read_request_page(ledger, window, model, result, search, cursor, limit, now_ms, true)
+    read_request_page(ledger, window, model, result, search, cursor, limit, now_ms, true, RequestSource::All)
+}
+
+pub fn scoped_requests(
+    ledger:&Path,window:&str,model:Option<&str>,result:&str,search:&str,cursor:Option<&str>,limit:i64,now_ms:f64,source:RequestSource,
+)->Result<Value,UmQueryError>{
+    read_request_page(ledger,window,model,result,search,cursor,limit,now_ms,true,source)
 }
 
 fn read_request_page(
@@ -2146,6 +2181,7 @@ fn read_request_page(
     limit: i64,
     now_ms: f64,
     desktop_analytics: bool,
+    source: RequestSource,
 ) -> Result<Value, UmQueryError> {
     if !UM_WINDOWS.contains(&window) {
         return Err(UmQueryError(format!(
@@ -2163,7 +2199,7 @@ fn read_request_page(
     let search: String = search.chars().take(UM_MAX_SEARCH_CHARS).collect();
     let limit = limit.clamp(1, UM_MAX_PAGE);
     let cursor_at_key = cursor.map(decode_cursor).transpose()?;
-    let read = read_ledger(ledger);
+    let read = source.read(ledger);
     let (status, note) = ledger_status(&read);
     let (start, end, label) = window_bounds(window, now_ms)?;
     let scope = if window == "all" {

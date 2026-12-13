@@ -730,3 +730,47 @@ fn usage_scope_tracks_yesterday_and_excludes_cancelled(cx: &mut TestAppContext) 
         "yesterday"
     );
 }
+
+#[gpui_kit::test]
+fn test_usage_filters_summary_and_model_legend(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("model-share");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let mut rows = Vec::new();
+    for (i, source) in ["daily", "speed_test", "context_probe", "unknown"]
+        .iter()
+        .enumerate()
+    {
+        let mut row = ledger_row(&beijing(noon_ms()), "ok", source, &format!("{i:032x}"));
+        if i < 3 {
+            row["request_source"] = json!(source);
+        }
+        rows.push(row);
+    }
+    write_ledger(&dir, &rows);
+    let (mut w, page) = open_page(
+        cx,
+        svc.clone(),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut w);
+    for (button, count) in [
+        ("usage-source-test", "2"),
+        ("usage-source-daily", "1"),
+        ("usage-source-all", "4"),
+    ] {
+        click(&mut w, button);
+        w.cx.run_until_parked();
+        render(&mut w);
+        assert_eq!(label(&mut w, "usage-requests").as_deref(), Some(count));
+        assert!(window_missing(&mut w, count));
+    }
+    fn window_missing(w: &mut VisualTestContext, count: &str) -> bool {
+        w.update(|window, _| window.try_find(format!("usage-share-{count}")).is_none())
+    }
+}

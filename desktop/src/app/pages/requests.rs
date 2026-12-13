@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use gpui_kit::base::{Selectable as _, StyledExt as _};
-use gpui_kit::component::button::{Button, DropdownButton};
+use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::chart::AreaChart;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -382,6 +382,7 @@ impl RequestsPage {
     ) -> Self {
         let config = services.config_snapshot();
         let filters = RequestFilters {
+            source: Default::default(),
             range: Range::from_index(config.settings.request_range.index()),
             model: String::new(),
             result: config.settings.request_result.index(),
@@ -518,6 +519,14 @@ impl RequestsPage {
 
     pub fn services(&self) -> Arc<Services> {
         Arc::clone(&self.services)
+    }
+
+    pub(crate) fn sync_source(&mut self, cx: &mut Context<Self>) {
+        let next = self.services.request_source();
+        if next != self.filters.source {
+            self.filters.source = next;
+            self.query_now(self.now, cx);
+        }
     }
 
     pub fn filters(&self) -> &RequestFilters {
@@ -920,7 +929,24 @@ impl RequestsPage {
         let result_buttons = self.result_buttons(cx);
         let model = self.model_dropdown(cx);
         let keyword = self.keyword_input.clone();
+        let mut sources = h_flex().gap_2().flex_wrap();
+        for (scope, key, title) in crate::usage::RequestSource::CHOICES {
+            let btn = Button::new(format!("requests-source-{key}"))
+                .compact()
+                .label(title)
+                .on_click(cx.listener(move |page, _, _, cx| {
+                    page.services.set_request_source(scope);
+                    page.filters.source = scope;
+                    page.query_now(page.now, cx);
+                }));
+            sources = sources.child(if self.filters.source == scope {
+                btn.primary()
+            } else {
+                btn.ghost()
+            });
+        }
         SectionCard::new("requests-filters", "筛选")
+            .child(sources)
             .child(
                 h_flex()
                     .gap_2()
