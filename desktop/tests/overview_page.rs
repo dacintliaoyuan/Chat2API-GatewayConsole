@@ -25,9 +25,7 @@ use um_desktop::app::pages::Page;
 use um_desktop::app::services::Services;
 use um_desktop::app::{ConsoleApp, RequestPreset};
 use um_desktop::config::{DesktopConfig, RequestResult, TimeRange};
-use um_desktop::gateway::{
-    ControlToken, GatewayState, GatewayStatus, InstancePaths, Ownership,
-};
+use um_desktop::gateway::{ControlToken, GatewayState, GatewayStatus, InstancePaths, Ownership};
 use um_desktop::overview::Probe;
 use um_desktop::recent_issues::LoginRoundsReader;
 
@@ -88,7 +86,10 @@ fn services(dir: &TempDir, credentials: LoadOutcome) -> Arc<Services> {
     Arc::new(Services::new(
         paths,
         None,
-        DesktopConfig { intro_dismissed: true, ..Default::default() },
+        DesktopConfig {
+            intro_dismissed: true,
+            ..Default::default()
+        },
         credentials,
         Arc::new(Mutex::new(status)),
         Arc::new(Mutex::new(None)),
@@ -238,9 +239,18 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
     read(cx, &page);
     render(&mut window);
 
-    assert_eq!(label(&mut window, "overview-status-gateway-value").as_deref(), Some("运行中"));
-    assert_eq!(label(&mut window, "overview-status-auth-value").as_deref(), Some("已登录"));
-    assert_eq!(label(&mut window, "overview-status-upstream-value").as_deref(), Some("可达"));
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("运行中")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("已登录")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-upstream-value").as_deref(),
+        Some("可达")
+    );
     assert_eq!(
         label(&mut window, "overview-address-base").as_deref(),
         Some("http://127.0.0.1:7999")
@@ -250,16 +260,21 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
         Some("http://127.0.0.1:7999/v1")
     );
 
-    let (mut window, page) = open_page(
-        cx,
-        services.clone(),
-        sources(Err("连接被拒绝".into())),
-    );
+    let (mut window, page) = open_page(cx, services.clone(), sources(Err("连接被拒绝".into())));
     read(cx, &page);
     render(&mut window);
-    assert_eq!(label(&mut window, "overview-status-gateway-value").as_deref(), Some("不可用"));
-    assert_eq!(label(&mut window, "overview-status-auth-value").as_deref(), Some("尚未登录"));
-    assert_eq!(label(&mut window, "overview-status-upstream-value").as_deref(), Some("未知"));
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("不可用")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("尚未登录")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-upstream-value").as_deref(),
+        Some("未知")
+    );
     assert!(
         label(&mut window, "overview-status-gateway-detail")
             .unwrap_or_default()
@@ -276,15 +291,19 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
     let (mut window, page) = open_page(cx, services, sources(Ok(missing)));
     read(cx, &page);
     render(&mut window);
-    assert_eq!(label(&mut window, "overview-status-auth-value").as_deref(), Some("尚未登录"));
-    assert_eq!(label(&mut window, "overview-login-dot").as_deref(), Some("尚未登录"));
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("尚未登录")
+    );
+    assert_eq!(
+        label(&mut window, "overview-login-dot").as_deref(),
+        Some("尚未登录")
+    );
     assert!(visible(&mut window, "overview-configure-account"));
 }
 
 #[gpui_kit::test]
-fn the_maintenance_menu_confirms_destructive_actions_and_opens_records(
-    cx: &mut TestAppContext,
-) {
+fn the_maintenance_menu_confirms_destructive_actions_and_opens_records(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-maintenance");
     let services = services(&dir, LoadOutcome::Missing);
@@ -324,10 +343,9 @@ fn the_maintenance_menu_confirms_destructive_actions_and_opens_records(
     window.cx.run_until_parked();
     render(&mut window);
     assert!(
-        window
-            .update(|window, _| window
-                .try_find("overview-maintenance-records-panel")
-                .is_some()),
+        window.update(|window, _| window
+            .try_find("overview-maintenance-records-panel")
+            .is_some()),
         "维护记录面板必须能打开"
     );
 }
@@ -365,17 +383,11 @@ fn address_chips_follow_the_current_gateway_port(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn gateway_restart_needs_a_second_click_and_cancels_after_three_seconds(
-    cx: &mut TestAppContext,
-) {
+fn gateway_restart_needs_a_second_click_and_cancels_after_three_seconds(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-restart");
     let services = services(&dir, LoadOutcome::Missing);
-    let (mut window, page) = open_page(
-        cx,
-        services,
-        sources(Err("连接被拒绝".into())),
-    );
+    let (mut window, page) = open_page(cx, services, sources(Err("连接被拒绝".into())));
     read(cx, &page);
     render(&mut window);
 
@@ -400,8 +412,7 @@ fn gateway_restart_needs_a_second_click_and_cancels_after_three_seconds(
     window.cx.run_until_parked();
     render(&mut window);
     assert!(
-        window
-            .update(|window, _| window.try_find("overview-restart-confirm-button").is_none()),
+        window.update(|window, _| window.try_find("overview-restart-confirm-button").is_none()),
         "三秒后确认态必须自动取消"
     );
     assert!(visible(&mut window, "overview-restart-gateway"));
@@ -411,8 +422,7 @@ fn gateway_restart_needs_a_second_click_and_cancels_after_three_seconds(
     click(&mut window, "overview-restart-cancel-button");
     render(&mut window);
     assert!(
-        window
-            .update(|window, _| window.try_find("overview-restart-confirm-button").is_none()),
+        window.update(|window, _| window.try_find("overview-restart-confirm-button").is_none()),
         "取消后恢复原按钮"
     );
 
@@ -454,19 +464,29 @@ fn the_pulse_strip_never_invents_a_zero_for_missing_readings(cx: &mut TestAppCon
     read(cx, &page);
     render(&mut window);
 
-    assert_eq!(label(&mut window, "overview-pulse-inflight").as_deref(), Some("未知"));
-    assert_eq!(label(&mut window, "overview-pulse-first-token").as_deref(), Some("暂无"));
-    assert_eq!(label(&mut window, "overview-pulse-speed").as_deref(), Some("暂无"));
+    assert_eq!(
+        label(&mut window, "overview-pulse-inflight").as_deref(),
+        Some("未知")
+    );
+    assert_eq!(
+        label(&mut window, "overview-pulse-first-token").as_deref(),
+        Some("暂无")
+    );
+    assert_eq!(
+        label(&mut window, "overview-pulse-speed").as_deref(),
+        Some("暂无")
+    );
     assert_eq!(
         label(&mut window, "overview-pulse-recovery").as_deref(),
         Some("等待自动重登")
     );
-    assert!(
-        label(&mut window, "overview-pulse-watch")
-            .unwrap_or_default()
-            .contains("3 轮")
+    assert!(label(&mut window, "overview-pulse-watch")
+        .unwrap_or_default()
+        .contains("3 轮"));
+    assert_eq!(
+        label(&mut window, "overview-pulse-queue").as_deref(),
+        Some("暂无")
     );
-    assert_eq!(label(&mut window, "overview-pulse-queue").as_deref(), Some("暂无"));
 }
 
 #[gpui_kit::test]
@@ -493,29 +513,26 @@ fn the_usage_chart_switches_metric_and_mode_and_pins_a_bucket(cx: &mut TestAppCo
     read(cx, &page);
     render(&mut window);
 
+    assert!(visible(&mut window, "overview-chart-line-point-0"));
+    click(&mut window, "overview-chart-mode-bar-button");
+    render(&mut window);
     assert!(visible(&mut window, "overview-chart-bucket-0"));
-    assert!(
-        label(&mut window, "overview-chart-readout")
-            .unwrap_or_default()
-            .contains("Token")
-    );
+    assert!(label(&mut window, "overview-chart-readout")
+        .unwrap_or_default()
+        .contains("Token"));
 
     click(&mut window, "overview-chart-metric-requests-button");
     render(&mut window);
-    assert!(
-        label(&mut window, "overview-chart-readout")
-            .unwrap_or_default()
-            .contains("请求")
-    );
+    assert!(label(&mut window, "overview-chart-readout")
+        .unwrap_or_default()
+        .contains("请求"));
 
     click(&mut window, "overview-chart-bucket-0");
     render(&mut window);
     assert!(visible(&mut window, "overview-chart-pinned"));
-    assert!(
-        label(&mut window, "overview-chart-pinned")
-            .unwrap_or_default()
-            .starts_with("已固定")
-    );
+    assert!(label(&mut window, "overview-chart-pinned")
+        .unwrap_or_default()
+        .starts_with("已固定"));
 
     click(&mut window, "overview-chart-mode-line-button");
     render(&mut window);
@@ -651,7 +668,65 @@ fn the_first_read_shows_skeletons_instead_of_a_full_page_spinner(cx: &mut TestAp
 
     read(cx, &page);
     render(&mut window);
-    assert!(
-        window.update(|window, _| window.try_find("overview-status-gateway-skeleton").is_none())
+    assert!(window.update(|window, _| window
+        .try_find("overview-status-gateway-skeleton")
+        .is_none()));
+}
+
+#[gpui_kit::test]
+fn usage_scope_tracks_yesterday_and_excludes_cancelled(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("usage-scope");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let now = noon_ms();
+    write_ledger(
+        &dir,
+        &[
+            ledger_row(&beijing(now), "ok", "today", &format!("{:032x}", 1)),
+            ledger_row(
+                &beijing(now),
+                "upstream_unavailable",
+                "today",
+                &format!("{:032x}", 2),
+            ),
+            ledger_row(&beijing(now), "cancelled", "today", &format!("{:032x}", 3)),
+            ledger_row(
+                &beijing(now - 86400000),
+                "ok",
+                "older",
+                &format!("{:032x}", 4),
+            ),
+        ],
+    );
+    let (mut window, page) = open_page(
+        cx,
+        svc.clone(),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "usage-success").as_deref(),
+        Some("50.00%")
+    );
+    assert_eq!(label(&mut window, "usage-requests").as_deref(), Some("3"));
+    click(&mut window, "usage-range-yesterday");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "usage-success").as_deref(),
+        Some("100.00%")
+    );
+    assert_eq!(label(&mut window, "usage-requests").as_deref(), Some("1"));
+    assert!(label(&mut window, "usage-share-0")
+        .unwrap()
+        .contains("older"));
+    assert_eq!(
+        svc.config_snapshot().settings.usage_range.key(),
+        "yesterday"
     );
 }
