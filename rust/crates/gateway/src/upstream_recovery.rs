@@ -138,6 +138,8 @@ impl Recovery {
         self.changed.notify_all();
     }
 
+    pub(crate) fn queued(&self)->usize {self.state.lock().expect("upstream recovery state").queue.len()}
+
     pub(crate) fn admit<'a>(
         &'a self,
         request_id: &'a str,

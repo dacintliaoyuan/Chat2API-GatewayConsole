@@ -50,8 +50,7 @@ use crate::recent_issues::{
 };
 use crate::um_service::ServiceView;
 use crate::usage::{
-    read_requests, read_scoped_requests, scoped_usage, Coverage, Range, RequestSource,
-    RequestSummary, UsageView,
+    read_scoped_requests, scoped_usage, Coverage, Range, RequestSource, RequestSummary, UsageView,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +109,6 @@ struct OverviewRead {
     overview: Overview,
     health: Option<Value>,
     usage: UsageView,
-    summary: RequestSummary,
     source: RequestSource,
     scope: RequestSummary,
     issues: RecentIssues,
@@ -138,7 +136,6 @@ pub struct OverviewPage {
     overview: Option<Overview>,
     health: Option<Value>,
     usage: Option<UsageView>,
-    summary: Option<RequestSummary>,
     source: RequestSource,
     scope: RequestSummary,
     hidden_models: std::collections::HashSet<String>,
@@ -200,7 +197,6 @@ impl OverviewPage {
             overview: None,
             health: None,
             usage: None,
-            summary: None,
             source: RequestSource::All,
             scope: Default::default(),
             hidden_models: Default::default(),
@@ -339,8 +335,6 @@ impl OverviewPage {
                     let overview = read_overview(&probe, &base, supervision);
                     let health = probe.last();
                     let usage = scoped_usage(&ledger, range, now, source);
-                    let summary =
-                        read_requests(&ledger, Range::Today, None, 0, "", None, now).summary;
                     let login = match &token {
                         Ok(token) => {
                             read_login_rounds(&*sources.login_rounds, &base, token.expose())
@@ -357,13 +351,8 @@ impl OverviewPage {
                         health,
                         usage,
                         source,
-                        scope: if source == RequestSource::All && range == Range::Today {
-                            summary.clone()
-                        } else {
-                            read_scoped_requests(&ledger, range, None, 0, "", None, now, source)
-                                .summary
-                        },
-                        summary,
+                        scope: read_scoped_requests(&ledger, range, None, 0, "", None, now, source)
+                            .summary,
                         issues,
                         faults,
                     }
@@ -396,7 +385,6 @@ impl OverviewPage {
             .map(|old| (std::time::Instant::now(), old.buckets.clone()));
         self.usage = Some(read.usage);
         self.scope = read.scope;
-        self.summary = Some(read.summary);
         self.issues = Some(read.issues);
         self.faults = Some(read.faults);
         self.loaded_once = true;
@@ -1182,20 +1170,23 @@ impl Render for OverviewPage {
             .as_ref()
             .is_some_and(|overview| !overview.failures.is_empty());
 
-        let pulse_inflight = "未知".to_string();
-        let pulse_first_token = self
-            .summary
-            .as_ref()
-            .map(|summary| summary.first_token.clone())
-            .filter(|value| value != "—")
-            .unwrap_or_else(|| "暂无".to_string());
-        let pulse_speed = self
-            .summary
-            .as_ref()
-            .map(|summary| summary.speed.clone())
-            .filter(|value| value != "—")
-            .map(|speed| format!("{speed} Token/秒"))
-            .unwrap_or_else(|| "暂无".to_string());
+        let activity = |key: &str| health_field(self.health.as_ref(), &["activity", key]);
+        let pulse_inflight = activity("in_flight")
+            .and_then(Value::as_u64)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "未知".into());
+        let queue = activity("queued")
+            .and_then(Value::as_u64)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "暂无".into());
+        let pulse_first_token = activity("first_token_ms")
+            .and_then(Value::as_u64)
+            .map(|n| format!("{n} ms"))
+            .unwrap_or_else(|| "暂无".into());
+        let pulse_speed = activity("output_per_second")
+            .and_then(Value::as_f64)
+            .map(|n| format!("{n:.1} Token/秒"))
+            .unwrap_or_else(|| "暂无".into());
         let recovery_state =
             health_field(self.health.as_ref(), &["recovery", "state"]).and_then(Value::as_str);
         let recovery = recovery_label(recovery_state);
@@ -1584,43 +1575,51 @@ impl Render for OverviewPage {
                                                     c_speed,
                                                     mono.clone(),
                                                     cx,
-                                                )),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .w_full()
-                                                .gap_2()
-                                                .flex_wrap()
-                                                .child(pulse_metric(
-                                                    window,
-                                                    "overview-pulse-recovery",
-                                                    "自动重登",
-                                                    recovery,
-                                                    format!("认证：{pulse_auth}"),
-                                                    c_requests,
-                                                    mono.clone(),
-                                                    cx,
-                                                ))
-                                                .child(pulse_metric(
-                                                    window,
-                                                    "overview-pulse-watch",
-                                                    "自动重登检查",
-                                                    watch,
-                                                    "已完成轮次".to_string(),
-                                                    c_primary,
-                                                    mono.clone(),
-                                                    cx,
                                                 ))
                                                 .child(pulse_metric(
                                                     window,
                                                     "overview-pulse-queue",
                                                     "排队等待",
-                                                    "暂无".to_string(),
+                                                    queue,
                                                     "排队计数".to_string(),
                                                     muted,
                                                     mono.clone(),
                                                     cx,
                                                 )),
+                                        )
+                                        .when(
+                                            !matches!(
+                                                recovery_state,
+                                                None | Some("idle" | "restored")
+                                            ),
+                                            |v| {
+                                                v.child(
+                                                    h_flex()
+                                                        .w_full()
+                                                        .gap_2()
+                                                        .flex_wrap()
+                                                        .child(pulse_metric(
+                                                            window,
+                                                            "overview-pulse-recovery",
+                                                            "自动重登",
+                                                            recovery,
+                                                            format!("认证：{pulse_auth}"),
+                                                            c_requests,
+                                                            mono.clone(),
+                                                            cx,
+                                                        ))
+                                                        .child(pulse_metric(
+                                                            window,
+                                                            "overview-pulse-watch",
+                                                            "自动重登检查",
+                                                            watch,
+                                                            "已完成轮次".to_string(),
+                                                            c_primary,
+                                                            mono.clone(),
+                                                            cx,
+                                                        )),
+                                                )
+                                            },
                                         ),
                                 )
                             })
