@@ -764,3 +764,40 @@ fn sorted_request_opens_its_own_recorded_timeline(cx: &mut TestAppContext) {
         assert!(text.contains("请求结束") && !text.contains("排队等待"));
     });
 }
+
+#[gpui_kit::test]
+fn request_source_distinguishes_unmarked_rows_from_daily_and_tests(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("request-source");
+    let data = sources(&dir);
+    let mut rows = Vec::new();
+    for (i, source) in ["daily", "speed_test", "context_probe", "legacy"]
+        .iter()
+        .enumerate()
+    {
+        let mut row = ledger_row(
+            &beijing(noon_ms(), i as i64),
+            source,
+            "ok",
+            &format!("{i:032x}"),
+        );
+        if i < 3 {
+            row["request_source"] = json!(source);
+        }
+        row["usage_source"] = json!("upstream");
+        rows.push(row);
+    }
+    write_rows(&data.ledger, &rows);
+    let (mut window, page, _) = open_page(cx, services(&dir), data);
+    refresh(&mut window, &page);
+    for (name, count) in [
+        ("requests-source-test", 2),
+        ("requests-source-daily", 1),
+        ("requests-source-all", 4),
+    ] {
+        window.update(|w, cx| w.click(name, cx));
+        window.cx.run_until_parked();
+        render(&mut window);
+        assert_eq!(window.update(|_, cx| page.read(cx).rows().len()), count);
+    }
+}

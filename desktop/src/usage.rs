@@ -5,7 +5,8 @@ use std::path::Path;
 
 use chrono::{FixedOffset, TimeZone};
 use serde_json::Value;
-use um_console::local_um::{desktop_requests, desktop_trend};
+pub use um_console::local_um::RequestSource;
+use um_console::local_um::{scoped_requests, scoped_trend};
 
 use crate::logs::{parse_log_line, sanitize_text};
 use crate::logstream::{DEFAULT_MAX_LINES, DEFAULT_TAIL_BYTES};
@@ -107,6 +108,7 @@ impl RequestRow {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestRow {
+    pub source: String,
     pub timeline: Vec<(i64, String)>,
     pub stream: Option<bool>,
     pub at_ms: Option<i64>,
@@ -375,6 +377,7 @@ pub struct RequestPage {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestFilters {
+    pub source: RequestSource,
     pub range: Range,
     pub model: String,
     pub result: i32,
@@ -405,7 +408,7 @@ impl RequestRead {
             now,
             cursor,
         } = &self.snapshot;
-        read_requests(
+        read_scoped_requests(
             ledger,
             filters.range,
             (!filters.model.is_empty()).then_some(filters.model.as_str()),
@@ -413,6 +416,7 @@ impl RequestRead {
             &filters.keyword,
             cursor.as_deref(),
             *now,
+            filters.source,
         )
     }
 }
@@ -919,7 +923,10 @@ fn coverage(value: &Value, empty: bool, empty_message: &str) -> (Coverage, Strin
 }
 
 pub fn read_usage(ledger: &Path, range: Range, now_ms: i64) -> UsageView {
-    let value = match desktop_trend(ledger, range.key(), range.query_time(now_ms)) {
+    scoped_usage(ledger, range, now_ms, RequestSource::All)
+}
+pub fn scoped_usage(ledger: &Path, range: Range, now_ms: i64, source: RequestSource) -> UsageView {
+    let value = match scoped_trend(ledger, range.key(), range.query_time(now_ms), source) {
         Ok(value) => value,
         Err(error) => {
             return UsageView {
@@ -1018,7 +1025,7 @@ pub fn export_request_rows(
     let mut cursor: Option<String> = None;
     let mut cursors = HashSet::new();
     loop {
-        let page = read_requests(
+        let page = read_scoped_requests(
             ledger,
             filters.range,
             model,
@@ -1026,6 +1033,7 @@ pub fn export_request_rows(
             &filters.keyword,
             cursor.as_deref(),
             now,
+            filters.source,
         );
         if matches!(page.coverage, Coverage::Unavailable | Coverage::Partial) {
             return (
@@ -1155,9 +1163,30 @@ pub fn read_requests(
     cursor: Option<&str>,
     now_ms: i64,
 ) -> RequestPage {
+    read_scoped_requests(
+        ledger,
+        range,
+        model,
+        result_index,
+        search,
+        cursor,
+        now_ms,
+        RequestSource::All,
+    )
+}
+pub fn read_scoped_requests(
+    ledger: &Path,
+    range: Range,
+    model: Option<&str>,
+    result_index: i32,
+    search: &str,
+    cursor: Option<&str>,
+    now_ms: i64,
+    source: RequestSource,
+) -> RequestPage {
     let result = crate::config::RequestResult::from_index(result_index).key();
     let model = model.filter(|model| !model.is_empty());
-    let value = match desktop_requests(
+    let value = match scoped_requests(
         ledger,
         range.key(),
         model,
@@ -1166,6 +1195,7 @@ pub fn read_requests(
         cursor,
         60,
         range.query_time(now_ms),
+        source,
     ) {
         Ok(value) => value,
         Err(error) => {
@@ -1356,6 +1386,13 @@ fn request_row(row: &Value) -> RequestRow {
         None
     };
     RequestRow {
+        source: match row["requestSource"].as_str() {
+            Some("daily") => "日常调用",
+            Some("speed_test") => "模型测速",
+            Some("context_probe") => "上下文探测",
+            _ => "来源未知",
+        }
+        .into(),
         timeline: row["timeline"]
             .as_array()
             .into_iter()
@@ -1511,6 +1548,7 @@ pub fn request_detail(row: &RequestRow, logs: Option<&RequestLogs>) -> RequestDe
         reading_line("缓存读取", &row.cache_read, " Token", "（已含在输入中）"),
         reading_line("思考 Token", &row.reasoning, "", "（已计入输出）"),
     );
+    body.push_str(&format!("\n请求来源  {}", row.source));
     let delivery = match row.stream {
         Some(true) => "流式",
         Some(false) => "非流式",

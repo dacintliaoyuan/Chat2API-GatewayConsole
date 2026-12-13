@@ -221,6 +221,7 @@ fn request_page_keeps_summary_model_speeds_chart_and_first_token_across_the_page
 
 fn request_filters(range: Range) -> RequestFilters {
     RequestFilters {
+        source: Default::default(),
         range,
         model: String::new(),
         result: 0,

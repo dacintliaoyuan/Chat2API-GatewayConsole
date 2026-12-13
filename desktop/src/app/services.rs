@@ -21,6 +21,7 @@ pub struct Services {
     pub supervisor: Arc<Mutex<Option<GatewaySupervisor>>>,
     pub port: Arc<AtomicU16>,
     pub credentials: Arc<Mutex<LoadOutcome>>,
+    request_source: Mutex<crate::usage::RequestSource>,
     refresh_epoch: AtomicU64,
     paused: AtomicBool,
 }
@@ -43,9 +44,24 @@ impl Services {
             supervisor,
             port: Arc::new(port),
             credentials: Arc::new(Mutex::new(credentials)),
+            request_source: Mutex::default(),
             refresh_epoch: AtomicU64::new(0),
             paused: AtomicBool::new(false),
         }
+    }
+
+    pub fn request_source(&self) -> crate::usage::RequestSource {
+        *self
+            .request_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_request_source(&self, value: crate::usage::RequestSource) {
+        *self
+            .request_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = value;
     }
 
     pub fn base_url(&self) -> String {

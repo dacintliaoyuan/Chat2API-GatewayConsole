@@ -29,6 +29,25 @@ impl OverviewPage {
                 button.ghost()
             });
         }
+        let mut sources = h_flex().gap_1().flex_wrap();
+        for (scope, key, title) in RequestSource::CHOICES {
+            let btn = Button::new(format!("usage-source-{key}"))
+                .compact()
+                .label(title)
+                .on_click(cx.listener(move |page, _, _, cx| {
+                    page.services.set_request_source(scope);
+                    page.source = scope;
+                    page.pinned = None;
+                    page.hovered = None;
+                    page.hidden_models.clear();
+                    page.refresh_at(page.now, cx);
+                }));
+            sources = sources.child(if self.source == scope {
+                btn.primary()
+            } else {
+                btn.ghost()
+            });
+        }
         let summary = &self.scope;
         let mut row = h_flex().flex_wrap().gap_3().w_full();
         for (id, label, value) in [
@@ -61,6 +80,7 @@ impl OverviewPage {
         }
         SectionCard::new("usage-panel", "用量分析")
             .header_right(ranges)
+            .child(sources)
             .child(row)
             .child(
                 div()

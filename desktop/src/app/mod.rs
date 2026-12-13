@@ -232,6 +232,11 @@ impl ConsoleApp {
             self.page_changed = Some(std::time::Instant::now());
         }
         self.page = page;
+        match page {
+            Page::Overview => self._overview.update(cx, |v, cx| v.sync_source(cx)),
+            Page::Requests => self.requests.update(cx, |v, cx| v.sync_source(cx)),
+            _ => (),
+        }
         self.services.bump_refresh();
         // The settings page is constructed before the supervised gateway has
         // created its control token. Re-read on every navigation so its account
