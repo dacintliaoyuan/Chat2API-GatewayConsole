@@ -427,10 +427,17 @@ impl ConsoleApp {
                         .as_ref()
                         .map(|s| s.state.label().to_string())
                         .unwrap_or_else(|_| "登录状态未知".into());
-                    tray.set_tooltip(&format!(
-                        "AI 网关控制台 · {} · {label} · 并发 {count}",
-                        services.port.load(std::sync::atomic::Ordering::Acquire)
-                    ));
+                    tray.set_tooltip(
+                        &format!(
+                            "AI 网关控制台 · {} · {label} · 并发 {count}",
+                            services.port.load(std::sync::atomic::Ordering::Acquire)
+                        ),
+                        !app.services.gateway_running()
+                            || read.as_ref().is_ok_and(|s| {
+                                crate::account::manual_takeover_status(s)
+                                    || crate::account::first_login_needed(s)
+                            }),
+                    );
                 }
                 #[cfg(not(windows))]
                 let _ = activity;
@@ -450,7 +457,11 @@ impl ConsoleApp {
     }
 
     #[cfg(windows)]
-    pub fn attach_tray(&mut self, tray: crate::tray::Tray, cx: &mut Context<Self>) {
+    pub fn attach_tray(&mut self, tray: crate::tray::Tray, silent: bool, cx: &mut Context<Self>) {
+        if silent {
+            self.shell_action(ShellEvent::CloseRequested);
+            self.services.set_paused(true);
+        }
         self.tray = Some(tray);
         self.poll_tray(cx);
     }
@@ -475,7 +486,15 @@ impl ConsoleApp {
                 break;
             }
             let flag = this.update(cx, |this, _| {
-                this.tray.as_ref().and_then(|tray| tray.pump())
+                this.tray.as_ref().and_then(|tray| {
+                    let auth = this.auth_status.as_ref();
+                    let label = auth.map(|s| s.state.label()).unwrap_or("登录状态未知");
+                    let needs = auth.is_some_and(|s| {
+                        crate::account::manual_takeover_status(s)
+                            || crate::account::first_login_needed(s)
+                    });
+                    tray.pump(this.services.gateway_running(), label, needs)
+                })
             });
             let Some(flag) = flag else {
                 continue;
@@ -491,6 +510,55 @@ impl ConsoleApp {
                     this.update(cx, |this, _| {
                         this.shell_action(ShellEvent::TrayShow);
                         this.services.set_paused(false);
+                    });
+                }
+                crate::tray::COPY | crate::tray::COPY_V1 => {
+                    this.update(cx, |app, cx| {
+                        let mut url = app.services.base_url();
+                        if flag == crate::tray::COPY_V1 {
+                            url.push_str("/v1");
+                        }
+                        if let Err(reason) = crate::clipboard::write_in_app(&url, cx) {
+                            app.handle_shell_event(ShellEvent::TrayShow, window, cx);
+                            app.login_result = Some(format!("复制失败：{reason}"));
+                            cx.notify();
+                        }
+                    });
+                }
+                crate::tray::START
+                | crate::tray::STOP
+                | crate::tray::RESTART
+                | crate::tray::SETTINGS
+                | crate::tray::LOGIN => {
+                    this.update(cx, |app, cx| {
+                        use crate::maintenance::Action;
+                        app.handle_shell_event(ShellEvent::TrayShow, window, cx);
+                        window.activate_window();
+                        match flag {
+                            crate::tray::SETTINGS => app.set_page_inner(Page::Settings, cx),
+                            crate::tray::LOGIN => {
+                                if app.login.is_none() {
+                                    let manual = app
+                                        .auth_status
+                                        .as_ref()
+                                        .is_some_and(crate::account::manual_takeover_status);
+                                    app.open_login(false, window, cx);
+                                    if manual {
+                                        app.run_login(None, cx);
+                                    }
+                                }
+                            }
+                            _ => {
+                                app.set_page_inner(Page::Overview, cx);
+                                let action = match flag {
+                                    crate::tray::START => Action::Start,
+                                    crate::tray::STOP => Action::Stop,
+                                    _ => Action::Restart,
+                                };
+                                app._overview
+                                    .update(cx, |page, cx| page.tray_action(action, window, cx));
+                            }
+                        }
                     });
                 }
                 crate::tray::QUIT => {

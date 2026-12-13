@@ -1,10 +1,4 @@
-//! Minimal Win32 system-tray icon for the desktop shell.
-//!
-//! Slint owns the winit event loop, so the tray uses a message-only window and
-//! `Shell_NotifyIconW`; its callback message is pumped from a Slint timer on the
-//! UI thread. This keeps the shell free of a second event loop and of the
-//! tray-icon/tao dependency stack. The prototype's menu is reused, with the
-//! product labels and no gateway control (#124 owns gateway start/stop).
+//! Windows 托盘入口，通过消息窗口将操作交给 GPUI 主线程。
 
 #[cfg(windows)]
 mod imp {
@@ -19,14 +13,21 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
         DispatchMessageW, GetCursorPos, LoadIconW, PeekMessageW, PostMessageW, RegisterClassW,
-        SetForegroundWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW,
-        MF_STRING, MSG, PM_REMOVE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WM_APP,
-        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE,
+        SetForegroundWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW, MF_STRING, MSG,
+        PM_REMOVE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
     };
 
     pub const SHOW: u8 = 1;
     pub const QUIT: u8 = 2;
     pub const MENU: u8 = 3;
+    pub const COPY: u8 = 4;
+    pub const COPY_V1: u8 = 5;
+    pub const START: u8 = 6;
+    pub const STOP: u8 = 7;
+    pub const RESTART: u8 = 8;
+    pub const LOGIN: u8 = 9;
+    pub const SETTINGS: u8 = 10;
 
     pub static FLAG: AtomicU8 = AtomicU8::new(0);
 
@@ -42,6 +43,10 @@ mod imp {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if message == WM_APP + 2 {
+            FLAG.store(SHOW, Ordering::SeqCst);
+            return LRESULT(0);
+        }
         if message == TRAY_CALLBACK {
             match lparam.0 as u32 {
                 WM_LBUTTONUP => FLAG.store(SHOW, Ordering::SeqCst),
@@ -93,10 +98,6 @@ mod imp {
             )
             .map_err(|error| error.to_string())?;
             let menu = CreatePopupMenu().map_err(|error| error.to_string())?;
-            AppendMenuW(menu, MF_STRING, ID_SHOW, windows::core::w!("显示主窗口"))
-                .map_err(|error| error.to_string())?;
-            AppendMenuW(menu, MF_STRING, ID_QUIT, windows::core::w!("退出并停止网关"))
-                .map_err(|error| error.to_string())?;
             let icon = LoadIconW(Some(instance), crate::window_icon::APP_ICON)
                 .map_err(|error| error.to_string())?;
             let mut data = NOTIFYICONDATAW {
@@ -120,7 +121,7 @@ mod imp {
 
     impl Tray {
         /// Pumps the tray window's messages and returns the pending command.
-        pub fn pump(&self) -> Option<u8> {
+        pub fn pump(&self, running: bool, login: &str, needs_login: bool) -> Option<u8> {
             unsafe {
                 let mut message = MSG::default();
                 while PeekMessageW(&mut message, Some(self.hwnd), 0, 0, PM_REMOVE).as_bool() {
@@ -131,6 +132,45 @@ mod imp {
                 match flag {
                     SHOW | QUIT => Some(flag),
                     MENU => {
+                        use windows::Win32::UI::WindowsAndMessaging::{
+                            DeleteMenu, MF_BYPOSITION, MF_DISABLED, MF_GRAYED, MF_SEPARATOR,
+                        };
+                        while DeleteMenu(self.menu, 0, MF_BYPOSITION).is_ok() {}
+                        let state = format!(
+                            "网关{} · {login}",
+                            if running { "运行中" } else { "未就绪" }
+                        );
+                        let add = |id: usize, label: &str, enabled: bool| {
+                            let flags = if label.is_empty() {
+                                MF_SEPARATOR
+                            } else if enabled {
+                                MF_STRING
+                            } else {
+                                MF_DISABLED | MF_GRAYED
+                            };
+                            AppendMenuW(
+                                self.menu,
+                                flags,
+                                id,
+                                windows::core::PCWSTR(wide(label).as_ptr()),
+                            )
+                            .ok()
+                        };
+                        add(0, &state, false)?;
+                        add(0, "", false)?;
+                        add(ID_SHOW, "显示主窗口", true)?;
+                        add(COPY as usize, "复制 API 地址", true)?;
+                        add(COPY_V1 as usize, "复制 API 地址 (/v1)", true)?;
+                        add(0, "", false)?;
+                        add(START as usize, "启动网关", !running)?;
+                        add(STOP as usize, "停止网关", running)?;
+                        add(RESTART as usize, "重启网关", running)?;
+                        if needs_login {
+                            add(LOGIN as usize, "继续登录", running)?;
+                        }
+                        add(SETTINGS as usize, "设置", true)?;
+                        add(0, "", false)?;
+                        add(ID_QUIT, "退出并停止网关", true)?;
                         let mut point = POINT::default();
                         let _ = GetCursorPos(&mut point);
                         let _ = SetForegroundWindow(self.hwnd);
@@ -148,6 +188,7 @@ mod imp {
                         match command {
                             ID_SHOW => Some(SHOW),
                             ID_QUIT => Some(QUIT),
+                            4..=10 => Some(command as u8),
                             _ => None,
                         }
                     }
@@ -156,10 +197,16 @@ mod imp {
             }
         }
 
-        pub fn set_tooltip(&self, text: &str) {
+        pub fn set_tooltip(&self, text: &str, warning: bool) {
             let tip = wide(text);
             let length = tip.len().min(self.data.szTip.len());
             let mut data = self.data;
+            if warning {
+                use windows::Win32::UI::WindowsAndMessaging::IDI_WARNING;
+                if let Ok(icon) = unsafe { LoadIconW(None, IDI_WARNING) } {
+                    data.hIcon = icon;
+                }
+            }
             data.szTip.fill(0);
             data.szTip[..length].copy_from_slice(&tip[..length]);
             unsafe {
@@ -181,7 +228,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{install, Tray, QUIT, SHOW};
+pub use imp::{install, Tray, COPY, COPY_V1, LOGIN, QUIT, RESTART, SETTINGS, SHOW, START, STOP};
 
 #[cfg(not(windows))]
 pub const SHOW: u8 = 1;

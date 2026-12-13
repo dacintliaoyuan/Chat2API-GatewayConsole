@@ -60,7 +60,23 @@ fn load_config() -> (DesktopConfig, Option<PathBuf>) {
         Ok(path) => {
             let (outcome, warnings) = config::load_from_with_warnings(path);
             let loaded = match outcome {
-                ConfigLoadOutcome::Missing => DesktopConfig::default(),
+                ConfigLoadOutcome::Missing => {
+                    use um_desktop::launch_at_login::{LoginLaunch, WindowsLoginLaunch};
+                    let mut config = DesktopConfig::default();
+                    if gateway_bin_override().is_none() {
+                        let result =
+                            std::env::current_exe()
+                                .map_err(|e| e.to_string())
+                                .and_then(|exe| {
+                                    WindowsLoginLaunch.set(true, &exe)?;
+                                    config::apply_launch_at_login(Some(path), &mut config, true)
+                                });
+                        if let Err(e) = result {
+                            eprintln!("um-desktop: 注册或保存自启配置失败：{e}");
+                        }
+                    }
+                    config
+                }
                 ConfigLoadOutcome::Loaded(config) => config,
                 ConfigLoadOutcome::Invalid(reason) => {
                     eprintln!("um-desktop: 配置不可用：{reason}；使用默认端口 7999");
@@ -174,8 +190,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None
                 }
             };
+            let silent = tray.is_some() && std::env::args_os().any(|arg| arg == "--tray");
             let bounds = Bounds::centered(None, size(px(1060.), px(720.)), cx);
             let options = WindowOptions {
+                show: !silent,
+                focus: !silent,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(540.), px(420.))),
                 window_background,
@@ -193,7 +212,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match open.await {
                     Ok((_, app)) => {
                         if let Some(tray) = tray {
-                            app.update(cx, |app, cx| app.attach_tray(tray, cx));
+                            app.update(cx, |app, cx| app.attach_tray(tray, silent, cx));
                         }
                         // The native window exists after the open task
                         // resolves; replace the class icon once. GPUI has no

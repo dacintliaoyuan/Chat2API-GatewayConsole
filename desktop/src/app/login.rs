@@ -121,7 +121,7 @@ impl ConsoleApp {
         self.run_login(Some(pair), cx);
     }
 
-    fn run_login(&mut self, pair: Option<Credentials>, cx: &mut Context<Self>) {
+    pub(super) fn run_login(&mut self, pair: Option<Credentials>, cx: &mut Context<Self>) {
         let Some(dialog) = self.login.as_mut() else {
             return;
         };

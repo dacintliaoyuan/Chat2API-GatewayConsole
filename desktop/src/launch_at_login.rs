@@ -16,7 +16,7 @@ pub const VALUE_NAME: &str = "Chat2API UmDesktop";
 ///
 /// The quote keeps an executable path with spaces in one argument.
 pub fn command_line(exe: &Path) -> String {
-    format!("\"{}\"", exe.display())
+    format!("\"{}\" --tray", exe.display())
 }
 
 /// The registry edge; the window tests inject a fake and never write the user's
