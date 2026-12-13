@@ -60,8 +60,9 @@ fn claim(name: &str) -> Result<InstanceGuard, InstanceError> {
         .chain(std::iter::once(0))
         .collect();
     unsafe {
-        let handle = CreateMutexW(None, true, PCWSTR(wide.as_ptr()))
-            .map_err(|error| InstanceError::Unsupported(format!("创建单实例互斥量失败：{error}")))?;
+        let handle = CreateMutexW(None, true, PCWSTR(wide.as_ptr())).map_err(|error| {
+            InstanceError::Unsupported(format!("创建单实例互斥量失败：{error}"))
+        })?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(handle);
             return Err(InstanceError::AlreadyRunning { activated: false });
@@ -113,6 +114,26 @@ impl ExistingWindow for Win32Window {
             .chain(std::iter::once(0))
             .collect();
         unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                FindWindowExW, PostMessageW, HWND_MESSAGE, WM_APP,
+            };
+            if let Ok(tray) = FindWindowExW(
+                Some(HWND_MESSAGE),
+                None,
+                windows::core::w!("UmDesktopTrayWnd"),
+                windows::core::w!("um-desktop-tray"),
+            ) {
+                if PostMessageW(
+                    Some(tray),
+                    WM_APP + 2,
+                    Default::default(),
+                    Default::default(),
+                )
+                .is_ok()
+                {
+                    return true;
+                }
+            }
             let Ok(hwnd) = FindWindowW(None, PCWSTR(wide.as_ptr())) else {
                 return false;
             };

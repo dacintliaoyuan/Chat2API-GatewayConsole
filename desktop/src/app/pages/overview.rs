@@ -438,6 +438,19 @@ impl OverviewPage {
         cx.notify();
     }
 
+    #[cfg(windows)]
+    pub(crate) fn tray_action(
+        &mut self,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if action.danger() && !self.maintenance_open {
+            self.toggle_maintenance(window, cx);
+        }
+        self.choose_maintenance(action, cx);
+    }
+
     fn toggle_maintenance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.maintenance_open {
             self.maintenance_open = false;
