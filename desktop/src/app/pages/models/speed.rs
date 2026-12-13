@@ -22,11 +22,11 @@ pub(super) struct Sample {
     #[serde(default)]
     report: Option<String>,
     time: String,
-    request_id: Option<String>,
+    pub(super) request_id: Option<String>,
     first_ms: Option<f64>,
     total_ms: f64,
     output: Option<u64>,
-    result: String,
+    pub(super) result: String,
 }
 
 impl Sample {

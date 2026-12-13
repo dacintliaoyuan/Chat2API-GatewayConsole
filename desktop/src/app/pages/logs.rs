@@ -341,6 +341,26 @@ impl LogsPage {
         self.tab
     }
 
+    pub(crate) fn locate(&mut self, target: crate::app::evidence::Target, cx: &mut Context<Self>) {
+        use crate::app::evidence::Target;
+        match target {
+            Target::History(id) => {
+                self.history.query.keyword = id;
+                self.history.query.range = HistoryRange::All;
+                self.history.query.levels = LogLevels::from_flags(true, true, true, true);
+                self.set_tab(LogsTab::History, cx);
+            }
+            Target::Login(round) => {
+                self.rounds.query = LoginRoundsQuery {
+                    round,
+                    q: String::new(),
+                };
+                self.set_tab(LogsTab::LoginRounds, cx);
+            }
+            _ => {}
+        }
+    }
+
     pub fn set_tab(&mut self, tab: LogsTab, cx: &mut Context<Self>) {
         if self.tab == tab {
             return;
@@ -831,7 +851,7 @@ impl LogsPage {
             self.subscriptions.push(subscription);
         }
         if self.history_keyword_input.is_none() {
-            let keyword = self.services.config_snapshot().settings.log_keyword;
+            let keyword = self.history.query.keyword.clone();
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("搜索所选时段的日志")
@@ -855,7 +875,11 @@ impl LogsPage {
             self.subscriptions.push(subscription);
         }
         if self.rounds_round_input.is_none() {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("轮次（数字）"));
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("轮次（数字）")
+                    .default_value(self.rounds.query.round.clone())
+            });
             let subscription = cx.subscribe_in(
                 &input,
                 window,
@@ -1184,6 +1208,9 @@ impl LogsPage {
                                         cx.notify();
                                     })),
                             )
+                            .when_some(request_id(&line.detail), |r, id| {
+                                r.child(request_link(id, cx))
+                            })
                             .child(div().flex_1().min_w_0().child(item))
                             .into_any_element(),
                     );
@@ -1316,6 +1343,9 @@ impl LogsPage {
             let click = cx.listener(move |this, _: &ClickEvent, _window, cx| {
                 this.toggle_history_row(key.clone(), cx);
             });
+            if let Some(id) = request_id(&row.detail).or_else(|| request_id(&row.text)) {
+                row_elements.push(request_link(id, cx));
+            }
             row_elements.push(log_list::render_history_row(
                 row,
                 now,
@@ -1855,4 +1885,29 @@ impl Render for LogsPage {
                     .child(content),
             )
     }
+}
+
+fn request_id(text: &str) -> Option<String> {
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(text) {
+        return json
+            .get("request_id")?
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+    }
+    let mut words = text.split_whitespace();
+    words.find(|w| *w == "request_summary")?;
+    words
+        .next()
+        .filter(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+        .map(str::to_owned)
+}
+fn request_link(id: String, cx: &mut Context<LogsPage>) -> AnyElement {
+    Button::new(format!("log-request-{id}"))
+        .compact()
+        .label("查看请求")
+        .on_click(cx.listener(move |_, _, _, cx| {
+            cx.emit(crate::app::evidence::Target::Request(id.clone()))
+        }))
+        .into_any_element()
 }

@@ -2,6 +2,7 @@
 //! services. Later tickets replace the placeholder page bodies only.
 
 pub mod components;
+mod evidence;
 mod login;
 pub mod notify;
 pub mod pages;
@@ -58,8 +59,10 @@ pub struct ConsoleApp {
     sidebar_collapsed: bool,
     popup: Option<status::Popup>,
     save_error: Option<String>,
+    trail: Vec<evidence::Visit>,
     pages: Vec<AnyView>,
     _overview: gpui_kit::Entity<OverviewPage>,
+    logs: gpui_kit::Entity<LogsPage>,
     requests: gpui_kit::Entity<RequestsPage>,
     settings: gpui_kit::Entity<SettingsPage>,
     notifications: notify::NotificationTracker,
@@ -106,9 +109,11 @@ impl ConsoleApp {
             sidebar_collapsed,
             popup: None,
             save_error: None,
+            trail: Vec::new(),
             pages,
             _overview: overview.clone(),
-            requests,
+            logs: logs.clone(),
+            requests: requests.clone(),
             settings: settings_page.clone(),
             notifications: notify::NotificationTracker::new(),
             shell: ShellState::new(),
@@ -148,6 +153,12 @@ impl ConsoleApp {
             },
         );
         app._subscriptions.push(configure);
+        app._subscriptions
+            .push(evidence::connect(&requests, window, cx));
+        app._subscriptions
+            .push(evidence::connect(&logs, window, cx));
+        app._subscriptions
+            .push(evidence::connect(&models, window, cx));
 
         let settings_events = cx.subscribe_in(
             &settings_page,
@@ -164,6 +175,10 @@ impl ConsoleApp {
         app._subscriptions
             .push(cx.observe_keystrokes(|this, event, window, cx| {
                 let key = &event.keystroke;
+                if key.modifiers.alt && key.key == "left" && this.login.is_none() {
+                    this.return_to_origin(cx);
+                    return;
+                }
                 if !key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
                     return;
                 }
@@ -231,6 +246,10 @@ impl ConsoleApp {
         if self.page != page {
             self.page_changed = Some(std::time::Instant::now());
         }
+        self.trail.clear();
+        if page == Page::Logs {
+            self.logs.update(cx, |logs, cx| logs.refresh_now(cx));
+        }
         self.page = page;
         match page {
             Page::Overview => self._overview.update(cx, |v, cx| v.sync_source(cx)),
@@ -253,7 +272,10 @@ impl ConsoleApp {
     }
 
     pub fn requests_preset(&self, cx: &App) -> Option<RequestPreset> {
-        self.requests.read(cx).preset()
+        self.trail
+            .last()
+            .and_then(|v| v.preset)
+            .or_else(|| self.requests.read(cx).preset())
     }
 
     /// Refreshes the overview at a fixed epoch; the overview page test uses a
@@ -270,10 +292,10 @@ impl ConsoleApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(preset) = preset {
-            self.requests
-                .update(cx, |page, cx| page.apply_preset(preset, cx));
+            self.open_evidence(evidence::Target::Group(preset), window, cx);
+        } else {
+            self.set_page(Page::Requests, window, cx);
         }
-        self.set_page(Page::Requests, window, cx);
     }
 
     pub fn toggle_sidebar(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -624,6 +646,14 @@ impl Render for ConsoleApp {
 
         v_flex()
             .id("console-root")
+            .on_mouse_down(
+                gpui_kit::MouseButton::Navigate(gpui_kit::NavigationDirection::Back),
+                cx.listener(|app, _, _, cx| {
+                    if app.login.is_none() {
+                        app.return_to_origin(cx);
+                    }
+                }),
+            )
             .relative()
             .test_support()
             .size_full()
@@ -632,6 +662,15 @@ impl Render for ConsoleApp {
             .bg(surface)
             .child(shell::render_title_bar(collapsed, surface, on_toggle, cx))
             .children(self.login_banner(cx))
+            .when(!self.trail.is_empty(), |root| {
+                root.child(
+                    h_flex().px_3().child(
+                        gpui_kit::component::button::Button::new("evidence-back")
+                            .label("返回")
+                            .on_click(cx.listener(|app, _, _, cx| app.return_to_origin(cx))),
+                    ),
+                )
+            })
             .child(
                 h_flex()
                     .flex_1()
@@ -651,7 +690,12 @@ impl Render for ConsoleApp {
                             .min_h_0()
                             .bg(surface)
                             .opacity(opacity)
-                            .child(self.pages[self.page.index()].clone()),
+                            .child(
+                                self.trail
+                                    .last()
+                                    .map(|v| v.view.clone())
+                                    .unwrap_or_else(|| self.pages[self.page.index()].clone()),
+                            ),
                     ),
             )
             .child(self.status_bar(config.settings.auto_refresh, window, cx))

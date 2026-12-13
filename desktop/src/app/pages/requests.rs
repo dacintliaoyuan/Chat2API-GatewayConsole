@@ -351,6 +351,7 @@ pub struct RequestsPage {
     leaving: Option<(std::time::Instant, DetailState)>,
     chart_open: bool,
     notice: Option<String>,
+    locate: Option<String>,
     exporting: bool,
     failure: Option<String>,
     table: Option<Entity<TableState<RequestsTableDelegate>>>,
@@ -401,6 +402,7 @@ impl RequestsPage {
             leaving: None,
             chart_open: true,
             notice: None,
+            locate: None,
             exporting: false,
             failure: None,
             table: None,
@@ -504,6 +506,25 @@ impl RequestsPage {
             Some(read) => self.start_read(read, cx),
             None => cx.notify(),
         }
+    }
+
+    pub(crate) fn locate(
+        &mut self,
+        id: Option<String>,
+        preset: Option<RequestPreset>,
+        now: i64,
+        cx: &mut Context<Self>,
+    ) {
+        self.filters.source = Default::default();
+        self.filters.range = preset
+            .map(|p| Range::from_index(p.range.index()))
+            .unwrap_or(Range::All);
+        self.filters.result = preset.map(|p| p.result.index()).unwrap_or(0);
+        self.filters.keyword = id.clone().unwrap_or_default();
+        self.locate = Some(id.unwrap_or_default());
+        self.preset = preset;
+        self.now = now;
+        self.query_now(now, cx);
     }
 
     pub fn apply_preset(&mut self, preset: RequestPreset, cx: &mut Context<Self>) {
@@ -741,6 +762,25 @@ impl RequestsPage {
                 if self.sources.nav.selected_request().is_none() {
                     self.detail = None;
                 }
+                if let Some(target) = self.locate.take() {
+                    let rows = self.sources.nav.rows();
+                    let key = if target.is_empty() {
+                        if rows.len() == 1 {
+                            Some(rows[0].key.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        rows.iter()
+                            .find(|row| row.request_id.as_deref() == Some(&target))
+                            .map(|r| r.key.clone())
+                    };
+                    if let Some(key) = key {
+                        self.open_detail(&key, cx);
+                    } else if !target.is_empty() {
+                        self.notice = Some("未找到对应请求，记录可能已清理".into());
+                    }
+                }
             }
             RequestReadOutcome::Appended { .. } => {
                 self.failure = None;
@@ -796,7 +836,11 @@ impl RequestsPage {
         if self.keyword_input.is_some() {
             return;
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索请求 ID、模型或错误"));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索请求 ID、模型或错误")
+                .default_value(self.filters.keyword.clone())
+        });
         let subscription =
             cx.subscribe_in(&input, window, |this, input, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -1460,6 +1504,17 @@ impl RequestsPage {
             );
         if let Some(copy) = &detail.copy {
             id_row = id_row.child(copy.clone());
+        }
+        if let Some(id) = row.request_id.clone().filter(|v| !v.is_empty()) {
+            children.push(
+                Button::new("request-related-logs")
+                    .compact()
+                    .label("关联日志")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(crate::app::evidence::Target::History(id.clone()))
+                    }))
+                    .into_any_element(),
+            );
         }
         children.push(id_row.into_any_element());
         let clean = crate::logs::diagnostic_text;

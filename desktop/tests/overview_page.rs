@@ -580,6 +580,19 @@ fn the_recent_issue_evidence_opens_requests_with_the_preset(cx: &mut TestAppCont
             range: TimeRange::Today,
         })
     );
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(visible(&mut window, "requests-drawer"));
+    click(&mut window, "request-related-logs");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(window.update(|_, cx| app.read(cx).page()), Page::Logs);
+    window.update(|w, cx| w.press("alt-left", cx));
+    render(&mut window);
+    assert!(visible(&mut window, "requests-drawer"));
+    click(&mut window, "evidence-back");
+    render(&mut window);
+    assert_eq!(window.update(|_, cx| app.read(cx).page()), Page::Overview);
 }
 
 #[gpui_kit::test]
@@ -798,4 +811,76 @@ fn activity_uses_current_gateway_not_daily_averages(cx: &mut TestAppContext) {
         assert_eq!(label(&mut w, id).as_deref(), Some(value));
     }
     w.update(|w, _| assert!(w.try_find("overview-pulse-watch").is_none()));
+}
+
+#[gpui_kit::test]
+fn log_link_uses_exact_request_and_returns_to_live_tab(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-to-request");
+    let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let svc = services(&dir, LoadOutcome::Missing);
+    svc.set_port(0);
+    write_ledger(
+        &dir,
+        &[ledger_row(&beijing(noon_ms()), "ok", "fixture-model", id)],
+    );
+    std::fs::write(
+        &svc.paths.service_log,
+        format!(
+            "{}\n",
+            json!({"request_id":id,"event":"request_summary","final":"ok"})
+        ),
+    )
+    .unwrap();
+    let (mut win, app) = open_console(cx, svc);
+    win.cx.run_until_parked();
+    render(&mut win);
+    click(&mut win, "nav-logs");
+    render(&mut win);
+    click(&mut win, "log-request-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    win.cx.run_until_parked();
+    render(&mut win);
+    assert!(visible(&mut win, "requests-drawer"));
+    click(&mut win, "evidence-back");
+    render(&mut win);
+    assert_eq!(win.update(|_, cx| app.read(cx).page()), Page::Logs);
+    assert!(visible(&mut win, "page-logs-live"));
+}
+
+#[gpui_kit::test]
+fn removed_request_never_opens_an_unrelated_drawer(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("missing-request");
+    let svc = services(&dir, LoadOutcome::Missing);
+    svc.set_port(0);
+    write_ledger(
+        &dir,
+        &[ledger_row(
+            &beijing(noon_ms()),
+            "ok",
+            "other",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        )],
+    );
+    std::fs::write(
+        &svc.paths.service_log,
+        "{\"event\":\"no_id\"}\n{\"request_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n",
+    )
+    .unwrap();
+    let (mut win, app) = open_console(cx, svc);
+    win.cx.run_until_parked();
+    render(&mut win);
+    click(&mut win, "nav-logs");
+    render(&mut win);
+    win.update(|w, _| assert!(w.try_find("log-request-").is_none()));
+    click(&mut win, "log-request-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    win.cx.run_until_parked();
+    render(&mut win);
+    assert!(label(&mut win, "requests-notice")
+        .unwrap()
+        .contains("未找到"));
+    win.update(|w, _| assert!(w.try_find("requests-drawer").is_none()));
+    click(&mut win, "evidence-back");
+    render(&mut win);
+    assert_eq!(win.update(|_, cx| app.read(cx).page()), Page::Logs);
 }

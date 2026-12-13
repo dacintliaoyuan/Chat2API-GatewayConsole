@@ -294,6 +294,7 @@ impl AuthState {
 /// `error` may carry the same reason behind `manual_takeover_required:`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthStatus {
+    pub round:Option<u64>,
     pub state: AuthState,
     pub label: String,
     pub error: Option<String>,
@@ -339,6 +340,7 @@ impl AuthStatus {
             .and_then(Value::as_str)
             .map(str::to_string);
         Ok(Self {
+            round:body["recovery"]["round"].as_u64().filter(|v|*v>0),
             state: AuthState::from_gateway(state),
             label,
             error,
