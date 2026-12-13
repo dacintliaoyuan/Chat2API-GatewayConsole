@@ -8,6 +8,31 @@ pub(crate) struct Drain {
 }
 
 impl GatewaySupervisor {
+    /// Only the stopped desktop instance owns these paths. Keep the marker
+    /// across restarts until an explicit sign-in has verified a new session.
+    pub(crate) fn clear_login(&mut self) -> Result<(), String> {
+        if self.child.is_some() || !matches!(self.state, GatewayState::Stopped) {
+            return Err("网关尚未停止，未清除登录资料".into());
+        }
+        let p = &self.paths;
+        if p.profile_dir != p.instance_dir.join("profile")
+            || p.token != p.instance_dir.join("token.json")
+        {
+            return Err("实例路径不匹配".into());
+        }
+        std::fs::write(p.instance_dir.join("signed-out"), b"1")
+            .map_err(|e| format!("无法保存退出状态：{e}"))?;
+        self.credentials = None;
+        crate::account::clear(&crate::account::credentials_path(&p.app_data))?;
+        crate::account::clear(&p.token)?;
+        match std::fs::remove_dir_all(&p.profile_dir) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("清除本实例浏览器会话失败：{e}")),
+        }
+        p.ensure_dirs()
+    }
+
     pub(crate) fn begin_drain(&mut self) -> Result<Option<Drain>, String> {
         if self.child.is_none() && !matches!(self.state, GatewayState::Running { .. }) {
             return Ok(None);

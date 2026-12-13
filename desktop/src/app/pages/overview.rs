@@ -54,6 +54,7 @@ use crate::usage::{read_requests, read_usage, Coverage, Range, RequestSummary, U
 pub enum PageEvent {
     /// The first-open 「配置账号」 entry asks the shell for the settings page.
     ConfigureAccount,
+    SignedOut,
     /// The recent-issues 「查看证据」 entry asks for the request page.
     OpenRequests(RequestPreset),
 }

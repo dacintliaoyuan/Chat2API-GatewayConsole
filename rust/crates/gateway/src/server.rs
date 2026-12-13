@@ -1564,6 +1564,9 @@ fn cors_allow_origin(state: &AppState, headers: &Headers) -> Option<String> {
 }
 
 fn local_key_allowed(state: &AppState, request: &Request) -> Result<(), GatewayError> {
+    if state.login.as_ref().is_some_and(|login|login.signed_out()) {
+        return Err(GatewayError::new(401,"请先登录 UM","um_login_required"));
+    }
     if !state.require_local_api_key {
         return Ok(());
     }
