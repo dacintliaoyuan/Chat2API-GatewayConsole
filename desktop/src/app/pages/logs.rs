@@ -1688,6 +1688,7 @@ impl LogsPage {
             .id("page-logs-rounds")
             .test_support()
             .aria_label("UM 登录轮次")
+            .aria_description(format!("当前轮次筛选：{}",self.rounds.query.round))
             .size_full()
             .min_h_0()
             .gap_2()

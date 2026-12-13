@@ -13,8 +13,8 @@ pub(super) enum Category {
     About,
 }
 
-use Category::*;
 use gpui_kit::FocusHandle;
+use Category::*;
 
 pub(super) struct Navigation {
     pub(super) active: Option<Category>,
@@ -83,14 +83,40 @@ impl SettingsPage {
             Appearance => self.appearance_card(cx).into_any_element(),
             Gateway => self.gateway_card(cx).into_any_element(),
             Login => self.account_card(cx).into_any_element(),
-            Notifications => setting_row_card(
-                "settings-notification-policy",
-                IconName::Info,
-                "登录提醒",
-                "窗口收起到托盘时，需要确认 Duo 或人工接管登录才会发送系统通知。",
-                div().text_sm().child("自动重登保持静默"),
-                cx,
-            ).into_any_element(),
+            Notifications => {
+                let settings = self.services.config_snapshot().settings.notifications;
+                let mut items = v_flex()
+                    .id("settings-notification-policy")
+                    .test_support()
+                    .w_full()
+                    .gap_2();
+                for (index, (key, title, _)) in config::NOTICES.iter().enumerate() {
+                    items = items.child(
+                        h_flex()
+                            .w_full()
+                            .p_3()
+                            .justify_between()
+                            .items_center()
+                            .child(*title)
+                            .child(
+                                Switch::new(format!("notify-{key}"))
+                                    .accessibility_label(*title)
+                                    .checked(settings.0[index])
+                                    .disabled(index != 0 && !settings.0[0])
+                                    .on_change(cx.listener(move |page, value, _, cx| {
+                                        let mut cfg = page.services.config_snapshot();
+                                        cfg.settings.notifications.0[index] = *value;
+                                        page.preference_status = Some(save_message(
+                                            "通知偏好已更新",
+                                            page.services.save_config(&cfg),
+                                        ));
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+                }
+                items.into_any_element()
+            }
             Data => self.data_card(cx).into_any_element(),
             Advanced => self.paths_card(cx).into_any_element(),
             About => setting_row_card(
@@ -105,7 +131,8 @@ impl SettingsPage {
                     .font_family(cx.theme().mono_font_family.clone())
                     .child(env!("CARGO_PKG_VERSION")),
                 cx,
-            ).into_any_element(),
+            )
+            .into_any_element(),
         };
         div()
             .id("page-settings-scroll")
@@ -124,7 +151,11 @@ impl SettingsPage {
         }
     }
 
-    pub(super) fn settings_body(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn settings_body(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let narrow = window.viewport_size().width < px(theme::SIDEBAR_COLLAPSE_WIDTH);
         let mut body = h_flex()
             .id("settings-body")
@@ -137,27 +168,40 @@ impl SettingsPage {
             .pb_5()
             .pt_2();
         if !narrow {
-            return body.child(self.categories(false, cx)).child(self.category_rows(cx));
+            return body
+                .child(self.categories(false, cx))
+                .child(self.category_rows(cx));
         }
         let Some(active) = self.navigation.active else {
             return body.child(self.categories(true, cx));
         };
-        body = body.flex_col().gap_2()
-            .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && !this.port_audit_open && !this.access_modal_open {
+        body = body.flex_col().gap_2().on_key_down(cx.listener(
+            |this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape"
+                    && !this.port_audit_open
+                    && !this.access_modal_open
+                {
                     this.back_to_categories(window, cx);
                     cx.stop_propagation();
                 }
-            }));
+            },
+        ));
         body.child(
-            h_flex().items_center().gap_2().child(
-                Button::new("settings-back")
-                    .ghost()
-                    .compact()
-                    .label("返回分类")
-                    .track_focus(&self.navigation.back)
-                    .on_click(cx.listener(|this, _, window, cx| this.back_to_categories(window, cx))),
-            ).child(div().font_semibold().child(CATEGORIES[active as usize].2)),
-        ).child(self.category_rows(cx))
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("settings-back")
+                        .ghost()
+                        .compact()
+                        .label("返回分类")
+                        .track_focus(&self.navigation.back)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.back_to_categories(window, cx)),
+                        ),
+                )
+                .child(div().font_semibold().child(CATEGORIES[active as usize].2)),
+        )
+        .child(self.category_rows(cx))
     }
 }

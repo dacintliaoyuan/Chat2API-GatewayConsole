@@ -193,7 +193,7 @@ impl ConnectivityProbe for FakeConnectivity {
 
 fn auth_status(reason: &str, phase: Option<&str>) -> AuthStatus {
     AuthStatus {
-        round:None,
+        round: None,
         state: if reason == "duo_prompt_waiting" {
             AuthState::LoggingIn
         } else {
@@ -209,7 +209,7 @@ fn auth_status(reason: &str, phase: Option<&str>) -> AuthStatus {
 
 fn plain_status() -> AuthStatus {
     AuthStatus {
-        round:None,
+        round: None,
         state: AuthState::NeedsLogin,
         label: "需要登录".to_string(),
         error: None,
@@ -615,7 +615,10 @@ fn a_corrupt_credentials_file_is_explained_without_overwriting_it(cx: &mut TestA
     assert!(unavailable.contains("JSON"), "{unavailable}");
 
     assert!(window.update(|window, _| window.try_find("settings-account-input").is_none()));
-    assert!(matches!(window.cx.update(|cx| page.read(cx).saved().clone()), LoadOutcome::Unusable(_)));
+    assert!(matches!(
+        window.cx.update(|cx| page.read(cx).saved().clone()),
+        LoadOutcome::Unusable(_)
+    ));
 }
 
 #[gpui_kit::test]
@@ -1066,12 +1069,7 @@ fn the_inline_access_modal_follows_a_switched_port(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let dir = TempDir::new("settings-access-port");
     let free = free_port();
-    let services = services(
-        &dir,
-        None,
-        DesktopConfig::default(),
-        LoadOutcome::Missing,
-    );
+    let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
     let (mut window, _page) = open_page(
         cx,
         services.clone(),
@@ -1549,7 +1547,7 @@ fn notification_targets_only_manual_takeover_or_duo_wait() {
     let manual = auth_status("umpass_prefill_missing", None);
     let duo = auth_status("duo_prompt_waiting", Some("awaiting_duo"));
     let valid = AuthStatus {
-        round:None,
+        round: None,
         state: AuthState::Valid,
         label: "认证有效".to_string(),
         error: None,
@@ -1558,7 +1556,7 @@ fn notification_targets_only_manual_takeover_or_duo_wait() {
         detail: None,
     };
     let logging_in = AuthStatus {
-        round:None,
+        round: None,
         state: AuthState::LoggingIn,
         label: "登录中".to_string(),
         error: None,
@@ -1636,9 +1634,13 @@ fn a_switch_to_the_same_port_is_unchanged() {
 fn isolated_sources() -> SettingsSources {
     sources(
         Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report()))),
-        Arc::new(FakeAccess { payload: Err("离线".into()) }),
+        Arc::new(FakeAccess {
+            payload: Err("离线".into()),
+        }),
         Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
-        Arc::new(FakePortProbe { occupied: HashSet::new() }),
+        Arc::new(FakePortProbe {
+            occupied: HashSet::new(),
+        }),
         Arc::new(FakeLoginLaunch::new(false)),
     )
 }
@@ -1661,8 +1663,16 @@ fn settings_wide_categories_show_only_selected_rows_and_version(cx: &mut TestApp
         ("settings-nav-appearance", "外观", "settings-theme"),
         ("settings-nav-gateway", "本机网关", "settings-port-audit"),
         ("settings-nav-login", "登录与恢复", "settings-account-card"),
-        ("settings-nav-notifications", "通知", "settings-notification-policy"),
-        ("settings-nav-data", "数据与隐私", "settings-export-dir-input"),
+        (
+            "settings-nav-notifications",
+            "通知",
+            "settings-notification-policy",
+        ),
+        (
+            "settings-nav-data",
+            "数据与隐私",
+            "settings-export-dir-input",
+        ),
         ("settings-nav-advanced", "高级", "settings-data-config-path"),
         ("settings-nav-about", "关于", "settings-version"),
     ] {
@@ -1672,7 +1682,10 @@ fn settings_wide_categories_show_only_selected_rows_and_version(cx: &mut TestApp
         assert!(visible(&mut window, row), "{title}");
         assert!(visible(&mut window, "settings-nav-general"));
     }
-    assert_eq!(label(&mut window, "settings-version").as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        label(&mut window, "settings-version").as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
 }
 
 fn press(window: &mut VisualTestContext, key: &str) {
@@ -1689,7 +1702,8 @@ fn settings_narrow_keyboard_and_back_preserve_gateway_draft(cx: &mut TestAppCont
         cx,
         services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing),
         isolated_sources(),
-        540., 420.,
+        540.,
+        420.,
     );
     render(&mut window);
     assert!(visible(&mut window, "settings-nav-about"));
@@ -1708,7 +1722,93 @@ fn settings_narrow_keyboard_and_back_preserve_gateway_draft(cx: &mut TestAppCont
     press(&mut window, "enter");
     click(&mut window, "settings-port-switch");
     render(&mut window);
-    assert!(label(&mut window, "settings-port-status").unwrap().contains("1-65535"));
+    assert!(label(&mut window, "settings-port-status")
+        .unwrap()
+        .contains("1-65535"));
     press(&mut window, "escape");
     assert!(visible(&mut window, "settings-nav-gateway"));
+}
+
+#[gpui_kit::test]
+fn notification_preferences_persist_without_changing_other_categories(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("notification-preferences");
+    let file = dir.path().join("desktop.json");
+    let svc = services(
+        &dir,
+        Some(file.clone()),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut w, _) = open_page(cx, svc, isolated_sources());
+    render(&mut w);
+    click(&mut w, "settings-nav-notifications");
+    render(&mut w);
+    click(&mut w, "notify-duo");
+    render(&mut w);
+    let data: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(data["notifications"]["duo"], false);
+    assert_eq!(data["notifications"]["enabled"], true);
+    assert_eq!(data["notifications"]["manual"], true);
+    assert_eq!(data["notifications"]["request_failed"], false);
+}
+
+#[gpui_kit::test]
+fn activated_login_notification_uses_original_round(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_app_identity("Chat2API.UmDesktop", "Chat2API 本机控制台"));
+    let dir = TempDir::new("notification-round");
+    let services = services(
+        &dir,
+        None,
+        DesktopConfig {
+            intro_dismissed: true,
+            ..Default::default()
+        },
+        LoadOutcome::Missing,
+    );
+    services.set_port(0);
+    let mut app = None;
+    let window = cx.open_window(
+        size(px(1060.), px(720.)),
+        |window: &mut Window, cx: &mut Context<Root>| {
+            let view = cx.new(|cx| um_desktop::app::ConsoleApp::new(window, cx, services.clone()));
+            app = Some(view.clone());
+            Root::new(view, window, cx)
+        },
+    );
+    let app = app.unwrap();
+    let mut w = VisualTestContext::from_window(window.into(), cx);
+    let mut status = auth_status("duo_prompt_waiting", Some("awaiting_duo"));
+    for round in [17, 18] {
+        status.round = Some(round);
+        app.update(cx, |app, cx| {
+            app.handle_auth_notification(&status, true, cx);
+        });
+    }
+    let notices = w.cx.shown_system_notifications();
+    assert_eq!(notices.len(), 2);
+    let tag = notices
+        .iter()
+        .find(|n| n.tag.ends_with(":17"))
+        .unwrap()
+        .tag
+        .clone();
+    w.cx.simulate_system_notification_response(gpui_kit::SystemNotificationResponse {
+        tag,
+        action_id: None,
+    });
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert_eq!(
+        w.update(|_, cx| app.read(cx).page()),
+        um_desktop::app::pages::Page::Logs
+    );
+    assert!(visible(&mut w, "page-logs-rounds"));
+    w.update(|w, _| {
+        assert_eq!(
+            w.find("page-logs-rounds").description(),
+            Some("当前轮次筛选：17")
+        )
+    });
 }

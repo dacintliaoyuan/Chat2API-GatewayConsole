@@ -321,6 +321,9 @@ impl ModelsPage {
                         speed.status = format!("{} · {} · {}", row.model, row.result, row.summary);
                         speed.running = count < total && !speed.stopping;
                         let keep = speed.running;
+                        if !keep && !speed.stopping && total > repeats {
+                            page.batch_finished(cx);
+                        }
                         page.sync_table(cx);
                         cx.notify();
                         keep
