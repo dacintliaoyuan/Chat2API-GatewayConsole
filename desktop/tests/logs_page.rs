@@ -561,3 +561,105 @@ fn auto_refresh_off_stops_polling_and_re_enabling_resumes(cx: &mut TestAppContex
         "re-enabling 5 seconds must resume polling"
     );
 }
+
+#[gpui_kit::test]
+fn keyword_reaches_older_pages_without_manual_loading(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-search");
+    let history = Arc::new(FakeHistory::new(vec![
+        Ok(history_page(
+            vec![history_line("1", "info", "recent")],
+            json!("10"),
+        )),
+        Ok(history_page(
+            vec![history_line("2", "warn", "middle")],
+            json!("5"),
+        )),
+        Ok(history_page(
+            vec![history_line("3", "error", "needle")],
+            Value::Null,
+        )),
+    ]));
+    let (mut window, page) = open_logs_window(
+        cx,
+        services(&dir),
+        sources(history.clone(), Arc::new(FakeRounds::new(Vec::new()))),
+    );
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("logs-tab-history", cx);
+    });
+    window.cx.run_until_parked();
+    page.update(cx, |page, cx| page.set_history_keyword("needle".into(), cx));
+    window.cx.run_until_parked();
+    assert_eq!(history.calls().len(), 3);
+    assert_eq!(with_page(cx, &page, |p| p.history_rows().len()), 1);
+    page.update(cx, |page, cx| page.set_history_keyword(String::new(), cx));
+    assert_eq!(with_page(cx, &page, |p| p.history_rows().len()), 3);
+}
+
+#[gpui_kit::test]
+fn clearing_live_display_keeps_disk_and_only_shows_new_lines(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-clear");
+    let svc = services(&dir);
+    let log = svc.paths.service_log.clone();
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, "before\n").unwrap();
+    let (mut w, page) = open_logs_window(
+        cx,
+        svc,
+        sources(
+            Arc::new(FakeHistory::new(Vec::new())),
+            Arc::new(FakeRounds::new(Vec::new())),
+        ),
+    );
+    page.update(cx, |p, cx| p.refresh_now(cx));
+    w.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("logs-pause", cx);
+        w.click("logs-clear", cx);
+    });
+    assert_eq!(fs::read_to_string(&log).unwrap(), "before\n");
+    assert!(!with_page(cx, &page, |p| p.follow()));
+    fs::write(&log, "before\nafter\n").unwrap();
+    page.update(cx, |p, cx| p.refresh_now(cx));
+    assert_eq!(with_page(cx, &page, |p| p.live_rows().len()), 1);
+    assert_eq!(
+        with_page(cx, &page, |p| p.live_rows()[0].entry.text.clone()),
+        "after"
+    );
+}
+
+#[gpui_kit::test]
+fn filtering_resets_the_copy_selection(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("live-selection");
+    let svc = services(&dir);
+    let log = svc.paths.service_log.clone();
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, "before\nafter\n").unwrap();
+    let (mut w, page) = open_logs_window(
+        cx,
+        svc,
+        sources(
+            Arc::new(FakeHistory::new(Vec::new())),
+            Arc::new(FakeRounds::new(Vec::new())),
+        ),
+    );
+    page.update(cx, |p, cx| p.refresh_now(cx));
+    w.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("logs-select-0", cx);
+        w.click("logs-select-7", cx);
+        assert_eq!(w.find("logs-live-copy").label(), Some("复制所选 (2)"));
+        w.click("logs-live-keyword", cx);
+        w.input("after", cx);
+    });
+    w.cx.run_until_parked();
+    w.update(|w,cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("logs-match-count").label(), Some("1"));
+        assert_eq!(w.find("logs-live-copy").label(), Some("复制所选 (0)"));
+    });
+}
