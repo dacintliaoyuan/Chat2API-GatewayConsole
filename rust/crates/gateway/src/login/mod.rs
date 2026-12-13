@@ -187,7 +187,11 @@ impl AuthState {
 pub enum LoginOutcome {
     Valid,
     VerificationUnknown { reason: String },
-    Token { token: String, verified_at: SystemTime },
+    Token {
+        token: String,
+        verified_at: SystemTime,
+        upstream_status: Option<u16>,
+    },
     Manual { reason: String },
     Rejected { reason: String },
     Unavailable { reason: String },
@@ -827,6 +831,23 @@ impl LoginService {
             .lock()
             .expect("login state poisoned")
             .quota_recheck_at
+    }
+
+    /// The next scheduled bounded recovery retry epoch and deadline, if waiting.
+    pub(crate) fn scheduled_retry_deadline(&self) -> Option<(f64, Instant)> {
+        let state = self.inner.state.lock().expect("login state poisoned");
+        if state.auth_state != AuthState::Failed
+            || !state.recovery.retry_scheduled
+            || state.session.is_some()
+        {
+            return None;
+        }
+        let target_epoch = state.recovery.next_attempt_epoch?;
+        let remaining_secs = (target_epoch - profile::epoch_now()).max(0.0);
+        Some((
+            target_epoch,
+            Instant::now() + Duration::from_secs_f64(remaining_secs),
+        ))
     }
 
     /// Keep the quota reservation until the probe completes, so concurrent
@@ -1712,9 +1733,18 @@ fn finish(inner: &Arc<LoginInner>, round: u64, session: &Arc<LoginSession>, outc
             state.recovery.last_failure_reason = Some(reason.clone());
             state.recovery.pause_reason = Some(reason.clone());
             state.recovery.retry_scheduled = false;
-            if reason == "timeout" && state.openwebui_retry.can_retry_exhausted_round() {
-                // A total-budget timeout is retryable inside the daily bound;
-                // a manual takeover reason is not.
+            let has_manual_page_reason = state
+                .login
+                .as_ref()
+                .and_then(|login| login.manual_reason.as_deref())
+                .is_some();
+            let retryable_timeout = reason == "timeout"
+                || (reason == "idle_timeout"
+                    && !has_manual_page_reason
+                    && !state.openwebui_retry.pending());
+            if retryable_timeout && state.openwebui_retry.can_retry_exhausted_round() {
+                // Total-budget and non-manual idle timeouts are retryable inside
+                // the daily bound; an observed manual-takeover page is not.
                 schedule_recovery_retry(inner, &mut state, &reason);
             }
         }
@@ -1822,8 +1852,12 @@ fn run_browser_session(
     drop(browser);
     drop(lock);
     match outcome {
-        LoginOutcome::Token { token, verified_at } => match close_error {
-            None => commit_token(inner, round, session, &token, verified_at),
+        LoginOutcome::Token {
+            token,
+            verified_at,
+            upstream_status,
+        } => match close_error {
+            None => commit_token(inner, round, session, &token, verified_at, upstream_status),
             Some(detail) => LoginOutcome::Terminal {
                 reason: format!("browser_cleanup_failed: {detail}"),
             },
@@ -2067,6 +2101,7 @@ fn drive_login(
                         return LoginOutcome::Token {
                             token: token.clone(),
                             verified_at,
+                            upstream_status: verdict.upstream_status,
                         };
                     }
                     "rejected" => {
@@ -2649,6 +2684,7 @@ fn commit_token(
     session: &Arc<LoginSession>,
     token: &str,
     verified_at: SystemTime,
+    verified_status: Option<u16>,
 ) -> LoginOutcome {
     if session.cancel.load(Ordering::SeqCst) {
         return LoginOutcome::Cancelled {
@@ -2683,7 +2719,14 @@ fn commit_token(
     );
     let now = profile::epoch_now();
     let mut state = inner.state.lock().expect("login state poisoned");
-    let upstream_status = state.evidence.upstream_status;
+    // Prefer the verified probe's own status so a concurrent watch probe using
+    // the previous token during browser close cannot leak a stale 401 here.
+    let upstream_status = verified_status.or_else(|| {
+        state
+            .evidence
+            .upstream_status
+            .filter(|status| (200..300).contains(status))
+    });
     state.evidence = Evidence {
         verdict: Some("valid".to_string()),
         reason: None,

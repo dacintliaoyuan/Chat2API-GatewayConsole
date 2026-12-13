@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$ReadyUrl = 'http://127.0.0.1:8000/ready',
     [ValidateRange(1, 30)][int]$ProbeTimeoutSeconds = 3,
@@ -567,6 +567,51 @@ function Test-WatchSchedulingReleasable {
     return $true
 }
 
+function Reset-PreviousBootDesiredState {
+    # When a reboot left a previous-boot running marker on disk, settle it to a
+    # current-boot stopped marker under the service lock so stale running
+    # intents do not linger across boots (while never auto-starting the service).
+    param([string]$BootId)
+    if ($DesiredStateProvider -or -not $BootId) { return 'skipped' }
+    $lock = $null
+    try {
+        $lock = Enter-ServiceLock
+    } catch {
+        Write-WatchLog 'INFO' 'desired_state_reset_deferred reason=service_lock_busy'
+        return 'deferred'
+    }
+    try {
+        $desired = Read-GatewayDesiredState -Key $script:ServiceKey
+        $stillIdle = Test-DesiredRunning -Desired $desired -BootId $BootId
+        if (-not $stillIdle) { return 'intent_recovered' }
+        if ($stillIdle -ne 'desired_state_from_previous_boot') { return 'unchanged' }
+        $path = Get-GatewayDesiredStatePath -Key $script:ServiceKey
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $path))
+        $record = [ordered]@{
+            version = 2
+            key = $script:ServiceKey
+            state = 'stopped'
+            at_utc = [DateTimeOffset]::UtcNow.ToString('o')
+            boot_id = $BootId
+            source = 'boot_reset'
+            writer_pid = $PID
+            start_outcome = 'never'
+        }
+        $tmp = '{0}.{1}.tmp' -f $path, $PID
+        [IO.File]::WriteAllText($tmp, ($record | ConvertTo-Json -Compress),
+            (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tmp -Destination $path -Force
+        Write-WatchLog 'INFO' ('desired_state_reset reason=previous_boot boot_id={0}' -f $BootId)
+        return 'reset'
+    } catch {
+        Write-WatchLog 'WARNING' (
+            'desired_state_reset_failed type={0}' -f $_.Exception.GetType().Name)
+        return 'failed'
+    } finally {
+        Exit-ServiceLock -Lock $lock
+    }
+}
+
 function Invoke-WatchSchedulingRelease {
     # Releases the watch's own scheduling when this boot authorizes no
     # recovery, so a machine that never opened chat2api does not keep a
@@ -686,6 +731,16 @@ function Invoke-Chat2ApiWatch {
         $desired = Get-DesiredState
         $idle = Test-DesiredRunning -Desired $desired -BootId $bootId
         if (-not $idle) { $idle = Test-StartOutcomeRecoverable -Desired $desired }
+        if ($idle) {
+            if ($idle -eq 'desired_state_from_previous_boot') {
+                $reset = Reset-PreviousBootDesiredState -BootId $bootId
+                if ($reset -eq 'intent_recovered') {
+                    $idle = ''
+                } elseif ($reset -eq 'reset') {
+                    $idle = 'desired_stopped source=boot_reset'
+                }
+            }
+        }
         if ($idle) {
             $release = Invoke-WatchSchedulingRelease -IdleReason $idle
             if ($release -eq 'intent_recovered') {
@@ -1765,6 +1820,38 @@ function Invoke-WatchSelfTest {
     }
     $ServiceLogPath = $savedServiceLogPath
     $script:ExitEvidenceProvider = { $script:selfTestEvidence }
+
+    # Previous-boot running marker on disk must be reset to a current-boot
+    # stopped marker (source=boot_reset, start_outcome=never) without starting
+    # the service, so stale running intents do not linger after OS reboot.
+    $script:DesiredStateProvider = $null
+    $stalePath = Get-GatewayDesiredStatePath -Key $script:ServiceKey
+    $staleRecord = [ordered]@{
+        version = 2
+        key = $script:ServiceKey
+        state = 'running'
+        at_utc = '2026-09-20T11:00:00Z'
+        boot_id = 'older-boot'
+        source = 'cli'
+        writer_pid = 1234
+        start_outcome = 'succeeded'
+    }
+    [IO.File]::WriteAllText($stalePath, ($staleRecord | ConvertTo-Json -Compress),
+        (New-Object System.Text.UTF8Encoding($false)))
+    $startsBefore = $script:selfTestStarts
+    [void](Invoke-Chat2ApiWatch -SkipMutex)
+    if ($script:selfTestStarts -ne $startsBefore) {
+        throw 'self-test failed: previous-boot marker reset started the service'
+    }
+    $resetMarker = Read-GatewayDesiredState -Key $script:ServiceKey
+    if ($null -eq $resetMarker -or
+            [string]$resetMarker.state -ne 'stopped' -or
+            [string]$resetMarker.boot_id -ne 'selftest-boot' -or
+            [string]$resetMarker.source -ne 'boot_reset' -or
+            [string]$resetMarker.start_outcome -ne 'never') {
+        throw ('self-test failed: previous-boot marker not reset to current-boot stopped: {0}' -f
+            ($resetMarker | ConvertTo-Json -Compress))
+    }
 
     $env:SELFUSEAI_GATEWAY_WATCH_DIR = $savedWatchDir
     Write-Host 'watch-chat2api self-test: PASS'

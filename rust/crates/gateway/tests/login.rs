@@ -4435,3 +4435,144 @@ fn a_history_write_failure_never_blocks_the_login() {
     assert_eq!(sink.published(), vec![("fresh-token".to_string(), None)]);
     assert!(read_records(&blocked).is_err());
 }
+
+#[test]
+fn a_non_manual_idle_timeout_schedules_a_bounded_automatic_retry() {
+    let temp = TempDir::new("um-rust-recovery-retry-idle-timeout-");
+    let page = FakePage::new(&trusted_umpass_url(), None);
+    let probe = ScriptedProbe::valid();
+    let sink = Arc::new(FakeSink::default());
+    let state_file = temp.path().join("auth-state.json");
+    let (service, factory) = login_service_with(&temp, page.clone(), probe, sink, |config| {
+        config.login_timeout = Duration::from_secs(5);
+        config.idle_timeout = Duration::from_millis(80);
+        config.stage_settle_timeout = Duration::from_secs(10);
+        config.recovery_retry_interval = Duration::from_millis(50);
+        config.recovery_retry_max_per_day = 3;
+        config.auth_state_file = Some(state_file.clone());
+    });
+    let service = Arc::new(service);
+
+    service.note_probe("rejected", Some("upstream_rejected"), Some(401));
+    let first = service.reauthenticate_for(
+        Instant::now() + Duration::from_secs(2),
+        ReauthTrigger::AuthWatch,
+    );
+    assert_eq!(
+        first,
+        ReauthProviderResult::Failed {
+            reason: "idle_timeout".to_string()
+        }
+    );
+    let status = service.status();
+    assert_eq!(status["state"], json!("failed"));
+    assert_eq!(status["error"], json!("idle_timeout"));
+    assert_eq!(status["recovery"]["retry_scheduled"], json!(true), "{status}");
+    assert_eq!(status["recovery"]["retry_count"], json!(1), "{status}");
+    assert!(
+        status["recovery"]["next_attempt_epoch"].is_number(),
+        "{status}"
+    );
+
+    // After the bounded retry cooldown, an automatic trigger opens round 2 and recovers.
+    page.closed.store(false, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(80));
+    let reauth_service = Arc::clone(&service);
+    let reauth = thread::spawn(move || {
+        reauth_service.reauthenticate_for(
+            Instant::now() + Duration::from_secs(2),
+            ReauthTrigger::AuthWatch,
+        )
+    });
+    let started = wait_for(&service, |status| status["recovery"]["round"] == json!(2));
+    assert_eq!(started["state"], json!("logging_in"), "{started}");
+    page.set_token(Some("fresh-token-after-idle-timeout"));
+    assert_eq!(
+        reauth.join().expect("reauth join"),
+        ReauthProviderResult::Restored
+    );
+    let recovered = wait_for(&service, |status| status["state"] == json!("valid"));
+    assert_eq!(recovered["recovery"]["round"], json!(2));
+    assert_eq!(recovered["recovery"]["retry_scheduled"], json!(false));
+    assert_eq!(factory.requests().len(), 2);
+}
+
+#[test]
+fn restored_login_keeps_verified_upstream_status_even_if_concurrent_probe_rejects_old_token() {
+    use std::sync::mpsc;
+
+    struct RacingCloseFactory {
+        page: Arc<FakePage>,
+        closing_tx: Mutex<Option<mpsc::Sender<()>>>,
+        resume_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+    struct RacingCloseBrowser {
+        page: Arc<FakePage>,
+        closing_tx: Option<mpsc::Sender<()>>,
+        resume_rx: Option<mpsc::Receiver<()>>,
+    }
+    impl LoginBrowser for RacingCloseBrowser {
+        fn page(&self) -> &dyn LoginPage {
+            self.page.as_ref()
+        }
+        fn close(&mut self) -> Result<(), String> {
+            if let Some(tx) = self.closing_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.resume_rx.take() {
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+            }
+            Ok(())
+        }
+    }
+    impl LoginBrowserFactory for RacingCloseFactory {
+        fn resolve_browser(&self) -> Result<std::path::PathBuf, BrowserUnavailable> {
+            Ok(std::path::PathBuf::from("fake-browser"))
+        }
+        fn cleanup_profile(&self, _profile_dir: &Path) {}
+        fn launch(&self, _request: &LaunchRequest) -> Result<Box<dyn LoginBrowser>, LoginFailure> {
+            Ok(Box::new(RacingCloseBrowser {
+                page: Arc::clone(&self.page),
+                closing_tx: self.closing_tx.lock().unwrap().take(),
+                resume_rx: self.resume_rx.lock().unwrap().take(),
+            }))
+        }
+    }
+
+    let temp = TempDir::new("um-rust-login-restored-status-race-");
+    let page = FakePage::new("http://127.0.0.1:9", Some("fresh-token"));
+    let (closing_tx, closing_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let factory = Arc::new(RacingCloseFactory {
+        page: page.clone(),
+        closing_tx: Mutex::new(Some(closing_tx)),
+        resume_rx: Mutex::new(Some(resume_rx)),
+    });
+    let history_file = temp.path().join("login-history.jsonl");
+    let mut config = login_config(&temp);
+    config.login_history_file = Some(history_file.clone());
+    let service = LoginService::new(
+        config,
+        factory,
+        ScriptedProbe::valid(),
+        Arc::new(FakeSink::default()),
+    );
+    service.start_explicit(false);
+    closing_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("browser should reach close()");
+    // Simulate a concurrent watch probe using the previous token rejecting with 401
+    // right between token verification and commit_token().
+    service.note_probe("rejected", Some("upstream_rejected"), Some(401));
+    let _ = resume_tx.send(());
+
+    let status = wait_for(&service, |status| status["state"] == json!("valid"));
+    assert_eq!(status["evidence"]["upstream_status"], json!(200), "{status}");
+    let records = read_records(&history_file).expect("read login history");
+    let completed = records
+        .iter()
+        .find(|row| row.state == "completed")
+        .expect("completed record");
+    assert_eq!(completed.outcome.as_deref(), Some("restored"), "{completed:?}");
+    assert_eq!(completed.upstream_status, Some(200), "{completed:?}");
+}

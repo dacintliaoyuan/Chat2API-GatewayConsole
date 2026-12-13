@@ -136,6 +136,11 @@ impl UpstreamFaultLog {
         }
     }
 
+    /// Whether an unrecovered upstream fault is currently active.
+    pub fn has_active(&self) -> bool {
+        self.state.lock().expect("fault state poisoned").active.is_some()
+    }
+
     /// Whether this log has a durable path.
     pub fn is_persistent(&self) -> bool {
         self.path.is_some()
@@ -234,9 +239,16 @@ impl UpstreamFaultLog {
                 summary,
                 source,
             });
-        } else if result == "valid" {
+        } else if result == "valid"
+            || (result == "upstream_rejected" && matches!(upstream_status, Some(401 | 403)))
+        {
             if has_active {
-                self.record_recovery(source, upstream_status, "credential_probe");
+                let detail = if result == "valid" {
+                    "credential_probe"
+                } else {
+                    "upstream_auth_response"
+                };
+                self.record_recovery(source, upstream_status, detail);
             } else {
                 self.persist();
             }

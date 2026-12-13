@@ -1,4 +1,5 @@
-//! #79: the local role keeps Python's 30 second auth-wait budget.
+//! #79 / gateway optimization: the local role uses a 60 second auth-wait budget
+//! so normal ~30-35s automatic UM sign-in rounds complete without spurious 503s.
 //!
 //! The cloud role keeps 180 seconds. An explicit CLI/env value overrides the
 //! role default and is clamped to 1..180; an invalid env value keeps the role
@@ -6,15 +7,19 @@
 
 use std::time::Duration;
 
-use um_gateway::config::{resolve_auth_wait_budget, GatewayConfig, Role};
+use um_gateway::config::{
+    resolve_auth_wait_budget, GatewayConfig, Role, DEFAULT_RECOVERY_RETRY_INTERVAL_SECONDS,
+};
 
 #[test]
-fn local_defaults_to_30_seconds_and_cloud_to_180() {
+fn local_defaults_to_60_seconds_and_cloud_to_180() {
     let local = GatewayConfig {
         role: Role::Local,
         ..GatewayConfig::default()
     };
-    assert_eq!(local.auth_wait_budget(), Duration::from_secs(30));
+    assert_eq!(local.auth_wait_budget(), Duration::from_secs(60));
+    assert_eq!(DEFAULT_RECOVERY_RETRY_INTERVAL_SECONDS, 300);
+    assert_eq!(local.recovery_retry_interval, Duration::from_secs(300));
     let cloud = GatewayConfig {
         role: Role::Cloud,
         ..GatewayConfig::default()
@@ -67,11 +72,11 @@ fn invalid_values_keep_the_role_default() {
     );
     assert_eq!(
         resolve_auth_wait_budget(None, Some("NaN"), Role::Local),
-        Duration::from_secs(30)
+        Duration::from_secs(60)
     );
     assert_eq!(
         resolve_auth_wait_budget(None, Some("inf"), Role::Local),
-        Duration::from_secs(30)
+        Duration::from_secs(60)
     );
 }
 

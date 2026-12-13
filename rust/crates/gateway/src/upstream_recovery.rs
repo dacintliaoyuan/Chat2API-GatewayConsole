@@ -40,6 +40,7 @@ pub(crate) struct Recovery {
 
 pub(crate) enum ProbeEvidence {
     Valid,
+    AuthRequired,
     Unavailable,
     Inconclusive,
     Superseded,
@@ -123,6 +124,12 @@ impl Recovery {
                 };
                 state.next_probe = None;
                 state.backoff = FIRST_RECHECK;
+            }
+            ProbeEvidence::AuthRequired => {
+                state.phase = Phase::Open;
+                state.next_probe = None;
+                state.backoff = FIRST_RECHECK;
+                state.trial = None;
             }
             ProbeEvidence::Inconclusive if state.phase == Phase::Checking => {
                 // Authentication evidence alone does not establish an outage.

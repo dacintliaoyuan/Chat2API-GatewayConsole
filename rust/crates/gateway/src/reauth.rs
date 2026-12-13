@@ -30,7 +30,7 @@ use crate::retry::{
 use crate::server::AppState;
 use crate::upstream::UpstreamResponse;
 
-pub const DEFAULT_AUTH_WAIT_BUDGET: Duration = Duration::from_secs(30);
+pub const DEFAULT_AUTH_WAIT_BUDGET: Duration = Duration::from_secs(60);
 pub const DEFAULT_AUTH_WAIT_MAX_CONCURRENT: usize = 128;
 pub const DEFAULT_AUTH_WAIT_RECHECK: Duration = Duration::from_secs(1);
 pub const DEFAULT_REAUTH_ATTEMPT_WINDOW: Duration = Duration::from_secs(900);
