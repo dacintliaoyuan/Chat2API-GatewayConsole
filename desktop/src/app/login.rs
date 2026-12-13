@@ -315,6 +315,20 @@ impl ConsoleApp {
                 .items_center()
                 .bg(cx.theme().warning.opacity(0.10))
                 .child(div().flex_1().min_w_0().child(message))
+                .when_some(auth.round, |s, round| {
+                    s.child(
+                        Button::new("account-round")
+                            .compact()
+                            .label("查看登录记录")
+                            .on_click(cx.listener(move |app, _, w, cx| {
+                                app.open_evidence(
+                                    super::evidence::Target::Login(round.to_string()),
+                                    w,
+                                    cx,
+                                )
+                            })),
+                    )
+                })
                 .when_some(action, |s, label| {
                     s.child(
                         Button::new("login-banner-continue")

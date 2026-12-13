@@ -923,6 +923,29 @@ impl Render for ModelsPage {
                         .on_retry(on_retry)
                         .on_speed(on_speed),
                     )
+                    .when(history_expanded, |list| {
+                        list.children(self.speed.samples.iter().rev().enumerate().filter_map(
+                            |(i, sample)| {
+                                if sample.result == "成功" {
+                                    return None;
+                                }
+                                let id = sample.request_id.clone()?;
+                                Some(
+                                    Button::new(format!("speed-evidence-{i}"))
+                                        .compact()
+                                        .label(format!(
+                                            "{} · {} · 查看请求 {}",
+                                            sample.model, sample.result, id
+                                        ))
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(crate::app::evidence::Target::Request(
+                                                id.clone(),
+                                            ))
+                                        })),
+                                )
+                            },
+                        ))
+                    })
                     .child(
                         v_flex()
                             .w_full()

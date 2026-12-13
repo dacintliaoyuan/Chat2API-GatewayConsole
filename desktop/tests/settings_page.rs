@@ -193,6 +193,7 @@ impl ConnectivityProbe for FakeConnectivity {
 
 fn auth_status(reason: &str, phase: Option<&str>) -> AuthStatus {
     AuthStatus {
+        round:None,
         state: if reason == "duo_prompt_waiting" {
             AuthState::LoggingIn
         } else {
@@ -208,6 +209,7 @@ fn auth_status(reason: &str, phase: Option<&str>) -> AuthStatus {
 
 fn plain_status() -> AuthStatus {
     AuthStatus {
+        round:None,
         state: AuthState::NeedsLogin,
         label: "需要登录".to_string(),
         error: None,
@@ -1547,6 +1549,7 @@ fn notification_targets_only_manual_takeover_or_duo_wait() {
     let manual = auth_status("umpass_prefill_missing", None);
     let duo = auth_status("duo_prompt_waiting", Some("awaiting_duo"));
     let valid = AuthStatus {
+        round:None,
         state: AuthState::Valid,
         label: "认证有效".to_string(),
         error: None,
@@ -1555,6 +1558,7 @@ fn notification_targets_only_manual_takeover_or_duo_wait() {
         detail: None,
     };
     let logging_in = AuthStatus {
+        round:None,
         state: AuthState::LoggingIn,
         label: "登录中".to_string(),
         error: None,
