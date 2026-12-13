@@ -475,8 +475,47 @@ impl Zoom {
 }
 
 /// Every page setting that survives a restart.
+pub const NOTICES: [(&str, &str, bool); 10] = [
+    ("enabled", "允许系统通知", true),
+    ("duo", "Duo 需要确认", true),
+    ("manual", "需要人工处理登录", true),
+    ("password", "账号密码错误", true),
+    ("gateway_failed", "网关恢复失败", true),
+    ("upstream", "上游持续不可用", true),
+    ("batch", "模型批量测试完成", true),
+    ("gateway_restored", "网关已恢复", false),
+    ("auth_restored", "自动重新登录成功", false),
+    ("request_failed", "单次请求失败", false),
+];
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotificationSettings(pub [bool; NOTICES.len()]);
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self(NOTICES.map(|(_, _, default)| default))
+    }
+}
+impl NotificationSettings {
+    pub fn allows(&self, key: &str) -> bool {
+        self.0[0]
+            && NOTICES
+                .iter()
+                .position(|entry| entry.0 == key)
+                .is_some_and(|i| self.0[i])
+    }
+    fn json(&self) -> Value {
+        Value::Object(
+            NOTICES
+                .iter()
+                .enumerate()
+                .map(|(i, (key, _, _))| (key.to_string(), Value::Bool(self.0[i])))
+                .collect(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Settings {
+    pub notifications: NotificationSettings,
     pub compact: bool,
     pub zoom: Zoom,
     pub auto_refresh: AutoRefresh,
@@ -796,6 +835,20 @@ fn parse_settings(body: &Value) -> (Settings, Vec<String>) {
             None => warnings.push(invalid_setting("accent", "unified 或 system", "unified")),
         }
     }
+    if let Some(values) = body.get("notifications") {
+        if !values.is_object() {
+            warnings.push("通知设置无效，已用默认值".into());
+        }
+        for (index, (key, _, _)) in NOTICES.iter().enumerate() {
+            if let Some(value) = values.get(*key) {
+                if let Some(enabled) = value.as_bool() {
+                    settings.notifications.0[index] = enabled;
+                } else {
+                    warnings.push(format!("通知选项 {key} 无效，已用默认值"));
+                }
+            }
+        }
+    }
     if let Some(value) = body.get("launch_at_login") {
         match value.as_bool() {
             Some(parsed) => settings.launch_at_login = parsed,
@@ -885,6 +938,7 @@ pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
         "reduced_motion": settings.reduced_motion.key(),
         "reduce_transparency": settings.reduce_transparency,
         "accent": settings.accent.key(),
+        "notifications":settings.notifications.json(),
         "launch_at_login": settings.launch_at_login,
     });
     if let Some(dir) = &settings.export_dir {

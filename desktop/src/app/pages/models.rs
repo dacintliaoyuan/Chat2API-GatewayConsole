@@ -364,6 +364,13 @@ impl ModelsPage {
                             .unwrap_or_else(|reason| probe_failure(reason, this.probe.as_ref())),
                             Err(reason) => probe_failure(reason, this.probe.as_ref()),
                         };
+                        if batch.len() > 1
+                            && !next.running
+                            && !next.stop_requested
+                            && next.tone != Tone::Bad
+                        {
+                            this.batch_finished(cx);
+                        }
                         this.probe = Some(next);
                         this.probe_loading = false;
                         this.prune_selection();
@@ -459,6 +466,28 @@ impl ModelsPage {
         self.read_probe_snapshot(cx);
     }
 
+    pub(crate) fn show_history(&mut self, cx: &mut Context<Self>) {
+        self.history_expanded = true;
+        cx.notify();
+    }
+    fn batch_finished(&self, cx: &mut Context<Self>) {
+        if self
+            .services
+            .config_snapshot()
+            .settings
+            .notifications
+            .allows("batch")
+        {
+            cx.show_system_notification(
+                crate::app::notify::Notification {
+                    tag: "batch",
+                    title: "模型批量测试已完成".into(),
+                    body: "点击查看模型测试历史".into(),
+                }
+                .system(),
+            );
+        }
+    }
     fn toggle_history(&mut self, cx: &mut Context<Self>) {
         self.history_expanded = !self.history_expanded;
         cx.notify();

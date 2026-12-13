@@ -66,6 +66,12 @@ pub struct ConsoleApp {
     requests: gpui_kit::Entity<RequestsPage>,
     settings: gpui_kit::Entity<SettingsPage>,
     notifications: notify::NotificationTracker,
+    models: gpui_kit::Entity<ModelsPage>,
+    upstream_failures: u8,
+    gateway_failed: bool,
+
+    last_failed_request: Option<String>,
+    monitoring_since: i64,
     shell: ShellState,
     window_handle: Option<AnyWindowHandle>,
     #[cfg(windows)]
@@ -116,6 +122,11 @@ impl ConsoleApp {
             requests: requests.clone(),
             settings: settings_page.clone(),
             notifications: notify::NotificationTracker::new(),
+            models: models.clone(),
+            upstream_failures: 0,
+            gateway_failed: false,
+            last_failed_request: None,
+            monitoring_since: chrono::Utc::now().timestamp_millis(),
             shell: ShellState::new(),
             window_handle: Some(window.window_handle()),
             #[cfg(windows)]
@@ -212,6 +223,7 @@ impl ConsoleApp {
         models.update(cx, |page, cx| page.start(cx));
         app.settings.update(cx, |page, cx| page.start(cx));
         help.update(cx, |page, cx| page.start(cx));
+        app.register_notification_actions(cx);
         app.start_notifications(cx);
 
         let weak = cx.entity().downgrade();
@@ -395,13 +407,41 @@ impl ConsoleApp {
         paused: bool,
         cx: &mut Context<Self>,
     ) -> Option<notify::Notification> {
+        let recovered = self
+            .auth_status
+            .as_ref()
+            .is_some_and(|old| old.state == crate::account::AuthState::LoggingIn)
+            && auth.state == crate::account::AuthState::Valid;
+        if recovered && paused {
+            self.post_notice("auth_restored", "UM 已自动恢复", "登录核验通过", cx);
+        }
         self.auth_status = Some(auth.clone());
         self.signed_in = auth.state == crate::account::AuthState::Valid;
         self.settings
             .update(cx, |page, cx| page.accept_status(auth, cx));
         cx.notify();
         let notification = self.notifications.update(auth, paused)?;
-        cx.show_system_notification(notification.system());
+        let kind = match notification.tag {
+            "um-desktop-duo-wait" => "duo",
+            "um-password" => "password",
+            _ => "manual",
+        };
+        if !self
+            .services
+            .config_snapshot()
+            .settings
+            .notifications
+            .allows(kind)
+        {
+            return None;
+        }
+        let mut system = notification.system();
+        if kind != "password" {
+            if let Some(round) = auth.round {
+                system.tag = format!("{}:{round}", notification.tag).into();
+            }
+        }
+        cx.show_system_notification(system);
         Some(notification)
     }
 
@@ -422,15 +462,27 @@ impl ConsoleApp {
             let base = services.base_url();
             let base_at_read = base.clone();
             let auth = HttpAuthAdmin::new();
-            let (read, activity) = cx
+            let check_failures = services
+                .config_snapshot()
+                .settings
+                .notifications
+                .allows("request_failed");
+            let ledger = services.paths.usage_log.clone();
+            let (read, health, failure) = cx
                 .background_spawn(async move {
                     use crate::overview::Probe as _;
                     let auth = auth.read_status(&base, &token);
-                    let count = crate::overview::HttpProbe::new()
+                    let health = crate::overview::HttpProbe::new()
                         .get_json(&format!("{base}/health"))
-                        .ok()
-                        .and_then(|value| value["activity"]["in_flight"].as_u64());
-                    (auth, count)
+                        .ok();
+                    let failure = if check_failures {
+                        crate::tail::read_tail(&ledger, 65536)
+                            .ok()
+                            .and_then(|lines| lines.lines().rev().find_map(notify::failed_request))
+                    } else {
+                        None
+                    };
+                    (auth, health, failure)
                 })
                 .await;
             let _ = entity.update(cx, |app, cx| {
@@ -440,6 +492,10 @@ impl ConsoleApp {
                 {
                     return;
                 }
+                app.observe_service(health.as_ref(), failure, cx);
+                let activity = health
+                    .as_ref()
+                    .and_then(|v| v["activity"]["in_flight"].as_u64());
                 #[cfg(windows)]
                 if let Some(tray) = &app.tray {
                     let count = activity

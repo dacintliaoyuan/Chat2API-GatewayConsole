@@ -46,6 +46,7 @@ fn non_default_settings() -> Settings {
         reduced_motion: MotionPreference::Reduced,
         reduce_transparency: true,
         accent: AccentMode::System,
+        notifications: Default::default(),
         launch_at_login: true,
         export_dir: Some(PathBuf::from("D:/exports")),
         request_chart_collapsed: Some(true),
