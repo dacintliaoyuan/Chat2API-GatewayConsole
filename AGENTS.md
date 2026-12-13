@@ -28,7 +28,7 @@
 | 旧 Windows 分享链（已退役） | Git 历史；当前云端见 [um-cloud-deploy/README.md](um-cloud-deploy/README.md) |
 | 分享链旧/新名字与边界 | [docs/share-chain-map.md](docs/share-chain-map.md) |
 | 本机/云端进程监督边界 | [ADR 0013](docs/adr/0013-process-supervision-boundary.md) |
-| 本机 8000 中断、8001 页面/API 错配、发布产物核验 | [本机网关运维](docs/agents/local-gateway.md) |
+| 本机 8000 中断、近期报错汇总、8001 错配、发布产物核验 | [本机网关运维](docs/agents/local-gateway.md) |
 | 桌面 App 构建/预览/安全重启 | [docs/agents/desktop-preview.md](docs/agents/desktop-preview.md)；[desktop/README.md](desktop/README.md) |
 | 桌面 UI 评审偏好与评分口径 | [docs/agents/desktop-review.md](docs/agents/desktop-review.md) |
 | Colab 补充验证（Linux/长任务/网络视角） | [docs/agents/colab.md](docs/agents/colab.md) |
@@ -56,17 +56,9 @@
 
 `8000-8009` 是网关/控制台配对段：8000/8001 本机对，8002/8003 云端对，8004–8009 预留。`7998/7999` 是桌面 App 的测试/本实例回环端口，不属于该配对段；网关 production 已显式允许这两个 local 端口，现有 8000/8001 保留。`8090-8099` 是控制台/管理段，`8100-8119` 是分享段（唯一允许非 loopback 的段，偏离须登记），`8300-8399` 是协议网关段。
 
-本机 8000 的入口和 worker 分进程运行。运行中的身份、启动参数和版本按[本机网关运维](docs/agents/local-gateway.md)核验。切流与回滚契约见 [docs/rust-contract.md](docs/rust-contract.md) §2.4。
+本机 8000（入口 + worker 分进程）与 8001（Rust `um-console-candidate.exe --mode production --bind-port 8001 --role local`）的运行核验与发布见[本机网关运维](docs/agents/local-gateway.md)；本机/云端当前端点、切流与离线回滚包契约统一以 [docs/rust-contract.md](docs/rust-contract.md)（§2.1 / §2.4 / §2.5）为准，Python 回滚闭包已退役（#90）。
 
-本机 8001 已切到 Rust（`um-console-candidate.exe --mode production --bind-port 8001 --role local`）：`lib/gateway-runtime.ps1` 的 `usage` 描述符 `StartPath` 指向 Rust 二进制，`--role local` 应用本机默认路径（不需要 `UM_SHARE_ROLE` 环境覆盖），`/health` 与 `/` 契约不变。回滚点改为 `tmp/python-rollback-<date>.tar.gz` 离线包（Python 闭包已退役，#90）；parity、切流与回滚演练记录见 [docs/rust-contract.md](docs/rust-contract.md) §2.5。
-
-`um-cloud-deploy` 的 `RELEASE-MANIFEST.json` 用 `runtime: python|rust` 冻结发布运行时：Rust release 安装 `um-share-gateway.service`（8003）与 8002 console unit，Python release 已冻结（#90），不再从仓库构建；回滚目标是预构建的 `s2-20261117b`。2026-11-17 云端 8002 已切 Rust（`s2-20261117b`）；Python 回滚单元是 `um-share-console-python.service`（8096），回滚目标 release 是 `s2-20261116t`（Rust 8003 + Python 8002）。**当前/回滚端点以 [docs/rust-contract.md §2.1 的表](docs/rust-contract.md) 为准**，本节不再手写第二份组合。`package-release.sh --runtime rust --rust-bin <um-gateway>` 打包 Rust 二进制；`install.sh`/`update.sh`/`rollback.sh` 按 manifest 选择 unit 与健康门端口，`rollback-drill.sh` 保留为工具入口，2026-11-19 决定不做实机演练。
-
-**三态**：表中「代码默认」是当前 Python 进程的默认监听；线上实际监听以 `ss -ltnp` 为准，可能仍是上一个 release 的默认值；「Rust 目标」在 Rust 重写时一次性生效。旧 `18096`/`5901` 是云端控制台与 display 的旧端口，当前 release 仍允许显式配置（`USAGESRV_PORT=18096`、`CONSOLE_DISPLAY_VNC_PORT=5901`），审计记为 `LEGACY-ALIAS`，同一时刻只监听配置指定的一个端口；Rust 切换时旧 `8100`/`8096`/`18096`/`5901` 不保留兼容别名。
-
-目标契约与 unit/CLI 改名（`um-share-broker.service` → `um-share-gateway.service`，`um-share-brokerctl.py` → `um-share-gatewayctl.py`）的决策记录见 [ADR 0001](docs/adr/0001-one-frontend-two-consoles-build-time-role.md) §端口配对；broker 仍是内部拉起者，不新增第二个进程。
-
-迁移或新增时同步本表与 `console/display_proxy.py`；新增服务先选段内未占用端口。`check_port_bindings.py` 对照“代码默认”列审计治理段内未登记监听。
+**三态与旧端口**：表中「代码默认」对应历史 Python 监听，线上以 `ss -ltnp` 为准，Rust 切换不保留旧 `8100`/`8096`/`18096`/`5901` 兼容别名。unit/CLI 改名决策见 [ADR 0001](docs/adr/0001-one-frontend-two-consoles-build-time-role.md) §端口配对；新增或迁移端口时同步本表与 `console/display_proxy.py`，用 `check_port_bindings.py` 审计未登记监听。
 
 ## 4. 分享链边界
 

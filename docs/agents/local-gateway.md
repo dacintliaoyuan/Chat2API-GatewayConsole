@@ -11,7 +11,13 @@ pwsh -NoProfile -File scripts/verify-local-release.ps1
 pwsh -NoProfile -File scripts/verify-local-release.ps1 -VerifyUm
 ```
 
-用实际故障的起止时间读本机记录。省略时区时按北京时间处理，窗口含起点、不含终点。
+需要先做过去几天的全局报错体检时，直接跑脱敏汇总模式（含 Windows 重启事件、watch 折叠状态段、上游故障、登录异常、网关/客户端失败计数与控制台失败操作）：
+
+```powershell
+python scripts/local-gateway-timeline.py --digest --days 7 --limit 30
+```
+
+用实际故障的起止时间读本机明细记录。省略时区时按北京时间处理，窗口含起点、不含终点。
 
 ```powershell
 python scripts/local-gateway-timeline.py --since 2026-11-25T17:04:00 --until 2026-11-25T17:09:00 --limit 60
@@ -39,6 +45,8 @@ python scripts/local-gateway-timeline.py --since 2026-11-25T17:04:00 --until 202
 pwsh -NoProfile -File scripts/deploy-local-gateway.ps1
 ```
 
+在 agent 命令会话中执行发布脚本后，会话退出时 Windows 可能回收脚本直接拉起的子进程（8000 会被 watchdog 自动拉回，8001 无 watchdog 守护）。完成判据：**另起一条独立命令运行 `pwsh -NoProfile -File scripts/verify-local-release.ps1` 核实 8000 与 8001 仍真实存活**；若 8001 未存活，明确提示用户在独立终端运行 `pwsh -NoProfile -File scripts/Open-GatewayConsole.ps1` 或双击桌面快捷方式拉起。
+
 8000 先验收。脚本核对入口、worker 正在运行的二进制和当前开机的运行意图，再发一条短模型请求。SSE 需要返回文本、结束原因和 `[DONE]`。默认模型是 `DeepSeek-V4.1-Flash-1017`，可在首次发布时用 `-Model` 指定其他模型。通过后才安装 8001 和本机页面，核对控制台二进制、首页、入口脚本和上游故障接口。
 
 首次迁移可用 `-SkipRustBuild` 导入 `rust/target/release` 里的二进制。已有安装时该参数复用 `data/runtime/bin`。`-SkipWebBuild` 复用 `web/dist`。验收单元的产物未变且服务已运行时复用进程。
@@ -61,4 +69,9 @@ pwsh -NoProfile -File scripts/verify-local-release.ps1 -Manifest $expectedFile
 
 `installed_observation` 记录实际版本与 HTTP 结果。`checked_against_manifest` 同时核对清单里的产物身份。单独运行复查默认只读取状态。部署时的模型证据在网关项的 `completion` 中。跳过某个构建时，清单记录为复用。源码有改动时，清单标记构建输入处于修改状态。
 
-隔离浏览器检查用法见[前端门禁](../../web/scripts/console-gate/README.md)。Windows CI 的 `local-release.Tests.ps1` 隔离验证暂停、重试及控制台恢复。`gateway-runtime.Tests.ps1` 和 `console-runtime.Tests.ps1` 覆盖显式停止、快捷方式重开和进程复用。
+隔离浏览器检查用法见[前端门禁](../../web/scripts/console-gate/README.md)。Windows CI 的 `local-release.Tests.ps1` 隔离验证暂停、重试及控制台恢复。本机默认装 Pester v3，运行守护与运行时回归用：
+
+```powershell
+pwsh -NoProfile -File lib/watch-chat2api.ps1 -SelfTest
+pwsh -NoProfile -Command "Invoke-Pester -Script tests/gateway-runtime.Tests.ps1 -EnableExit"
+```
