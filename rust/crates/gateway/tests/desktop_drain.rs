@@ -309,6 +309,9 @@ fn production_desktop_binary_finishes_a_real_sse_then_restarts_on_the_new_port()
         .unwrap();
     assert!(String::from_utf8_lossy(&head).contains("first-token"));
 
+    let activity=client_request(old.addr,&ClientRequest::get("/health")).unwrap().json();
+    assert_eq!(activity["activity"]["in_flight"],1);
+    assert_eq!(activity["activity"]["queued"],0);
     let reply = control(old.addr, "wait", LEASE, CONTROL_TOKEN);
     assert_eq!((reply.status, reply.json()), (200, json!({"in_flight": 1})));
     let refused = client_request(old.addr, &chat_request(false)).unwrap();
@@ -332,6 +335,8 @@ fn production_desktop_binary_finishes_a_real_sse_then_restarts_on_the_new_port()
         assert!(Instant::now() < deadline, "finished stream still counted");
         std::thread::sleep(Duration::from_millis(10));
     }
+    let ended=client_request(old.addr,&ClientRequest::get("/health")).unwrap().json();
+    assert_eq!(ended["activity"]["in_flight"],0);
     let reply = control(old.addr, "commit", LEASE, CONTROL_TOKEN);
     assert_eq!(
         (reply.status, reply.json()),

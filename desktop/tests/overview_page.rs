@@ -774,3 +774,28 @@ fn test_usage_filters_summary_and_model_legend(cx: &mut TestAppContext) {
         w.update(|window, _| window.try_find(format!("usage-share-{count}")).is_none())
     }
 }
+
+#[gpui_kit::test]
+fn activity_uses_current_gateway_not_daily_averages(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("gateway-activity");
+    let services = services(&dir, LoadOutcome::Missing);
+    let mut h = health(
+        json!({"state":"valid"}),
+        json!({"state":"idle"}),
+        json!({"rounds":3}),
+    );
+    h["activity"] = json!({"in_flight":4,"queued":2,"first_token_ms":123,"output_per_second":45.7});
+    let (mut w, page) = open_page(cx, services, sources(Ok(h)));
+    read(cx, &page);
+    render(&mut w);
+    for (id, value) in [
+        ("overview-pulse-inflight", "4"),
+        ("overview-pulse-queue", "2"),
+        ("overview-pulse-first-token", "123 ms"),
+        ("overview-pulse-speed", "45.7 Token/秒"),
+    ] {
+        assert_eq!(label(&mut w, id).as_deref(), Some(value));
+    }
+    w.update(|w, _| assert!(w.try_find("overview-pulse-watch").is_none()));
+}

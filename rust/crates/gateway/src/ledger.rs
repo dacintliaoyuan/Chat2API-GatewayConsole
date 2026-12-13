@@ -291,6 +291,7 @@ pub fn mark_first_token(started_at: Instant, first_token_ms: &mut Option<u64>) {
 
 /// The append-only share ledger.
 pub struct Ledger {
+    latest:Mutex<(Option<u64>,Option<f64>)>,
     desktop: bool,
     path: Option<PathBuf>,
     disabled: AtomicBool,
@@ -304,6 +305,7 @@ impl Ledger {
 
     pub(crate) fn for_gateway(path: Option<PathBuf>, desktop: bool) -> Self {
         Self {
+            latest:Mutex::default(),
             desktop,
             path,
             disabled: AtomicBool::new(false),
@@ -312,6 +314,10 @@ impl Ledger {
     }
 
     pub(crate) fn is_desktop(&self) -> bool { self.desktop }
+
+    pub(crate) fn latest_performance(&self)->(Option<u64>,Option<f64>){
+        *self.latest.lock().unwrap_or_else(|e|e.into_inner())
+    }
 
     pub fn disabled(&self) -> bool {
         self.disabled.load(Ordering::SeqCst)
@@ -327,13 +333,19 @@ impl Ledger {
     }
 
     pub(crate) fn record_with_trace(&self, record: UsageRecord<'_>, source:&str, trace:&[Value]) {
+        let fields=normalize_usage(record.usage);
+        if self.desktop && record.stream && source=="daily" && record.first_token_ms.is_some(){
+            let seconds=record.started_at.elapsed().as_secs_f64();
+            let rate=fields.completion_tokens.filter(|_|seconds>0.).map(|v|v as f64/seconds);
+            *self.latest.lock().unwrap_or_else(|e|e.into_inner())=(record.first_token_ms,rate);
+        }
         if self.disabled.load(Ordering::SeqCst) {
             return;
         }
         let Some(path) = &self.path else {
             return;
         };
-        let fields = normalize_usage(record.usage);
+
         let input_tokens = fields.prompt_tokens.unwrap_or(record.input_estimate);
         let output_tokens = fields.completion_tokens.unwrap_or(record.output_estimate);
         let total_tokens = fields.total_tokens.unwrap_or(input_tokens + output_tokens);

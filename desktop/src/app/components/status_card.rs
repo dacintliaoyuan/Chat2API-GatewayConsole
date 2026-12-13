@@ -81,7 +81,6 @@ impl RenderOnce for StatusCard {
         let badge_bg = theme::heat_tint(tone, cx.theme());
         let value = self.value.clone();
         let detail = self.detail.clone();
-        let mono = cx.theme().mono_font_family.clone();
 
         v_flex()
             .id(id.clone())
@@ -94,7 +93,7 @@ impl RenderOnce for StatusCard {
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().secondary)
-            .p(crate::app::theme::metric(cx,16.,10.))
+            .p(crate::app::theme::metric(cx, 16., 10.))
             .child(
                 h_flex()
                     .w_full()
@@ -116,14 +115,11 @@ impl RenderOnce for StatusCard {
                             .py(px(2.))
                             .rounded_full()
                             .bg(badge_bg)
-                            .child(StatusDot::new(dot_id, self.tone).label(value.clone()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(color)
-                                    .child(value.clone()),
-                            ),
+                            .id(format!("{id}-value"))
+                            .test_support()
+                            .aria_label(value.clone())
+                            .text_color(color)
+                            .child(StatusDot::new(dot_id, self.tone).label(value.clone())),
                     ),
             )
             .when(self.loading, |this| {
@@ -150,19 +146,8 @@ impl RenderOnce for StatusCard {
                         ),
                 )
             })
-            .when(!self.loading, |this| {
+            .when(!self.loading && self.tone != StatusTone::Good, |this| {
                 this.child(
-                    div()
-                        .id(format!("{id}-value"))
-                        .test_support()
-                        .aria_label(value.clone())
-                        .font_family(mono.clone())
-                        .text_lg()
-                        .font_semibold()
-                        .text_color(cx.theme().foreground)
-                        .child(value),
-                )
-                .child(
                     div()
                         .id(format!("{id}-detail"))
                         .test_support()

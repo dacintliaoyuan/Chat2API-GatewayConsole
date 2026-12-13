@@ -400,8 +400,16 @@ impl ConsoleApp {
             let base = services.base_url();
             let base_at_read = base.clone();
             let auth = HttpAuthAdmin::new();
-            let read = cx
-                .background_spawn(async move { auth.read_status(&base, &token) })
+            let (read, activity) = cx
+                .background_spawn(async move {
+                    use crate::overview::Probe as _;
+                    let auth = auth.read_status(&base, &token);
+                    let count = crate::overview::HttpProbe::new()
+                        .get_json(&format!("{base}/health"))
+                        .ok()
+                        .and_then(|value| value["activity"]["in_flight"].as_u64());
+                    (auth, count)
+                })
                 .await;
             let _ = entity.update(cx, |app, cx| {
                 if app.login_generation != generation
@@ -410,6 +418,22 @@ impl ConsoleApp {
                 {
                     return;
                 }
+                #[cfg(windows)]
+                if let Some(tray) = &app.tray {
+                    let count = activity
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "未知".into());
+                    let label = read
+                        .as_ref()
+                        .map(|s| s.state.label().to_string())
+                        .unwrap_or_else(|_| "登录状态未知".into());
+                    tray.set_tooltip(&format!(
+                        "AI 网关控制台 · {} · {label} · 并发 {count}",
+                        services.port.load(std::sync::atomic::Ordering::Acquire)
+                    ));
+                }
+                #[cfg(not(windows))]
+                let _ = activity;
                 match read {
                     Ok(status) => {
                         app.handle_auth_notification(&status, services.paused(), cx);

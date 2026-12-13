@@ -83,6 +83,7 @@ pub struct AppState {
 #[doc(hidden)]
 #[derive(Default)]
 pub struct DesktopDrain {
+    models:usize,
     active: usize,
     lease: Option<DrainLease>,
     stopping: bool,
@@ -107,17 +108,18 @@ impl DesktopDrain {
 
 /// Counts a request from admission through its last response write, including
 /// streamed output. An idle keep-alive connection does not own an admission.
-struct DesktopRequest<'a>(&'a Mutex<DesktopDrain>);
+struct DesktopRequest<'a>(&'a Mutex<DesktopDrain>,bool);
 
 impl<'a> DesktopRequest<'a> {
-    fn admit(drain: &'a Mutex<DesktopDrain>) -> Option<Self> {
+    fn admit(drain: &'a Mutex<DesktopDrain>,model:bool) -> Option<Self> {
         let mut state = drain.lock().unwrap_or_else(|error| error.into_inner());
         state.expire_lease(Instant::now());
         if state.stopping || state.lease.is_some() {
             return None;
         }
         state.active += 1;
-        Some(Self(drain))
+        state.models+=usize::from(model);
+        Some(Self(drain,model))
     }
 }
 
@@ -125,6 +127,7 @@ impl Drop for DesktopRequest<'_> {
     fn drop(&mut self) {
         let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         state.active -= 1;
+        state.models-=usize::from(self.1);
     }
 }
 
@@ -689,7 +692,7 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAdd
                 if head.method != "OPTIONS"
                     && (path.starts_with("/v1/") || path.starts_with("/api/")) =>
             {
-                match DesktopRequest::admit(drain) {
+                match DesktopRequest::admit(drain,head.method=="POST" && is_model_path(&path)) {
                     Some(request) => Some(request),
                     None => {
                         let mut response = GatewayError::new(
@@ -1122,6 +1125,15 @@ fn admit_share(
 
 fn health_snapshot(state: &AppState) -> Value {
     let mut snapshot = state.proxy.health_snapshot();
+    if let Some(drain)=&state.desktop_drain {
+        let active=drain.lock().unwrap_or_else(|e|e.into_inner()).models;
+        let queued=state.proxy.recovery.as_ref().map_or(0,|r|r.queued());
+        let (first,rate)=state.ledger.latest_performance();
+        snapshot["activity"]=json!({
+            "in_flight":active.saturating_sub(queued),"queued":queued,
+            "first_token_ms":first,"output_per_second":rate
+        });
+    }
     // `ProxyState::health_snapshot()` keeps the honest pre-watch defaults;
     // the server owns the real watch state, shared with `LoginService`.
     let watch = state.watch.snapshot();
