@@ -569,12 +569,11 @@ impl RequestsPage {
         self.exporting = true;
         self.notice = Some("正在导出当前筛选…".to_string());
         let ledger = self.sources.ledger.clone();
-        let path = self
-            .services
-            .paths
-            .instance_dir
-            .join("exports")
-            .join("requests.csv");
+        let path = crate::config::usage_export_path(
+            &self.services.config_snapshot(),
+            &self.services.paths.instance_dir,
+        )
+        .with_file_name("requests.csv");
         cx.spawn(async move |this, cx| {
             let (rows, failure) = cx
                 .background_spawn(async move { export_request_rows(&ledger, &filters, now) })
@@ -1437,6 +1436,39 @@ impl RequestsPage {
             id_row = id_row.child(copy.clone());
         }
         children.push(id_row.into_any_element());
+        let clean = crate::logs::diagnostic_text;
+        let mut report = format!(
+            "桌面版 {}\n模型 {}\n请求 ID {}\n结果 {}\nHTTP {}\n错误 {}\n重试 {}",
+            env!("CARGO_PKG_VERSION"),
+            clean(&row.model),
+            clean(row.request_id.as_deref().unwrap_or("未知")),
+            clean(&row.result),
+            row.http_status.as_deref().unwrap_or("未知"),
+            clean(row.error_code.as_deref().unwrap_or("无记录")),
+            row.retries
+                .as_ref()
+                .map(|v| v.len().to_string())
+                .unwrap_or_else(|| "未知".into())
+        );
+        if let Some(logs) = &detail.logs {
+            for line in &logs.lines {
+                report.push('\n');
+                report.push_str(&clean(line));
+            }
+        }
+        children.push(
+            Button::new("copy-request-diagnostic")
+                .label("复制诊断信息")
+                .on_click(cx.listener(move |page, _, _, cx| {
+                    page.notice = Some(
+                        crate::clipboard::write_in_app(&report, cx)
+                            .map(|_| "已复制诊断信息".to_string())
+                            .unwrap_or_else(|e| format!("复制失败：{e}")),
+                    );
+                    cx.notify();
+                }))
+                .into_any_element(),
+        );
         children.push(
             div()
                 .id("requests-drawer-metrics")

@@ -254,10 +254,50 @@ pub fn logs_status(view: &LogsView) -> (String, Tone) {
         LogsView::Loaded(rows) if rows.is_empty() => {
             ("暂无日志记录（本实例）".to_string(), Tone::Warn)
         }
-        LogsView::Loaded(rows) => (
-            format!("最近 {} 条", rows.len()),
-            Tone::Good,
-        ),
+        LogsView::Loaded(rows) => (format!("最近 {} 条", rows.len()), Tone::Good),
         LogsView::Failed(reason) => (format!("日志读取失败：{reason}"), Tone::Bad),
     }
+}
+
+/// Copy/export cannot carry raw request bodies or authentication data.
+pub fn diagnostic_text(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    for key in [
+        "account",
+        "username",
+        "user_name",
+        "email",
+        "cookie",
+        "authorization",
+        "password",
+        "passwd",
+        "bearer ",
+        "secret",
+        "token=",
+        "token\"",
+        "api_key",
+        "apikey",
+        "api-key",
+        "sk-",
+        "prompt",
+        "body",
+        "content",
+        "messages",
+        "completion",
+        "payload",
+        "tool_calls",
+        "arguments",
+        "response_text",
+        "request_text",
+        "access_token",
+        "refresh_token",
+    ] {
+        if lower.contains(key) {
+            return "[敏感字段已隐藏]".into();
+        }
+    }
+    if text.contains('@') {
+        return "[账号已隐藏]".into();
+    }
+    sanitize_text(text)
 }

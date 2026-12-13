@@ -998,13 +998,7 @@ pub fn export_usage_csv(
     ))
 }
 
-/// The page cap for an export. Each page holds at most 60 rows, so the export
-/// refuses rather than silently writing a truncated file.
-pub const EXPORT_PAGE_LIMIT: usize = 100;
-
-/// Reads every page of one filter snapshot for the request CSV export. A failed
-/// read returns its reason instead of a partial list; reaching the page cap is also
-/// refused with a reason so the file never claims to be complete.
+/// Export a fixed query snapshot. Reject broken cursor chains.
 pub fn export_request_rows(
     ledger: &Path,
     filters: &RequestFilters,
@@ -1014,7 +1008,8 @@ pub fn export_request_rows(
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
     let mut cursor: Option<String> = None;
-    for _ in 0..EXPORT_PAGE_LIMIT {
+    let mut cursors = HashSet::new();
+    loop {
         let page = read_requests(
             ledger,
             filters.range,
@@ -1024,8 +1019,14 @@ pub fn export_request_rows(
             cursor.as_deref(),
             now,
         );
-        if page.coverage == Coverage::Unavailable {
-            return (Vec::new(), Some(page.message));
+        if matches!(page.coverage, Coverage::Unavailable | Coverage::Partial) {
+            return (
+                Vec::new(),
+                Some(format!(
+                    "导出未完成：{}",
+                    crate::logs::diagnostic_text(&page.message)
+                )),
+            );
         }
         let before = rows.len();
         for row in page.rows {
@@ -1034,16 +1035,53 @@ pub fn export_request_rows(
             }
         }
         match page.earlier {
-            Some(next) if rows.len() > before => cursor = Some(next),
-            _ => return (rows, None),
+            Some(next) if rows.len() > before && cursors.insert(next.clone()) => {
+                cursor = Some(next)
+            }
+            Some(_) => return (Vec::new(), Some("导出未完成：分页游标未前进".into())),
+            None => return (rows, None),
         }
     }
-    (
-        Vec::new(),
-        Some(format!(
-            "当前筛选超过 {EXPORT_PAGE_LIMIT} 页导出上限，请缩小时间范围或筛选条件后再导出"
-        )),
-    )
+}
+
+/// Never truncate an existing export or an unrelated user file.
+pub fn write_export(path: &Path, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建导出目录失败：{e}"))?;
+    for n in 0..10000 {
+        let file = if n == 0 {
+            path.to_owned()
+        } else {
+            dir.join(format!(
+                "{}-{n}.{}",
+                path.file_stem().unwrap_or_default().to_string_lossy(),
+                path.extension().unwrap_or_default().to_string_lossy()
+            ))
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file)
+        {
+            Ok(mut out) => {
+                if let Err(e) = out.write_all(bytes).and_then(|_| out.flush()) {
+                    drop(out);
+                    return match std::fs::remove_file(&file) {
+                        Ok(()) => Err(format!("导出失败：{e}")),
+                        Err(clean) => Err(format!("导出未完成：{e}，清理残留失败：{clean}")),
+                    };
+                }
+                return Ok(file);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建导出文件失败：{e}")),
+        }
+    }
+    Err("导出文件重名过多，请更改目录".into())
 }
 
 /// Writes the displayed request rows as CSV to the given path. An empty list is
@@ -1057,20 +1095,15 @@ pub fn export_requests_csv(rows: &[RequestRow], path: &Path) -> Result<String, S
         csv.push_str(&format!(
             "{},{},{},{},{}\n",
             csv_field(&row.at),
-            csv_field(&row.model),
+            csv_field(&crate::logs::diagnostic_text(&row.model)),
             csv_field(&row.result),
             csv_field(&row.first_token),
-            csv_field(row.request_id.as_deref().unwrap_or("")),
+            csv_field(&crate::logs::diagnostic_text(
+                row.request_id.as_deref().unwrap_or("")
+            )),
         ));
     }
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("无法创建导出目录 {}：{error}", parent.display()))?;
-    }
-    std::fs::write(path, csv).map_err(|error| format!("无法写入 {}：{error}", path.display()))?;
+    let path = write_export(path, csv.as_bytes())?;
     Ok(format!(
         "已导出当前筛选 {} 条请求到 {}",
         rows.len(),
@@ -1079,6 +1112,9 @@ pub fn export_requests_csv(rows: &[RequestRow], path: &Path) -> Result<String, S
 }
 
 fn csv_field(text: &str) -> String {
+    if text.trim_start().starts_with(['=', '+', '-', '@']) {
+        return format!("\"'{}\"", text.replace('"', "\"\""));
+    }
     if text.chars().any(|ch| matches!(ch, ',' | '"' | '\n' | '\r')) {
         format!("\"{}\"", text.replace('"', "\"\""))
     } else {

@@ -148,6 +148,7 @@ pub struct OverviewPage {
     protection: Option<protection::Protection>,
     maintenance_open: bool,
     maintenance_confirm: Option<i32>,
+    diagnostic_notice: Option<String>,
     maintenance_result: Option<String>,
     records_open: bool,
     records: Option<RecordsView>,
@@ -205,6 +206,7 @@ impl OverviewPage {
             protection: None,
             maintenance_open: false,
             maintenance_confirm: None,
+            diagnostic_notice: None,
             maintenance_result: None,
             records_open: false,
             records: None,
@@ -1199,7 +1201,33 @@ impl Render for OverviewPage {
                     ),
             );
 
+        let report = self.overview.as_ref().map(|v| {
+            format!(
+                "桌面版 {}\n服务状态 {}\nUM 登录 {}\n上游状态 {}",
+                env!("CARGO_PKG_VERSION"),
+                crate::logs::diagnostic_text(&v.gateway.value),
+                crate::logs::diagnostic_text(&v.auth.value),
+                crate::logs::diagnostic_text(&v.upstream.value)
+            )
+        });
         let header_actions = h_flex()
+            .child(
+                Button::new("copy-service-diagnostic")
+                    .compact()
+                    .label("复制诊断")
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.diagnostic_notice = Some(match &report {
+                            Some(text) => crate::clipboard::write_in_app(text, cx)
+                                .map(|_| "已复制服务诊断".into())
+                                .unwrap_or_else(|e| format!("复制失败：{e}")),
+                            None => "当前尚无服务读数".into(),
+                        });
+                        cx.notify();
+                    })),
+            )
+            .when_some(self.diagnostic_notice.clone(), |bar, msg| {
+                bar.child(div().text_xs().child(msg))
+            })
             .items_center()
             .gap(px(6.))
             .min_w_0()
