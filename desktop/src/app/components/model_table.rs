@@ -4,6 +4,7 @@
 //! through a large UM catalog without drawing every row. Selection and copy state
 //! are owned by the page; the delegate only renders them and calls back.
 
+use crate::app::theme::metric;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -12,7 +13,7 @@ use gpui_kit::component::list::{ListDelegate, ListItem};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, IconName};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, px, App, IntoElement, ParentElement, Styled, Window};
+use gpui_kit::{div, App, IntoElement, ParentElement, Styled, Window};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Column {
@@ -127,7 +128,7 @@ impl ListDelegate for ModelTableDelegate {
 
         Some(
             ListItem::new(format!("model-row-{}", entry.id))
-                .h(px(52.))
+                .h(metric(cx, 56., 52.))
                 .accessibility_label(format!("模型 {}（{}）", entry.name, entry.id))
                 .child(
                     h_flex()
@@ -136,7 +137,7 @@ impl ListDelegate for ModelTableDelegate {
                         .items_center()
                         .gap_2()
                         .child(
-                            div().w(px(24.)).flex_shrink_0().child(
+                            div().w(metric(cx, 24., 24.)).flex_shrink_0().child(
                                 Checkbox::new(format!("model-select-{}", entry.id))
                                     .checked(entry.selected)
                                     .accessibility_label(format!("选择模型 {name}"))
@@ -158,7 +159,14 @@ impl ListDelegate for ModelTableDelegate {
                                         .flex_1()
                                         .min_w_0()
                                         .gap_1()
-                                        .child(div().text_sm().truncate().child(entry.name.clone()))
+                                        .when(entry.name != entry.id, |cell| {
+                                            cell.child(
+                                                div()
+                                                    .text_sm()
+                                                    .truncate()
+                                                    .child(entry.name.clone()),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .id(format!("model-id-{}", entry.id))
@@ -176,7 +184,8 @@ impl ListDelegate for ModelTableDelegate {
                                         .ghost()
                                         .compact()
                                         .icon(IconName::Copy)
-                                        .tooltip("复制模型 ID")
+                                        .accessibility_label("复制模型 ID")
+                                        .tooltip(format!("复制模型 ID · {}", entry.id))
                                         .on_click(move |_, window, cx| {
                                             if let Some(copy) = copy.as_ref() {
                                                 copy(&copy_id, window, cx);
@@ -257,11 +266,11 @@ fn value_cell(key: &str, id: &str, title: &str, value: String, cx: &App) -> impl
         .test_support()
         .aria_label(format!("{title} {value}"))
         .font_family(cx.theme().mono_font_family.clone())
-        .w(px(if key == "first" || key == "rate" {
-            106.
+        .w(if key == "first" || key == "rate" {
+            metric(cx, 106., 106.)
         } else {
-            136.
-        }))
+            metric(cx, 136., 136.)
+        })
         .flex_shrink_0()
         .text_right()
         .text_xs()
@@ -270,6 +279,7 @@ fn value_cell(key: &str, id: &str, title: &str, value: String, cx: &App) -> impl
 }
 
 pub fn table_header(
+    cx: &App,
     active: Option<Column>,
     descending: bool,
     sort: impl Fn(Column, &mut App) + Clone + 'static,
@@ -296,33 +306,35 @@ pub fn table_header(
         .px_3()
         .gap_2()
         .items_center()
-        .child(div().w(px(24.)).flex_shrink_0())
+        .child(div().w(metric(cx, 24., 24.)).flex_shrink_0())
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .child(header("name", "模型 / ID", Column::Name)),
         )
-        .child(h_flex().justify_end().w(px(136.)).child(header(
-            "context",
-            "声明上下文",
-            Column::Declared,
-        )))
-        .child(h_flex().justify_end().w(px(136.)).child(header(
-            "floor",
-            "实测下界",
-            Column::Verified,
-        )))
         .child(
             h_flex()
                 .justify_end()
-                .w(px(106.))
+                .w(metric(cx, 136., 136.))
+                .child(header("context", "声明上下文", Column::Declared)),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .w(metric(cx, 136., 136.))
+                .child(header("floor", "实测下界", Column::Verified)),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .w(metric(cx, 106., 106.))
                 .child(header("first", "首字", Column::First)),
         )
         .child(
             h_flex()
                 .justify_end()
-                .w(px(106.))
+                .w(metric(cx, 106., 106.))
                 .child(header("rate", "整次速度", Column::Rate)),
         )
 }

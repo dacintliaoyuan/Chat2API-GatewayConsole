@@ -303,6 +303,37 @@ fn refreshing_the_catalog_never_starts_a_probe(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn zoomed_catalog_keeps_model_identity_inside_its_row(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("models-zoom");
+    let sources = ModelSources {
+        catalog: Arc::new(FakeCatalog::new(catalog_payload())),
+        probe: Arc::new(FakeProbe::new(empty_probe_snapshot())),
+    };
+    let (mut window, _, handle) = open_page(cx, services(&dir), sources);
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(484.), px(720.)));
+    window.update(|w, cx| {
+        let mut cfg = um_desktop::config::DesktopConfig::default();
+        cfg.settings.zoom = um_desktop::config::Zoom::new(150).unwrap();
+        um_desktop::app::theme::apply_metrics(&cfg, w, cx);
+        w.render_frame(cx);
+        w.render_frame(cx);
+        let first = w.find("model-row-fixture-model-a").bounds();
+        let id = w.find("model-id-fixture-model-a").bounds();
+        let next = w.find("model-row-fixture-model-b").bounds();
+        assert!(id.bottom() <= first.bottom() && first.bottom() <= next.top());
+        assert!(
+            id.size.width >= px(144.),
+            "模型 ID 可见宽度 {:?}",
+            id.size.width
+        );
+        assert!(w.find("model-copy-fixture-model-a").bounds().right() <= px(484.));
+    });
+}
+
+#[gpui_kit::test]
 fn copying_a_model_id_shows_the_copied_feedback(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("models-copy");
