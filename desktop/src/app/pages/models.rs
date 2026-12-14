@@ -873,7 +873,7 @@ impl Render for ModelsPage {
         };
 
         let weak = cx.entity().downgrade();
-        let header = table_header(self.sort, self.descending, move |column, cx| {
+        let header = table_header(cx, self.sort, self.descending, move |column, cx| {
             if let Some(page) = weak.upgrade() {
                 page.update(cx, |page, cx| {
                     page.descending = page.sort == Some(column) && !page.descending;
@@ -1029,18 +1029,22 @@ impl Render for ModelsPage {
                                     .w_full()
                                     .overflow_x_scroll()
                                     .child(
-                                        v_flex().w_full().min_w(px(720.)).child(header).child(
-                                            div()
-                                                .id("models-table")
-                                                .test_support()
-                                                .w_full()
-                                                .h(px(320.))
-                                                .child(
-                                                    List::new(&list_state)
-                                                        .scrollbar_visible(true)
-                                                        .size_full(),
-                                                ),
-                                        ),
+                                        v_flex()
+                                            .w_full()
+                                            .min_w(crate::app::theme::metric(cx, 790., 790.))
+                                            .child(header)
+                                            .child(
+                                                div()
+                                                    .id("models-table")
+                                                    .test_support()
+                                                    .w_full()
+                                                    .h(px(320.))
+                                                    .child(
+                                                        List::new(&list_state)
+                                                            .scrollbar_visible(true)
+                                                            .size_full(),
+                                                    ),
+                                            ),
                                     ),
                             )
                             .child(div().text_xs().text_color(muted).child(
