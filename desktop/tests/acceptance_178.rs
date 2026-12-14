@@ -29,7 +29,15 @@ fn the_acceptance_matrix_covers_all_41_stories_once() {
         serde_json::from_str(include_str!("../acceptance/178-matrix.json")).expect("验收矩阵 JSON");
     assert_eq!(matrix["ticket"], 200);
     assert_eq!(matrix["parent"], 178);
-    assert_eq!(matrix["status"], "not-run");
+    assert_eq!(
+        matrix["source"],
+        "https://github.com/dacintliaoyuan/Chat2API-GatewayConsole/issues/178"
+    );
+    let report = matrix["report"].as_str().expect("验收记录");
+    assert!(Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(report)
+        .is_file());
     let stories = matrix["stories"].as_array().expect("stories 数组");
     let ids = stories
         .iter()
@@ -46,6 +54,23 @@ fn the_acceptance_matrix_covers_all_41_stories_once() {
             "{} 缺少自动化入口",
             story["id"]
         );
+        for case in story["automation"].as_array().unwrap() {
+            let (suite, test) = case
+                .as_str()
+                .unwrap()
+                .split_once("::")
+                .expect("需要测试入口和用例");
+            assert!(!test.is_empty());
+            let source = if suite == "lib" {
+                "src/lib.rs".to_string()
+            } else {
+                format!("tests/{suite}.rs")
+            };
+            assert!(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(source).is_file(),
+                "{case}"
+            );
+        }
         assert!(
             !story["windows"]
                 .as_array()
@@ -356,6 +381,7 @@ fn ordinary_config_migration_keeps_preferences_and_omits_login_material() {
         "reduce_transparency": true,
         "accent": "system",
         "launch_at_login": true,
+        "retention": {"runtime_log_days": 7, "content_capture_hours": 72},
         "notifications": {"enabled": true, "duo": false},
         "gateway_limits": {
             "concurrency": 3,
@@ -384,14 +410,59 @@ fn ordinary_config_migration_keeps_preferences_and_omits_login_material() {
     assert_eq!(config.settings.request_result, RequestResult::Failed);
     assert_eq!(config.settings.log_range, LogRange::Month);
     assert_eq!(config.settings.sidebar, SidebarMode::IconsOnly);
-    assert_eq!(
-        config.settings.reduced_motion,
-        MotionPreference::Reduced
-    );
+    assert_eq!(config.settings.reduced_motion, MotionPreference::Reduced);
     assert_eq!(config.settings.accent, AccentMode::System);
     assert_eq!(config.settings.gateway_limits.total, 60);
 
-    config::save_to(&path, &config).expect("保存迁移后的普通设置");
+    use um_desktop::config_migration::{apply, export_to, preview_file};
+    let portable = export_to(&dir.path().join("portable.json"), &config).unwrap();
+    let exported = std::fs::read_to_string(&portable).unwrap();
+    let json: Value = serde_json::from_str(&exported).unwrap();
+    assert!(!exported.contains("fixture-"), "迁移文件混入私人内容");
+    // 仅允许“密码错误时提醒”的布尔开关，不允许账号密码字段。
+    assert!(json["settings"]["notifications"]["password"].is_boolean());
+    for excluded in [
+        "account",
+        "launch_at_login",
+        "capture_enabled",
+        "credentials",
+        "password",
+        "token",
+        "profile",
+    ] {
+        assert!(
+            json.get(excluded).is_none() && json["settings"].get(excluded).is_none(),
+            "不应导出 {excluded}"
+        );
+    }
+    let current = DesktopConfig {
+        model_api_port: 8123,
+        ..Default::default()
+    };
+    let preview = preview_file(&portable, &current).expect("文件可预览");
+    assert!(!path.exists(), "预览不能落盘");
+    assert!(preview
+        .changes
+        .iter()
+        .any(|c| c.field.contains("临时正文") && c.imported == "72 小时"));
+    let applied = apply(
+        &preview,
+        &current,
+        |next| config::save_to(&path, next),
+        |_, _| panic!("未改端口，不发起维护"),
+    )
+    .expect("应用预览");
+    assert_eq!(applied.current.retention, config.retention);
+    assert_eq!(applied.current.theme, config.theme);
+    assert_eq!(
+        applied.current.settings.gateway_limits,
+        config.settings.gateway_limits
+    );
+    assert!(!applied.current.settings.launch_at_login);
+    assert_eq!(
+        config::load_from(&path),
+        config::LoadOutcome::Loaded(applied.current)
+    );
     let saved = std::fs::read_to_string(&path).expect("读取迁移后的普通设置");
     let saved_json: Value = serde_json::from_str(&saved).expect("迁移结果 JSON");
     for key in ["account", "password", "credentials", "token", "profile"] {
