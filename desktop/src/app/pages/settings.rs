@@ -193,6 +193,7 @@ pub struct SettingsPage {
     launch_enabled: Option<bool>,
     launch_status: Option<(String, Tone)>,
     preference_status: Option<(String, Tone)>,
+    config_warning: Option<String>,
     exporting: Option<crate::usage::ExportCancel>,
     export_status: Option<(String, Tone)>,
     port_input_state: Option<Entity<InputState>>,
@@ -245,6 +246,7 @@ impl SettingsPage {
             launch_enabled: None,
             launch_status: None,
             preference_status: None,
+            config_warning: None,
             exporting: None,
             export_status: None,
             port_input_state: None,
@@ -299,13 +301,34 @@ impl SettingsPage {
             return;
         }
         self.started = true;
+        self.check_config(cx);
         self.reload_saved(cx);
         self.refresh_auth(cx);
         self.refresh_access(cx);
         self.refresh_launch(cx);
     }
 
+    fn check_config(&mut self, cx: &mut Context<Self>) {
+        let path = self.services.config_path.clone();
+        cx.spawn(async move |this, cx| {
+            let warning = cx
+                .background_spawn(async move {
+                    match path {
+                        Some(path) => config::write_blocker(&path),
+                        None => Some("无法定位配置文件，本次偏好无法保存".to_string()),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                page.config_warning = warning;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
+        self.check_config(cx);
         self.reload_saved(cx);
         self.refresh_auth(cx);
         self.refresh_access(cx);
@@ -1738,6 +1761,19 @@ impl Render for SettingsPage {
                     .pb_2()
                     .child(PageHeader::new("page-settings-header", "设置")),
             )
+            .when_some(self.config_warning.as_ref(), |page, reason| {
+                page.child(
+                    div()
+                        .id("settings-config-warning")
+                        .test_support()
+                        .aria_label(reason.clone())
+                        .px_6()
+                        .pb_2()
+                        .text_sm()
+                        .text_color(theme::tone_color(Tone::Warn, cx.theme()))
+                        .child(reason.clone()),
+                )
+            })
             .child(self.settings_body(window, cx))
             .when_some(self.preference_status.as_ref(), |this, (message, tone)| {
                 this.child(

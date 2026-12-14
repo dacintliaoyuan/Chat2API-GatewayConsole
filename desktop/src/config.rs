@@ -919,6 +919,20 @@ pub fn load_from_with_warnings(path: &Path) -> (LoadOutcome, Vec<String>) {
     }
 }
 
+/// 保留无法读取或只能部分恢复的原始配置，避免下一次普通操作把默认值写回原件。
+pub fn write_blocker(path: &Path) -> Option<String> {
+    let (outcome, warnings) = load_from_with_warnings(path);
+    let reason = match outcome {
+        LoadOutcome::Invalid(reason) => reason,
+        LoadOutcome::Loaded(_) if !warnings.is_empty() => warnings.join("。"),
+        _ => return None,
+    };
+    Some(format!(
+        "配置不可用，未覆盖原文件。请检查 {} 后重启。{reason}",
+        path.display()
+    ))
+}
+
 /// Writes the settings atomically and reduces the file ACL to the current user.
 ///
 /// The temp file is hardened before the rename so the final path never exists with
@@ -968,17 +982,20 @@ pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
     }
     let text =
         serde_json::to_string_pretty(&body).map_err(|error| format!("序列化配置失败：{error}"))?;
-    let temp = parent.join(format!(".desktop.json.{}.tmp", std::process::id()));
-    std::fs::write(&temp, format!("{text}\n"))
+    use std::io::Write;
+    if let Some(reason) = write_blocker(path) {
+        return Err(reason);
+    }
+    let mut temp = tempfile::Builder::new()
+        .prefix(".desktop-")
+        .tempfile_in(parent)
+        .map_err(|error| format!("创建临时配置失败：{error}"))?;
+    harden_private_file(temp.path())?;
+    writeln!(temp, "{text}")
+        .and_then(|_| temp.as_file().sync_all())
         .map_err(|error| format!("写入临时配置失败：{error}"))?;
-    if let Err(error) = harden_private_file(&temp) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(error);
-    }
-    if let Err(error) = std::fs::rename(&temp, path) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(format!("替换配置文件失败：{error}"));
-    }
+    temp.persist(path)
+        .map_err(|error| format!("替换配置文件失败：{}", error.error))?;
     Ok(())
 }
 
