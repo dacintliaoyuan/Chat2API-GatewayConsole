@@ -91,6 +91,7 @@ fn maintenance_real_sse_cancel_resumes_then_stop_waits_for_final_token(cx: &mut 
         ])
         .arg("--control-token-file")
         .arg(&paths.control_token)
+        .env_remove("CHAT2API_UPSTREAM_TOKEN")
         .env_remove("CHAT2API_UM_ACCOUNT")
         .env_remove("CHAT2API_UM_PASSWORD")
         .current_dir(dir.path())
