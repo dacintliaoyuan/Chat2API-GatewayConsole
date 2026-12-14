@@ -142,7 +142,9 @@
       "title": "总览展示状态、真实并发、排队、性能和用量",
       "automation": [
         "overview_page::activity_uses_current_gateway_not_daily_averages",
-        "overview_page::the_pulse_strip_never_invents_a_zero_for_missing_readings"
+        "overview_page::the_pulse_strip_never_invents_a_zero_for_missing_readings",
+        "overview_page::recent_issues_use_the_models_page_read_result",
+        "recent_issues::pending_model_sources_are_not_counted_as_failures_or_zero_issues"
       ],
       "windows": [
         "总览实时脉搏与近期问题"
@@ -178,7 +180,8 @@
       "automation": [
         "overview_page::the_usage_chart_switches_metric_and_mode_and_pins_a_bucket",
         "overview_page::test_usage_filters_summary_and_model_legend",
-        "overview_page::pinned_usage_keeps_the_exact_count_and_compares_a_different_hour"
+        "overview_page::pinned_usage_keeps_the_exact_count_and_compares_a_different_hour",
+        "overview_page::zoomed_trend_readout_precedes_the_ring_and_five_model_rows_fit"
       ],
       "windows": [
         "宽窗、窄窗、悬停和固定读数"
@@ -275,7 +278,8 @@
         "acceptance_178::filtered_export_and_related_logs_preserve_the_request_context",
         "acceptance_178::a_cleaned_request_notification_returns_to_logs_without_an_unrelated_drawer",
         "overview_page::log_link_uses_exact_request_and_returns_to_live_tab",
-        "acceptance_178::returning_from_a_request_preserves_the_narrow_log_viewport"
+        "acceptance_178::returning_from_a_request_preserves_the_narrow_log_viewport",
+        "gpui_shell::account_dialog::recent_login_opens_the_exact_run_and_never_substitutes_a_reused_number"
       ],
       "windows": [
         "请求、日志和登录轮次交叉跳转"
