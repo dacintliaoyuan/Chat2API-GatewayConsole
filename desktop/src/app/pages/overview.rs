@@ -1704,18 +1704,6 @@ impl Render for OverviewPage {
                                         .justify_between()
                                         .gap_2()
                                         .flex_wrap()
-                                        .when_some(chart_readout, |this, chart_readout| {
-                                            this.child(
-                                                div()
-                                                    .id("overview-chart-readout")
-                                                    .test_support()
-                                                    .aria_label(chart_readout.clone())
-                                                    .font_family(mono.clone())
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child(chart_readout),
-                                            )
-                                        })
                                         .when_some(pinned_readout, |this, pinned| {
                                             this.child(
                                                 div()
@@ -1726,6 +1714,18 @@ impl Render for OverviewPage {
                                                     .text_xs()
                                                     .text_color(cx.theme().primary)
                                                     .child(pinned),
+                                            )
+                                        })
+                                        .when_some(chart_readout, |this, chart_readout| {
+                                            this.child(
+                                                div()
+                                                    .id("overview-chart-readout")
+                                                    .test_support()
+                                                    .aria_label(chart_readout.clone())
+                                                    .font_family(mono.clone())
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(chart_readout),
                                             )
                                         }),
                                 )
