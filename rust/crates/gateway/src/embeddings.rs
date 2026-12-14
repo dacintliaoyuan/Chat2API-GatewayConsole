@@ -58,7 +58,7 @@ pub(crate) fn handle_embeddings_with_dispatch(
     let mut usage = None;
     let result = match body {
         Ok(body) => {
-            let deadline = Instant::now() + state.config.request_total;
+            let deadline = dispatch.deadline(started_at);
             handle_embeddings_inner(state, body.unwrap_or_default(), &mut stats, &mut usage, deadline, &request.request_id, dispatch)
         }
         Err(error) => ChatResult::Response(error.response()),

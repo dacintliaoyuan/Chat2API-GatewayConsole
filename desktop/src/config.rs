@@ -515,6 +515,8 @@ impl NotificationSettings {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Settings {
+    pub gateway_limits: um_gateway::config::DesktopLimits,
+    pub disable_recovery: bool,
     pub notifications: NotificationSettings,
     pub compact: bool,
     pub zoom: Zoom,
@@ -835,6 +837,18 @@ fn parse_settings(body: &Value) -> (Settings, Vec<String>) {
             None => warnings.push(invalid_setting("accent", "unified 或 system", "unified")),
         }
     }
+    if let Some(raw) = body.get("gateway_limits") {
+        match serde_json::from_value::<um_gateway::config::DesktopLimits>(raw.clone()) {
+            Ok(limits) if limits.validate().is_ok() => settings.gateway_limits = limits,
+            _ => warnings.push("gateway_limits 参数无效，已使用默认值".into()),
+        }
+    }
+    if let Some(raw) = body.get("auto_recovery") {
+        match raw.as_bool() {
+            Some(v) => settings.disable_recovery = !v,
+            None => warnings.push("auto_recovery 必须为布尔值".into()),
+        }
+    }
     if let Some(values) = body.get("notifications") {
         if !values.is_object() {
             warnings.push("通知设置无效，已用默认值".into());
@@ -911,6 +925,7 @@ pub fn load_from_with_warnings(path: &Path) -> (LoadOutcome, Vec<String>) {
 /// the inherited profile ACL. A failed hardening removes the temp file and reports
 /// the error instead of leaving a half-protected config behind.
 pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
+    config.settings.gateway_limits.validate()?;
     if config.model_api_port == 0 {
         return Err("端口必须在 1-65535".to_string());
     }
@@ -939,6 +954,8 @@ pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
         "reduce_transparency": settings.reduce_transparency,
         "accent": settings.accent.key(),
         "notifications":settings.notifications.json(),
+        "gateway_limits":settings.gateway_limits,
+        "auto_recovery":!settings.disable_recovery,
         "launch_at_login": settings.launch_at_login,
     });
     if let Some(dir) = &settings.export_dir {

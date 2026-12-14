@@ -47,6 +47,7 @@ fn non_default_settings() -> Settings {
         reduce_transparency: true,
         accent: AccentMode::System,
         notifications: Default::default(),
+        gateway_limits:Default::default(),disable_recovery:false,
         launch_at_login: true,
         export_dir: Some(PathBuf::from("D:/exports")),
         request_chart_collapsed: Some(true),

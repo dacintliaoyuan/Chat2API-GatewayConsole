@@ -134,6 +134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(SystemLauncher),
         Box::new(ThreadSleeper),
     );
+    supervisor.set_limits(loaded_config.settings.gateway_limits);
     if let LoadOutcome::Loaded(credentials) = &saved_credentials {
         supervisor.set_credentials(Some(credentials.clone()));
     }

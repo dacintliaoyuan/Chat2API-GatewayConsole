@@ -88,6 +88,13 @@ fn main() -> ExitCode {
                 None => return usage("--boot-id requires a value"),
             },
             "--desktop-instance" => config.desktop_instance = true,
+            "--desktop-limits" => {
+                let Some(value) = args.next() else {return usage("--desktop-limits requires JSON");};
+                match serde_json::from_str::<um_gateway::config::DesktopLimits>(&value) {
+                    Ok(limits) if limits.validate().is_ok() => config.desktop_limits = Some(limits),
+                    _ => return usage("invalid desktop gateway limits"),
+                }
+            }
             "--role" => match args.next().as_deref().and_then(Role::parse) {
                 Some(value) => role = Some(value),
                 None => return usage("--role must be local or cloud"),
@@ -179,6 +186,7 @@ fn main() -> ExitCode {
             "--help" | "-h" => {
                 println!(
                     "usage: um-gateway-candidate [--mode candidate|production|worker|ingress] \
+                     [--desktop-instance [--desktop-limits JSON]] \
                      [--role local|cloud] --upstream-base-url URL [--host 127.0.0.1] \
                      [--port 0|8000|8003|8002] [--token TOKEN] \
                      [--share-config PATH] [--auth-mode projection|legacy] \
@@ -203,6 +211,9 @@ fn main() -> ExitCode {
         }
     }
     config.run_mode = run_mode;
+    if config.desktop_limits.is_some() && (!config.desktop_instance || run_mode != RunMode::Gateway) {
+        return usage("--desktop-limits requires --desktop-instance in gateway mode");
+    }
     if run_mode == RunMode::Ingress {
         let desired_state_file = desired_state_file.or_else(|| {
             std::env::var(DESIRED_STATE_ENV)

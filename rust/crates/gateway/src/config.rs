@@ -14,6 +14,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::Value;
+mod desktop;
+pub use desktop::DesktopLimits;
 
 pub const LEGACY_KEY_MAX_CONCURRENCY: u32 = 1;
 pub const LEGACY_SHARE_MAX_CONCURRENCY: u32 = 2;
@@ -403,6 +405,7 @@ pub struct GatewayConfig {
     pub run_mode: RunMode,
     /// A separately supervised, loopback-only desktop instance.
     pub desktop_instance: bool,
+    pub desktop_limits: Option<DesktopLimits>,
     /// The broker instance key file; `None` disables the instance channel.
     pub instance_key_file: Option<PathBuf>,
     /// The instance-channel AF_UNIX socket path prefix.
@@ -473,6 +476,7 @@ impl Default for GatewayConfig {
             candidate: true,
             run_mode: RunMode::Gateway,
             desktop_instance: false,
+            desktop_limits: None,
             instance_key_file: None,
             instance_pipe_prefix: None,
             registration_file: None,
@@ -748,6 +752,12 @@ impl GatewayConfig {
 
     /// Fail closed before binding a socket.
     pub fn validate_bind_policy(&self) -> Result<(), ConfigError> {
+        if let Some(limits) = self.desktop_limits {
+            if !self.desktop_instance || self.role != Role::Local || self.run_mode != RunMode::Gateway {
+                return Err(ConfigError("desktop limits require the local desktop gateway".into()));
+            }
+            limits.validate().map_err(ConfigError)?;
+        }
         if !is_loopback_host(&self.bind_host) {
             return Err(ConfigError(format!(
                 "{} bind host is not loopback: {}",

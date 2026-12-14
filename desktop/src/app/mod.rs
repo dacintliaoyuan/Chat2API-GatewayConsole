@@ -462,6 +462,28 @@ impl ConsoleApp {
                 break;
             };
 
+            let owned = Arc::clone(&services);
+            let recovered = cx
+                .background_spawn(async move {
+                    let Ok(mut guard) = owned.supervisor.try_lock() else {
+                        return false;
+                    };
+                    let enabled = !owned.config_snapshot().settings.disable_recovery;
+                    if let Some(status) = guard.as_mut().and_then(|sup| sup.monitor_exit(enabled)) {
+                        let restored =
+                            matches!(status.state, crate::gateway::GatewayState::Running { .. });
+                        *owned.gateway.lock().unwrap_or_else(|e| e.into_inner()) = status;
+                        owned.bump_refresh();
+                        return restored;
+                    }
+                    false
+                })
+                .await;
+            if recovered {
+                entity.update(cx, |app, cx| {
+                    app.post_notice("gateway_restored", "本机网关已恢复", "本实例已重新启动", cx)
+                });
+            }
             let generation = entity.update(cx, |app, _| app.login_generation);
             let token = match services.control_token() {
                 Ok(token) => token,

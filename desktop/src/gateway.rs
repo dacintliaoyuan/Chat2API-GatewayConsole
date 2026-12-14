@@ -820,6 +820,7 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Owns the single app-instance gateway child.
 pub struct GatewaySupervisor {
+    limits: um_gateway::config::DesktopLimits,
     port: u16,
     paths: InstancePaths,
     program: Result<GatewayProgram, BinaryError>,
@@ -848,11 +849,32 @@ impl GatewaySupervisor {
             http,
             launcher,
             sleeper,
+            limits:Default::default(),
             token: None,
             credentials: None,
             child: None,
             state: GatewayState::Stopped,
         }
+    }
+
+    pub fn set_limits(&mut self,limits:um_gateway::config::DesktopLimits){self.limits=limits;}
+
+    /// Only a confirmed exit of our managed child permits one recovery attempt.
+    pub fn monitor_exit(&mut self,enabled:bool)->Option<GatewayStatus>{
+        if !matches!(self.state,GatewayState::Running{ownership:Ownership::Managed}) {return None;}
+        let exit=match self.child.as_mut()?.try_wait(){
+            Ok(Some(exit))=>exit,
+            Ok(None)=>return None,
+            Err(e)=>{
+                self.append_log("wait_failed",serde_json::json!({"reason":e}));
+                return None;
+            }
+        };
+        self.child=None;
+        self.append_log("unexpected_exit",serde_json::json!({"exit":exit.describe(),"auto_recovery":enabled}));
+        self.state=GatewayState::Stopped;
+        if !enabled {return Some(self.status());}
+        Some(self.start_or_attach())
     }
 
     /// The credentials handed to the next spawned child.
@@ -953,7 +975,9 @@ impl GatewaySupervisor {
             }
         };
         self.token = Some(token);
-        let args = gateway_args(self.port, &self.paths);
+        let mut args = gateway_args(self.port, &self.paths);
+        args.push("--desktop-limits".into());
+        args.push(serde_json::to_string(&self.limits).expect("numeric limits").into());
         let envs = gateway_env(&self.paths, self.credentials.as_ref());
         let child = match self
             .launcher

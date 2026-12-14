@@ -83,6 +83,7 @@ pub struct AppState {
 #[doc(hidden)]
 #[derive(Default)]
 pub struct DesktopDrain {
+    capacity: desktop_capacity::Capacity,
     models:usize,
     active: usize,
     lease: Option<DrainLease>,
@@ -180,6 +181,12 @@ impl GatewayServer {
         login_seam: Option<(Arc<dyn LoginBrowserFactory>, Arc<dyn CredentialProbe>)>,
     ) -> Result<ServerHandle, ServerError> {
         config.validate_bind_policy().map_err(ServerError::Config)?;
+        let mut config=config;
+        if let Some(limits)=config.desktop_limits{
+            config.first_byte_timeout=Duration::from_secs(limits.first);
+            config.socket_silence_timeout=Duration::from_secs(limits.silence);
+            config.request_total=Duration::from_secs(limits.total);
+        }
         let bearer = Arc::new(Mutex::new(config.upstream_token.clone()));
         let proxy = Arc::new(
             ProxyState::new_with_bearer(&config, Arc::clone(&bearer))
@@ -515,10 +522,14 @@ impl std::fmt::Display for ServerError {
 impl std::error::Error for ServerError {}
 
 mod desktop_trace;
+mod desktop_capacity;
 
 /// Request-scoped upstream admission. A successful trial only releases its
 /// slot after dispatch has delivered the response to the client.
 pub(crate) struct ModelDispatch<'a> {
+    started: Instant,
+    capacity_slot: std::cell::Cell<bool>,
+    pub(crate) first_sent:std::cell::Cell<Option<Instant>>,
     trace: Option<desktop_trace::DesktopTrace>,
     state: &'a AppState,
     request: &'a Request,
@@ -530,7 +541,7 @@ pub(crate) struct ModelDispatch<'a> {
 
 impl<'a> ModelDispatch<'a> {
     pub(crate) fn new(state: &'a AppState, request: &'a Request, stream: &TcpStream) -> Self {
-        let client = state.proxy.recovery.as_ref().and_then(|_| {
+        let client = (state.proxy.recovery.is_some() || state.config.desktop_limits.is_some()).then_some(()).and_then(|_| {
             (request.method == "POST" && is_model_path(request.path()))
                 .then(|| stream.try_clone().ok())
                 .flatten()
@@ -538,6 +549,9 @@ impl<'a> ModelDispatch<'a> {
         Self {
             state,
             request,
+            started:Instant::now(),
+            capacity_slot:std::cell::Cell::new(false),
+            first_sent:std::cell::Cell::new(None),
             trace: (state.config.desktop_instance && state.config.role == Role::Local
                 && request.method == "POST" && is_model_path(request.path()))
                 .then(desktop_trace::DesktopTrace::start),
@@ -625,6 +639,7 @@ impl<'a> ModelDispatch<'a> {
     }
 
     fn complete(&self, delivered: bool) {
+        self.release_capacity();
         if let Some(permit) = self.permit.take() {
             permit.complete(delivered);
         }
@@ -930,6 +945,14 @@ fn dispatch_inner(
         }
     }
 
+    if state.config.desktop_limits.is_some() && request.method == "POST" && is_model_path(path) {
+        if let Err(error) = local_key_allowed(state,request).and_then(|_| origin_allowed(state, request)) {
+            return (RouteOutcome::Response(error.response_for(protocol)),admission);
+        }
+        if let Err(error)=model_dispatch.acquire_capacity(){
+            return (RouteOutcome::Response(error.response_for(protocol).closing()),admission);
+        }
+    }
     if request.method == "POST" && is_chat_path(path) {
         if let Err(error) = local_key_allowed(state, request) {
             return (RouteOutcome::Response(error.response()), admission);
@@ -1126,8 +1149,12 @@ fn admit_share(
 fn health_snapshot(state: &AppState) -> Value {
     let mut snapshot = state.proxy.health_snapshot();
     if let Some(drain)=&state.desktop_drain {
-        let active=drain.lock().unwrap_or_else(|e|e.into_inner()).models;
-        let queued=state.proxy.recovery.as_ref().map_or(0,|r|r.queued());
+        let (active,local_queue)={
+            let counters=drain.lock().unwrap_or_else(|e|e.into_inner());
+            (counters.models,counters.capacity.queued())
+        };
+        let queued=local_queue+state.proxy.recovery.as_ref().map_or(0,|r|r.queued());
+        if let Some(limits)=state.config.desktop_limits {snapshot["desktop_limits"]=json!(limits);}
         let (first,rate)=state.ledger.latest_performance();
         snapshot["activity"]=json!({
             "in_flight":active.saturating_sub(queued),"queued":queued,

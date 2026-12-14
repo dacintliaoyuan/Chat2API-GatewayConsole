@@ -1812,3 +1812,56 @@ fn activated_login_notification_uses_original_round(cx: &mut TestAppContext) {
         )
     });
 }
+
+#[gpui_kit::test]
+fn gateway_limits_validate_before_saving_and_restore_defaults(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("instance-limits");
+    let file = dir.path().join("desktop.json");
+    let svc = services(
+        &dir,
+        Some(file.clone()),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut w, _) = open_sized_page(cx, svc, isolated_sources(), 1060., 1500.);
+    render(&mut w);
+    click(&mut w, "settings-nav-gateway");
+    render(&mut w);
+    assert!(w.update(|w, _| w.try_find("limits-first").is_none()));
+    click(&mut w, "limits-toggle");
+    render(&mut w);
+    for (id, value) in [
+        ("limits-concurrency", "3"),
+        ("limits-queue", "6"),
+        ("limits-first", "11"),
+        ("limits-silence", "30"),
+        ("limits-total", "0"),
+    ] {
+        click(&mut w, id);
+        press(&mut w, "ctrl-a");
+        w.update(|w, cx| w.input(value, cx));
+    }
+    click(&mut w, "limits-save");
+    render(&mut w);
+    assert!(!file.exists());
+    assert!(label(&mut w, "limits-feedback").unwrap().contains("总超时"));
+    click(&mut w, "limits-total");
+    press(&mut w, "ctrl-a");
+    w.update(|w, cx| w.input("60", cx));
+    click(&mut w, "limits-save");
+    render(&mut w);
+    let json: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(json["gateway_limits"]["concurrency"], 3);
+    assert_eq!(json["gateway_limits"]["queue"], 6);
+    assert_eq!(json["gateway_limits"]["first"], 11);
+    assert_eq!(json["gateway_limits"]["silence"], 30);
+    assert_eq!(json["gateway_limits"]["total"], 60);
+    click(&mut w, "limits-default");
+    render(&mut w);
+    click(&mut w, "limits-save");
+    render(&mut w);
+    let json: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(json["gateway_limits"]["total"], 540);
+}

@@ -1815,3 +1815,28 @@ fn a_start_failure_redacts_the_saved_credentials_from_stderr_and_log() {
 
 #[path = "gateway/maintenance.rs"]
 mod maintenance;
+
+#[test]
+fn configured_capacity_reaches_the_child_and_only_unexpected_exit_recovers(){
+    let dir=TempDir::new("limits-spawn");
+    let world=FakeWorld::new();
+    let mut supervisor=world.supervisor(&dir,7997);
+    let limits=um_gateway::config::DesktopLimits{concurrency:3,queue:8,first:15,silence:25,total:120};
+    supervisor.set_limits(limits);
+    supervisor.start_or_attach();
+    let record=world.launcher.record(0);
+    let args=record.args.windows(2).find(|p|p[0]=="--desktop-limits").unwrap();
+    let sent:um_gateway::config::DesktopLimits=serde_json::from_str(&args[1]).unwrap();
+    assert_eq!(sent,limits);
+    world.launcher.process(0).lock().unwrap().exit=Some(ProcessExit{code:Some(31)});
+    world.http.healthy.lock().unwrap().insert(7997,false);
+    assert!(matches!(supervisor.monitor_exit(true).unwrap().state,GatewayState::Running{..}));
+    assert_eq!(world.launcher.spawn_count(),2);
+    supervisor.stop(StopReason::UserRequested);
+    assert!(supervisor.monitor_exit(true).is_none());
+    assert_eq!(world.launcher.spawn_count(),2);
+    supervisor.start_or_attach();
+    world.launcher.process(2).lock().unwrap().exit=Some(ProcessExit{code:Some(31)});
+    assert_eq!(supervisor.monitor_exit(false).unwrap().state,GatewayState::Stopped);
+    assert_eq!(world.launcher.spawn_count(),3);
+}
