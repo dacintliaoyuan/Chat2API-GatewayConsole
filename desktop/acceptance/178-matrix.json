@@ -400,7 +400,9 @@
       "automation": [
         "acceptance_178::ordinary_config_migration_keeps_preferences_and_omits_login_material",
         "settings_page::migration_panel::migration_invalid_input_and_port_conflict_keep_the_previous_settings",
-        "gpui_shell::import_live::imported_preferences_reach_the_open_request_page_and_the_next_window"
+        "gpui_shell::import_live::imported_preferences_reach_the_open_request_page_and_the_next_window",
+        "settings_page::migration_panel::migration_preview_can_be_cancelled_before_persisting_only_confirmed_choices",
+        "settings_page::migration_panel::importing_gateway_limits_explains_when_they_take_effect"
       ],
       "windows": [
         "导入导出普通设置且不含登录资料"
