@@ -873,6 +873,8 @@ fn allowed_methods(path: &str) -> Option<&'static str> {
         | "/api/v1/embeddings"
         | "/admin/share/revoke"
         | "/admin/auth/login"
+        | "/admin/auth/login-credentials/prepare"
+        | "/admin/auth/login-credentials"
         | "/admin/auth/cancel"
         | "/admin/shutdown" => Some("POST"),
         "/admin/auth/status" | "/admin/auth/verify" => Some("GET"),
@@ -1395,7 +1397,11 @@ fn handle_get(state: &AppState, request: &Request) -> Response {
                 Err(error) => error.response(),
             }
         }
-        "/admin/auth/login" | "/admin/auth/cancel" | "/admin/shutdown" => {
+        "/admin/auth/login"
+        | "/admin/auth/login-credentials/prepare"
+        | "/admin/auth/login-credentials"
+        | "/admin/auth/cancel"
+        | "/admin/shutdown" => {
             if let Err(error) = control_allowed(state, request) {
                 return error.response();
             }
@@ -1488,12 +1494,140 @@ fn handle_post(state: &AppState, request: &Request) -> Response {
                 None => GatewayError::not_implemented("login_unassembled").response(),
             }
         }
+        "/admin/auth/login-credentials" => {
+            if let Err(error) = control_allowed(state, request) {
+                return error.response();
+            }
+            let body = match read_json_body(
+                request,
+                BodyPolicy::Share {
+                    max_request_bytes: state.config.max_request_bytes,
+                },
+            ) {
+                Ok(body) => body.unwrap_or_default(),
+                Err(error) => return error.response(),
+            };
+            let allowed = ["sync_token", "round", "remember", "account", "password"];
+            if body.keys().any(|key| !allowed.contains(&key.as_str())) {
+                return GatewayError::invalid_request("invalid desktop login credentials").response();
+            }
+            let round = body
+                .get("round")
+                .and_then(Value::as_u64)
+                .filter(|round| *round > 0);
+            let remember = body.get("remember").and_then(Value::as_bool);
+            let sync_token = body
+                .get("sync_token")
+                .and_then(Value::as_str)
+                .filter(|token| !token.is_empty());
+            let (Some(round), Some(remember), Some(sync_token)) =
+                (round, remember, sync_token)
+            else {
+                return GatewayError::invalid_request("invalid desktop login credentials").response();
+            };
+            let remembered = if remember {
+                let account = body
+                    .get("account")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|account| !account.is_empty());
+                let password = body
+                    .get("password")
+                    .and_then(Value::as_str)
+                    .filter(|password| !password.is_empty());
+                match (account, password) {
+                    (Some(account), Some(password)) => {
+                        Some((account.to_string(), password.to_string()))
+                    }
+                    _ => {
+                        return GatewayError::invalid_request(
+                            "invalid desktop login credentials",
+                        )
+                        .response()
+                    }
+                }
+            } else {
+                if body.contains_key("account") || body.contains_key("password") {
+                    return GatewayError::invalid_request(
+                        "invalid desktop login credentials",
+                    )
+                    .response();
+                }
+                None
+            };
+            match &state.login {
+                Some(login) => match login.set_desktop_login_credentials(
+                    sync_token,
+                    round,
+                    remembered,
+                ) {
+                    Ok(payload) => Response::json(200, &payload),
+                    Err(error) => error.response(),
+                },
+                None => GatewayError::not_implemented("login_unassembled").response(),
+            }
+        }
+        "/admin/auth/login-credentials/prepare" => {
+            if let Err(error) = control_allowed(state, request) {
+                return error.response();
+            }
+            let body = match read_json_body(
+                request,
+                BodyPolicy::Share {
+                    max_request_bytes: state.config.max_request_bytes,
+                },
+            ) {
+                Ok(body) => body.unwrap_or_default(),
+                Err(error) => return error.response(),
+            };
+            let allowed = ["round", "remember"];
+            if body.keys().any(|key| !allowed.contains(&key.as_str())) {
+                return GatewayError::invalid_request("invalid desktop login credentials").response();
+            }
+            let round = body
+                .get("round")
+                .and_then(Value::as_u64)
+                .filter(|round| *round > 0);
+            let remember = body.get("remember").and_then(Value::as_bool);
+            let (Some(round), Some(remember)) = (round, remember) else {
+                return GatewayError::invalid_request("invalid desktop login credentials").response();
+            };
+            match &state.login {
+                Some(login) => match login.prepare_desktop_login_credentials(round, remember) {
+                    Ok(payload) => Response::json(200, &payload),
+                    Err(error) => error.response(),
+                },
+                None => GatewayError::not_implemented("login_unassembled").response(),
+            }
+        }
         "/admin/auth/cancel" => {
             if let Err(error) = control_allowed(state, request) {
                 return error.response();
             }
+            let body = match read_json_body(
+                request,
+                BodyPolicy::Share {
+                    max_request_bytes: state.config.max_request_bytes,
+                },
+            ) {
+                Ok(body) => body.unwrap_or_default(),
+                Err(error) => return error.response(),
+            };
+            if body.keys().any(|key| key != "round") {
+                return GatewayError::invalid_request("invalid desktop login round").response();
+            }
+            let round = body.get("round").and_then(Value::as_u64);
+            if body.contains_key("round") && round.is_none_or(|round| round == 0) {
+                return GatewayError::invalid_request("invalid desktop login round").response();
+            }
             match &state.login {
-                Some(login) => Response::json(200, &login.cancel()).closing(),
+                Some(login) => match round {
+                    Some(round) => match login.cancel_round(round) {
+                        Ok(payload) => Response::json(200, &payload).closing(),
+                        Err(error) => error.response(),
+                    },
+                    None => Response::json(200, &login.cancel()).closing(),
+                },
                 None => GatewayError::not_implemented("login_unassembled").response(),
             }
         }

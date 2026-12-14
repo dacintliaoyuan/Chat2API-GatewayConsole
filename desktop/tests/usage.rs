@@ -5,9 +5,10 @@ use std::path::Path;
 use chrono::DateTime;
 use serde_json::{json, Value};
 use um_desktop::usage::{
-    export_requests_csv, export_usage_csv, keep_previous_on_failure, read_request_logs,
-    read_requests, read_usage, request_detail, Coverage, Range, RequestFilters, RequestNav,
-    RequestReadOutcome, RequestSummary,
+    export_request_rows_with_cancel, export_requests_csv, export_requests_csv_with_cancel,
+    export_usage_csv, keep_previous_on_failure, read_request_logs, read_requests, read_usage,
+    request_detail, write_export_with_cancel, Coverage, ExportCancel, ExportError, Range,
+    RequestFilters, RequestNav, RequestReadOutcome, RequestSummary,
 };
 
 const REQUEST: &str = "f314e7d8c7526367baec95ac155b6406";
@@ -920,6 +921,61 @@ fn exporting_usage_writes_csv_and_refuses_empty_or_unreadable_ledgers() {
 }
 
 #[test]
+fn usage_export_preserves_an_existing_file_and_reports_the_actual_path() {
+    let tmp = common::TempDir::new("usage-export-existing");
+    let ledger = tmp.path().join("usage.jsonl");
+    let now = time("2026-11-23T19:00:00+08:00");
+    write_rows(
+        &ledger,
+        &[row("2026-11-23T09:00:00+08:00", "ok", 1000, 200)],
+    );
+    let out = tmp.path().join("exports").join("usage.csv");
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    std::fs::write(&out, "existing export\n").unwrap();
+
+    let message = export_usage_csv(&ledger, Range::Today, now, &out).expect("export usage");
+    let actual = tmp.path().join("exports").join("usage-1.csv");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "existing export\n");
+    assert!(
+        std::fs::read_to_string(&actual)
+            .unwrap()
+            .contains("09:00,1200,1"),
+        "the new export must be written to the collision-free path"
+    );
+    assert!(
+        message.contains(&actual.display().to_string()),
+        "the success message must report the actual path: {message}"
+    );
+}
+
+#[test]
+fn cancelled_export_publishes_no_file_and_leaves_existing_exports_untouched() {
+    let tmp = common::TempDir::new("usage-export-cancel");
+    let out = tmp.path().join("logs.txt");
+    std::fs::write(&out, "existing export\n").unwrap();
+    let cancel = ExportCancel::new();
+    cancel.cancel();
+
+    let result = write_export_with_cancel(&out, b"new export\n", &cancel);
+    assert_eq!(result, Err(ExportError::Cancelled));
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "existing export\n");
+    assert!(
+        !tmp.path().join("logs-1.txt").exists(),
+        "cancellation before commit must not publish a partial or alternate file"
+    );
+    assert!(
+        std::fs::read_dir(tmp.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".um-export-")
+        }),
+        "cancellation must clean up the private staging file"
+    );
+}
+
+#[test]
 fn exporting_requests_writes_the_displayed_rows_and_refuses_an_empty_list() {
     let tmp = common::TempDir::new("requests-export");
     let ledger = tmp.path().join("usage.jsonl");
@@ -940,6 +996,39 @@ fn exporting_requests_writes_the_displayed_rows_and_refuses_an_empty_list() {
     );
     assert!(csv.contains(REQUEST), "{csv}");
     assert!(export_requests_csv(&[], &out).is_err());
+}
+
+#[test]
+fn cancelled_request_export_returns_no_rows_and_preserves_existing_file() {
+    let tmp = common::TempDir::new("requests-export-cancel");
+    let ledger = tmp.path().join("usage.jsonl");
+    let now = time("2026-11-23T19:00:00+08:00");
+    write_rows(
+        &ledger,
+        &[row("2026-11-23T09:00:00+08:00", "ok", 1000, 200)],
+    );
+    let page = read_requests(&ledger, Range::Today, None, 0, "", None, now);
+    let out = tmp.path().join("requests.csv");
+    std::fs::write(&out, "existing requests\n").unwrap();
+    let cancel = ExportCancel::new();
+    cancel.cancel();
+
+    assert_eq!(
+        export_request_rows_with_cancel(&ledger, &request_filters(Range::Today), now, &cancel),
+        Err(ExportError::Cancelled)
+    );
+    assert_eq!(
+        export_requests_csv_with_cancel(&page.rows, &out, &cancel),
+        Err(ExportError::Cancelled)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "existing requests\n"
+    );
+    assert!(
+        !tmp.path().join("requests-1.csv").exists(),
+        "cancellation must not publish rows collected before the user stopped"
+    );
 }
 
 #[test]
@@ -1023,4 +1112,17 @@ fn request_metric_cards_keep_exact_totals_in_the_detail() {
         "a missing request total must not invent one: {}",
         missing[1].detail
     );
+}
+
+#[test]
+fn usage_export_refuses_partial_buckets_instead_of_reporting_complete() {
+    let tmp = common::TempDir::new("usage-export-partial");
+    let ledger = tmp.path().join("usage.jsonl");
+    let out = tmp.path().join("output.csv");
+    let now = time("2026-11-23T19:00:00+08:00");
+    let ok = row("2026-11-23T09:00:00+08:00", "ok", 1000, 200);
+    std::fs::write(&ledger, format!("{ok}\n{{bad JSON\n")).unwrap();
+    let error = export_usage_csv(&ledger, Range::Today, now, &out).unwrap_err();
+    assert!(error.contains("不完整"), "{error}");
+    assert!(!out.exists());
 }
