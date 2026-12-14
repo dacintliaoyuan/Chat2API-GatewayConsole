@@ -303,7 +303,7 @@ impl Ledger {
         Self::for_gateway(path, false)
     }
 
-    pub(crate) fn for_gateway(path: Option<PathBuf>, desktop: bool) -> Self {
+    pub fn for_gateway(path: Option<PathBuf>, desktop: bool) -> Self {
         Self {
             latest:Mutex::default(),
             desktop,
@@ -401,7 +401,7 @@ impl Ledger {
             }
             let _guard = self.lock.lock().expect("ledger lock poisoned");
             let _retention =
-                crate::retention_lock::RetentionLock::acquire(path).map_err(std::io::Error::other)?;
+                crate::retention_lock::RetentionLock::for_writer(path, self.desktop)?;
             let mut file = OpenOptions::new().create(true).append(true).open(path)?;
             file.write_all(line.as_bytes())
         })();

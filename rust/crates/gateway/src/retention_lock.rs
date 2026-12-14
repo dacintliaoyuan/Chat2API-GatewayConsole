@@ -13,19 +13,26 @@ pub struct RetentionLock {
 }
 
 impl RetentionLock {
+    pub(crate) fn for_writer(path: &Path, desktop: bool) -> std::io::Result<Option<Self>> {
+        desktop
+            .then(|| Self::acquire(path))
+            .transpose()
+            .map_err(std::io::Error::other)
+    }
+
     pub fn acquire(path: &Path) -> Result<Self, String> {
         let lock_path = lock_path(path)?;
         if let Some(parent) = lock_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("创建保留锁目录失败：{error}"))?;
+            fs::create_dir_all(parent).map_err(|error| format!("创建保留锁目录失败：{error}"))?;
         }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&lock_path)
             .map_err(|error| format!("打开保留锁失败（{}）：{error}", lock_path.display()))?;
-        file.lock()
+        crate::login::profile::lock_exclusive(&file)
             .map_err(|error| format!("获取保留锁失败（{}）：{error}", lock_path.display()))?;
         Ok(Self {
             file,
@@ -40,7 +47,7 @@ impl RetentionLock {
 
 impl Drop for RetentionLock {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        crate::login::profile::platform_unlock(&self.file);
     }
 }
 

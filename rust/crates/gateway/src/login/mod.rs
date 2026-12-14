@@ -624,10 +624,13 @@ impl LoginService {
                 }
             }
         }
-        let history = history::LoginHistory::open_with_driver(
-            config.login_history_file.clone(),
-            Some(factory.driver_name().to_string()),
-        );
+        let history_path = config.login_history_file.clone();
+        let driver = Some(factory.driver_name().to_string());
+        let history = if config.desktop_instance {
+            history::LoginHistory::open_desktop(history_path, driver, profile::epoch_now())
+        } else {
+            history::LoginHistory::open_with_driver(history_path, driver)
+        };
         let service = Self {
             inner: Arc::new(LoginInner {
                 config,
