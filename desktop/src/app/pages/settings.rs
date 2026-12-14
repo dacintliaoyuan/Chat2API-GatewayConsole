@@ -193,7 +193,7 @@ pub struct SettingsPage {
     launch_enabled: Option<bool>,
     launch_status: Option<(String, Tone)>,
     preference_status: Option<(String, Tone)>,
-    exporting: bool,
+    exporting: Option<crate::usage::ExportCancel>,
     export_status: Option<(String, Tone)>,
     port_input_state: Option<Entity<InputState>>,
     export_dir_input: Option<Entity<InputState>>,
@@ -245,7 +245,7 @@ impl SettingsPage {
             launch_enabled: None,
             launch_status: None,
             preference_status: None,
-            exporting: false,
+            exporting: None,
             export_status: None,
             port_input_state: None,
             export_dir_input: None,
@@ -830,10 +830,13 @@ impl SettingsPage {
     }
 
     fn export_usage(&mut self, cx: &mut Context<Self>) {
-        if self.exporting {
+        if let Some(job) = &self.exporting {
+            job.cancel();
+            cx.notify();
             return;
         }
-        self.exporting = true;
+        let cancel = crate::usage::ExportCancel::new();
+        self.exporting = Some(cancel.clone());
         self.export_status = Some(("正在导出用量…".to_string(), Tone::Warn));
         let config = self.services.config_snapshot();
         let range = usage::Range::from_index(config.settings.usage_range.index());
@@ -842,19 +845,21 @@ impl SettingsPage {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    usage::export_usage_csv(
+                    usage::export_usage_csv_with_cancel(
                         &ledger,
                         range,
                         chrono::Utc::now().timestamp_millis(),
                         &path,
+                        &cancel,
                     )
                 })
                 .await;
             this.update(cx, |page, cx| {
-                page.exporting = false;
+                page.exporting = None;
                 page.export_status = Some(match result {
                     Ok(message) => (message, Tone::Good),
-                    Err(error) => (error, Tone::Bad),
+                    Err(error) if error.is_cancelled() => (error.to_string(), Tone::Neutral),
+                    Err(error) => (error.to_string(), Tone::Bad),
                 });
                 cx.notify();
             })
@@ -1571,7 +1576,7 @@ impl SettingsPage {
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
         let export_path = config::usage_export_path(&config, &self.services.paths.instance_dir);
-        let exporting = self.exporting;
+        let exporting = &self.exporting;
 
         v_flex()
             .id("settings-data-card")
@@ -1609,12 +1614,12 @@ impl SettingsPage {
                         Button::new("settings-export-usage")
                             .primary()
                             .compact()
-                            .label(if exporting {
-                                "正在导出…"
-                            } else {
-                                "导出用量 CSV"
+                            .label(match exporting {
+                                Some(job) if job.is_cancelled() => "正在取消…",
+                                Some(_) => "取消导出",
+                                None => "导出用量 CSV",
                             })
-                            .disabled(exporting)
+                            .disabled(exporting.as_ref().is_some_and(|job| job.is_cancelled()))
                             .on_click(cx.listener(|this, _, _, cx| this.export_usage(cx))),
                     ),
                 cx,
