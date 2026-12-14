@@ -262,12 +262,15 @@ fn a_cleaned_request_notification_returns_to_logs_without_an_unrelated_drawer(
     let now = noon_ms();
     write_rows(
         &services.paths.usage_log,
-        &[ledger_row(
-            &beijing(now, 1),
-            "ok",
-            "fixture-unrelated",
-            REQUEST_B,
-        )],
+        &[
+            ledger_row(
+                &beijing(now, 10),
+                "upstream_unavailable",
+                "fixture-cleaned",
+                REQUEST_A,
+            ),
+            ledger_row(&beijing(now, 1), "ok", "fixture-unrelated", REQUEST_B),
+        ],
     );
     write_rows(
         &services.paths.service_log,
@@ -280,13 +283,29 @@ fn a_cleaned_request_notification_returns_to_logs_without_an_unrelated_drawer(
             "tries": 1
         })],
     );
-    let (mut window, app) = open_console(cx, services);
-    window.update(|window, cx| {
-        app.update(cx, |app, cx| app.navigate(Page::Logs, window, cx))
-    });
+    let (mut window, app) = open_console(cx, services.clone());
+    window.update(|window, cx| app.update(cx, |app, cx| app.navigate(Page::Logs, window, cx)));
     render(&mut window);
     assert!(visible(&mut window, "page-logs-live"));
 
+    use um_desktop::retention::RetentionCategory::{RequestMetadata, UsageLedger};
+    let cutoff = now - 5 * 60_000;
+    let report = services
+        .clear_retention_at(cutoff, &[RequestMetadata], false)
+        .unwrap()
+        .report;
+    assert!(report.completed(RequestMetadata).is_some());
+    let inventory = services.retention_inventory_at(now).unwrap();
+    let count = |category| {
+        inventory
+            .categories
+            .iter()
+            .find(|item| item.category == category)
+            .unwrap()
+            .records
+    };
+    assert_eq!(count(RequestMetadata), 1, "保留确认时间之后的请求");
+    assert_eq!(count(UsageLedger), 2, "不能误删用量");
     window
         .cx
         .simulate_system_notification_response(SystemNotificationResponse {
