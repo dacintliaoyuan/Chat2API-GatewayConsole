@@ -652,7 +652,7 @@ fn sanitized_export_excludes_bodies_credentials_and_content_capture() {
     );
     write(
         &paths.service_log,
-        "{\"time\":\"2026-12-15T00:00:00+08:00\",\"event\":\"ok\",\"authorization\":\"Bearer secret\",\"content\":\"private\"}\n",
+        "{\"time\":\"2026-12-15T00:00:00+08:00\",\"event\":\"ok\",\"reason\":\"synthetic-free-text\",\"authorization\":\"Bearer secret\",\"content\":\"private\"}\n",
     );
     let capture = paths.instance_dir.join("capture").join("records");
     write(
@@ -703,6 +703,7 @@ fn sanitized_export_excludes_bodies_credentials_and_content_capture() {
         "one ledger row is exported once: {text}"
     );
     assert!(text.contains("runtime_logs"), "{text}");
+    assert!(!text.contains("synthetic-free-text"));
     assert!(capture.join("0123456789abcdef0123456789abcdef.json").exists());
 }
 
@@ -722,7 +723,8 @@ fn sanitized_export_rejects_empty_and_partial_sources_without_writing() {
          not-json\n",
     );
     let partial = dir.path().join("partial.json");
-    assert!(store.export_sanitized_at(now, &partial).is_err());
+    let reason = store.export_sanitized_at(now, &partial).unwrap_err();
+    assert!(!reason.contains("not-json"),"导出失败不能回显原始故障行");
     assert!(!partial.exists(), "partial exports never create a file");
 }
 
@@ -887,11 +889,95 @@ fn coordinator_bumps_only_after_a_real_change_and_exposes_last_report() {
         &[RetentionCategory::RuntimeLogs],
         "fixture failure",
     );
-    assert_eq!(failed.generation, 1, "a failed pass must not bump generation");
+    assert_eq!(failed.generation, changed.generation);
     let report = coordinator.last_report().expect("failed report");
+    assert_eq!(failed.report, report);
     assert_eq!(report.items[0].status, CleanupStatus::Failed);
+    assert_eq!(report.items[0].error.as_deref(), Some("fixture failure"));
+}
+
+#[test]
+fn inventory_after_one_view_is_cleared_counts_only_the_records_each_view_can_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = InstancePaths::under(dir.path());
+    let store = RetentionStore::new(paths.clone());
+    let now = time("2026-12-15T12:00:00+08:00");
+    let usage = "{\"time\":\"2026-12-15T11:00:00+08:00\",\"input_tokens\":5,\"desktop_retained\":\"usage\"}\n";
+    let req = "{\"time\":\"2026-12-15T11:00:00+08:00\",\"request_id\":\"req\",\"desktop_retained\":\"requests\"}\n";
+    let both =
+        "{\"time\":\"2026-12-15T11:45:00+08:00\",\"request_id\":\"both\",\"input_tokens\":9}\n";
+    write(&paths.usage_log, &format!("{usage}{req}{both}"));
+    let inventory = store
+        .inventory_at(now, &RetentionConfig::default())
+        .unwrap();
+    let item = |cat| {
+        inventory
+            .categories
+            .iter()
+            .find(|i| i.category == cat)
+            .unwrap()
+    };
+    assert_eq!(item(RetentionCategory::UsageLedger).records, 2);
+    assert_eq!(item(RetentionCategory::RequestMetadata).records, 2);
     assert_eq!(
-        report.items[0].error.as_deref(),
-        Some("fixture failure")
+        item(RetentionCategory::UsageLedger).bytes,
+        (usage.len() + both.len()) as u64
     );
+    assert_eq!(
+        item(RetentionCategory::RequestMetadata).bytes,
+        (req.len() + both.len()) as u64
+    );
+    assert_eq!(
+        inventory.total_bytes,
+        (req.len() + usage.len() + both.len()) as u64
+    );
+}
+
+#[test]
+fn confirm_preserves_bodies_finished_after_the_prompt_and_continues_after_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = InstancePaths::under(dir.path());
+    let store = RetentionStore::new(paths.clone());
+    let now = time("2026-12-15T12:00:00+08:00");
+    let files = paths.instance_dir.join("capture/records");
+    let file = |id: &str| files.join(format!("{id}.json"));
+    let late = "11111111111111111111111111111111";
+    let corrupt = "22222222222222222222222222222222";
+    let old = "33333333333333333333333333333333";
+    for (id, finished) in [(late, now + 1), (old, now - 1)] {
+        write(
+            &file(id),
+            &serde_json::json!({
+                "version":1,"id":id,"created_at_ms":now-3000,"finished_at_ms":finished
+            })
+            .to_string(),
+        );
+    }
+    write(&file(corrupt), "{");
+    let report = store
+        .clear_at(now, &[RetentionCategory::ContentCapture], false, false)
+        .unwrap();
+    assert!(file(late).exists());
+    assert!(!file(old).exists());
+    assert!(file(corrupt).exists());
+    assert!(report.items[0].error.is_some());
+    assert_eq!(report.items[0].removed_records, 1);
+}
+
+#[test]
+fn clearing_one_ledger_view_counts_entries_and_only_the_bytes_actually_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = InstancePaths::under(dir.path());
+    let store = RetentionStore::new(paths.clone());
+    let now = time("2026-12-15T12:00:00+08:00");
+    write(&paths.usage_log,"{\"time\":\"2026-12-15T10:00:00+08:00\",\"request_id\":\"kept\",\"input_tokens\":5,\"output_tokens\":32,\"duration_ms\":400}\n");
+    let size = std::fs::metadata(&paths.usage_log).unwrap().len();
+    let report = store
+        .clear_at(now, &[RetentionCategory::UsageLedger], false, false)
+        .unwrap();
+    let remaining = std::fs::metadata(&paths.usage_log).unwrap().len();
+    assert!(remaining > 0);
+    assert_eq!(report.removed_bytes, size.saturating_sub(remaining));
+    assert_eq!(report.removed_records, 1);
+    assert!(report.changed());
 }

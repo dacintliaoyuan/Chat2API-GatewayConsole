@@ -191,6 +191,9 @@ impl SettingsPage {
     }
 
     fn save_duration(&mut self, cx: &mut Context<Self>) {
+        if self.retention.working || self.retention.loading {
+            return;
+        }
         let Some((category, input)) = &self.retention.editor else {
             return;
         };
@@ -228,6 +231,19 @@ impl SettingsPage {
             self.services.store_config(&cfg);
             Ok(())
         })();
+        if updated.is_ok() && hours {
+            self.retention.editor = None;
+            let services = self.services.clone();
+            self.run_data_action(cx, move || {
+                services
+                    .sync_capture_retention()
+                    .map(|()| "已保存正文保留期限".to_string())
+                    .map_err(|reason| {
+                        format!("已保存正文保留期限，但当前网关未同步。请重启网关或重试。{reason}")
+                    })
+            });
+            return;
+        }
         self.retention.feedback = Some(match updated {
             Ok(()) => {
                 self.retention.editor = None;
@@ -394,7 +410,7 @@ impl SettingsPage {
                                         &path,
                                     )?;
                                     Ok(format!(
-                                        "已导出 {} 条至 {}",
+                                        "已导出 {} 条结构化记录至 {}，不含 stderr 原文和临时正文。",
                                         output.records,
                                         output.path.display()
                                     ))
@@ -528,6 +544,7 @@ impl SettingsPage {
                         }))
                         .child(
                             Button::new("keep-apply")
+                                .disabled(blocked)
                                 .primary()
                                 .compact()
                                 .label("保存")

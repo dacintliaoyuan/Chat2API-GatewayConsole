@@ -51,7 +51,6 @@ const EXPORT_KEYS: &[&str] = &[
     "last_run",
     "observed_floor",
     "observed_ceiling",
-    "last_error",
     "service",
     "model",
     "status",
@@ -71,7 +70,6 @@ const EXPORT_KEYS: &[&str] = &[
     "request_source",
     "event",
     "level",
-    "duration_ms",
     "tries",
     "physical_attempts",
     "upstream_status",
@@ -83,7 +81,6 @@ const EXPORT_KEYS: &[&str] = &[
     "visible",
     "submit_count",
     "outcome",
-    "reason",
     "evidence_verdict",
     "rejected_before_expiry_status",
 ];
@@ -300,7 +297,7 @@ impl RetentionStore {
     ) -> Result<RetentionInventory, String> {
         let mut categories = Vec::new();
         let mut unique = BTreeSet::new();
-        let ledger = self.line_usage(&self.paths.usage_log, LineKind::Ledger)?;
+        let (ledger, requests) = self.ledger_usage()?;
         unique.insert(self.paths.usage_log.clone());
         categories.push(RetentionUsage {
             category: RetentionCategory::UsageLedger,
@@ -311,11 +308,11 @@ impl RetentionStore {
         categories.push(RetentionUsage {
             category: RetentionCategory::RequestMetadata,
             label: RetentionCategory::RequestMetadata.label(),
-            bytes: ledger.0,
-            records: ledger.1,
+            bytes: requests.0,
+            records: requests.1,
         });
         let speed_path = self.speed_path();
-        let speed = self.line_usage(&speed_path, LineKind::Speed)?;
+        let speed = self.line_usage(&speed_path)?;
         let probe_path = self.probe_path();
         let probe = self.probe_usage(&probe_path)?;
         unique.insert(speed_path);
@@ -329,7 +326,7 @@ impl RetentionStore {
         let logs = self.log_paths();
         let mut log_usage = (0_u64, 0_u64);
         for path in &logs {
-            let usage = self.line_usage(path, LineKind::RuntimeLog)?;
+            let usage = self.line_usage(path)?;
             unique.insert(path.clone());
             log_usage.0 += usage.0;
             log_usage.1 += usage.1;
@@ -427,16 +424,10 @@ impl RetentionStore {
                 "record": value,
             }));
         };
-        for (line, parsed) in self.snapshot_lines(&self.paths.usage_log)? {
-            let value = parsed.ok_or_else(|| {
-                format!("账本行不是结构化 JSON，拒绝部分导出：{line}")
-            })?;
+        for value in self.snapshot_lines(&self.paths.usage_log, "用量账本")? {
             push("ledger", value);
         }
-        for (line, parsed) in self.snapshot_lines(&self.speed_path())? {
-            let value = parsed.ok_or_else(|| {
-                format!("模型测速记录不是结构化 JSON，拒绝部分导出：{line}")
-            })?;
+        for value in self.snapshot_lines(&self.speed_path(), "模型测速")? {
             push("model_test_history", value);
         }
         if let Some(value) = read_json_locked(&self.probe_path())? {
@@ -444,19 +435,14 @@ impl RetentionStore {
                 push("model_test_history", value);
             }
         }
-        for path in self.log_paths() {
-            for (line, parsed) in self.snapshot_lines(&path)? {
-                let value = parsed.ok_or_else(|| {
-                    format!("日志行不是结构化 JSON，拒绝部分导出：{line}")
-                })?;
+        // 子进程的 stderr 是非结构化文本，不作为常规诊断元数据来源。
+        for path in [&self.paths.service_log, &self.paths.supervision_log] {
+            for value in self.snapshot_lines(path, "运行日志")? {
                 push("runtime_logs", value);
             }
         }
         for path in self.login_paths() {
-            for (line, parsed) in self.snapshot_lines(&path)? {
-                let value = parsed.ok_or_else(|| {
-                    format!("登录轮次不是结构化 JSON，拒绝部分导出：{line}")
-                })?;
+            for value in self.snapshot_lines(&path, "登录轮次")? {
                 push("login_rounds", value);
             }
         }
@@ -698,35 +684,35 @@ impl RetentionStore {
         let Some(cutoff) = cutoff else {
             return skipped(category, "临时正文不允许长期保留");
         };
+        let _guard = match RetentionLock::acquire(&self.paths.capture_dir.join("records")) {
+            Ok(guard) => guard,
+            Err(error) => return failed(category, error),
+        };
         let paths = match self.capture_paths() {
             Ok(paths) => paths,
             Err(error) => return failed(category, error),
         };
         let mut result = empty_outcome();
+        let mut failures = Vec::new();
         for path in paths {
-            let value = match read_json_locked(&path) {
-                Ok(Some(value)) => value,
-                Ok(None) => continue,
-                Err(error) => return failed(category, error),
-            };
-            if !confirmed_capture_record(&path, &value) {
-                continue;
+            match cleanup_record(&path, cutoff, manual) {
+                Ok(Some(bytes)) => {
+                    result.removed_bytes += bytes;
+                    result.removed_records += 1;
+                }
+                Ok(None) => result.preserved_records += 1,
+                Err(reason) => {
+                    result.preserved_records += 1;
+                    failures.push(reason);
+                }
             }
-            let Some(created) = value.get("created_at_ms").and_then(Value::as_i64) else {
-                continue;
-            };
-            let finished = value.get("finished_at_ms").and_then(Value::as_i64);
-            if finished.is_none() || !line_age(Some(created), cutoff, manual) {
-                continue;
-            }
-            let bytes = fs::metadata(&path)
-                .map(|metadata| metadata.len())
-                .unwrap_or(0);
-            if let Err(error) = remove_locked(&path) {
-                return failed_with_outcome(category, result, error);
-            }
-            result.removed_bytes += bytes;
-            result.removed_records += 1;
+        }
+        if let Some(first) = failures.first() {
+            return failed_with_outcome(
+                category,
+                result,
+                format!("{} 条正文未清理。{first}", failures.len()),
+            );
         }
         completed(category, result)
     }
@@ -786,29 +772,53 @@ impl RetentionStore {
         Ok(paths)
     }
 
-    fn line_usage(&self, path: &Path, kind: LineKind) -> Result<(u64, u64), String> {
+    fn ledger_usage(&self) -> Result<((u64,u64),(u64,u64)),String> {
+        let mut usage = (0,0);
+        let mut requests = (0,0);
+        let Some(text) = read_text_locked(&self.paths.usage_log)? else {
+            return Ok((usage,requests));
+        };
+        // 未拆分的行两个视图都能读，合计仍只计算一份物理文件。
+        for line in text.split_inclusive('\n').filter(|line| !line.trim().is_empty()) {
+            let value = serde_json::from_str::<Value>(line)
+                .map_err(|_| "用量账本存在无效记录，无法准确统计".to_string())?;
+            let retained = value.get(RETENTION_MARKER).and_then(Value::as_str);
+            if retained != Some(RETENTION_REQUESTS) {
+                usage.0 += line.len() as u64;
+                usage.1 += 1;
+            }
+            if retained != Some(RETENTION_USAGE) {
+                requests.0 += line.len() as u64;
+                requests.1 += 1;
+            }
+        }
+        Ok((usage, requests))
+    }
+
+    fn line_usage(&self, path: &Path) -> Result<(u64, u64), String> {
         let Some(text) = read_text_locked(path)? else {
             return Ok((0, 0));
         };
-        let _ = kind;
         let records = text.lines().filter(|line| !line.trim().is_empty()).count() as u64;
         Ok((text.len() as u64, records))
     }
 
-    fn snapshot_lines(&self, path: &Path) -> Result<Vec<(String, Option<Value>)>, String> {
+    fn snapshot_lines(&self, path: &Path, category: &str) -> Result<Vec<Value>, String> {
         let Some(text) = read_text_locked(path)? else {
             return Ok(Vec::new());
         };
-        Ok(text
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| {
-                (
-                    line.to_string(),
-                    serde_json::from_str::<Value>(line).ok(),
-                )
+        text.lines()
+            .enumerate()
+            .filter(|(_, line)| !line.trim().is_empty())
+            .map(|(index, line)| {
+                serde_json::from_str::<Value>(line)
+                    .ok()
+                    .filter(Value::is_object)
+                    .ok_or_else(|| {
+                        format!("{category}第 {} 行格式无效，未导出部分记录。", index + 1)
+                    })
             })
-            .collect())
+            .collect()
     }
 
     fn probe_usage(&self, path: &Path) -> Result<(u64, u64), String> {
@@ -826,11 +836,10 @@ impl RetentionStore {
         Ok((bytes, records))
     }
 
-
     fn login_usage(&self) -> Result<(u64, u64), String> {
         let mut total = (0_u64, 0_u64);
         for path in self.login_paths() {
-            let usage = self.line_usage(&path, LineKind::Login)?;
+            let usage = self.line_usage(&path)?;
             total.0 += usage.0;
             total.1 += usage.1;
         }
@@ -849,7 +858,7 @@ impl RetentionStore {
 }
 
 fn is_capture_record_path(path: &Path) -> bool {
-    if path.extension().and_then(|value| value.to_str()) != Some("json") || !path.is_file() {
+    if path.extension().and_then(|value| value.to_str()) != Some("json") || !path.is_file() || path.is_symlink() {
         return false;
     }
     path.file_stem()
@@ -870,14 +879,6 @@ fn confirmed_capture_record(path: &Path, value: &Value) -> bool {
         && value
             .as_object()
             .is_some_and(|object| object.contains_key("finished_at_ms"))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LineKind {
-    Ledger,
-    Speed,
-    RuntimeLog,
-    Login,
 }
 
 #[derive(Default)]
@@ -1210,11 +1211,9 @@ where
             continue;
         }
         let parsed = serde_json::from_str::<Value>(line).ok();
-        let timestamp = parsed
-            .as_ref()
-            .and_then(|value| line_timestamp(value));
-        let decision = match parsed.clone() {
-            Some(value) => filter(value.clone(), timestamp),
+        let timestamp = parsed.as_ref().and_then(line_timestamp);
+        let decision = match parsed {
+            Some(value) => filter(value, timestamp),
             None => FilteredLine::Keep,
         };
         match decision {
@@ -1223,14 +1222,12 @@ where
                 output.push('\n');
                 outcome.preserved_records += 1;
             }
-            FilteredLine::Remove => {
-                outcome.removed_bytes += line.len() as u64 + 1;
-                outcome.removed_records += 1;
-            }
+            FilteredLine::Remove => outcome.removed_records += 1,
             FilteredLine::Replace(value) => {
                 let replacement = serde_json::to_string(&value)
                     .map_err(|error| format!("重写 {} 失败：{error}", path.display()))?;
-                outcome.removed_bytes += line.len() as u64 + 1;
+                // 清掉一个视图也算一条。共享行的其余字段继续留在磁盘上。
+                outcome.removed_records += 1;
                 output.push_str(&replacement);
                 output.push('\n');
                 outcome.preserved_records += 1;
@@ -1240,6 +1237,7 @@ where
     if outcome.removed_records == 0 && outcome.removed_bytes == 0 {
         return Ok(outcome);
     }
+    outcome.removed_bytes = text.len().saturating_sub(output.len()) as u64;
     write_file(path, output.as_bytes())?;
     Ok(outcome)
 }
@@ -1251,9 +1249,7 @@ where
     let _lock = RetentionLock::acquire(path)?;
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Outcome::default())
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Outcome::default()),
         Err(error) => return Err(format!("读取 {} 失败：{error}", path.display())),
     };
     let value = serde_json::from_str::<Value>(&text)
@@ -1306,13 +1302,27 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|error| format!("原子替换 {} 失败：{}", path.display(), error.error))
 }
 
-fn remove_locked(path: &Path) -> Result<(), String> {
-    let _lock = RetentionLock::acquire(path)?;
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("删除 {} 失败：{error}", path.display())),
+/// 调用方持有与网关共用的目录锁，读取、核对和删除期间不可替换记录。
+fn cleanup_record(path: &Path, cutoff: i64, manual: bool) -> Result<Option<u64>, String> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("读取临时正文失败：{error}")),
+    };
+    let record: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "正文文件损坏，已保留".to_string())?;
+    if !confirmed_capture_record(path, &record) {
+        return Err("请求编号或版本不匹配，已保留".into());
     }
+    let Some(finished) = record.get("finished_at_ms").and_then(Value::as_i64) else {
+        return Ok(None);
+    };
+    let created = record.get("created_at_ms").and_then(Value::as_i64);
+    if !line_age(created, cutoff, manual) || (manual && finished > cutoff) {
+        return Ok(None);
+    }
+    fs::remove_file(path).map_err(|e| format!("删除临时正文失败：{e}"))?;
+    Ok(Some(bytes.len() as u64))
 }
 
 fn line_timestamp(value: &Value) -> Option<i64> {
@@ -1456,6 +1466,9 @@ fn safe_export_text(key: &str, text: &str) -> Option<String> {
         return None;
     }
     let text = redact_text(text);
+    if text.contains("://") || text.starts_with("sk-") || text.contains('=') {
+        return None;
+    }
     (!text.trim().is_empty()).then_some(text)
 }
 
@@ -1472,13 +1485,7 @@ fn probe_export_records(value: &Value) -> Vec<Value> {
                 return None;
             };
             safe.insert("model".to_string(), Value::String(model));
-            for key in [
-                "status",
-                "observed_floor",
-                "observed_ceiling",
-                "last_run",
-                "last_error",
-            ] {
+            for key in ["status", "observed_floor", "observed_ceiling", "last_run"] {
                 if let Some(value) = object.get(key) {
                     let value = match value {
                         Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
@@ -1506,6 +1513,9 @@ fn redact_text(text: &str) -> String {
         || lower.contains("api_key")
         || lower.contains("api-key")
         || lower.contains("bearer ")
+        || lower.contains("secret")
+        || lower.contains("密码")
+        || lower.contains("密钥")
     {
         return "[已排除敏感内容]".to_string();
     }

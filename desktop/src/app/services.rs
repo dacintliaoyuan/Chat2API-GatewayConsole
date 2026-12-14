@@ -197,6 +197,24 @@ impl Services {
             .inventory_at(now_ms, &config.retention)
     }
 
+    /// Call off the UI thread. The supervisor owns the arguments for future
+    /// launches. A running process has a separate, in-memory retention limit.
+    pub fn sync_capture_retention(&self) -> Result<(), String> {
+        let mut guard = self.supervisor.lock().unwrap_or_else(|e| e.into_inner());
+        let hours = self.config_snapshot().retention.content_capture_hours;
+        if let Some(supervisor) = guard.as_mut() {
+            supervisor.set_capture_retention_hours(hours);
+        }
+        if self.gateway_running() {
+            let client = crate::capture::CaptureClient::new(self.base_url(), self.control_token()?);
+            let status = client.set_retention(hours)?;
+            if status.retention_hours != hours {
+                return Err("网关没有确认新的正文保留期限".into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn cleanup_retention_at(
         &self,
         now_ms: i64,
@@ -204,6 +222,11 @@ impl Services {
         model_tests_running: bool,
     ) -> Result<RetentionRun, String> {
         let config = self.config_snapshot();
+        if let Some(reason) = self.config_path.as_deref().and_then(config::write_blocker) {
+            let reason = format!("已暂停自动清理。{reason}");
+            self.retention.record_failure(categories, &reason);
+            return Err(reason);
+        }
         let result = self.retention.cleanup_at(
             now_ms,
             &config.retention,
