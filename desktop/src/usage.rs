@@ -851,11 +851,10 @@ fn percent_display(reading: &Value) -> String {
 }
 
 fn first_token_display(reading: &Value) -> String {
-    let value = display(reading);
-    if value == "—" {
-        value
-    } else {
-        format!("{value} ms")
+    // Individual events carry integers, averages may include tenths of a millisecond.
+    match float_amount(reading).filter(|value| *value >= 0.) {
+        Some(value) => format!("{}{value} ms", reading_prefix(reading)),
+        None => "—".to_string(),
     }
 }
 

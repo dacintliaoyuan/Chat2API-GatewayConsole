@@ -514,6 +514,21 @@ fn the_usage_chart_switches_metric_and_mode_and_pins_a_bucket(cx: &mut TestAppCo
     render(&mut window);
 
     assert!(visible(&mut window, "overview-chart-line-point-0"));
+    window.update(|w, _| {
+        let chart = w.find("overview-chart").bounds();
+        let first = w.find("overview-chart-line-point-0").bounds();
+        let last = w.find("overview-chart-line-point-23").bounds();
+        assert!((first.center().x - chart.left()).abs() <= px(1.));
+        assert!((last.center().x - chart.right()).abs() <= px(1.));
+        for (tick, label) in [(0, "00:00"), (23, "23:00")] {
+            let id = format!("overview-chart-tick-{tick}");
+            let node = w.find(id);
+            assert_eq!(node.label(), Some(label));
+            let rect = node.bounds();
+            assert!(rect.size.width >= px(39.), "{label} 的刻度空间过小");
+            assert!(rect.left() >= chart.left() - px(1.) && rect.right() <= chart.right() + px(1.));
+        }
+    });
     click(&mut window, "overview-chart-mode-bar-button");
     render(&mut window);
     assert!(visible(&mut window, "overview-chart-bucket-0"));

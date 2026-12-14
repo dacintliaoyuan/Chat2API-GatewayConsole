@@ -164,7 +164,7 @@ impl UsageChart {
 }
 
 impl RenderOnce for UsageChart {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = self.id.clone();
         if self.buckets.is_empty() {
             return div()
@@ -201,8 +201,9 @@ impl RenderOnce for UsageChart {
         let focus = self.focus.clone();
         let focus_click = focus.clone();
 
+        let axis_width = crate::app::theme::metric(cx, 48., 48.);
         let y_ticks = v_flex()
-            .w(px(44.))
+            .w(axis_width)
             .h(px(152.))
             .flex_shrink_0()
             .justify_between()
@@ -215,25 +216,58 @@ impl RenderOnce for UsageChart {
             .child(format_axis_num(max / 2))
             .child("0");
 
-        let x_step = (bucket_count / 6).max(1);
-        let mut x_labels = h_flex()
-            .w_full()
-            .pl(px(44.))
-            .pt_1()
+        // Labels need their own width. Hourly buckets are often narrower than "00:00".
+        // Keep the exact date in the readout when only month and day fit on the axis.
+        let point = |i: usize| {
+            if bucket_count == 1 {
+                0.5
+            } else {
+                i as f32 / (bucket_count - 1) as f32
+            }
+        };
+        let ticks = bucket_count.min(if window.viewport_size().width >= axis_width * 21. {
+            7
+        } else if window.viewport_size().width >= axis_width * 14. {
+            5
+        } else {
+            3
+        });
+        let mut labels = div()
+            .relative()
+            .flex_1()
+            .h(crate::app::theme::metric(cx, 20., 20.))
             .font_family(mono.clone())
             .text_xs()
-            .text_color(muted.opacity(0.8));
-        for (index, bucket) in self.buckets.iter().enumerate() {
-            let show = index % x_step == 0 || index + 1 == bucket_count;
-            x_labels = x_labels.child(
+            .text_color(muted);
+        for tick in 0..ticks {
+            let index = (tick * (bucket_count - 1) + (ticks - 1) / 2) / (ticks - 1).max(1);
+            let label = &self.buckets[index].label;
+            let short = if label.len() == 10 && label.as_bytes()[4] == b'-' {
+                label.get(5..).unwrap_or(label)
+            } else {
+                label
+            };
+            labels = labels.child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
+                    .id(format!("{id}-tick-{index}"))
+                    .test_support()
+                    .aria_label(label.clone())
+                    .absolute()
+                    .w(axis_width)
                     .whitespace_nowrap()
-                    .child(if show { bucket.label.clone() } else { String::new() }),
+                    .when(tick == 0 && ticks > 1, |d| d.left_0().text_left())
+                    .when(tick + 1 == ticks && ticks > 1, |d| d.right_0().text_right())
+                    .when(ticks == 1 || (tick > 0 && tick + 1 < ticks), |d| {
+                        let x = match self.mode {
+                            ChartMode::Bar => (index as f32 + 0.5) / bucket_count as f32,
+                            ChartMode::Line => point(index),
+                        };
+                        d.left(relative(x)).ml(-axis_width / 2.).text_center()
+                    })
+                    .child(short.to_string()),
             );
         }
+        let x_labels = h_flex().w_full().pl(axis_width).pt_1().child(labels);
 
         match self.mode {
             ChartMode::Bar => {
@@ -357,6 +391,8 @@ impl RenderOnce for UsageChart {
                         linear_color_stop(series_color.opacity(0.32), 0.),
                         linear_color_stop(series_color.opacity(0.02), 1.),
                     ))
+                    .y_domain(0., max as f64)
+                    .y_padding(8., 8.)
                     .natural()
                     .grid(true)
                     .x_axis(false)
@@ -376,14 +412,24 @@ impl RenderOnce for UsageChart {
                     .relative()
                     .flex_1()
                     .h(px(152.))
-                    .child(div().absolute().inset_0().child(area));
+                    .child(div().absolute().inset_0().overflow_hidden().child(area));
 
                 for (index, bucket) in self.buckets.iter().enumerate() {
                     let label = readout(bucket, self.metric, false);
-                    let height = bar_height(vals[index], max);
-                    let left = index as f32 / bucket_count as f32;
-                    let width = 1.0 / bucket_count as f32;
                     let active = selected == Some(index) || hovered == Some(index);
+                    let diameter = if active { 9. } else { 6. };
+                    let height = 8. + 136. * vals[index].unwrap_or(0).max(0) as f32 / max as f32;
+                    let x = point(index);
+                    let left = if index == 0 {
+                        0.
+                    } else {
+                        (point(index - 1) + x) / 2.
+                    };
+                    let right = if index + 1 == bucket_count {
+                        1.
+                    } else {
+                        (x + point(index + 1)) / 2.
+                    };
                     let on_hover = Arc::clone(&on_hover);
                     let on_select = Arc::clone(&on_select);
                     overlay = overlay
@@ -391,7 +437,8 @@ impl RenderOnce for UsageChart {
                             this.child(
                                 div()
                                     .absolute()
-                                    .left(relative(left + width / 2.))
+                                    .left(relative(x))
+                                    .ml(px(-0.75))
                                     .top_0()
                                     .bottom_0()
                                     .w(px(1.5))
@@ -404,9 +451,10 @@ impl RenderOnce for UsageChart {
                                 .test_support()
                                 .aria_label(label)
                                 .absolute()
-                                .left(relative(left + width / 2. - 0.008))
-                                .bottom(px((height - 4.).max(0.)))
-                                .size(if active { px(9.) } else { px(6.) })
+                                .left(relative(x))
+                                .ml(px(-diameter / 2.))
+                                .bottom(px(height - diameter / 2.))
+                                .size(px(diameter))
                                 .rounded_full()
                                 .border_1()
                                 .border_color(cx.theme().secondary)
@@ -414,7 +462,16 @@ impl RenderOnce for UsageChart {
                                     series_color
                                 } else {
                                     series_color.opacity(0.55)
-                                })
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(format!("{id}-interval-{index}"))
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(relative(left))
+                                .w(relative(right - left))
                                 .cursor_pointer()
                                 .on_hover(move |hovered, window, cx| {
                                     if *hovered {

@@ -158,6 +158,21 @@ fn missing_empty_partial_and_unreadable_ledgers_are_distinct() {
 }
 
 #[test]
+fn fractional_first_token_averages_remain_visible_in_totals_and_per_model() {
+    let tmp = common::TempDir::new("fractional-first-token");
+    let path = tmp.path().join("usage.jsonl");
+    let now = "2026-11-20T12:00:00+08:00";
+    let mut a = ledger_row(now, "ok", "alpha", true, "chat", 3, 7, REQUEST);
+    let mut b = ledger_row(now, "ok", "alpha", true, "chat", 3, 7, OTHER_REQUEST);
+    a["first_token_ms"] = json!(130);
+    b["first_token_ms"] = json!(131);
+    write_rows(&path, &[a, b]);
+    let page = read_requests(&path, Range::Today, None, 0, "", None, time(now));
+    assert_eq!(page.summary.first_token, "130.5 ms");
+    assert_eq!(page.model_speeds[0].first_token, "130.5 ms");
+}
+
+#[test]
 fn request_page_keeps_summary_model_speeds_chart_and_first_token_across_the_page() {
     let tmp = common::TempDir::new("usage-analytics");
     let ledger = tmp.path().join("usage.jsonl");
