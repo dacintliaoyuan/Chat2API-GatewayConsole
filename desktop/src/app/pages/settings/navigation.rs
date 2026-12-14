@@ -49,21 +49,46 @@ impl SettingsPage {
             .id("settings-categories")
             .test_support()
             .when(narrow, |list| list.w_full())
-            .when(!narrow, |list| list.w(px(148.)))
+            .when(!narrow, |list| list.w(theme::metric(cx, 158., 158.)))
             .flex_shrink_0()
             .min_h_0()
             .overflow_y_scroll()
             .gap_1();
         for (category, id, title) in CATEGORIES {
+            let icon = match category {
+                General => IconName::Settings,
+                Appearance => IconName::Palette,
+                Gateway => IconName::Globe,
+                Login => IconName::User,
+                Notifications => IconName::Bell,
+                Data => IconName::Folder,
+                Advanced => IconName::File,
+                About => IconName::Info,
+            };
+            let content = h_flex()
+                .id(format!("{id}-content"))
+                .test_support()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(Icon::from(icon).size(px(16.)).flex_shrink_0())
+                .child(div().flex_1().min_w_0().truncate().child(title))
+                .when(narrow, |row| {
+                    row.child(
+                        Icon::from(IconName::ChevronRight)
+                            .size(px(16.))
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                });
             list = list.child(
                 Button::new(id)
-                    .ghost()
+                    .when(!narrow, |btn| btn.ghost())
                     .compact()
                     .track_focus(&self.navigation.buttons[category as usize])
                     .selected(!narrow && self.navigation.active.unwrap_or(General) == category)
                     .w_full()
-                    .justify_start()
-                    .label(title)
+                    .child(content)
                     .accessibility_label(title)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.navigation.active = Some(category);
@@ -162,7 +187,12 @@ impl SettingsPage {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let narrow = window.viewport_size().width < px(theme::SIDEBAR_COLLAPSE_WIDTH);
+        let narrow = window.viewport_size().width
+            < theme::metric(
+                cx,
+                theme::SIDEBAR_COLLAPSE_WIDTH,
+                theme::SIDEBAR_COLLAPSE_WIDTH,
+            );
         let mut body = h_flex()
             .id("settings-body")
             .flex_1()
@@ -200,6 +230,7 @@ impl SettingsPage {
                     Button::new("settings-back")
                         .ghost()
                         .compact()
+                        .icon(IconName::ChevronLeft)
                         .label("返回分类")
                         .track_focus(&self.navigation.back)
                         .on_click(

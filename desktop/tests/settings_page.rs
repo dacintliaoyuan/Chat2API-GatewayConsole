@@ -1696,6 +1696,46 @@ fn press(window: &mut VisualTestContext, key: &str) {
 }
 
 #[gpui_kit::test]
+fn narrow_settings_show_category_destinations_and_wrap_the_full_config_path(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("settings-long-path");
+    let path = dir
+        .path()
+        .join("isolated-folder-with-many-segments".repeat(4))
+        .join("desktop.json");
+    let (mut window, _) = open_sized_page(
+        cx,
+        services(
+            &dir,
+            Some(path.clone()),
+            DesktopConfig::default(),
+            LoadOutcome::Missing,
+        ),
+        isolated_sources(),
+        540.,
+        680.,
+    );
+    render(&mut window);
+    window.update(|w, _| {
+        let nav = w.find("settings-nav-advanced").bounds();
+        let row = w.find("settings-nav-advanced-content").bounds();
+        assert!(row.size.width > nav.size.width * 0.8);
+    });
+    click(&mut window, "settings-nav-advanced");
+    render(&mut window);
+    window.update(|w, _| {
+        let area = w.find("settings-data-paths-row").bounds();
+        let config = w.find("settings-data-config-path");
+        assert_eq!(config.label(), Some(path.to_string_lossy().as_ref()));
+        assert!(config.bounds().left() >= area.left());
+        assert!(config.bounds().right() <= area.right());
+        assert!(config.bounds().size.height > px(28.));
+    });
+}
+
+#[gpui_kit::test]
 fn settings_narrow_keyboard_and_back_preserve_gateway_draft(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(true));
