@@ -158,6 +158,53 @@ fn missing_empty_partial_and_unreadable_ledgers_are_distinct() {
 }
 
 #[test]
+fn interrupted_without_usage_is_not_a_zero_speed_sample() {
+    let dir = common::TempDir::new("interrupted-no-speed");
+    let path = dir.path().join("usage.jsonl");
+    let at = "2026-12-15T10:20:00+08:00";
+    let now = time("2026-12-15T12:00:00+08:00");
+    let mut interrupted = failed_row(at, "lotus-chat", REQUEST);
+    interrupted["status"] = json!("cancelled");
+    interrupted["stream"] = json!(true);
+    interrupted["request_source"] = json!("daily");
+    interrupted["estimated"] = json!(true);
+    interrupted["duration_ms"] = json!(17_066);
+    write_rows(&path, &[interrupted.clone()]);
+    let read = || read_requests(&path, Range::Today, None, 0, "", None, now);
+    let page = read();
+    assert_eq!(page.summary.request_total, "1");
+    assert_eq!(page.rows[0].result, "已取消");
+    assert_eq!(page.rows[0].duration_ms, Some(17_066));
+    assert_eq!(page.summary.cards()[4].value, "—");
+    assert_eq!(page.model_speeds[0].speed, "—");
+    assert_eq!(page.chart.points[10].speed_count, None);
+    assert_eq!(page.rows[0].speed_raw, None);
+    assert!(request_detail(&page.rows[0], None)
+        .body
+        .contains("速度  不可用"));
+
+    // 合计仅使用有输出读数的样本，取消行仍属于所选范围。
+    let mut valid = ledger_row(at, "ok", "lotus-chat", true, "chat", 80, 18, OTHER_REQUEST);
+    valid["duration_ms"] = json!(1000);
+    write_rows(&path, &[interrupted, valid.clone()]);
+    let mixed = read();
+    assert_eq!(mixed.summary.request_total, "2");
+    assert_eq!(mixed.summary.speed, "约 18.0");
+    assert_eq!(mixed.model_speeds[0].speed, "约 18.0");
+    assert_eq!(mixed.chart.points[10].speed_count, Some(18.0));
+
+    // 明确报告输出零个 Token 时，零速是真实读数。
+    valid["output_tokens"] = json!(0);
+    valid["total_tokens"] = json!(80);
+    write_rows(&path, &[valid]);
+    let zero = read();
+    assert_eq!(zero.summary.speed, "0.0");
+    assert_eq!(zero.rows[0].speed_raw, Some(0));
+    assert_eq!(zero.model_speeds[0].speed, "0.0");
+    assert_eq!(zero.chart.points[10].speed_count, Some(0.0));
+}
+
+#[test]
 fn fractional_first_token_averages_remain_visible_in_totals_and_per_model() {
     let tmp = common::TempDir::new("fractional-first-token");
     let path = tmp.path().join("usage.jsonl");
