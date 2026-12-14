@@ -364,6 +364,34 @@ fn http_auth_admin_posts_one_visible_login() {
 }
 
 #[test]
+fn http_auth_admin_cancels_the_exact_round() {
+    let (address, request, server) = serve_once(
+        "200 OK",
+        r#"{"cancelled":true,"state":"cancelled"}"#,
+    );
+    let admin = HttpAuthAdmin::new();
+    let token = ControlToken::parse(&"dc".repeat(32)).unwrap();
+    admin
+        .cancel_round(&format!("http://{address}"), &token, 7)
+        .expect("round cancel");
+    let request = request.recv().expect("request");
+    assert!(
+        request.starts_with("POST /admin/auth/cancel HTTP/1.1\r\n"),
+        "{request}"
+    );
+    assert!(
+        request.contains(&format!("X-Admin-Control: {}", token.expose())),
+        "{request}"
+    );
+    let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).expect("cancel body"),
+        serde_json::json!({"round": 7})
+    );
+    server.join().unwrap();
+}
+
+#[test]
 fn http_auth_admin_never_relays_the_response_body_on_failure() {
     let (address, _request, server) = serve_once(
         "403 Forbidden",
