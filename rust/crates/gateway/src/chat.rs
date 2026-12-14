@@ -162,7 +162,7 @@ pub(crate) fn handle_chat_with_dispatch(
         "daily"
     };
     let started_at = Instant::now();
-    let deadline = started_at + state.config.request_total;
+    let deadline = dispatch.deadline(started_at);
     let mut upstream_body = body.clone();
     if client_stream {
         upstream_body
@@ -814,12 +814,7 @@ fn consume_stream(
     let watcher = ClientWatcher::start(stream);
     let reader = StreamReader::start(body);
     let mut state = SseState::new();
-    let first_byte_deadline = Instant::now()
-        + context
-            .state
-            .config
-            .first_byte_timeout
-            .min(context.deadline - Instant::now());
+    let first_byte_deadline = context.dispatch.first_deadline(context.deadline);
     loop {
         if watcher.as_ref().is_some_and(ClientWatcher::disconnected) {
             state.status = StreamStatus::ClientDisconnected;

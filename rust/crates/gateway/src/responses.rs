@@ -1147,7 +1147,7 @@ pub(crate) fn handle_responses_with_dispatch(
             .or_insert_with(|| json!({"include_usage": true}));
     }
     let started_at = Instant::now();
-    let deadline = started_at + state.config.request_total;
+    let deadline = dispatch.deadline(started_at);
     let origin = request
         .headers
         .get("Origin")
@@ -1206,7 +1206,7 @@ fn handle_via_messages(
         messages_body.insert("stream".to_string(), Value::Bool(true));
     }
     let started_at = Instant::now();
-    let deadline = started_at + state.config.request_total;
+    let deadline = dispatch.deadline(started_at);
     let context = ResponsesContext {
         state,
         dispatch,
@@ -1951,12 +1951,7 @@ fn forward_stream_with_inner(
         let watcher = ClientWatcher::start(stream);
         let reader = StreamReader::start(response.body);
         let mut state = ResponsesStreamState::new(created_event.clone());
-        let first_byte_deadline = Instant::now()
-            + context
-                .state
-                .config
-                .first_byte_timeout
-                .min(context.deadline.saturating_duration_since(Instant::now()));
+        let first_byte_deadline = context.dispatch.first_deadline(context.deadline);
         loop {
             if watcher.as_ref().is_some_and(ClientWatcher::disconnected) {
                 state.status = "client_disconnected".to_string();

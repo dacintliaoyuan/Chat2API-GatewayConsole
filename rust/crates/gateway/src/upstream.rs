@@ -390,7 +390,7 @@ pub(crate) fn post_compat(
     let host_header = upstream_host_header(&config.upstream_base_url)
         .map_err(|_| UpstreamFailure::ConnectionError)?;
     let uses_tls = upstream_uses_tls(&config.upstream_base_url);
-    let (mut upstream, credential) = loop {
+    let (mut upstream, credential, timing_socket) = loop {
         dispatch.wait(deadline).map_err(PostError::Admission)?;
         let credential = dispatch.upstream_credential();
         let addresses: Vec<std::net::SocketAddr> = format!("{host}:{port}")
@@ -413,6 +413,9 @@ pub(crate) fn post_compat(
         };
         let _ = socket.set_read_timeout(Some(read_timeout.max(Duration::from_millis(1))));
         let _ = socket.set_write_timeout(Some(setup_timeout.max(Duration::from_millis(1))));
+        let timing_socket=if streaming && config.desktop_limits.is_some() {
+            Some(socket.try_clone().map_err(|_|UpstreamFailure::ConnectionError)?)
+        } else {None};
         let mut upstream: UpstreamStream = if uses_tls {
             let mut tls =
                 tls::wrap(socket, &host).map_err(|_| UpstreamFailure::ConnectionError)?;
@@ -474,9 +477,15 @@ pub(crate) fn post_compat(
             .and_then(|_| upstream.flush())
             .map_err(|_| UpstreamFailure::ConnectionError)?;
         dispatch.mark("sent");
-        break (upstream, credential);
+        if dispatch.first_sent.get().is_none(){dispatch.first_sent.set(Some(Instant::now()));}
+        break (upstream, credential, timing_socket);
     };
-    let (status, headers, leftover) = read_head(&mut upstream)?;
+    let head_deadline = timing_socket.as_ref().map(|socket|(socket,dispatch.first_deadline(deadline)));
+    let (status, headers, leftover) = read_head(&mut upstream,head_deadline)?;
+    if let Some(socket)=timing_socket {
+        let silence=config.socket_silence_timeout.min(remaining(deadline));
+        socket.set_read_timeout(Some(silence.max(Duration::from_millis(1)))).map_err(|_|UpstreamFailure::ConnectionError)?;
+    }
     let framing = framing_from_headers(&headers);
     let has_framed_end = !matches!(framing, Framing::Identity { remaining: None });
     Ok((UpstreamResponse {
@@ -510,7 +519,8 @@ fn framing_from_headers(headers: &HashMap<String, String>) -> Framing {
 
 type ResponseHead = (u16, HashMap<String, String>, Vec<u8>);
 
-fn read_head(stream: &mut dyn Read) -> Result<ResponseHead, UpstreamFailure> {
+fn read_head(stream: &mut dyn Read,timing:Option<(&TcpStream,Instant)>) -> Result<ResponseHead, UpstreamFailure> {
+    let mut last_budget=Duration::MAX;
     let mut raw = Vec::new();
     let mut byte = [0u8; 1];
     let header_end = loop {
@@ -519,6 +529,14 @@ fn read_head(stream: &mut dyn Read) -> Result<ResponseHead, UpstreamFailure> {
         }
         if raw.len() > MAX_UPSTREAM_HEADER_BYTES {
             return Err(UpstreamFailure::Protocol);
+        }
+        if let Some((socket,deadline))=timing {
+            let left=remaining(deadline);
+            if left.is_zero(){return Err(UpstreamFailure::Timeout);}
+            if last_budget.saturating_sub(left)>=Duration::from_millis(1){
+                socket.set_read_timeout(Some(left.max(Duration::from_millis(1)))).map_err(|_|UpstreamFailure::ConnectionError)?;
+                last_budget=left;
+            }
         }
         match stream.read(&mut byte) {
             Ok(0) => return Err(UpstreamFailure::Protocol),

@@ -8,6 +8,7 @@
 //! a live gateway or the real startup registry.
 
 mod navigation;
+mod limits;
 
 use navigation::Navigation;
 use std::path::PathBuf;
@@ -171,6 +172,7 @@ pub struct SettingsPage {
     services: Arc<Services>,
     sources: SettingsSources,
     navigation: Navigation,
+    limits: limits::Editor,
     started: bool,
     saved: LoadOutcome,
     auth: Option<AuthRead>,
@@ -222,6 +224,7 @@ impl SettingsPage {
             services,
             sources,
             navigation: Navigation::new(cx),
+            limits: Default::default(),
             started: false,
             saved,
             auth: None,
@@ -1253,6 +1256,7 @@ impl SettingsPage {
                         .child(message.clone()),
                 )
             })
+            .child(self.limits_controls(cx))
     }
 
     fn general_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
