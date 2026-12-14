@@ -55,6 +55,9 @@ pub(crate) fn handle_embeddings_with_dispatch(
     } else {
         None
     };
+    if let Some(model) = &model {
+        dispatch.track_usage(model, false, "embeddings", "daily", started_at);
+    }
     let mut usage = None;
     let result = match body {
         Ok(body) => {

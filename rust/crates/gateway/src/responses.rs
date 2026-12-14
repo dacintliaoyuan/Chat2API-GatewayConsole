@@ -1153,6 +1153,7 @@ pub(crate) fn handle_responses_with_dispatch(
         .get("Origin")
         .filter(|origin| state.config.allowed_origins.contains(*origin))
         .map(str::to_string);
+    dispatch.track_usage(&model, client_stream, "responses", "daily", started_at);
     let context = ResponsesContext {
         state,
         dispatch,
@@ -1207,6 +1208,7 @@ fn handle_via_messages(
     }
     let started_at = Instant::now();
     let deadline = dispatch.deadline(started_at);
+    dispatch.track_usage(&model, client_stream, "responses", "daily", started_at);
     let context = ResponsesContext {
         state,
         dispatch,

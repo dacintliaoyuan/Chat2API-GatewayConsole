@@ -58,10 +58,20 @@ fn reply(mut stream: TcpStream, release: Arc<Mutex<mpsc::Receiver<()>>>) {
 #[gpui_kit::test]
 #[ignore = "requires UM_DESKTOP_REAL_GATEWAY=<built um-gateway path>"]
 fn maintenance_real_sse_cancel_resumes_then_stop_waits_for_final_token(cx: &mut TestAppContext) {
+    check_real_stream_exit(cx, false);
+}
+
+#[gpui_kit::test]
+#[ignore = "requires UM_DESKTOP_REAL_GATEWAY=<built um-gateway path>"]
+fn maintenance_real_sse_force_keeps_daily_and_speed_sources_separate(cx: &mut TestAppContext) {
+    check_real_stream_exit(cx, true);
+}
+
+fn check_real_stream_exit(cx: &mut TestAppContext, force: bool) {
     let dir = TempDir::new("maintenance-sse");
     let paths = InstancePaths::under(dir.path());
     paths.ensure_dirs().unwrap();
-    ensure_control_token(&paths.control_token).unwrap();
+    let control = ensure_control_token(&paths.control_token).unwrap();
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = upstream.local_addr().unwrap();
     let (send, recv) = mpsc::channel();
@@ -81,6 +91,7 @@ fn maintenance_real_sse_cancel_resumes_then_stop_waits_for_final_token(cx: &mut 
         .local_addr()
         .unwrap()
         .port();
+    let ledger = paths.usage_log.clone();
     let mut cmd = Command::new(std::env::var_os("UM_DESKTOP_REAL_GATEWAY").unwrap());
     cmd.args(["--mode", "production", "--desktop-instance", "--no-browser"])
         .args([
@@ -89,6 +100,8 @@ fn maintenance_real_sse_cancel_resumes_then_stop_waits_for_final_token(cx: &mut 
             "--upstream-base-url",
             &format!("http://{addr}"),
         ])
+        .arg("--usage-log")
+        .arg(&ledger)
         .arg("--control-token-file")
         .arg(&paths.control_token)
         .env_remove("CHAT2API_UPSTREAM_TOKEN")
@@ -137,6 +150,51 @@ fn maintenance_real_sse_cancel_resumes_then_stop_waits_for_final_token(cx: &mut 
         assert!(input.read_line(&mut head).unwrap() > 0, "{head}");
     }
     click(&mut window, "overview-maintenance-toggle-button");
+    if force {
+        let speed = ureq::post(&format!("{base}/v1/chat/completions"))
+            .timeout(Duration::from_secs(10))
+            .set("X-Admin-Control", control.expose())
+            .set("X-Model-Test", "speed")
+            .send_json(serde_json::json!({
+                "model":"fixture-speed","messages":[{"role":"user","content":"speed-input"}],"stream":true
+            })).unwrap();
+        let mut speed = BufReader::new(speed.into_reader());
+        let mut first = String::new();
+        while !first.contains("first-token") {
+            assert!(speed.read_line(&mut first).unwrap() > 0);
+        }
+        click(&mut window, "overview-maintenance-action-3-button");
+        click(&mut window, "overview-maintenance-confirm-3-button");
+        click(&mut window, "maintenance-force");
+        assert!(gateway.0.wait().unwrap().success());
+        let _ = TcpStream::connect(addr);
+        let rows = std::fs::read_to_string(&ledger).expect("立即中断也必须保留请求记录");
+        assert!(!rows.contains("first-token") && !rows.contains("last-token"));
+        assert!(!rows.contains("speed-input") && !rows.contains(control.expose()));
+        let mut rows: Vec<serde_json::Value> = rows
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        rows.sort_by_key(|row| row["model"].as_str().unwrap().to_owned());
+        assert_eq!(rows.len(), 2, "每个在途请求各一条");
+        assert_eq!(rows[0]["model"], "fixture");
+        assert_eq!(rows[0]["request_source"], "daily");
+        assert_eq!(rows[1]["model"], "fixture-speed");
+        assert_eq!(rows[1]["request_source"], "speed_test");
+        assert_ne!(rows[0]["request_id"], rows[1]["request_id"]);
+        for row in rows {
+            assert_eq!(row["status"], "cancelled");
+            assert_eq!(row["stream"], true);
+            assert_eq!(row["usage_source"], "none");
+            assert_eq!(row["request_id"].as_str().unwrap().len(), 32);
+            assert_eq!(row["desktop_trace"][0]["event"], "received");
+            assert_eq!(
+                row["desktop_trace"].as_array().unwrap().last().unwrap()["event"],
+                "finished"
+            );
+        }
+        return;
+    }
     for cancel in [true, false] {
         click(&mut window, "overview-maintenance-action-3-button");
         click(&mut window, "overview-maintenance-confirm-3-button");
@@ -162,6 +220,14 @@ fn maintenance_real_sse_cancel_resumes_then_stop_waits_for_final_token(cx: &mut 
     assert!(TcpStream::connect(format!("127.0.0.1:{port}")).is_err());
     assert!(gateway.0.wait().unwrap().success());
     let _ = TcpStream::connect(addr);
+    let rows = std::fs::read_to_string(&ledger).unwrap();
+    assert_eq!(rows.lines().count(), 2, "正常完成的两次请求不能重复记账");
+    for row in rows.lines() {
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(row).unwrap()["status"],
+            "ok"
+        );
+    }
 }
 
 fn send_closed(stream: &TcpStream) -> bool {

@@ -175,6 +175,7 @@ pub(crate) fn handle_chat_with_dispatch(
         .get("Origin")
         .filter(|origin| state.config.allowed_origins.contains(*origin))
         .map(str::to_string);
+    dispatch.track_usage(&model, client_stream, "chat", source, started_at);
     let context = ChatContext {
         source,
         state,

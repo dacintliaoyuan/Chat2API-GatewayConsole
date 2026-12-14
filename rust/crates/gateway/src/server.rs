@@ -87,6 +87,7 @@ pub struct AppState {
 #[derive(Default)]
 pub struct DesktopDrain {
     capacity: desktop_capacity::Capacity,
+    pending_usage: std::collections::HashMap<String, desktop_trace::PendingUsage>,
     models:usize,
     active: usize,
     lease: Option<DrainLease>,
@@ -379,6 +380,8 @@ impl ServerHandle {
             self.shutdown.store(true, Ordering::SeqCst);
             let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
             let _ = handle.join();
+            // 请求线程可能仍阻塞在上游读取，进程退出时它们不会执行析构。
+            desktop_trace::interrupt_pending(&self.state);
             #[cfg(unix)]
             if let Some(instance) = &mut self.instance {
                 instance.stop();
@@ -658,6 +661,9 @@ impl<'a> ModelDispatch<'a> {
     }
 
     pub(crate) fn authorize_send(&self) -> Result<bool, ChatResult> {
+        if self.trace.is_some() && self.state.shutdown_request.load(Ordering::SeqCst) {
+            return Err(ChatResult::Written { close: true, failed: false });
+        }
         let Some(recovery) = &self.state.proxy.recovery else {
             return Ok(true);
         };

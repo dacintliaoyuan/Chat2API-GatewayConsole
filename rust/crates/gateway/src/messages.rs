@@ -174,6 +174,7 @@ pub(crate) fn handle_messages_with_dispatch(
         .to_string();
     let started_at = Instant::now();
     let deadline = dispatch.deadline(started_at);
+    dispatch.track_usage(&model, client_stream, "messages", "daily", started_at);
     let context = MessagesContext {
         state,
         dispatch,
