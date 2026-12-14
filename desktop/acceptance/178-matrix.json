@@ -165,7 +165,8 @@
       "automation": [
         "overview_page::usage_scope_tracks_yesterday_and_excludes_cancelled",
         "usage::request_metric_cards_keep_exact_totals_in_the_detail",
-        "usage::fractional_first_token_averages_remain_visible_in_totals_and_per_model"
+        "usage::fractional_first_token_averages_remain_visible_in_totals_and_per_model",
+        "overview_page::usage_metrics_pair_requests_and_tokens_in_a_narrow_window"
       ],
       "windows": [
         "用量范围切换与持久化"
@@ -211,7 +212,8 @@
         "models_page::catalog_sorts_numeric_declarations_separately_from_verified_floors",
         "models_page::copying_a_model_id_shows_the_copied_feedback",
         "models_page::selecting_models_runs_a_batch_and_stops_it",
-        "models_page::a_failed_probe_read_keeps_the_reason_and_retry_recovers"
+        "models_page::a_failed_probe_read_keeps_the_reason_and_retry_recovers",
+        "models_page::zoomed_catalog_keeps_model_identity_inside_its_row"
       ],
       "windows": [
         "模型表排序、多选和复制"
@@ -246,7 +248,8 @@
         "requests_page::an_interleaved_filter_keeps_the_old_list_and_pauses_paging",
         "requests_page::diagnostics_retry_filter_includes_successful_retries_across_pages",
         "requests_page::a_failed_read_keeps_the_last_result_and_retry_recovers",
-        "requests_page::narrow_diagnostics_keep_per_model_readings_under_their_own_label"
+        "requests_page::narrow_diagnostics_keep_per_model_readings_under_their_own_label",
+        "requests_page::request_trend_uses_whole_counts_from_zero_for_sparse_and_busy_hours"
       ],
       "windows": [
         "失败、截断和重试筛选"
@@ -282,7 +285,8 @@
         "logs_page::live_stream_backfills_incrementally_without_duplicates",
         "logs_page::scrolling_up_pauses_follow_and_the_new_log_button_resumes_it",
         "logs_page::keyword_reaches_older_pages_without_manual_loading",
-        "logs_page::small_window_keeps_each_log_list_reachable_below_wrapped_filters"
+        "logs_page::small_window_keeps_each_log_list_reachable_below_wrapped_filters",
+        "logs_page::zoomed_log_actions_do_not_overlap_the_next_entry"
       ],
       "windows": [
         "实时流延迟、暂停和复制"
