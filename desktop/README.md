@@ -19,12 +19,20 @@ CARGO_INCREMENTAL=0 cargo test -j 2 --manifest-path Cargo.toml --lib --tests
 - 自定义标题栏由 `gpui_component::TitleBar` 提供，拖动、最小化、最大化、关闭走 Windows 原生窗口控制。
 - 启动时请求 Mica（`WindowBackgroundAppearance::MicaBackdrop`）；Windows 11 旧版本或失败时由 GPUI 自动保持纯色。设置「降低透明」后切到 `Opaque`。
 - 主题默认跟随系统浅/深色；`app/theme.rs` 的 `window_background(reduced)` 是纯函数，测试直接断言 Mica/Opaque。
-- 侧栏展开 196px、仅图标 84px；窗口窄于 800px（含 540×420）自动收起，但用户偏好仍保留。
-- 关闭主窗用 `cx.hide()` + `native_window_visibility(false)` 收起到托盘；托盘「显示主窗口」按 GPUI 窗口类 `Zed::Window` 找回隐藏窗口并显示，托盘「退出并停止网关」先停本实例网关再 `cx.quit()`。
+- 侧栏展开时宽 180px，收起时宽 56px。窗口窄于 800px 时自动收起，放宽后恢复手动选择。
+- 关闭主窗口会收起到托盘。恢复时使用当前 GPUI 窗口自己的原生句柄。托盘退出前若有请求正在生成，默认等待完成，可以取消或明确选择中断。等待超时后恢复接收请求。
+
+## 账号和数据
+
+- 从侧栏底部打开 UM 账号菜单。更换账号时先隔离核验，退出登录只清除当前实例的登录信息，保留用量与历史记录。
+- 在「设置 → 数据与隐私」管理日志保留和临时正文。正文默认关闭，开启后全局显示剩余时间。停止记录后，已保存的内容可在请求详情中单独确认删除。
+- 在「设置 → 高级」导出或预览普通设置。仅在确认后应用差异，导出的文件不含登录资料和临时正文。
 
 ## 实机验收
 
-Windows 11 150% 缩放、540×420 窄窗、浅/深色与「降低透明」、冷启动/托盘驻留、实时日志延迟、流式请求期间关窗与托盘退出已在 2026-12-11 完成本机验收，记录见 [docs/acceptance/168-windows.md](../docs/acceptance/168-windows.md)。真实 UM 登录、Duo 通知外观与中文 IME 候选框仍需用户本人复核。
+[本轮验收记录](../docs/acceptance/178-windows.md)列出 41 条故事的自动化入口、原生窗口实测和未覆盖项。在仓库根运行 `pwsh -NoProfile -File scripts/check-desktop-178-acceptance.ps1 -Mode Full` 可核对完整桌面测试与验收矩阵。实际 Edge 和独立网关进程另行验证。
+
+[上轮 Windows 验收](../docs/acceptance/168-windows.md)保留 2026-12-11 的冷启动、托盘驻留及实时日志延迟测量结果。该记录对应当时版本。
 
 ## 图标
 
