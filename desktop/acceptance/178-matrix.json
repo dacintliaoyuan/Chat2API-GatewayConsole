@@ -213,7 +213,8 @@
         "models_page::copying_a_model_id_shows_the_copied_feedback",
         "models_page::selecting_models_runs_a_batch_and_stops_it",
         "models_page::a_failed_probe_read_keeps_the_reason_and_retry_recovers",
-        "models_page::zoomed_catalog_keeps_model_identity_inside_its_row"
+        "models_page::zoomed_catalog_keeps_model_identity_inside_its_row",
+        "models_page::vertical_wheel_over_the_catalog_does_not_hide_the_model_ids"
       ],
       "windows": [
         "模型表排序、多选和复制"
@@ -272,7 +273,8 @@
       "automation": [
         "acceptance_178::filtered_export_and_related_logs_preserve_the_request_context",
         "acceptance_178::a_cleaned_request_notification_returns_to_logs_without_an_unrelated_drawer",
-        "overview_page::log_link_uses_exact_request_and_returns_to_live_tab"
+        "overview_page::log_link_uses_exact_request_and_returns_to_live_tab",
+        "acceptance_178::returning_from_a_request_preserves_the_narrow_log_viewport"
       ],
       "windows": [
         "请求、日志和登录轮次交叉跳转"
