@@ -202,6 +202,44 @@ fn sources(history: Arc<FakeHistory>, rounds: Arc<FakeRounds>) -> LogSources {
 }
 
 #[gpui_kit::test]
+fn small_window_keeps_each_log_list_reachable_below_wrapped_filters(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-small");
+    let services = services(&dir);
+    let sources = sources(
+        Arc::new(FakeHistory::new(Vec::new())),
+        Arc::new(FakeRounds::new(Vec::new())),
+    );
+    let handle: AnyWindowHandle = cx
+        .open_window(
+            size(px(484.), px(296.)),
+            move |window, cx: &mut gpui_kit::Context<Root>| {
+                let page =
+                    cx.new(|cx| LogsPage::new_with_sources(cx, services.clone(), sources.clone()));
+                Root::new(page, window, cx)
+            },
+        )
+        .into();
+    let mut window = VisualTestContext::from_window(handle, cx);
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        for tab in ["live", "history", "rounds"] {
+            w.click(format!("logs-tab-{tab}"), cx);
+            w.render_frame(cx);
+            let list = w.find(format!("logs-{tab}-scroll")).bounds();
+            let status = w.find(format!("logs-{tab}-status")).bounds();
+            assert!(
+                list.size.height >= px(176.),
+                "{tab} 只剩 {:?}",
+                list.size.height
+            );
+            assert!(list.top() >= status.bottom());
+            assert!(list.right() <= w.find("page-logs").bounds().right());
+        }
+    });
+}
+
+#[gpui_kit::test]
 fn live_stream_backfills_incrementally_without_duplicates(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("logs-live-incremental");

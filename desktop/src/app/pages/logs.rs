@@ -959,6 +959,7 @@ impl LogsPage {
             .id("logs-tabs")
             .test_support()
             .aria_label("运行日志子标签")
+            .flex_wrap()
             .gap_1()
             .children(LogsTab::ALL.map(|tab| {
                 let selected = self.tab == tab;
@@ -1190,7 +1191,7 @@ impl LogsPage {
         .detach();
     }
 
-    fn render_live(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_live(&mut self, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let tone = if self.live.failure.is_some() {
             Tone::Bad
@@ -1282,7 +1283,8 @@ impl LogsPage {
             .id("page-logs-live")
             .test_support()
             .aria_label("实时流")
-            .size_full()
+            .w_full()
+            .when(!stacked, |d| d.h_full())
             .min_h_0()
             .gap_2()
             .child(self.live_controls(count, cx))
@@ -1319,8 +1321,10 @@ impl LogsPage {
                     .id("logs-live-scroll")
                     .test_support()
                     .aria_label("实时日志列表")
+                    .on_scroll(cx.listener(Self::on_live_scroll))
                     .relative()
-                    .flex_1()
+                    .when(!stacked, |d| d.flex_1())
+                    .when(stacked, |d| d.h(px(248.)).flex_shrink_0())
                     .min_h_0()
                     .w_full()
                     .child(list)
@@ -1353,7 +1357,7 @@ impl LogsPage {
             .into_any_element()
     }
 
-    fn render_history(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_history(&mut self, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let view = self.history.view.clone();
         let rows = self.history_rows();
@@ -1416,7 +1420,8 @@ impl LogsPage {
             .id("page-logs-history")
             .test_support()
             .aria_label("历史检索")
-            .size_full()
+            .w_full()
+            .when(!stacked, |d| d.h_full())
             .min_h_0()
             .gap_2()
             .child(self.render_history_filters(range, levels, &sources, &source, keyword_input, cx))
@@ -1467,7 +1472,8 @@ impl LogsPage {
                     .id("logs-history-scroll")
                     .test_support()
                     .aria_label("历史日志列表")
-                    .flex_1()
+                    .when(!stacked, |d| d.flex_1())
+                    .when(stacked, |d| d.h(px(248.)).flex_shrink_0())
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
@@ -1599,6 +1605,7 @@ impl LogsPage {
             )
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_3()
                     .children(HISTORY_LEVELS.map(|(key, label)| {
                         control(
@@ -1616,6 +1623,7 @@ impl LogsPage {
             )
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .items_center()
                     .child(control(
@@ -1681,7 +1689,7 @@ impl LogsPage {
         cx.notify();
     }
 
-    fn render_rounds(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_rounds(&mut self, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let view = self.rounds.view.clone();
         let (status, tone, scope, empty_text) = match &view {
@@ -1744,12 +1752,14 @@ impl LogsPage {
             .id("page-logs-rounds")
             .test_support()
             .aria_label("UM 登录轮次")
-            .aria_description(format!("当前轮次筛选：{}",self.rounds.query.round))
-            .size_full()
+            .aria_description(format!("当前轮次筛选：{}", self.rounds.query.round))
+            .w_full()
+            .when(!stacked, |d| d.h_full())
             .min_h_0()
             .gap_2()
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .items_center()
                     .when_some(round_input, |this, input| {
@@ -1820,7 +1830,8 @@ impl LogsPage {
                     .id("logs-rounds-scroll")
                     .test_support()
                     .aria_label("登录轮次列表")
-                    .flex_1()
+                    .when(!stacked, |d| d.flex_1())
+                    .when(stacked, |d| d.h(px(248.)).flex_shrink_0())
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
@@ -1901,10 +1912,12 @@ fn merge_history(previous: Option<&HistoryView>, page: HistoryView) -> HistoryVi
 impl Render for LogsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(window, cx);
+        let stacked = window.viewport_size().width < crate::app::theme::metric(cx, 840., 840.)
+            || window.viewport_size().height < crate::app::theme::metric(cx, 620., 620.);
         let content: AnyElement = match self.tab {
-            LogsTab::Live => self.render_live(cx),
-            LogsTab::History => self.render_history(cx),
-            LogsTab::LoginRounds => self.render_rounds(cx),
+            LogsTab::Live => self.render_live(stacked, cx),
+            LogsTab::History => self.render_history(stacked, cx),
+            LogsTab::LoginRounds => self.render_rounds(stacked, cx),
         };
 
         v_flex()
@@ -1914,9 +1927,9 @@ impl Render for LogsPage {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .on_scroll(cx.listener(Self::on_live_scroll))
+            .when(stacked, |root| root.overflow_y_scroll())
             .child(
-                div().px_6().pt_6().pb_2().child(
+                div().px_5().pt_4().pb_2().flex_shrink_0().child(
                     PageHeader::new("page-logs-header", "运行日志")
                         .actions(h_flex().when(
                             self.tab != LogsTab::LoginRounds || self.exporting.is_some(),
@@ -1934,19 +1947,27 @@ impl Render for LogsPage {
                                 )
                             },
                         ))
-                        .description("实时流、历史检索与本机 UM 登录轮次；只呈现运行事件。"),
+                        .when(!stacked, |h| {
+                            h.description("实时流、历史检索与本机 UM 登录轮次。")
+                        }),
                 ),
             )
             .when_some(self.export_status.clone(), |root, msg| {
                 root.child(div().px_6().text_sm().child(msg))
             })
-            .child(div().px_6().pb_3().child(self.render_tabs(cx)))
             .child(
                 div()
-                    .flex_1()
-                    .min_h_0()
+                    .px_5()
+                    .pb_3()
+                    .flex_shrink_0()
+                    .child(self.render_tabs(cx)),
+            )
+            .child(
+                div()
+                    .when(!stacked, |d| d.flex_1().min_h_0())
+                    .when(stacked, |d| d.flex_shrink_0())
                     .w_full()
-                    .px_6()
+                    .px_5()
                     .pb_4()
                     .child(content),
             )
