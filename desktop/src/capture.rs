@@ -19,7 +19,9 @@ pub struct CaptureStatus {
     pub remaining_seconds: Option<i64>,
     pub retention_hours: u32,
     pub record_count: usize,
+    #[serde(default)]
     pub total_bytes: u64,
+    #[serde(default)]
     pub records: Vec<CaptureSummary>,
     pub storage_error: Option<String>,
 }
@@ -107,11 +109,6 @@ struct DeletedRequest {
     deleted: bool,
 }
 
-#[derive(Debug, Deserialize)]
-struct DeletedAll {
-    deleted: usize,
-}
-
 #[derive(Clone)]
 pub struct CaptureClient {
     base_url: String,
@@ -127,6 +124,7 @@ impl CaptureClient {
             token: control_token,
             instance_id: current_instance_id().to_string(),
             agent: ureq::AgentBuilder::new()
+                .redirects(0)
                 .timeout(std::time::Duration::from_secs(5))
                 .build(),
         }
@@ -144,6 +142,7 @@ impl CaptureClient {
             token: control_token,
             instance_id,
             agent: ureq::AgentBuilder::new()
+                .redirects(0)
                 .timeout(std::time::Duration::from_secs(5))
                 .build(),
         })
@@ -157,9 +156,14 @@ impl CaptureClient {
         self.get("/admin/desktop/capture")
     }
 
+    /// 日常轮询和重连只取运行状态，避免传输历史请求列表。
+    pub fn state(&self) -> Result<CaptureStatus, String> {
+        self.get("/admin/desktop/capture/state")
+    }
+
     pub fn reconcile_startup(&self, startup: &CaptureStartup) {
         startup.begin();
-        match self.status() {
+        match self.state() {
             Ok(status) => startup.ready(status),
             Err(reason) => startup.mark_unknown(reason),
         }
@@ -177,7 +181,7 @@ impl CaptureClient {
         if !started.active {
             return Ok(started);
         }
-        match self.status() {
+        match self.state() {
             Ok(status) => Ok(status),
             Err(reason) => {
                 let stopped = self.stop();
@@ -208,7 +212,23 @@ impl CaptureClient {
 
     pub fn read_request(&self, id: &str) -> Result<CaptureRecord, String> {
         validate_request_id(id)?;
-        self.get(&format!("/admin/desktop/capture/requests/{id}"))
+        self.request("GET", &format!("/admin/desktop/capture/requests/{id}"))
+            .call()
+            .map_err(|err| match err {
+                ureq::Error::Status(404, response) => {
+                    if !response
+                        .into_json::<serde_json::Value>()
+                        .ok()
+                        .is_some_and(|json| json["error"]["code"] == "capture_not_found")
+                    {
+                        return "读取临时正文失败，当前网关不支持这项操作。".to_string();
+                    }
+                    "本条请求没有可用的临时正文，可能未开启记录或已过期。".to_string()
+                }
+                other => format!("读取临时正文失败，{}", self.error(other)),
+            })?
+            .into_json()
+            .map_err(|_| "读取临时正文失败，正文格式无效。".to_string())
     }
 
     pub fn delete_request(&self, id: &str) -> Result<bool, String> {
@@ -221,17 +241,6 @@ impl CaptureClient {
             .into_json::<DeletedRequest>()
             .map(|deleted| deleted.deleted)
             .map_err(|error| format!("采集删除响应无效：{error}"))
-    }
-
-    pub fn delete_all(&self) -> Result<usize, String> {
-        let response = self
-            .request("POST", "/admin/desktop/capture/delete-all")
-            .call()
-            .map_err(|error| self.error(error))?;
-        response
-            .into_json::<DeletedAll>()
-            .map(|deleted| deleted.deleted)
-            .map_err(|error| format!("采集清理响应无效：{error}"))
     }
 
     fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, String> {
@@ -276,22 +285,12 @@ impl CaptureClient {
 
     fn error(&self, error: ureq::Error) -> String {
         match error {
-            ureq::Error::Status(status, response) => {
-                let message = response
-                    .into_json::<serde_json::Value>()
-                    .ok()
-                    .and_then(|value| {
-                        value
-                            .get("error")
-                            .and_then(|error| error.get("message"))
-                            .or_else(|| value.get("message"))
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_else(|| "请求失败".to_string());
-                format!("采集服务返回 HTTP {status}：{message}")
+            ureq::Error::Status(401 | 403, _) => "本机网关未能验证当前实例。".into(),
+            ureq::Error::Status(404, _) => "当前网关不支持临时正文，请重启网关后重试。".into(),
+            ureq::Error::Status(status, _) => {
+                format!("网关返回 HTTP {status}，请检查本机网关与存储状态。")
             }
-            ureq::Error::Transport(error) => format!("无法连接采集服务：{error}"),
+            ureq::Error::Transport(_) => "无法连接本机网关，请检查服务状态。".into(),
         }
     }
 }

@@ -796,3 +796,140 @@ fn responses_incomplete_stream_is_captured_as_truncated_text() {
         .response_body
         .contains("hidden responses stream reasoning"));
 }
+
+fn active_record(
+    root: &TempDir,
+    now: i64,
+) -> (Arc<CaptureStore>, um_gateway::capture::CaptureDraft) {
+    use um_gateway::http::{BodyRead, Headers, Request};
+    let store = Arc::new(CaptureStore::new(root.path().join("capture"), 24).unwrap());
+    store.start_at(INSTANCE_A, 5, now).unwrap();
+    let request = Request {
+        method: "POST".into(),
+        target: "/v1/chat/completions".into(),
+        headers: Headers::new(),
+        peer_ip: "127.0.0.1".parse().unwrap(),
+        request_id: INSTANCE_B.into(),
+        body: BodyRead::Complete(
+            serde_json::to_vec(&json!({
+                "model":"fixture",
+                "messages":[{"role":"user","content":"问题\npassword=fixture-private\n第二行"}]
+            }))
+            .unwrap(),
+        ),
+    };
+    let draft = store.begin_current_request(&request, now).unwrap();
+    (store, draft)
+}
+
+#[test]
+fn late_answer_and_expired_body_are_never_shown() {
+    let root = TempDir::new("capture-no-late-answer");
+    let now = 1_800_000_000_000;
+    let (store, draft) = active_record(&root, now);
+    store.stop_at(INSTANCE_A, now + 1).unwrap();
+    draft.capture_response(
+        &um_gateway::http::Response::json(
+            200,
+            &json!({"choices":[{"message":{"content":"after-stop"}}]}),
+        ),
+        now + 2,
+    );
+    draft.finish(um_gateway::capture::CaptureState::Complete, now + 3);
+    let record = store.read(INSTANCE_A, INSTANCE_B, now + 4).unwrap();
+    assert_eq!(record.state, "interrupted");
+    assert!(!record.response_body.contains("after-stop"));
+    assert!(store
+        .read(INSTANCE_A, INSTANCE_B, now + 25 * 3600_000)
+        .is_err());
+}
+
+#[test]
+fn visible_text_protects_credentials_across_stream_chunks_and_marks_length() {
+    let root = TempDir::new("capture-stream-privacy");
+    let (store, draft) = active_record(&root, 1000);
+    for part in ["合成回答\nBeAr", "Er fixture-private\n", "尾部"] {
+        let data = json!({"choices":[{"delta":{"content":part}}]});
+        draft.capture_stream_event(format!("data: {data}\n\n").as_bytes(), 1001);
+    }
+    draft.capture_stream_event(
+        b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+        1002,
+    );
+    draft.finish(um_gateway::capture::CaptureState::Complete, 1003);
+    let record = store.read(INSTANCE_A, INSTANCE_B, 1004).unwrap();
+    assert!(record.request_body.contains("问题"));
+    assert!(record.response_body.contains("合成回答") && record.response_body.contains("尾部"));
+    assert!(!record.request_body.contains("fixture-private"));
+    assert!(!record.response_body.contains("fixture-private"));
+    assert!(record.response_truncated);
+    assert_eq!(record.state, "truncated");
+}
+
+#[test]
+fn explicit_cleanup_preserves_foreign_json_and_rejects_mismatched_ids() {
+    let root = TempDir::new("capture-known-files");
+    let (store, draft) = active_record(&root, 1000);
+    draft.finish(um_gateway::capture::CaptureState::Complete, 1001);
+    let other = store.records_dir().join("unrelated.json");
+    std::fs::write(&other, "{}").unwrap();
+    let path = store.records_dir().join(format!("{INSTANCE_B}.json"));
+    let mismatch = store.records_dir().join(format!("{INSTANCE_A}.json"));
+    std::fs::copy(&path, &mismatch).unwrap();
+    assert!(store.read(INSTANCE_A, INSTANCE_A, 1002).is_err());
+    assert!(store.delete_all(INSTANCE_A, 1002).is_err());
+    assert!(mismatch.is_file() && other.is_file());
+}
+
+#[test]
+fn error_response_is_not_a_successful_body_or_a_source_of_diagnostics() {
+    let root = TempDir::new("capture-response-error");
+    let (store, draft) = active_record(&root, 1000);
+    draft.capture_response(
+        &um_gateway::http::Response::json(
+            502,
+            &json!({"error":{"message":"hidden-upstream-error"}}),
+        ),
+        1001,
+    );
+    draft.finish(um_gateway::capture::CaptureState::Complete, 1002);
+    let record = store.read(INSTANCE_A, INSTANCE_B, 1003).unwrap();
+    assert_eq!(record.state, "error");
+    assert!(!record.response_body.contains("hidden-upstream-error"));
+}
+
+#[test]
+fn capture_only_belongs_to_the_local_desktop_and_tracks_accepted_model_calls() {
+    use um_gateway::config::RunMode;
+    let dir = TempDir::new("capture-role");
+    let config = GatewayConfig {
+        candidate: true,
+        role: Role::Cloud,
+        desktop_instance: true,
+        capture_dir: Some(dir.path().join("capture")),
+        ..GatewayConfig::default()
+    };
+    assert!(config.validate_bind_policy().is_err());
+    assert!(GatewayConfig {
+        role: Role::Local,
+        run_mode: RunMode::Worker,
+        ..config
+    }
+    .validate_bind_policy()
+    .is_err());
+
+    let upstream = Upstream::start(json!({}));
+    let server = start_gateway(upstream.addr, &dir);
+    let capture = client(&server, INSTANCE_A);
+    capture.start(15).unwrap();
+    let response = ureq::request(
+        "OPTIONS",
+        &format!("http://{}/v1/chat/completions", server.addr()),
+    )
+    .call()
+    .unwrap();
+    assert!(response.status() < 300);
+    drop(response);
+    capture.stop().unwrap();
+    assert!(capture.status().unwrap().records.is_empty());
+}

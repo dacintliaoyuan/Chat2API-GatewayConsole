@@ -758,9 +758,11 @@ impl GatewayConfig {
 
     /// Fail closed before binding a socket.
     pub fn validate_bind_policy(&self) -> Result<(), ConfigError> {
-        if self.capture_dir.is_some() && !self.desktop_instance {
+        if self.capture_dir.is_some()
+            && (!self.desktop_instance || self.role != Role::Local || self.run_mode != RunMode::Gateway)
+        {
             return Err(ConfigError(
-                "capture directory requires the desktop instance".into(),
+                "capture directory requires the local desktop gateway".into(),
             ));
         }
         if self.capture_retention_hours == 0

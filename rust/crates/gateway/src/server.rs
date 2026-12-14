@@ -567,12 +567,12 @@ impl<'a> ModelDispatch<'a> {
             trace: (state.config.desktop_instance && state.config.role == Role::Local
                 && request.method == "POST" && is_model_path(request.path()))
                 .then(desktop_trace::DesktopTrace::start),
-            capture: state
-                .capture
-                .as_ref()
-                .and_then(|store| {
-                    store.begin_current_request(request, crate::capture::now_ms())
-                }),
+            capture: state.capture.as_ref().filter(|_| {
+                request.method == "POST"
+                    && is_model_path(request.path())
+                    && local_key_allowed(state, request).is_ok()
+                    && origin_allowed(state, request).is_ok()
+            }).and_then(|store| store.begin_current_request(request, crate::capture::now_ms())),
             client,
             permit: std::cell::RefCell::new(None),
             sent: std::cell::Cell::new(false),
@@ -805,7 +805,6 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAdd
         let (outcome, admission) = dispatch(&state, &request, &mut stream, &model_dispatch);
         let (close, write_ok) = match outcome {
             RouteOutcome::Response(response) => {
-                model_dispatch.capture_response(&response);
                 let close = response.close;
                 // The ingress can close its worker connection as soon as it
                 // has the full response. Check for cancellation before writing.
@@ -813,6 +812,7 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAdd
                     && model_dispatch.cancelled();
                 let written = !cancelled && write_response(&mut stream, &response).is_ok();
                 model_dispatch.finish_capture(if written {
+                    model_dispatch.capture_response(&response);
                     CaptureState::Complete
                 } else {
                     CaptureState::Interrupted
@@ -1296,6 +1296,7 @@ fn handle_get(state: &AppState, request: &Request) -> Response {
     match path {
         "/" | "/health" => Response::json(200, &health_snapshot(state)),
         "/admin/desktop/capture" => handle_capture_status(state, request),
+        "/admin/desktop/capture/state" => handle_capture_state(state, request),
         "/ready" => {
             let (ready, snapshot) = state.proxy.readiness_snapshot();
             Response::json(if ready { 200 } else { 503 }, &snapshot)
@@ -1430,7 +1431,6 @@ fn handle_post(state: &AppState, request: &Request) -> Response {
         "/admin/desktop/capture/start" => handle_capture_start(state, request),
         "/admin/desktop/capture/stop" => handle_capture_stop(state, request),
         "/admin/desktop/capture/retention" => handle_capture_retention(state, request),
-        "/admin/desktop/capture/delete-all" => handle_capture_delete_all(state, request),
         DESKTOP_PORT_SWITCH_PATH => handle_desktop_port_switch(state, request),
         "/admin/share/revoke" => {
             let Some(gate) = &state.gate else {
@@ -1718,11 +1718,10 @@ fn desktop_capture_method(path: &str, enabled: bool) -> Option<&'static str> {
         return None;
     }
     match path {
-        "/admin/desktop/capture" => Some("GET"),
+        "/admin/desktop/capture" | "/admin/desktop/capture/state" => Some("GET"),
         "/admin/desktop/capture/start"
         | "/admin/desktop/capture/stop"
-        | "/admin/desktop/capture/retention"
-        | "/admin/desktop/capture/delete-all" => Some("POST"),
+        | "/admin/desktop/capture/retention" => Some("POST"),
         _ if capture_request_id(path).is_some() => Some("GET, DELETE"),
         _ => None,
     }
@@ -1771,8 +1770,26 @@ fn handle_capture_status(state: &AppState, request: &Request) -> Response {
         Ok(owner) => owner,
         Err(error) => return error.response(),
     };
+    store.refresh_index();
     match store.status_at(owner, crate::capture::now_ms()) {
         Ok(status) => Response::json(200, &status.json()),
+        Err(error) => capture_error(error).response(),
+    }
+}
+
+fn handle_capture_state(state: &AppState, request: &Request) -> Response {
+    let Some(store) = &state.capture else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    if let Err(error) = control_allowed(state, request) {
+        return error.response();
+    }
+    let owner = match capture_owner(request) {
+        Ok(owner) => owner,
+        Err(error) => return error.response(),
+    };
+    match store.state_at(owner, crate::capture::now_ms()) {
+        Ok(status) => Response::json(200, &status.state_json()),
         Err(error) => capture_error(error).response(),
     }
 }
@@ -1926,23 +1943,6 @@ fn handle_capture_delete(state: &AppState, request: &Request) -> Response {
     };
     match store.delete(owner, id, crate::capture::now_ms()) {
         Ok(deleted) => Response::json(200, &json!({"deleted": deleted, "id": id})),
-        Err(error) => capture_error(error).response(),
-    }
-}
-
-fn handle_capture_delete_all(state: &AppState, request: &Request) -> Response {
-    let Some(store) = &state.capture else {
-        return GatewayError::unknown_path(request.path()).response();
-    };
-    if let Err(error) = control_allowed(state, request) {
-        return error.response();
-    }
-    let owner = match capture_owner(request) {
-        Ok(owner) => owner,
-        Err(error) => return error.response(),
-    };
-    match store.delete_all(owner, crate::capture::now_ms()) {
-        Ok(deleted) => Response::json(200, &json!({"deleted": deleted})),
         Err(error) => capture_error(error).response(),
     }
 }
