@@ -525,3 +525,83 @@ fn changing_account_opens_an_empty_isolated_form_and_cancel_keeps_a(cx: &mut Tes
         assert_eq!(w.find("sidebar-account").label(), Some("alpha，已登录"));
     });
 }
+
+#[gpui_kit::test]
+fn capture_startup_failure_never_claims_recording_is_off(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("startup-capture");
+    let svc = services(&dir, LoadOutcome::Missing);
+    svc.gateway.lock().unwrap().state = GatewayState::Running {
+        ownership: um_desktop::gateway::Ownership::Attached,
+    };
+    svc.capture_startup.mark_unknown("回环不可用".into());
+    let (mut window, _, _) = open_window(cx, svc, size(px(1060.), px(720.)));
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("capture-banner").label().unwrap().contains("未确认"));
+        w.click("nav-help", cx);
+        w.render_frame(cx);
+        assert!(w.find("capture-banner-stop").visible());
+    });
+}
+
+#[gpui_kit::test]
+fn capture_banner_stops_the_same_session_from_another_page(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("shell-capture");
+    let svc = services(&dir, LoadOutcome::Missing);
+    svc.paths.ensure_dirs().unwrap();
+    um_desktop::gateway::ensure_control_token(&svc.paths.control_token).unwrap();
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = um_gateway::GatewayServer::start(um_gateway::GatewayConfig {
+        candidate: true,
+        desktop_instance: true,
+        role: um_gateway::Role::Local,
+        upstream_base_url: format!("http://{}", upstream.local_addr().unwrap()),
+        control_token_file: Some(svc.paths.control_token.clone()),
+        capture_dir: Some(svc.paths.instance_dir.join("capture")),
+        ..Default::default()
+    })
+    .unwrap();
+    // 关闭测试监听以便无关的目录读取立即返回，避免等待空服务器。
+    drop(upstream);
+    svc.set_port(gateway.addr().port());
+    svc.gateway.lock().unwrap().state = GatewayState::Running {
+        ownership: um_desktop::gateway::Ownership::Managed,
+    };
+    let client =
+        um_desktop::capture::CaptureClient::new(svc.base_url(), svc.control_token().unwrap());
+    let (mut window, _, _) = open_window(cx, svc, size(px(1060.), px(880.)));
+    for id in [
+        "nav-settings",
+        "settings-nav-data",
+        "capture-toggle",
+        "nav-help",
+    ] {
+        window.cx.run_until_parked();
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.click(id, cx);
+        });
+    }
+    window.cx.run_until_parked();
+    assert!(client.state().unwrap().active);
+    assert!(client.status().unwrap().active);
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w
+            .find("capture-banner")
+            .label()
+            .unwrap()
+            .contains("15 分钟"));
+        w.click("capture-banner-stop", cx);
+    });
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("capture-banner").is_none());
+    });
+    assert!(!client.state().unwrap().active);
+    assert!(!client.status().unwrap().active);
+}

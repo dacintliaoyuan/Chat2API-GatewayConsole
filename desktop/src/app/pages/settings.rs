@@ -7,6 +7,7 @@
 //! through the injected [`SettingsSources`], so the GPUI window tests never touch
 //! a live gateway or the real startup registry.
 
+mod capture;
 mod navigation;
 mod limits;
 
@@ -173,6 +174,7 @@ pub struct SettingsPage {
     sources: SettingsSources,
     navigation: Navigation,
     limits: limits::Editor,
+    capture: capture::Panel,
     started: bool,
     saved: LoadOutcome,
     auth: Option<AuthRead>,
@@ -226,6 +228,7 @@ impl SettingsPage {
             sources,
             navigation: Navigation::new(cx),
             limits: Default::default(),
+            capture: Default::default(),
             started: false,
             saved,
             auth: None,
@@ -302,6 +305,7 @@ impl SettingsPage {
         }
         self.started = true;
         self.check_config(cx);
+        self.reconcile_capture(cx);
         self.reload_saved(cx);
         self.refresh_auth(cx);
         self.refresh_access(cx);
@@ -329,6 +333,7 @@ impl SettingsPage {
 
     pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
         self.check_config(cx);
+        self.reconcile_capture(cx);
         self.reload_saved(cx);
         self.refresh_auth(cx);
         self.refresh_access(cx);
@@ -1607,6 +1612,7 @@ impl SettingsPage {
             .aria_label("数据与导出")
             .w_full()
             .gap(px(6.))
+            .child(self.capture_controls(cx))
             .child(setting_group_title("数据与导出", cx))
             .child(setting_row_card(
                 "settings-export-dir-row",
