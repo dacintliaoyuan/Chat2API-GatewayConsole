@@ -177,7 +177,8 @@
       "title": "宽窗并排图表，窄窗上下排列",
       "automation": [
         "overview_page::the_usage_chart_switches_metric_and_mode_and_pins_a_bucket",
-        "overview_page::test_usage_filters_summary_and_model_legend"
+        "overview_page::test_usage_filters_summary_and_model_legend",
+        "overview_page::pinned_usage_keeps_the_exact_count_and_compares_a_different_hour"
       ],
       "windows": [
         "宽窗、窄窗、悬停和固定读数"
