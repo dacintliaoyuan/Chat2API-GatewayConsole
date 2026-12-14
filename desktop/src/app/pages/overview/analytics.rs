@@ -111,9 +111,11 @@ impl OverviewPage {
             cx.theme().chart_4,
             cx.theme().chart_5,
         ];
+        let row_height = crate::app::theme::metric(cx, 24., 22.);
         let mut legend = v_flex()
             .id("usage-models")
-            .max_h(px(130.))
+            .test_support()
+            .max_h(row_height * 5.)
             .overflow_y_scroll();
         let mut points = Vec::new();
         let total = self.scope.shares.iter().map(|(_, n)| *n).sum::<u64>();
@@ -132,6 +134,8 @@ impl OverviewPage {
                 h_flex()
                     .id(format!("usage-share-{i}"))
                     .test_support()
+                    .flex_none()
+                    .h(row_height)
                     .aria_label(label.clone())
                     .cursor_pointer()
                     .gap_1()
