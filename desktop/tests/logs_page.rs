@@ -240,6 +240,43 @@ fn small_window_keeps_each_log_list_reachable_below_wrapped_filters(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn zoomed_log_actions_do_not_overlap_the_next_entry(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-large");
+    let services = services(&dir);
+    let id = "1234567890abcdef1234567890abcdef";
+    let first = format!(
+        "{}\n",
+        json!({"time":"2026-12-10T12:00:00+08:00","event":"request_summary","request_id":id,"final":"failed"})
+    );
+    fs::write(&services.paths.service_log, format!("{first}next line\n")).unwrap();
+    let (mut w, page) = open_logs_window(
+        cx,
+        services,
+        sources(
+            Arc::new(FakeHistory::new(Vec::new())),
+            Arc::new(FakeRounds::new(Vec::new())),
+        ),
+    );
+    page.update(cx, |p, cx| p.refresh_now(cx));
+    w.update(|w, cx| {
+        let mut cfg = DesktopConfig::default();
+        cfg.settings.zoom = config::Zoom::new(150).unwrap();
+        um_desktop::app::theme::apply_metrics(&cfg, w, cx);
+        w.render_frame(cx);
+        w.render_frame(cx);
+        let link = w.find(format!("log-request-{id}")).bounds();
+        let next = w.find(format!("logs-live-row-{}", first.len())).bounds();
+        assert!(
+            link.bottom() <= next.top(),
+            "跳转按钮 {:?} 与下一条 {:?} 重叠",
+            link,
+            next
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn live_stream_backfills_incrementally_without_duplicates(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("logs-live-incremental");

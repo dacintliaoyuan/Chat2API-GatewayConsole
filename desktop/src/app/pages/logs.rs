@@ -1209,11 +1209,12 @@ impl LogsPage {
             .cloned()
             .collect();
         let count = rows.len();
+        let layout = log_list::RowLayout::new(stacked, cx);
         let sizes = rows
             .iter()
             .map(|line| {
                 let expanded = self.live.expanded == Some(line.id);
-                size(px(0.), px(log_list::live_row_height(expanded)))
+                size(px(0.), px(layout.height(expanded)))
             })
             .collect::<Vec<_>>();
         let entity = cx.entity();
@@ -1236,6 +1237,7 @@ impl LogsPage {
                     let id = line.id;
                     let selected = page.live.selected.contains(&id);
                     let item = log_list::render_live_row(
+                        layout,
                         &line,
                         now,
                         expanded,
@@ -1254,7 +1256,8 @@ impl LogsPage {
                             .child(
                                 Checkbox::new(format!("logs-select-{}", id.offset))
                                     .checked(selected)
-                                    .label("选择")
+                                    .accessibility_label("选择日志")
+                                    .when(!stacked, |checkbox| checkbox.label("选择"))
                                     .on_click(cx.listener(move |page, v: &bool, _, cx| {
                                         if *v {
                                             page.live.selected.insert(id);
@@ -1266,7 +1269,7 @@ impl LogsPage {
                                     })),
                             )
                             .when_some(request_id(&line.detail), |r, id| {
-                                r.child(request_link(id, cx))
+                                r.child(request_link(id, stacked, cx))
                             })
                             .child(div().flex_1().min_w_0().child(item))
                             .into_any_element(),
@@ -1404,9 +1407,10 @@ impl LogsPage {
                 this.toggle_history_row(key.clone(), cx);
             });
             if let Some(id) = request_id(&row.detail).or_else(|| request_id(&row.text)) {
-                row_elements.push(request_link(id, cx));
+                row_elements.push(request_link(id, false, cx));
             }
             row_elements.push(log_list::render_history_row(
+                log_list::RowLayout::new(stacked, cx),
                 row,
                 now,
                 expanded_row,
@@ -1989,10 +1993,17 @@ fn request_id(text: &str) -> Option<String> {
         .filter(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()))
         .map(str::to_owned)
 }
-fn request_link(id: String, cx: &mut Context<LogsPage>) -> AnyElement {
+fn request_link(id: String, compact: bool, cx: &mut Context<LogsPage>) -> AnyElement {
     Button::new(format!("log-request-{id}"))
         .compact()
-        .label("查看请求")
+        .accessibility_label("查看请求")
+        .when(!compact, |button| button.label("查看请求"))
+        .when(compact, |button| {
+            button
+                .ghost()
+                .icon(gpui_kit::component::IconName::ArrowRight)
+                .tooltip("查看请求")
+        })
         .on_click(cx.listener(move |_, _, _, cx| {
             cx.emit(crate::app::evidence::Target::Request(id.clone()))
         }))
