@@ -894,6 +894,8 @@ impl Render for ModelsPage {
                 div().px_6().pt_6().pb_2().child(
                     PageHeader::new("page-models-header", "模型目录").actions(
                         h_flex()
+                            .min_w_0()
+                            .flex_wrap()
                             .gap_2()
                             .child(
                                 Button::new("models-speed-mode")
@@ -1014,8 +1016,10 @@ impl Render for ModelsPage {
                                             .id("models-catalog-status")
                                             .test_support()
                                             .aria_label(catalog_status.clone())
+                                            .flex_1()
+                                            .min_w_0()
                                             .text_sm()
-                                            .truncate()
+                                            .whitespace_normal()
                                             .child(catalog_status),
                                     ),
                             )
