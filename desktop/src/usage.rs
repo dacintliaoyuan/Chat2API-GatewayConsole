@@ -805,7 +805,7 @@ fn grouped(value: i64) -> String {
 
 /// Thousands separators without 亿/万 scaling, for the exact total in a KPI
 /// detail line.
-fn exact_grouped(value: i64) -> String {
+pub(crate) fn exact_grouped(value: i64) -> String {
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.chars().enumerate() {

@@ -1222,19 +1222,21 @@ impl Render for OverviewPage {
             .as_ref()
             .map(|usage| usage.buckets.clone())
             .unwrap_or_default();
-        let chart_readout = if let Some(index) = self.pinned.or(self.hovered) {
-            usage_buckets
-                .get(index)
-                .map(|bucket| usage_chart::readout(bucket, self.metric, self.pinned.is_some()))
-                .unwrap_or_else(|| usage_chart::placeholder(self.metric))
-        } else {
-            usage_chart::placeholder(self.metric)
-        };
         let pinned_readout = self.pinned.and_then(|index| {
             usage_buckets
                 .get(index)
                 .map(|bucket| usage_chart::readout(bucket, self.metric, true))
         });
+        let chart_readout = self
+            .hovered
+            .filter(|index| Some(*index) != self.pinned)
+            .and_then(|index| usage_buckets.get(index))
+            .map(|bucket| usage_chart::readout(bucket, self.metric, false))
+            .or_else(|| {
+                pinned_readout
+                    .is_none()
+                    .then(|| usage_chart::placeholder(self.metric))
+            });
 
         let issues = self.issues.as_ref();
         let faults = self.faults.as_ref();
@@ -1421,10 +1423,15 @@ impl Render for OverviewPage {
             self.hovered,
             self.chart_focus.clone(),
         )
-        .on_hover(cx.listener(|this, hovered: &Option<usize>, _, cx| {
-            this.hovered = *hovered;
-            cx.notify();
-        }))
+        .on_hover(
+            cx.listener(|this, &(index, inside): &(usize, bool), _, cx| {
+                // A previous interval can receive its leave after the new interval's enter.
+                if inside || this.hovered == Some(index) {
+                    this.hovered = inside.then_some(index);
+                    cx.notify();
+                }
+            }),
+        )
         .on_select(cx.listener(|this, index: &usize, _, cx| {
             this.pinned = Some(*index);
             this.hovered = Some(*index);
@@ -1697,16 +1704,18 @@ impl Render for OverviewPage {
                                         .justify_between()
                                         .gap_2()
                                         .flex_wrap()
-                                        .child(
-                                            div()
-                                                .id("overview-chart-readout")
-                                                .test_support()
-                                                .aria_label(chart_readout.clone())
-                                                .font_family(mono.clone())
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child(chart_readout),
-                                        )
+                                        .when_some(chart_readout, |this, chart_readout| {
+                                            this.child(
+                                                div()
+                                                    .id("overview-chart-readout")
+                                                    .test_support()
+                                                    .aria_label(chart_readout.clone())
+                                                    .font_family(mono.clone())
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(chart_readout),
+                                            )
+                                        })
                                         .when_some(pinned_readout, |this, pinned| {
                                             this.child(
                                                 div()
