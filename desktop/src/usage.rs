@@ -1,7 +1,10 @@
 //! Slint view models over the instance ledger and service log.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use chrono::{FixedOffset, TimeZone};
 use serde_json::Value;
@@ -11,6 +14,50 @@ use um_console::local_um::{scoped_requests, scoped_trend};
 use crate::logs::{parse_log_line, sanitize_text};
 use crate::logstream::{DEFAULT_MAX_LINES, DEFAULT_TAIL_BYTES};
 use crate::tail::read_tail;
+
+#[derive(Clone, Debug, Default)]
+pub struct ExportCancel(Arc<AtomicBool>);
+
+impl ExportCancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportError {
+    Cancelled,
+    Empty(String),
+    Read(String),
+    Write(String),
+}
+
+impl ExportError {
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+}
+
+impl fmt::Display for ExportError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => formatter.write_str("导出已取消，未创建或覆盖任何文件"),
+            Self::Empty(reason) | Self::Read(reason) | Self::Write(reason) => {
+                formatter.write_str(reason)
+            }
+        }
+    }
+}
+
+impl std::error::Error for ExportError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Range {
@@ -977,12 +1024,32 @@ pub fn export_usage_csv(
     now_ms: i64,
     path: &Path,
 ) -> Result<String, String> {
+    export_usage_csv_with_cancel(ledger, range, now_ms, path, &ExportCancel::default())
+        .map_err(|error| error.to_string())
+}
+
+pub fn export_usage_csv_with_cancel(
+    ledger: &Path,
+    range: Range,
+    now_ms: i64,
+    path: &Path,
+    cancel: &ExportCancel,
+) -> Result<String, ExportError> {
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
     let view = read_usage(ledger, range, now_ms);
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
     if view.coverage == Coverage::Unavailable {
-        return Err(view.message);
+        return Err(ExportError::Read(view.message));
     }
     if view.coverage == Coverage::Empty || view.scanned == 0 || view.buckets.is_empty() {
-        return Err(format!("{}没有可导出的用量", range.label()));
+        return Err(ExportError::Empty(format!(
+            "{}没有可导出的用量",
+            range.label()
+        )));
     }
     let mut csv = String::from("时间,Token,请求数\n");
     for bucket in &view.buckets {
@@ -997,14 +1064,7 @@ pub fn export_usage_csv(
                 .map_or_else(String::new, |value| value.to_string()),
         ));
     }
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("无法创建导出目录 {}：{error}", parent.display()))?;
-    }
-    std::fs::write(path, csv).map_err(|error| format!("无法写入 {}：{error}", path.display()))?;
+    let path = write_export_with_cancel(path, csv.as_bytes(), cancel)?;
     Ok(format!(
         "已导出{}的 {} 个时段到 {}",
         range.label(),
@@ -1019,12 +1079,27 @@ pub fn export_request_rows(
     filters: &RequestFilters,
     now: i64,
 ) -> (Vec<RequestRow>, Option<String>) {
+    match export_request_rows_with_cancel(ledger, filters, now, &ExportCancel::default()) {
+        Ok(rows) => (rows, None),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    }
+}
+
+pub fn export_request_rows_with_cancel(
+    ledger: &Path,
+    filters: &RequestFilters,
+    now: i64,
+    cancel: &ExportCancel,
+) -> Result<Vec<RequestRow>, ExportError> {
     let model = (!filters.model.is_empty()).then_some(filters.model.as_str());
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
     let mut cursor: Option<String> = None;
     let mut cursors = HashSet::new();
     loop {
+        if cancel.is_cancelled() {
+            return Err(ExportError::Cancelled);
+        }
         let page = read_scoped_requests(
             ledger,
             filters.range,
@@ -1035,14 +1110,14 @@ pub fn export_request_rows(
             now,
             filters.source,
         );
+        if cancel.is_cancelled() {
+            return Err(ExportError::Cancelled);
+        }
         if matches!(page.coverage, Coverage::Unavailable | Coverage::Partial) {
-            return (
-                Vec::new(),
-                Some(format!(
-                    "导出未完成：{}",
-                    crate::logs::diagnostic_text(&page.message)
-                )),
-            );
+            return Err(ExportError::Read(format!(
+                "导出未完成：{}",
+                crate::logs::diagnostic_text(&page.message)
+            )));
         }
         let before = rows.len();
         for row in page.rows {
@@ -1054,22 +1129,55 @@ pub fn export_request_rows(
             Some(next) if rows.len() > before && cursors.insert(next.clone()) => {
                 cursor = Some(next)
             }
-            Some(_) => return (Vec::new(), Some("导出未完成：分页游标未前进".into())),
-            None => return (rows, None),
+            Some(_) => return Err(ExportError::Read("导出未完成：分页游标未前进".into())),
+            None => return Ok(rows),
         }
     }
 }
 
-/// Never truncate an existing export or an unrelated user file.
+/// Writes through a private file in the destination directory, then publishes it
+/// without replacing an existing export or an unrelated user file. The final path
+/// never contains a partial write.
 pub fn write_export(path: &Path, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+    write_export_with_cancel(path, bytes, &ExportCancel::default())
+        .map_err(|error| error.to_string())
+}
+
+pub fn write_export_with_cancel(
+    path: &Path,
+    bytes: &[u8],
+    cancel: &ExportCancel,
+) -> Result<std::path::PathBuf, ExportError> {
     use std::io::Write;
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir).map_err(|e| format!("创建导出目录失败：{e}"))?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| ExportError::Write(format!("创建导出目录失败：{e}")))?;
+    let mut staged = tempfile::Builder::new()
+        .prefix(".um-export-")
+        .tempfile_in(dir)
+        .map_err(|e| ExportError::Write(format!("创建导出临时文件失败：{e}")))?;
+    for chunk in bytes.chunks(64 * 1024) {
+        if cancel.is_cancelled() {
+            return Err(ExportError::Cancelled);
+        }
+        staged
+            .write_all(chunk)
+            .map_err(|e| ExportError::Write(format!("写入导出临时文件失败：{e}")))?;
+    }
+    staged
+        .flush()
+        .map_err(|e| ExportError::Write(format!("刷新导出临时文件失败：{e}")))?;
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
     for n in 0..10000 {
-        let file = if n == 0 {
+        let candidate = if n == 0 {
             path.to_owned()
         } else {
             dir.join(format!(
@@ -1078,33 +1186,42 @@ pub fn write_export(path: &Path, bytes: &[u8]) -> Result<std::path::PathBuf, Str
                 path.extension().unwrap_or_default().to_string_lossy()
             ))
         };
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&file)
-        {
-            Ok(mut out) => {
-                if let Err(e) = out.write_all(bytes).and_then(|_| out.flush()) {
-                    drop(out);
-                    return match std::fs::remove_file(&file) {
-                        Ok(()) => Err(format!("导出失败：{e}")),
-                        Err(clean) => Err(format!("导出未完成：{e}，清理残留失败：{clean}")),
-                    };
-                }
-                return Ok(file);
+        if cancel.is_cancelled() {
+            return Err(ExportError::Cancelled);
+        }
+        match staged.persist_noclobber(&candidate) {
+            Ok(_) => return Ok(candidate),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                staged = error.file;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("创建导出文件失败：{e}")),
+            Err(error) => {
+                return Err(ExportError::Write(format!(
+                    "提交导出文件失败：{}",
+                    error.error
+                )))
+            }
         }
     }
-    Err("导出文件重名过多，请更改目录".into())
+    Err(ExportError::Write("导出文件重名过多，请更改目录".into()))
 }
 
 /// Writes the displayed request rows as CSV to the given path. An empty list is
 /// refused instead of writing a header-only file.
 pub fn export_requests_csv(rows: &[RequestRow], path: &Path) -> Result<String, String> {
+    export_requests_csv_with_cancel(rows, path, &ExportCancel::default())
+        .map_err(|error| error.to_string())
+}
+
+pub fn export_requests_csv_with_cancel(
+    rows: &[RequestRow],
+    path: &Path,
+    cancel: &ExportCancel,
+) -> Result<String, ExportError> {
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
     if rows.is_empty() {
-        return Err("没有可导出的请求".to_string());
+        return Err(ExportError::Empty("没有可导出的请求".to_string()));
     }
     let mut csv = String::from("时间,模型,结果,首字耗时,请求 ID\n");
     for row in rows {
@@ -1119,7 +1236,7 @@ pub fn export_requests_csv(rows: &[RequestRow], path: &Path) -> Result<String, S
             )),
         ));
     }
-    let path = write_export(path, csv.as_bytes())?;
+    let path = write_export_with_cancel(path, csv.as_bytes(), cancel)?;
     Ok(format!(
         "已导出当前筛选 {} 条请求到 {}",
         rows.len(),
