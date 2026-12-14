@@ -290,7 +290,7 @@ impl ConsoleApp {
                 });
             }
             cx.hide();
-            native_window_visibility(false);
+            native_window_visibility(_window, false);
             false
         });
 
@@ -433,11 +433,11 @@ impl ConsoleApp {
             ShellAction::HideWindow => {
                 self.hide_request_body(cx);
                 cx.hide();
-                native_window_visibility(false);
+                native_window_visibility(_window, false);
             }
             ShellAction::ShowWindow => {
                 cx.activate(true);
-                native_window_visibility(true);
+                native_window_visibility(_window, true);
             }
             ShellAction::Quit => self.request_quit(_window, cx),
         }
@@ -669,7 +669,7 @@ impl ConsoleApp {
             let _ = window.update(cx, |_, window, cx| match flag {
                 crate::tray::SHOW => {
                     cx.activate(true);
-                    native_window_visibility(true);
+                    native_window_visibility(window, true);
                     window.activate_window();
                     this.update(cx, |this, _| {
                         this.shell_action(ShellEvent::TrayShow);
@@ -738,24 +738,15 @@ impl ConsoleApp {
 /// GPUI's Windows platform `hide()` is a no-op; the native window still has to
 /// be hidden for the tray to own the app while it keeps serving.
 #[cfg(windows)]
-fn native_window_visibility(visible: bool) {
+fn native_window_visibility(window: &Window, visible: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW,
+        SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW,
     };
 
+    let Some(hwnd) = crate::instance::native_handle(window) else {
+        return;
+    };
     unsafe {
-        // The native window title is the app identity, not the custom title
-        // bar's label. Find GPUI's window class instead; the class is unique
-        // to this process and also finds the window while it is hidden.
-        let Ok(hwnd) = FindWindowW(
-            windows::core::w!("Zed::Window"),
-            windows::core::PCWSTR::null(),
-        ) else {
-            return;
-        };
-        if hwnd.0.is_null() {
-            return;
-        }
         let _ = ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
         if visible {
             let _ = SetForegroundWindow(hwnd);
@@ -764,7 +755,7 @@ fn native_window_visibility(visible: bool) {
 }
 
 #[cfg(not(windows))]
-fn native_window_visibility(_visible: bool) {}
+fn native_window_visibility(_window: &Window, _visible: bool) {}
 
 impl Render for ConsoleApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

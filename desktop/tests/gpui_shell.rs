@@ -529,6 +529,48 @@ fn changing_account_opens_an_empty_isolated_form_and_cancel_keeps_a(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn enlarged_account_entry_keeps_its_name_and_status_in_the_sidebar(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("large-account-entry");
+    let account = "fixture-account-with-a-very-long-name@example.invalid";
+    let saved = um_desktop::account::Credentials {
+        account: account.into(),
+        password: "fixture".into(),
+    };
+    um_desktop::account::save_to(&um_desktop::account::credentials_path(dir.path()), &saved)
+        .unwrap();
+    let svc = services(&dir, LoadOutcome::Loaded(saved));
+    let mut cfg = svc.config_snapshot();
+    cfg.settings.zoom = um_desktop::config::Zoom::new(150).unwrap();
+    svc.store_config(&cfg);
+    let (mut w, app, _) = open_window(cx, svc, size(px(1060.), px(720.)));
+    let valid =
+        um_desktop::account::AuthStatus::parse(&serde_json::json!({"state":"valid"})).unwrap();
+    app.update(cx, |app, cx| {
+        app.handle_auth_notification(&valid, false, cx);
+    });
+    w.update(|window, cx| {
+        window.render_frame(cx);
+        let area = window.find("console-sidebar").bounds();
+        let name = window.find("sidebar-account-name");
+        assert_eq!(name.label(), Some(account));
+        assert!(name.bounds().right() <= area.right());
+        let status = window.find("sidebar-account-status");
+        assert_eq!(status.label(), Some("已登录"));
+        assert!(status.bounds().bottom() <= area.bottom());
+        assert!(status.bounds().top() >= name.bounds().bottom());
+        window.click("sidebar-account", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("account-menu-name").label(), Some(account));
+        assert!(
+            window.find("account-menu-name").bounds().right()
+                <= window.find("account-menu").bounds().right()
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn capture_startup_failure_never_claims_recording_is_off(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("startup-capture");

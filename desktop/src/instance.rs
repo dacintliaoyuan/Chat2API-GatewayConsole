@@ -150,3 +150,22 @@ impl ExistingWindow for Win32Window {
 #[cfg(not(windows))]
 #[derive(Debug)]
 pub struct InstanceGuard;
+
+/// 只操作当前 GPUI 窗口。其他程序也可能使用相同的 Windows 窗口类。
+#[cfg(windows)]
+pub(crate) fn native_handle(window: &gpui_kit::Window) -> Option<windows::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
+    else {
+        return None;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut std::ffi::c_void);
+    let mut owner = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut owner));
+    }
+    (owner == std::process::id()).then_some(hwnd)
+}
