@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::http::{BodyRead, Request, Response};
+use crate::retention_lock::RetentionLock;
 
 pub const DEFAULT_CAPTURE_RETENTION_HOURS: u32 = 24;
 pub const MAX_CAPTURE_RETENTION_HOURS: u32 = 720;
@@ -357,6 +358,7 @@ impl CaptureStore {
         validate_record_id(id)?;
         self.ensure_owner(owner, now_ms);
         let path = self.records_dir.join(format!("{id}.json"));
+        let _guard = RetentionLock::acquire(&self.records_dir)?;
         match read_record_file(&path) {
             Ok(_) => {}
             Err(reason) if reason == "capture_not_found" => return Ok(false),
@@ -392,6 +394,7 @@ impl CaptureStore {
 
     /// 仅显式清理时重新核对目录。桌面端也能删除文件，内存索引不授权删除。
     fn delete_before(&self, cutoff: i64) -> Result<usize, String> {
+        let _guard = RetentionLock::acquire(&self.records_dir)?;
         let mut expired = Vec::new();
         for entry in
             fs::read_dir(&self.records_dir).map_err(|error| format!("读取采集目录失败：{error}"))?
@@ -542,6 +545,10 @@ impl CaptureStore {
     }
 
     fn write(&self, record: CaptureRecord) -> Result<(), String> {
+        let _guard = RetentionLock::acquire(&self.records_dir).map_err(|reason| {
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.clone());
+            reason
+        })?;
         validate_record_id(&record.id)?;
         let text = serde_json::to_string_pretty(&record)
             .map_err(|error| format!("序列化采集记录失败：{error}"))?;

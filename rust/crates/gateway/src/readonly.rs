@@ -474,7 +474,10 @@ impl ProxyState {
                 config.usage_log.clone(),
                 config.desktop_instance,
             )),
-            event_log: Arc::new(EventLog::new(config.service_log.clone())),
+            event_log: Arc::new(EventLog::for_gateway(
+                config.service_log.clone(),
+                config.desktop_instance,
+            )),
             api_key: Mutex::new(None),
             api_key_rejected: AtomicBool::new(false),
             credential_observation: Mutex::new(None),

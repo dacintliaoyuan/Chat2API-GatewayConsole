@@ -337,6 +337,34 @@ impl LogsPage {
         Arc::clone(&self.services)
     }
 
+    /// 清理后丢弃受影响的快照，并让进行中的旧读取失效。
+    pub(crate) fn discard_records(
+        &mut self,
+        category: crate::retention::RetentionCategory,
+        cx: &mut Context<Self>,
+    ) {
+        if category == crate::retention::RetentionCategory::RuntimeLogs {
+            self.history.epoch = self.history.epoch.wrapping_add(1);
+            self.history.view = None;
+            self.history.loading = false;
+            self.history.retry_cursor = None;
+            self.history.query.cursor = None;
+            self.history.searched.clear();
+            self.live.stream = None;
+            self.live.rows.clear();
+            self.live.selected.clear();
+            self.live.hidden.clear();
+            self.live.expanded = None;
+            self.live.new_count = 0;
+            self.live.feedback = None;
+        } else {
+            self.rounds.epoch = self.rounds.epoch.wrapping_add(1);
+            self.rounds.view = None;
+            self.rounds.loading = false;
+        }
+        self.refresh_now(cx);
+    }
+
     pub fn tab(&self) -> LogsTab {
         self.tab
     }
