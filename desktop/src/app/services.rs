@@ -26,6 +26,8 @@ pub struct Services {
     pub capture_startup: Arc<CaptureStartup>,
     pub port: Arc<AtomicU16>,
     pub credentials: Arc<Mutex<LoadOutcome>>,
+    // Kept only in this process. An unchecked remember box never stores a password or name.
+    session_name: Mutex<Option<String>>,
     request_source: Mutex<crate::usage::RequestSource>,
     refresh_epoch: AtomicU64,
     paused: AtomicBool,
@@ -72,6 +74,7 @@ impl Services {
             capture_startup,
             port: Arc::new(port),
             credentials: Arc::new(Mutex::new(credentials)),
+            session_name: Mutex::default(),
             request_source: Mutex::default(),
             refresh_epoch: AtomicU64::new(0),
             paused: AtomicBool::new(false),
@@ -152,6 +155,17 @@ impl Services {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *current = outcome;
+    }
+
+    pub(super) fn set_session_name(&self, account: Option<String>) {
+        *self.session_name.lock().unwrap_or_else(|e| e.into_inner()) = account;
+    }
+
+    pub(super) fn session_name(&self) -> Option<String> {
+        self.session_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn refresh_epoch(&self) -> u64 {

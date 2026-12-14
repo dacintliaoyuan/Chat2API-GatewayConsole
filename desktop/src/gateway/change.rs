@@ -29,6 +29,10 @@ pub(crate) struct Candidate {
     base: String,
 }
 impl Candidate {
+    pub(crate) fn account(&self) -> &str {
+        &self.account
+    }
+
     pub(crate) fn verify(
         live: &InstancePaths,
         pair: Credentials,

@@ -232,6 +232,17 @@ fn unremembered_login_and_browser_do_not_persist_a_password(cx: &mut TestAppCont
         assert_eq!(edge.headful.load(SeqCst), browser);
         assert!(upstream.checks.load(SeqCst) > 0);
         assert!(!account::credentials_path(dir.path()).exists());
+        if !browser {
+            window.update(|w, cx| {
+                assert_eq!(w.find("sidebar-account-name").label(), Some(ACCOUNT));
+                w.click("sidebar-account", cx);
+                w.render_frame(cx);
+                assert_eq!(w.find("account-menu-name").label(), Some(ACCOUNT));
+            });
+            let preferences =
+                std::fs::read_to_string(dir.path().join("desktop.json")).unwrap_or_default();
+            assert!(!preferences.contains(ACCOUNT) && !preferences.contains(PASSWORD));
+        }
     }
 }
 

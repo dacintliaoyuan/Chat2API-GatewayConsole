@@ -209,7 +209,9 @@ impl OverviewPage {
                                     .take()
                                     .and_then(|c| Arc::try_unwrap(c).ok())
                                     .ok_or("候选账号不可用")?;
+                                let account = next.account().to_owned();
                                 let (saved, cleanup) = sup.install_candidate(next)?;
+                                services.set_session_name(Some(account));
                                 services.set_credentials(
                                     saved
                                         .map(LoadOutcome::Loaded)
@@ -219,6 +221,7 @@ impl OverviewPage {
                             }
                             if op == Operation::SignOut {
                                 sup.clear_login()?;
+                                services.set_session_name(None);
                                 services.set_credentials(LoadOutcome::Missing);
                             }
                             if matches!(op, Operation::Restart | Operation::SignOut) {
