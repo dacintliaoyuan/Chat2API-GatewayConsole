@@ -690,7 +690,7 @@ impl RequestsPage {
         };
         let request_id = read.row.request_id.clone();
         let copy = request_id.as_ref().map(|request_id| {
-            cx.new(|cx| CopyButton::new("requests-detail-copy", request_id.clone(), cx))
+            cx.new(|cx| CopyButton::new("requests-detail-copy", request_id.clone(), cx).named("复制请求 ID"))
         });
         let read = Arc::new(read);
         self.leaving = None;

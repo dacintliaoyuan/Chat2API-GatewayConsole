@@ -237,6 +237,7 @@ impl AccessModal {
                         snippet.body.clone(),
                         cx,
                     )
+                    .named(format!("复制 {} 配置", snippet.title))
                 })
             })
             .collect();

@@ -734,6 +734,21 @@ fn password_eye_is_inline_and_hides_on_blur_submit_and_resume(cx: &mut TestAppCo
         w.input("sample", cx);
         w.click("login-password", cx);
         w.input("demo-input", cx);
+        w.press("tab", cx);
+    });
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.last_input_was_keyboard());
+        assert!(
+            w.try_find("login-toggle-hint").is_some(),
+            "Tab 应聚焦密码框右侧的眼睛"
+        );
+        assert_eq!(w.find("login-toggle-hint").label(), Some("显示密码"));
+        w.press("space", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("login-toggle-hint").label(), Some("隐藏密码"));
+        w.press("space", cx);
         let field = w.find("login-password").bounds();
         let eye = w.find("login-toggle").bounds();
         assert!(

@@ -183,8 +183,8 @@ impl OverviewPage {
     ) -> Self {
         let base = services.base_url();
         let v1 = format!("{base}/v1");
-        let copy_base = cx.new(|cx| CopyButton::new("overview-address-base-copy", base, cx));
-        let copy_v1 = cx.new(|cx| CopyButton::new("overview-address-v1-copy", v1, cx));
+        let copy_base = cx.new(|cx| CopyButton::new("overview-address-base-copy", base, cx).named("复制网关地址"));
+        let copy_v1 = cx.new(|cx| CopyButton::new("overview-address-v1-copy", v1, cx).named("复制模型 API 地址"));
         let access_modal = cx.new(|cx| {
             AccessModal::new(cx, services.clone(), Arc::new(HttpConnectivityProbe::new()))
         });

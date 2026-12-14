@@ -408,6 +408,9 @@ fn copying_a_snippet_shows_the_copied_feedback(cx: &mut TestAppContext) {
     let probe = Arc::new(FakeProbe::new(Ok(success_report())));
     let (mut window, _) = open_modal(cx, services(&dir), probe);
 
+    assert!(label(&mut window, "access-modal-copy-0")
+        .unwrap()
+        .starts_with("复制 "));
     click(&mut window, "access-modal-copy-0");
     window.cx.run_until_parked();
     frame(&mut window);

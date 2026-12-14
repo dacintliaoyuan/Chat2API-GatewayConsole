@@ -900,7 +900,6 @@ impl Dialog {
                                             "隐藏密码"
                                         },
                                     )
-                                    .tab_index(3)
                                     .on_click(cx.listener(
                                         |this, _, window, cx| {
                                             if let Some(dialog) = this.login.as_mut() {
