@@ -1682,6 +1682,36 @@ impl Render for OverviewPage {
                                 )
                             })
                             .when(!loading, |this| {
+                                let readings = h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .when_some(pinned_readout, |this, pinned| {
+                                        this.child(
+                                            div()
+                                                .id("overview-chart-pinned")
+                                                .test_support()
+                                                .aria_label(pinned.clone())
+                                                .font_family(mono.clone())
+                                                .text_xs()
+                                                .text_color(cx.theme().primary)
+                                                .child(pinned),
+                                        )
+                                    })
+                                    .when_some(chart_readout, |this, chart_readout| {
+                                        this.child(
+                                            div()
+                                                .id("overview-chart-readout")
+                                                .test_support()
+                                                .aria_label(chart_readout.clone())
+                                                .font_family(mono.clone())
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(chart_readout),
+                                        )
+                                    });
                                 this.child(
                                     h_flex()
                                         .w_full()
@@ -1689,45 +1719,15 @@ impl Render for OverviewPage {
                                         .items_stretch()
                                         .when(narrow, |r| r.flex_col())
                                         .child(
-                                            div()
+                                            v_flex()
+                                                .gap_2()
                                                 .min_w_0()
                                                 .flex_1()
                                                 .when(narrow, |d| d.flex_none().w_full())
-                                                .child(chart),
+                                                .child(chart)
+                                                .child(readings),
                                         )
                                         .child(self.model_share(narrow, cx)),
-                                )
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .flex_wrap()
-                                        .when_some(pinned_readout, |this, pinned| {
-                                            this.child(
-                                                div()
-                                                    .id("overview-chart-pinned")
-                                                    .test_support()
-                                                    .aria_label(pinned.clone())
-                                                    .font_family(mono.clone())
-                                                    .text_xs()
-                                                    .text_color(cx.theme().primary)
-                                                    .child(pinned),
-                                            )
-                                        })
-                                        .when_some(chart_readout, |this, chart_readout| {
-                                            this.child(
-                                                div()
-                                                    .id("overview-chart-readout")
-                                                    .test_support()
-                                                    .aria_label(chart_readout.clone())
-                                                    .font_family(mono.clone())
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child(chart_readout),
-                                            )
-                                        }),
                                 )
                             })
                             .when_some(usage_message, |this, message| {

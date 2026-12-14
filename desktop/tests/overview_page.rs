@@ -821,6 +821,59 @@ fn usage_metrics_pair_requests_and_tokens_in_a_narrow_window(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn zoomed_trend_readout_precedes_the_ring_and_five_model_rows_fit(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("zoomed-legend");
+    let rows: Vec<_> = (1..=5)
+        .map(|i| {
+            ledger_row(
+                &beijing(noon_ms()),
+                "ok",
+                &format!("model-{i}"),
+                &format!("{i:032x}"),
+            )
+        })
+        .collect();
+    write_ledger(&dir, &rows);
+    let (mut window, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+    );
+    let handle = window.update(|w, cx| {
+        let mut config = DesktopConfig::default();
+        config.settings.zoom = um_desktop::config::Zoom::new(150).unwrap();
+        config.settings.compact = true;
+        um_desktop::app::theme::apply_metrics(&config, w, cx);
+        w.window_handle()
+    });
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(456.), px(2600.)));
+    read(cx, &page);
+    render(&mut window);
+    window.update(|w, _| {
+        let plot = w.find("overview-chart").bounds();
+        let label = w.find("overview-chart-readout").bounds();
+        let first = w.find("usage-share-0").bounds();
+        assert!(
+            label.top() >= plot.bottom() && label.bottom() < first.top(),
+            "窄窗读数应紧随趋势图，不能隔着模型图例：{plot:?} {label:?} {first:?}"
+        );
+        let legend = w.find("usage-models").bounds();
+        let last = w.find("usage-share-4").bounds();
+        assert!(
+            last.bottom() <= legend.bottom() + px(1.),
+            "第五个模型被截断：{last:?} {legend:?}"
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn usage_scope_tracks_yesterday_and_excludes_cancelled(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("usage-scope");
