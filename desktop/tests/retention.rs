@@ -143,9 +143,14 @@ fn automatic_cleanup_uses_complete_beijing_boundaries_and_keeps_unrelated_files(
         .to_string(),
     );
     let capture = paths.instance_dir.join("capture").join("records");
+    let old_capture = "11111111111111111111111111111111";
+    let boundary_capture = "22222222222222222222222222222222";
+    let active_capture = "33333333333333333333333333333333";
     write(
-        &capture.join("old.json"),
+        &capture.join(format!("{old_capture}.json")),
         &serde_json::json!({
+            "version":1,
+            "id":old_capture,
             "created_at_ms":time("2026-12-14T11:59:59+08:00"),
             "finished_at_ms":time("2026-12-14T12:00:01+08:00"),
             "request_body":"old body",
@@ -154,18 +159,31 @@ fn automatic_cleanup_uses_complete_beijing_boundaries_and_keeps_unrelated_files(
         .to_string(),
     );
     write(
-        &capture.join("boundary.json"),
+        &capture.join(format!("{boundary_capture}.json")),
         &serde_json::json!({
+            "version":1,
+            "id":boundary_capture,
             "created_at_ms":time("2026-12-14T12:00:00+08:00"),
             "finished_at_ms":time("2026-12-14T12:01:00+08:00")
         })
         .to_string(),
     );
     write(
-        &capture.join("active.json"),
+        &capture.join(format!("{active_capture}.json")),
         &serde_json::json!({
+            "version":1,
+            "id":active_capture,
             "created_at_ms":time("2026-12-13T00:00:00+08:00"),
             "finished_at_ms":null
+        })
+        .to_string(),
+    );
+    let foreign_capture = capture.join("not-a-record.json");
+    write(
+        &foreign_capture,
+        &serde_json::json!({
+            "created_at_ms":time("2000-01-01T00:00:00+08:00"),
+            "finished_at_ms":time("2000-01-01T00:01:00+08:00")
         })
         .to_string(),
     );
@@ -198,9 +216,10 @@ fn automatic_cleanup_uses_complete_beijing_boundaries_and_keeps_unrelated_files(
     assert!(logs.contains("\"boundary\""), "{logs}");
     assert!(!read(&paths.instance_dir.join("model-speed.jsonl")).contains("\"old\""));
     assert!(!read(&paths.instance_dir.join("model-context-probes.json")).contains("\"old\""));
-    assert!(!capture.join("old.json").exists());
-    assert!(capture.join("boundary.json").exists());
-    assert!(capture.join("active.json").exists());
+    assert!(!capture.join(format!("{old_capture}.json")).exists());
+    assert!(capture.join(format!("{boundary_capture}.json")).exists());
+    assert!(capture.join(format!("{active_capture}.json")).exists());
+    assert!(foreign_capture.exists(), "non-record capture files stay untouched");
     assert!(unrelated.exists(), "unrelated instance file must survive");
 }
 
@@ -254,6 +273,7 @@ fn manual_clear_removes_existing_long_term_records_but_preserves_other_views() {
         "{}",
         read(&paths.usage_log)
     );
+    assert_eq!(lines[0]["desktop_retained"], "requests");
     assert_eq!(lines[0]["model"], "before");
     assert_eq!(lines[0]["unknown"], "keep");
     assert_eq!(lines[1]["input_tokens"], 9, "new write survives cutoff");
@@ -273,11 +293,8 @@ fn manual_clear_removes_existing_long_term_records_but_preserves_other_views() {
         .lines()
         .map(|line| serde_json::from_str(line).expect("ledger json"))
         .collect();
-    assert!(lines[0].get("request_id").is_none());
-    assert!(lines[0].get("input_tokens").is_none());
-    assert_eq!(lines[0]["unknown"], "keep");
-    assert_eq!(lines[0]["model"], "before");
-    assert_eq!(lines[1]["model"], "after");
+    assert_eq!(lines.len(), 1, "the last retained view deletes the row");
+    assert_eq!(lines[0]["model"], "after");
 }
 
 #[test]
@@ -323,6 +340,7 @@ fn different_view_deadlines_cleanup_both_directions_without_fake_empty_rows() {
         "{}",
         read(&paths.usage_log)
     );
+    assert_eq!(value["desktop_retained"], "requests");
     assert_eq!(value["model"], "keep-request");
     let requests = read_requests(&paths.usage_log, Range::All, None, 0, "", None, now);
     assert_eq!(requests.rows.len(), 1);
@@ -349,6 +367,7 @@ fn different_view_deadlines_cleanup_both_directions_without_fake_empty_rows() {
     let value: serde_json::Value =
         serde_json::from_str(read(&paths.usage_log).trim()).expect("ledger json");
     assert!(value.get("request_id").is_none());
+    assert_eq!(value["desktop_retained"], "usage");
     assert_eq!(value["input_tokens"], 4);
     assert_eq!(value["model"], "keep-usage");
     let usage = read_usage(&paths.usage_log, Range::All, now);
@@ -363,6 +382,210 @@ fn different_view_deadlines_cleanup_both_directions_without_fake_empty_rows() {
                 }))),
         "cleanup must not leave a fake time-only row"
     );
+}
+
+#[test]
+fn request_cleanup_removes_every_request_field_and_keeps_usage_attribution() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = InstancePaths::under(dir.path());
+    let store = RetentionStore::new(paths.clone());
+    let cutoff = time("2026-12-15T12:00:00+08:00");
+    write(
+        &paths.usage_log,
+        &format!(
+            "{}\n",
+            serde_json::json!({
+                "time":"2026-12-15T11:00:00+08:00",
+                "input_tokens":8,
+                "output_tokens":3,
+                "cached_input_tokens":1,
+                "cache_report_status":"reported",
+                "reasoning_tokens":2,
+                "total_tokens":11,
+                "estimated":false,
+                "usage_source":"upstream",
+                "duration_ms":1200,
+                "first_token_ms":100,
+                "service":"chat2api",
+                "model":"fixture-model",
+                "status":"ok",
+                "request_source":"daily",
+                "attribution":"owner",
+                "stream":true,
+                "protocol":"chat",
+                "request_id":"request-only",
+                "key_id":"key-only",
+                "desktop_trace":[{"at":1,"event":"send"}]
+            })
+        ),
+    );
+
+    store
+        .clear_at(
+            cutoff,
+            &[RetentionCategory::RequestMetadata],
+            false,
+            false,
+        )
+        .expect("clear request view");
+    let text = read(&paths.usage_log);
+    let value: serde_json::Value = serde_json::from_str(text.trim()).expect("ledger json");
+    for key in [
+        "stream",
+        "protocol",
+        "request_id",
+        "key_id",
+        "desktop_trace",
+    ] {
+        assert!(value.get(key).is_none(), "{key}: {text}");
+    }
+    for key in [
+        "input_tokens",
+        "output_tokens",
+        "cached_input_tokens",
+        "cache_report_status",
+        "reasoning_tokens",
+        "total_tokens",
+        "estimated",
+        "usage_source",
+        "duration_ms",
+        "first_token_ms",
+        "model",
+        "status",
+        "request_source",
+        "attribution",
+    ] {
+        assert!(value.get(key).is_some(), "{key}: {text}");
+    }
+    assert_eq!(value["desktop_retained"], "usage");
+
+    let before = read(&paths.usage_log);
+    store
+        .clear_at(
+            cutoff,
+            &[RetentionCategory::RequestMetadata],
+            false,
+            false,
+        )
+        .expect("idempotent request cleanup");
+    assert_eq!(read(&paths.usage_log), before, "repeated cleanup is a no-op");
+
+    store
+        .clear_at(
+            cutoff,
+            &[RetentionCategory::UsageLedger],
+            false,
+            false,
+        )
+        .expect("last usage view cleanup");
+    assert!(
+        read(&paths.usage_log).is_empty(),
+        "the last view deletes the row: {}",
+        read(&paths.usage_log)
+    );
+}
+
+#[test]
+fn login_cleanup_uses_the_end_time_and_keeps_active_rounds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = InstancePaths::under(dir.path());
+    let store = RetentionStore::new(paths.clone());
+    let now = time("2026-12-15T12:00:00+08:00");
+    write(
+        &paths.login_history,
+        &format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({
+                "run_id":"active",
+                "round":1,
+                "state":"running",
+                "started_epoch":time("2026-01-01T00:00:00+08:00") as f64 / 1000.,
+                "ended_epoch":null
+            }),
+            serde_json::json!({
+                "run_id":"long-but-recent-end",
+                "round":2,
+                "state":"completed",
+                "started_epoch":time("2026-01-01T00:00:00+08:00") as f64 / 1000.,
+                "ended_epoch":time("2026-12-10T00:00:00+08:00") as f64 / 1000.
+            }),
+            serde_json::json!({
+                "run_id":"old-end",
+                "round":3,
+                "state":"completed",
+                "started_epoch":time("2026-12-10T00:00:00+08:00") as f64 / 1000.,
+                "ended_epoch":time("2026-01-02T00:00:00+08:00") as f64 / 1000.
+            })
+        ),
+    );
+
+    store
+        .cleanup_at(
+            now,
+            &RetentionConfig::default(),
+            &[RetentionCategory::LoginRounds],
+            false,
+            false,
+        )
+        .expect("login cleanup");
+    let values: Vec<serde_json::Value> = read(&paths.login_history)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("login json"))
+        .collect();
+    assert_eq!(values.len(), 2);
+    assert_eq!(values[0]["run_id"], "active");
+    assert_eq!(values[1]["run_id"], "long-but-recent-end");
+}
+
+#[test]
+fn automatic_cleanup_deletes_a_marked_row_after_its_last_view_expires() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = InstancePaths::under(dir.path());
+    let store = RetentionStore::new(paths.clone());
+    let now = time("2026-12-15T12:00:00+08:00");
+    let config = RetentionConfig {
+        usage_ledger_days: Some(30),
+        request_metadata_days: Some(30),
+        ..RetentionConfig::default()
+    };
+    write(
+        &paths.usage_log,
+        &format!(
+            "{}\n",
+            serde_json::json!({
+                "time":"2026-10-15T12:00:00+08:00",
+                "input_tokens":4,
+                "output_tokens":2,
+                "model":"fixture",
+                "status":"ok",
+                "request_source":"daily",
+                "request_id":"fixture"
+            })
+        ),
+    );
+    store
+        .cleanup_at(
+            now,
+            &config,
+            &[RetentionCategory::UsageLedger],
+            false,
+            false,
+        )
+        .expect("usage view expiry");
+    let value: serde_json::Value =
+        serde_json::from_str(read(&paths.usage_log).trim()).expect("ledger json");
+    assert_eq!(value["desktop_retained"], "requests");
+
+    store
+        .cleanup_at(
+            now,
+            &config,
+            &[RetentionCategory::RequestMetadata],
+            false,
+            false,
+        )
+        .expect("request view expiry");
+    assert!(read(&paths.usage_log).is_empty(), "marked last view is deleted");
 }
 
 #[test]
@@ -425,7 +648,7 @@ fn sanitized_export_excludes_bodies_credentials_and_content_capture() {
     let store = RetentionStore::new(paths.clone());
     write(
         &paths.usage_log,
-        "{\"time\":\"2026-12-15T00:00:00+08:00\",\"input_tokens\":1,\"request_body\":\"private\",\"password\":\"secret\",\"request_id\":\"fixture\"}\n",
+        "{\"time\":\"2026-12-15T00:00:00+08:00\",\"input_tokens\":1,\"request_body\":\"private\",\"password\":\"secret\",\"request_id\":\"ledger-once\",\"account\":\"someone@um.edu.mo\",\"unknown\":\"private\",\"nested\":{\"token\":\"secret\"}}\n",
     );
     write(
         &paths.service_log,
@@ -435,6 +658,8 @@ fn sanitized_export_excludes_bodies_credentials_and_content_capture() {
     write(
         &capture.join("0123456789abcdef0123456789abcdef.json"),
         &serde_json::json!({
+            "version":1,
+            "id":"0123456789abcdef0123456789abcdef",
             "created_at_ms":1,
             "finished_at_ms":2,
             "model":"fixture",
@@ -444,13 +669,16 @@ fn sanitized_export_excludes_bodies_credentials_and_content_capture() {
         .to_string(),
     );
     let export = dir.path().join("export.json");
+    write(&export, "existing");
     store
         .export_sanitized_at(
             time("2026-12-15T12:00:00+08:00"),
             &export,
         )
         .expect("sanitized export");
-    let text = read(&export);
+    assert_eq!(read(&export), "existing", "existing exports are not overwritten");
+    let actual = dir.path().join("export-1.json");
+    let text = read(&actual);
     for excluded in [
         "private request",
         "private response",
@@ -461,11 +689,68 @@ fn sanitized_export_excludes_bodies_credentials_and_content_capture() {
         "response_body",
         "password",
         "authorization",
+        "someone@um.edu.mo",
+        "account",
+        "unknown",
+        "nested",
+        "desktop_trace",
     ] {
         assert!(!text.contains(excluded), "{excluded}: {text}");
     }
-    assert!(text.contains("fixture"), "{text}");
+    assert_eq!(
+        text.matches("\"request_id\": \"ledger-once\"").count(),
+        1,
+        "one ledger row is exported once: {text}"
+    );
+    assert!(text.contains("runtime_logs"), "{text}");
     assert!(capture.join("0123456789abcdef0123456789abcdef.json").exists());
+}
+
+#[test]
+fn sanitized_export_rejects_empty_and_partial_sources_without_writing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = InstancePaths::under(dir.path());
+    let store = RetentionStore::new(paths.clone());
+    let now = time("2026-12-15T12:00:00+08:00");
+    let empty = dir.path().join("empty.json");
+    assert!(store.export_sanitized_at(now, &empty).is_err());
+    assert!(!empty.exists());
+
+    write(
+        &paths.usage_log,
+        "{\"time\":\"2026-12-15T00:00:00+08:00\",\"request_id\":\"safe\"}\n\
+         not-json\n",
+    );
+    let partial = dir.path().join("partial.json");
+    assert!(store.export_sanitized_at(now, &partial).is_err());
+    assert!(!partial.exists(), "partial exports never create a file");
+}
+
+#[test]
+fn partial_log_cleanup_reports_the_records_already_removed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = InstancePaths::under(dir.path());
+    let store = RetentionStore::new(paths.clone());
+    let now = time("2026-12-15T12:00:00+08:00");
+    write(
+        &paths.service_log,
+        "{\"time\":\"2026-01-01T00:00:00Z\",\"event\":\"old\"}\n",
+    );
+    std::fs::create_dir_all(&paths.stderr_log).expect("blocking directory");
+
+    let report = store
+        .cleanup_at(
+            now,
+            &RetentionConfig::default(),
+            &[RetentionCategory::RuntimeLogs],
+            false,
+            false,
+        )
+        .expect("cleanup report");
+    let item = &report.items[0];
+    assert_eq!(item.status, CleanupStatus::Failed);
+    assert_eq!(item.removed_records, 1, "{item:?}");
+    assert!(item.removed_bytes > 0);
 }
 
 #[test]
@@ -503,9 +788,13 @@ fn gateway_writers_and_login_rotation_use_the_same_cleanup_lock() {
     let dir = tempfile::tempdir().expect("tempdir");
     let ledger_path = dir.path().join("usage.jsonl");
     let login_path = dir.path().join("login-history.jsonl");
-    let ledger = std::sync::Arc::new(Ledger::new(Some(ledger_path.clone())));
-    let login = std::sync::Arc::new(LoginHistory::open_at(
+    let ledger = std::sync::Arc::new(Ledger::for_gateway(
+        Some(ledger_path.clone()),
+        true,
+    ));
+    let login = std::sync::Arc::new(LoginHistory::open_desktop(
         Some(login_path.clone()),
+        None,
         1_800_000_000.0,
     ));
 

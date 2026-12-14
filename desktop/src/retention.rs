@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use um_gateway::retention_lock::RetentionLock;
 
 use crate::gateway::InstancePaths;
+use crate::usage::write_export;
 
 pub const MIN_RETENTION_DAYS: u32 = 1;
 pub const MAX_RETENTION_DAYS: u32 = 3_650;
@@ -38,12 +39,53 @@ const REQUEST_VIEW_KEYS: &[&str] = &[
     "key_id",
     "desktop_trace",
 ];
-const SHARED_VIEW_KEYS: &[&str] = &[
+const RETENTION_MARKER: &str = "desktop_retained";
+const RETENTION_USAGE: &str = "usage";
+const RETENTION_REQUESTS: &str = "requests";
+const EXPORT_KEYS: &[&str] = &[
+    "time",
+    "started_epoch",
+    "ended_epoch",
+    "created_at_ms",
+    "finished_at_ms",
+    "last_run",
+    "observed_floor",
+    "observed_ceiling",
+    "last_error",
     "service",
     "model",
     "status",
+    "stream",
+    "protocol",
+    "request_id",
+    "input_tokens",
+    "output_tokens",
+    "cached_input_tokens",
+    "cache_report_status",
+    "reasoning_tokens",
+    "total_tokens",
+    "estimated",
+    "duration_ms",
+    "first_token_ms",
+    "usage_source",
     "request_source",
-    "attribution",
+    "event",
+    "level",
+    "duration_ms",
+    "tries",
+    "physical_attempts",
+    "upstream_status",
+    "run_id",
+    "round",
+    "state",
+    "trigger_source",
+    "driver",
+    "visible",
+    "submit_count",
+    "outcome",
+    "reason",
+    "evidence_verdict",
+    "rejected_before_expiry_status",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -369,49 +411,57 @@ impl RetentionStore {
         now_ms: i64,
         destination: &Path,
     ) -> Result<ExportReport, String> {
+        let capture_root = self.paths.instance_dir.join("capture");
+        if destination.starts_with(&capture_root) {
+            return Err("普通导出不能写入临时正文目录".to_string());
+        }
         let mut records = Vec::new();
         let mut count = 0_u64;
-        let mut push = |category: RetentionCategory, value: Value| {
+        let mut push = |category: &'static str, value: Value| {
+            let Some(value) = sanitize_export(value) else {
+                return;
+            };
             count += 1;
             records.push(json!({
-                "category": category.key(),
-                "record": sanitize(value),
+                "category": category,
+                "record": value,
             }));
         };
         for (line, parsed) in self.snapshot_lines(&self.paths.usage_log)? {
-            let value = parsed.unwrap_or_else(|| json!({"unparsed": line}));
-            push(RetentionCategory::UsageLedger, value.clone());
-            push(RetentionCategory::RequestMetadata, value);
+            let value = parsed.ok_or_else(|| {
+                format!("账本行不是结构化 JSON，拒绝部分导出：{line}")
+            })?;
+            push("ledger", value);
         }
         for (line, parsed) in self.snapshot_lines(&self.speed_path())? {
-            push(
-                RetentionCategory::ModelTestHistory,
-                parsed.unwrap_or_else(|| json!({"unparsed": line})),
-            );
+            let value = parsed.ok_or_else(|| {
+                format!("模型测速记录不是结构化 JSON，拒绝部分导出：{line}")
+            })?;
+            push("model_test_history", value);
         }
         if let Some(value) = read_json_locked(&self.probe_path())? {
-            push(RetentionCategory::ModelTestHistory, value);
+            for value in probe_export_records(&value) {
+                push("model_test_history", value);
+            }
         }
         for path in self.log_paths() {
             for (line, parsed) in self.snapshot_lines(&path)? {
-                push(
-                    RetentionCategory::RuntimeLogs,
-                    parsed.unwrap_or_else(|| json!({"line": line})),
-                );
+                let value = parsed.ok_or_else(|| {
+                    format!("日志行不是结构化 JSON，拒绝部分导出：{line}")
+                })?;
+                push("runtime_logs", value);
             }
         }
         for path in self.login_paths() {
             for (line, parsed) in self.snapshot_lines(&path)? {
-                push(
-                    RetentionCategory::LoginRounds,
-                    parsed.unwrap_or_else(|| json!({"line": line})),
-                );
+                let value = parsed.ok_or_else(|| {
+                    format!("登录轮次不是结构化 JSON，拒绝部分导出：{line}")
+                })?;
+                push("login_rounds", value);
             }
         }
-        for path in self.capture_paths()? {
-            if let Some(value) = read_json_locked(&path)? {
-                push(RetentionCategory::ContentCapture, value);
-            }
+        if records.is_empty() {
+            return Err("没有可安全导出的诊断元数据".to_string());
         }
         let inventory = self.inventory_at(now_ms, &RetentionConfig::default())?;
         let body = json!({
@@ -422,10 +472,10 @@ impl RetentionStore {
         });
         let text = serde_json::to_string_pretty(&body)
             .map_err(|error| format!("序列化普通导出失败：{error}"))?;
-        write_file(destination, format!("{text}\n").as_bytes())?;
+        let path = write_export(destination, format!("{text}\n").as_bytes())?;
         Ok(ExportReport {
-            path: destination.to_path_buf(),
-            bytes: fs::metadata(destination)
+            path: path.clone(),
+            bytes: fs::metadata(&path)
                 .map(|metadata| metadata.len())
                 .unwrap_or(0),
             records: count,
@@ -568,7 +618,7 @@ impl RetentionStore {
                 .into()
         }) {
             Ok(outcome) => merge_outcome(&mut result, outcome),
-            Err(error) => return failed(category, error),
+            Err(error) => return failed_with_outcome(category, result, error),
         }
         match rewrite_json(&self.probe_path(), |value| {
             filter_probe_state(value, cutoff, manual)
@@ -577,7 +627,7 @@ impl RetentionStore {
                 merge_outcome(&mut result, outcome);
                 completed(category, result)
             }
-            Err(error) => failed(category, error),
+            Err(error) => failed_with_outcome(category, result, error),
         }
     }
 
@@ -608,7 +658,7 @@ impl RetentionStore {
                     .into()
             }) {
                 Ok(outcome) => merge_outcome(&mut result, outcome),
-                Err(error) => return failed(category, error),
+                Err(error) => return failed_with_outcome(category, result, error),
             }
         }
         let mut item = completed(category, result);
@@ -629,14 +679,15 @@ impl RetentionStore {
             Err(error) => return failed(category, error),
         };
         for path in self.login_paths() {
-            match rewrite_lines_unlocked(&path, |_, timestamp| {
+            match rewrite_lines_unlocked(&path, |value, _| {
+                let timestamp = login_timestamp(&value);
                 line_age(timestamp, cutoff, manual)
                     .then(|| FilteredLine::Remove)
                     .unwrap_or(FilteredLine::Keep)
                     .into()
             }) {
                 Ok(outcome) => merge_outcome(&mut result, outcome),
-                Err(error) => return failed(category, error),
+                Err(error) => return failed_with_outcome(category, result, error),
             }
         }
         completed(category, result)
@@ -658,6 +709,9 @@ impl RetentionStore {
                 Ok(None) => continue,
                 Err(error) => return failed(category, error),
             };
+            if !confirmed_capture_record(&path, &value) {
+                continue;
+            }
             let Some(created) = value.get("created_at_ms").and_then(Value::as_i64) else {
                 continue;
             };
@@ -669,7 +723,7 @@ impl RetentionStore {
                 .map(|metadata| metadata.len())
                 .unwrap_or(0);
             if let Err(error) = remove_locked(&path) {
-                return failed(category, error);
+                return failed_with_outcome(category, result, error);
             }
             result.removed_bytes += bytes;
             result.removed_records += 1;
@@ -724,7 +778,7 @@ impl RetentionStore {
             let entry = entry
                 .map_err(|error| format!("读取临时正文目录项失败（{}）：{error}", directory.display()))?;
             let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) == Some("json") {
+            if is_capture_record_path(&path) {
                 paths.push(path);
             }
         }
@@ -772,6 +826,7 @@ impl RetentionStore {
         Ok((bytes, records))
     }
 
+
     fn login_usage(&self) -> Result<(u64, u64), String> {
         let mut total = (0_u64, 0_u64);
         for path in self.login_paths() {
@@ -791,6 +846,30 @@ impl RetentionStore {
             .sum();
         Ok((bytes, paths.len() as u64))
     }
+}
+
+fn is_capture_record_path(path: &Path) -> bool {
+    if path.extension().and_then(|value| value.to_str()) != Some("json") || !path.is_file() {
+        return false;
+    }
+    path.file_stem()
+        .and_then(|value| value.to_str())
+        .is_some_and(|name| {
+            name.len() == 32
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+}
+
+fn confirmed_capture_record(path: &Path, value: &Value) -> bool {
+    let stem = path.file_stem().and_then(|value| value.to_str());
+    value.get("version").and_then(Value::as_u64) == Some(1)
+        && value.get("id").and_then(Value::as_str) == stem
+        && value.get("created_at_ms").and_then(Value::as_i64).is_some()
+        && value
+            .as_object()
+            .is_some_and(|object| object.contains_key("finished_at_ms"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1011,47 +1090,58 @@ fn filter_ledger(
         && usage_cutoff.is_some_and(|cutoff| line_age(timestamp, cutoff, manual));
     let request_expired = request
         && request_cutoff.is_some_and(|cutoff| line_age(timestamp, cutoff, manual));
-    let (has_usage, has_request, has_other) = {
-        let Some(object) = value.as_object_mut() else {
-            return FilteredLine::Keep;
-        };
-        if usage_expired {
-            for key in USAGE_VIEW_KEYS {
-                object.remove(*key);
-            }
-        }
-        if request_expired {
-            for key in REQUEST_VIEW_KEYS {
-                object.remove(*key);
-            }
-        }
-        if usage && request && usage_expired && request_expired {
-            for key in SHARED_VIEW_KEYS {
-                object.remove(*key);
-            }
-        }
-        (
-            USAGE_VIEW_KEYS.iter().any(|key| object.contains_key(*key)),
-            REQUEST_VIEW_KEYS
-                .iter()
-                .any(|key| object.contains_key(*key)),
-            object.keys().any(|key| {
-                !matches!(key.as_str(), "time" | "schema" | "version")
-                    && !USAGE_VIEW_KEYS.contains(&key.as_str())
-                    && !REQUEST_VIEW_KEYS.contains(&key.as_str())
-                    && !SHARED_VIEW_KEYS.contains(&key.as_str())
-            }),
-        )
-    };
-    let selected_changed = usage_expired || request_expired;
-    if !selected_changed {
+    if !usage_expired && !request_expired {
         return FilteredLine::Keep;
     }
-    if has_other {
-            FilteredLine::Replace(value)
-    } else if usage && request && usage_expired && request_expired {
+    let Some(object) = value.as_object_mut() else {
+        return FilteredLine::Keep;
+    };
+    let marker = object
+        .get(RETENTION_MARKER)
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut changed = false;
+    if usage_expired {
+        for key in USAGE_VIEW_KEYS {
+            changed |= object.remove(*key).is_some();
+        }
+    }
+    if request_expired {
+        for key in REQUEST_VIEW_KEYS {
+            changed |= object.remove(*key).is_some();
+        }
+    }
+    if !changed {
+        let marker_expired = marker.as_deref() == Some(RETENTION_USAGE) && usage_expired
+            || marker.as_deref() == Some(RETENTION_REQUESTS) && request_expired;
+        return if marker_expired {
+            FilteredLine::Remove
+        } else {
+            FilteredLine::Keep
+        };
+    }
+    object.remove(RETENTION_MARKER);
+    let has_usage = USAGE_VIEW_KEYS
+        .iter()
+        .any(|key| object.contains_key(*key));
+    let has_request = REQUEST_VIEW_KEYS
+        .iter()
+        .any(|key| object.contains_key(*key));
+    if usage && request && usage_expired && request_expired {
         FilteredLine::Remove
-    } else if has_usage || has_request {
+    } else if has_usage && has_request {
+        FilteredLine::Replace(value)
+    } else if has_usage {
+        object.insert(
+            RETENTION_MARKER.to_string(),
+            Value::String(RETENTION_USAGE.to_string()),
+        );
+        FilteredLine::Replace(value)
+    } else if has_request {
+        object.insert(
+            RETENTION_MARKER.to_string(),
+            Value::String(RETENTION_REQUESTS.to_string()),
+        );
         FilteredLine::Replace(value)
     } else {
         FilteredLine::Remove
@@ -1232,6 +1322,14 @@ fn line_timestamp(value: &Value) -> Option<i64> {
     }
 }
 
+fn login_timestamp(value: &Value) -> Option<i64> {
+    if value.get("state").and_then(Value::as_str) == Some("running") {
+        return None;
+    }
+    timestamp_value(value.get("ended_epoch"))
+        .or_else(|| timestamp_value(value.get("started_epoch")))
+}
+
 fn timestamp_value(value: Option<&Value>) -> Option<i64> {
     match value? {
         Value::Number(number) => {
@@ -1311,62 +1409,108 @@ fn failed(category: RetentionCategory, error: impl Into<String>) -> CleanupItem 
     }
 }
 
-fn sanitize(value: Value) -> Value {
-    match value {
-        Value::Object(object) => Value::Object(
-            object
-                .into_iter()
-                .filter_map(|(key, value)| {
-                    (!sensitive_key(&key)).then(|| (key, sanitize(value)))
-                })
-                .collect(),
-        ),
-        Value::Array(values) => Value::Array(values.into_iter().map(sanitize).collect()),
-        Value::String(text) => Value::String(redact_text(&text)),
-        other => other,
+fn failed_with_outcome(
+    category: RetentionCategory,
+    outcome: Outcome,
+    error: impl Into<String>,
+) -> CleanupItem {
+    CleanupItem {
+        category,
+        status: CleanupStatus::Failed,
+        removed_bytes: outcome.removed_bytes,
+        removed_records: outcome.removed_records,
+        preserved_records: outcome.preserved_records,
+        error: Some(error.into()),
     }
 }
 
-fn sensitive_key(key: &str) -> bool {
-    let key = key
-        .chars()
-        .filter(|value| value.is_ascii_alphanumeric())
-        .collect::<String>()
-        .to_ascii_lowercase();
-    matches!(
-        key.as_str(),
-        "authorization"
-            | "cookie"
-            | "setcookie"
-            | "apikey"
-            | "xapikey"
-            | "xadmincontrol"
-            | "password"
-            | "secret"
-            | "accesstoken"
-            | "refreshtoken"
-            | "requestbody"
-            | "responsebody"
-            | "messages"
-            | "prompt"
-            | "content"
-    )
+fn sanitize_export(value: Value) -> Option<Value> {
+    let object = value.as_object()?;
+    let mut safe = serde_json::Map::new();
+    for key in EXPORT_KEYS {
+        let Some(value) = object.get(*key) else {
+            continue;
+        };
+        let value = match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+            Value::String(text) => match safe_export_text(key, text) {
+                Some(text) => Value::String(text),
+                None => continue,
+            },
+            Value::Array(_) | Value::Object(_) => continue,
+        };
+        safe.insert((*key).to_string(), value);
+    }
+    (!safe.is_empty()).then_some(Value::Object(safe))
+}
+
+fn safe_export_text(key: &str, text: &str) -> Option<String> {
+    let lowered = key.to_ascii_lowercase();
+    if matches!(
+        lowered.as_str(),
+        "account" | "username" | "user" | "login" | "email"
+    ) {
+        return None;
+    }
+    if text.contains('@') {
+        return None;
+    }
+    let text = redact_text(text);
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn probe_export_records(value: &Value) -> Vec<Value> {
+    value
+        .get("records")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|records| records.iter())
+        .filter_map(|(model, record)| {
+            let object = record.as_object()?;
+            let mut safe = serde_json::Map::new();
+            let Some(model) = safe_export_text("model", model) else {
+                return None;
+            };
+            safe.insert("model".to_string(), Value::String(model));
+            for key in [
+                "status",
+                "observed_floor",
+                "observed_ceiling",
+                "last_run",
+                "last_error",
+            ] {
+                if let Some(value) = object.get(key) {
+                    let value = match value {
+                        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+                        Value::String(text) => match safe_export_text(key, text) {
+                            Some(text) => Value::String(text),
+                            None => continue,
+                        },
+                        Value::Array(_) | Value::Object(_) => continue,
+                    };
+                    safe.insert(key.to_string(), value);
+                }
+            }
+            Some(Value::Object(safe))
+        })
+        .collect()
 }
 
 fn redact_text(text: &str) -> String {
-    let mut output = Vec::new();
-    for part in text.split_whitespace() {
-        let lower = part.to_ascii_lowercase();
-        if lower.contains("authorization=")
-            || lower.contains("cookie=")
-            || lower.contains("password=")
-            || lower.contains("token=")
-            || lower.contains("api_key=")
-        {
-            output.push("[已排除凭据]");
-        } else {
-            output.push(part);
-        }
+    let lower = text.to_ascii_lowercase();
+    if text.contains('@')
+        || lower.contains("authorization")
+        || lower.contains("cookie")
+        || lower.contains("password")
+        || lower.contains("token")
+        || lower.contains("api_key")
+        || lower.contains("api-key")
+        || lower.contains("bearer ")
+    {
+        return "[已排除敏感内容]".to_string();
     }
-    output.join(" ")
+    text.chars()
+        .filter(|character| !character.is_control())
+        .take(512)
+        .collect()
 }
