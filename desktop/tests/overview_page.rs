@@ -702,6 +702,45 @@ fn the_first_read_shows_skeletons_instead_of_a_full_page_spinner(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn usage_metrics_pair_requests_and_tokens_in_a_narrow_window(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-metric-pairs");
+    let (mut window, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+    let handle = window.update(|w, _| {
+        assert_eq!(
+            w.find("usage-requests").bounds().top(),
+            w.find("usage-output").bounds().top()
+        );
+        w.window_handle()
+    });
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(436.), px(1900.)));
+    render(&mut window);
+    window.update(|w, _| {
+        let requests = w.find("usage-requests").bounds();
+        let success = w.find("usage-success").bounds();
+        let input = w.find("usage-input").bounds();
+        let output = w.find("usage-output").bounds();
+        assert_eq!(requests.top(), success.top());
+        assert_eq!(input.top(), output.top());
+        assert!(input.top() > requests.bottom());
+        assert_eq!(requests.left(), input.left());
+        assert_eq!(success.left(), output.left());
+    });
+}
+
+#[gpui_kit::test]
 fn usage_scope_tracks_yesterday_and_excludes_cancelled(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("usage-scope");

@@ -2,7 +2,7 @@ use super::*;
 use gpui_kit::component::chart::PieChart;
 
 impl OverviewPage {
-    pub(super) fn scope_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn scope_panel(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let mut ranges = h_flex().gap_1().flex_wrap();
         for (key, title, range) in [
             ("today", "今天", TimeRange::Today),
@@ -49,7 +49,11 @@ impl OverviewPage {
             });
         }
         let summary = &self.scope;
-        let mut row = h_flex().flex_wrap().gap_3().w_full();
+        let mut row = div()
+            .grid()
+            .grid_cols(if narrow { 2 } else { 4 })
+            .gap_3()
+            .w_full();
         for (id, label, value) in [
             ("usage-requests", "请求总数", &summary.request_total),
             ("usage-success", "成功率", &summary.success_rate),
@@ -58,8 +62,7 @@ impl OverviewPage {
         ] {
             row = row.child(
                 v_flex()
-                    .flex_1()
-                    .min_w(px(106.))
+                    .min_w_0()
                     .gap_1()
                     .child(
                         div()

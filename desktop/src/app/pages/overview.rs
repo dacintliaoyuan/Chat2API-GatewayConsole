@@ -1656,7 +1656,7 @@ impl Render for OverviewPage {
                                 )
                             }),
                     )
-                    .child(self.scope_panel(cx))
+                    .child(self.scope_panel(narrow, cx))
                     .child(
                         SectionCard::new("overview-usage-card", "用量趋势")
                             .header_right(chart_controls)
