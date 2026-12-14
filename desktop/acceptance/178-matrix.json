@@ -384,7 +384,11 @@
       "automation": [
         "settings_page::retention_panel::clearing_one_category_notifies_readers_and_keeps_newer_records",
         "settings_page::retention_panel::duration_changes_are_checked_and_clear_requires_consent",
-        "retention::sanitized_export_excludes_bodies_credentials_and_content_capture"
+        "retention::sanitized_export_excludes_bodies_credentials_and_content_capture",
+        "retention::automatic_cleanup_does_not_ask_to_stop_for_absent_empty_or_recent_stderr",
+        "retention::undated_stderr_uses_the_file_time_and_keeps_post_confirmation_output",
+        "retention::gateway_running_cleans_cooperative_logs_and_reports_stderr_timing",
+        "retention::retention_lock_blocks_a_real_writer_until_cleanup_finishes"
       ],
       "windows": [
         "数据占用、保留与清理"
