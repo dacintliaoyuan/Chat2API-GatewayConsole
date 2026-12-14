@@ -1,0 +1,395 @@
+mod common;
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use chrono::{FixedOffset, TimeZone};
+use common::TempDir;
+use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    px, size, AnyWindowHandle, AppContext as _, Context, Entity, SystemNotificationResponse,
+    TestAppContext, VisualTestContext, Window,
+};
+use serde_json::{json, Value};
+
+use um_desktop::account::LoadOutcome;
+use um_desktop::app::pages::Page;
+use um_desktop::app::services::Services;
+use um_desktop::app::ConsoleApp;
+use um_desktop::config::{
+    self, AccentMode, AutoRefresh, DesktopConfig, LogRange, MotionPreference, RequestResult, Settings,
+    SidebarMode, ThemeMode, TimeRange,
+};
+use um_desktop::gateway::{GatewayState, GatewayStatus, InstancePaths};
+
+#[test]
+fn the_acceptance_matrix_covers_all_41_stories_once() {
+    let matrix: Value =
+        serde_json::from_str(include_str!("../acceptance/178-matrix.json")).expect("验收矩阵 JSON");
+    assert_eq!(matrix["ticket"], 200);
+    assert_eq!(matrix["parent"], 178);
+    assert_eq!(matrix["status"], "not-run");
+    let stories = matrix["stories"].as_array().expect("stories 数组");
+    let ids = stories
+        .iter()
+        .map(|story| story["id"].as_u64().expect("story id") as u8)
+        .collect::<Vec<_>>();
+
+    assert_eq!(ids, (1..=41).collect::<Vec<_>>());
+    for story in stories {
+        assert!(
+            !story["automation"]
+                .as_array()
+                .expect("automation 数组")
+                .is_empty(),
+            "{} 缺少自动化入口",
+            story["id"]
+        );
+        assert!(
+            !story["windows"]
+                .as_array()
+                .expect("windows 数组")
+                .is_empty(),
+            "{} 缺少 Windows 实测项",
+            story["id"]
+        );
+    }
+}
+
+const REQUEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const REQUEST_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn noon_ms() -> i64 {
+    FixedOffset::east_opt(8 * 3600)
+        .expect("北京时间偏移")
+        .with_ymd_and_hms(2026, 12, 10, 12, 0, 0)
+        .single()
+        .expect("固定北京时间")
+        .timestamp_millis()
+}
+
+fn beijing(now: i64, minutes_ago: i64) -> String {
+    FixedOffset::east_opt(8 * 3600)
+        .expect("北京时间偏移")
+        .timestamp_millis_opt(now - minutes_ago * 60_000)
+        .single()
+        .expect("固定时间")
+        .to_rfc3339()
+}
+
+fn ledger_row(at: &str, status: &str, model: &str, request_id: &str) -> Value {
+    json!({
+        "time": at,
+        "service": "chat2api",
+        "model": model,
+        "stream": true,
+        "status": status,
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "cached_input_tokens": 0,
+        "cache_report_status": "reported",
+        "reasoning_tokens": 0,
+        "total_tokens": 15,
+        "estimated": false,
+        "duration_ms": 1000,
+        "first_token_ms": 120,
+        "usage_source": "upstream",
+        "protocol": "chat",
+        "key_id": null,
+        "request_id": request_id,
+        "attribution": "absent"
+    })
+}
+
+fn write_rows(path: &Path, rows: &[Value]) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("创建合成数据目录");
+    }
+    let body = rows
+        .iter()
+        .map(|row| format!("{row}\n"))
+        .collect::<String>();
+    std::fs::write(path, body).expect("写入合成数据");
+}
+
+fn services(dir: &TempDir, config: DesktopConfig) -> Arc<Services> {
+    let paths = InstancePaths::under(dir.path());
+    let status = GatewayStatus {
+        state: GatewayState::Stopped,
+        port: config.model_api_port,
+        base_url: paths.base_url(config.model_api_port),
+        supervision_log: paths.supervision_log.clone(),
+    };
+    let services = Arc::new(Services::new(
+        paths,
+        Some(dir.path().join("desktop.json")),
+        config,
+        LoadOutcome::Missing,
+        Arc::new(Mutex::new(status)),
+        Arc::new(Mutex::new(None)),
+    ));
+    services.set_port(0);
+    services
+}
+
+fn open_console(
+    cx: &mut TestAppContext,
+    services: Arc<Services>,
+) -> (VisualTestContext, Entity<ConsoleApp>) {
+    let mut app = None;
+    let build = |window: &mut Window, cx: &mut Context<Root>| {
+        let entity = cx.new(|cx| ConsoleApp::new(window, cx, services.clone()));
+        app = Some(entity.clone());
+        Root::new(entity, window, cx)
+    };
+    let window = cx.open_window(size(px(1060.), px(1200.)), build);
+    let handle: AnyWindowHandle = window.into();
+    (
+        VisualTestContext::from_window(handle, cx),
+        app.expect("窗口构建 ConsoleApp"),
+    )
+}
+
+fn render(window: &mut VisualTestContext) {
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+}
+
+fn click(window: &mut VisualTestContext, id: &'static str) {
+    window.update(|window, cx| window.click(id, cx));
+    render(window);
+}
+
+fn visible(window: &mut VisualTestContext, id: &'static str) -> bool {
+    window.update(|window, _| window.find(id).visible())
+}
+
+fn label(window: &mut VisualTestContext, id: &'static str) -> Option<String> {
+    window.update(|window, _| window.find(id).label().map(str::to_string))
+}
+
+#[gpui_kit::test]
+fn filtered_export_and_related_logs_preserve_the_request_context(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("acceptance-filtered-export");
+    let config = DesktopConfig {
+        intro_dismissed: true,
+        settings: Settings {
+            request_range: TimeRange::All,
+            ..Settings::default()
+        },
+        ..DesktopConfig::default()
+    };
+    let services = services(&dir, config);
+    let now = noon_ms();
+    write_rows(
+        &services.paths.usage_log,
+        &[
+            ledger_row(
+                &beijing(now, 1),
+                "upstream_unavailable",
+                "fixture-failed",
+                REQUEST_A,
+            ),
+            ledger_row(&beijing(now, 2), "ok", "fixture-ok", REQUEST_B),
+        ],
+    );
+    write_rows(
+        &services.paths.service_log,
+        &[json!({
+            "time": beijing(now, 1),
+            "request_id": REQUEST_A,
+            "event": "fixture-related-log",
+            "protocol": "chat",
+            "final": "upstream_unavailable",
+            "tries": 1
+        })],
+    );
+    let (mut window, app) = open_console(cx, services);
+
+    window.update(|window, cx| {
+        app.update(cx, |app, cx| app.navigate(Page::Requests, window, cx))
+    });
+    render(&mut window);
+    click(&mut window, "requests-result-failed");
+    assert_eq!(
+        label(&mut window, "requests-status").as_deref(),
+        Some("本页 1 条")
+    );
+
+    click(&mut window, "requests-export");
+    render(&mut window);
+    let export = dir.path().join("instance/exports/requests.csv");
+    let csv = std::fs::read_to_string(&export).expect("读取筛选导出");
+    assert!(csv.contains(REQUEST_A), "{csv}");
+    assert!(csv.contains("fixture-failed"), "{csv}");
+    assert!(!csv.contains(REQUEST_B), "导出混入未筛选请求：{csv}");
+    assert!(!csv.contains("fixture-ok"), "导出混入成功请求：{csv}");
+    assert!(label(&mut window, "requests-notice")
+        .unwrap_or_default()
+        .contains("已导出当前筛选 1 条请求"));
+
+    click(&mut window, "requests-row-0");
+    render(&mut window);
+    assert!(visible(&mut window, "requests-drawer"));
+    click(&mut window, "request-related-logs");
+    render(&mut window);
+    assert_eq!(window.update(|_, cx| app.read(cx).page()), Page::Logs);
+    assert!(visible(&mut window, "page-logs-history"));
+
+    window.update(|window, cx| window.press("alt-left", cx));
+    render(&mut window);
+    assert_eq!(window.update(|_, cx| app.read(cx).page()), Page::Requests);
+    assert!(visible(&mut window, "requests-drawer"));
+}
+
+#[gpui_kit::test]
+fn a_cleaned_request_notification_returns_to_logs_without_an_unrelated_drawer(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("acceptance-cleaned-notification");
+    let config = DesktopConfig {
+        intro_dismissed: true,
+        settings: Settings {
+            request_range: TimeRange::All,
+            ..Settings::default()
+        },
+        ..DesktopConfig::default()
+    };
+    let services = services(&dir, config);
+    let now = noon_ms();
+    write_rows(
+        &services.paths.usage_log,
+        &[ledger_row(
+            &beijing(now, 1),
+            "ok",
+            "fixture-unrelated",
+            REQUEST_B,
+        )],
+    );
+    write_rows(
+        &services.paths.service_log,
+        &[json!({
+            "time": beijing(now, 1),
+            "request_id": REQUEST_A,
+            "event": "fixture-cleaned-request",
+            "protocol": "chat",
+            "final": "upstream_unavailable",
+            "tries": 1
+        })],
+    );
+    let (mut window, app) = open_console(cx, services);
+    window.update(|window, cx| {
+        app.update(cx, |app, cx| app.navigate(Page::Logs, window, cx))
+    });
+    render(&mut window);
+    assert!(visible(&mut window, "page-logs-live"));
+
+    window
+        .cx
+        .simulate_system_notification_response(SystemNotificationResponse {
+            tag: format!("request_failed:{REQUEST_A}").into(),
+            action_id: None,
+        });
+    render(&mut window);
+    assert_eq!(window.update(|_, cx| app.read(cx).page()), Page::Requests);
+    assert!(label(&mut window, "requests-notice")
+        .unwrap_or_default()
+        .contains("未找到"));
+    window.update(|window, _| {
+        assert!(
+            window
+                .try_find("requests-drawer")
+                .is_none_or(|drawer| !drawer.visible()),
+            "清理后的请求不能打开无关详情抽屉"
+        )
+    });
+
+    window.update(|window, cx| window.press("alt-left", cx));
+    render(&mut window);
+    assert_eq!(window.update(|_, cx| app.read(cx).page()), Page::Logs);
+    assert!(visible(&mut window, "page-logs-live"));
+}
+
+#[test]
+fn ordinary_config_migration_keeps_preferences_and_omits_login_material() {
+    let dir = TempDir::new("acceptance-config-migration");
+    let path = dir.path().join("Chat2API/desktop.json");
+    let source = json!({
+        "version": 2,
+        "model_api_port": 8123,
+        "intro_dismissed": true,
+        "theme": "dark",
+        "compact": true,
+        "zoom_percent": 125,
+        "auto_refresh": 30,
+        "usage_range": "7d",
+        "request_range": "all",
+        "request_result": "failed",
+        "request_search": "fixture-search",
+        "log_range": "30d",
+        "log_level": ["error", "warn"],
+        "log_keyword": "fixture-log",
+        "sidebar": "icons",
+        "reduced_motion": "reduced",
+        "reduce_transparency": true,
+        "accent": "system",
+        "launch_at_login": true,
+        "notifications": {"enabled": true, "duo": false},
+        "gateway_limits": {
+            "concurrency": 3,
+            "queue": 6,
+            "first": 11,
+            "silence": 30,
+            "total": 60
+        },
+        "auto_recovery": false,
+        "account": "fixture-account@example.invalid",
+        "password": "fixture-password",
+        "credentials": {"account": "fixture-account@example.invalid"},
+        "token": "fixture-token",
+        "profile": "fixture-profile"
+    })
+    .to_string();
+
+    let config = config::parse_config(&source).expect("普通设置可迁移");
+    assert_eq!(config.model_api_port, 8123);
+    assert_eq!(config.theme, ThemeMode::Dark);
+    assert!(config.settings.compact);
+    assert_eq!(config.settings.zoom.percent(), 125);
+    assert_eq!(config.settings.auto_refresh, AutoRefresh::Thirty);
+    assert_eq!(config.settings.usage_range, TimeRange::Week);
+    assert_eq!(config.settings.request_range, TimeRange::All);
+    assert_eq!(config.settings.request_result, RequestResult::Failed);
+    assert_eq!(config.settings.log_range, LogRange::Month);
+    assert_eq!(config.settings.sidebar, SidebarMode::IconsOnly);
+    assert_eq!(
+        config.settings.reduced_motion,
+        MotionPreference::Reduced
+    );
+    assert_eq!(config.settings.accent, AccentMode::System);
+    assert_eq!(config.settings.gateway_limits.total, 60);
+
+    config::save_to(&path, &config).expect("保存迁移后的普通设置");
+    let saved = std::fs::read_to_string(&path).expect("读取迁移后的普通设置");
+    let saved_json: Value = serde_json::from_str(&saved).expect("迁移结果 JSON");
+    for key in ["account", "password", "credentials", "token", "profile"] {
+        assert!(
+            saved_json.get(key).is_none(),
+            "普通设置迁移不得写入登录资料字段 {key}: {saved}"
+        );
+    }
+    for secret in [
+        "fixture-account@example.invalid",
+        "fixture-password",
+        "fixture-token",
+        "fixture-profile",
+    ] {
+        assert!(
+            !saved.contains(secret),
+            "普通设置迁移泄漏登录资料 {secret}: {saved}"
+        );
+    }
+}
