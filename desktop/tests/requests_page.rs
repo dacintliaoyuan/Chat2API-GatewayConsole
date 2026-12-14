@@ -720,6 +720,36 @@ fn diagnostics_retry_filter_includes_successful_retries_across_pages(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn narrow_diagnostics_keep_per_model_readings_under_their_own_label(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-narrow-analysis");
+    let data = sources(&dir);
+    write_rows(
+        &data.ledger,
+        &[ledger_row(
+            &beijing(noon_ms(), 1),
+            "model-a",
+            "ok",
+            REQUEST_A,
+        )],
+    );
+    let (mut window, page, handle) = open_page(cx, services(&dir), data);
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(540.), px(1600.)));
+    refresh(&mut window, &page);
+    window.update(|w, _| {
+        let row = w.find("requests-model-speed-0");
+        let values = w.find("requests-model-readings-0");
+        assert!(values.bounds().top() > row.bounds().top());
+        assert!(values.bounds().right() <= row.bounds().right());
+        let label = values.label().unwrap();
+        assert!(label.contains("请求 1") && label.contains("输出 5 Token"));
+        assert!(label.contains("首字耗时") && label.contains("整次平均"));
+    });
+}
+
+#[gpui_kit::test]
 fn diagnostics_metrics_cover_the_whole_filter_and_ignore_missing_durations(
     cx: &mut TestAppContext,
 ) {
