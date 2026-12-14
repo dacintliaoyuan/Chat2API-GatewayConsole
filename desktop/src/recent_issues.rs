@@ -36,8 +36,16 @@ pub struct IssueRow {
     /// The request-page query 查看证据 applies; `None` when the evidence is not
     /// on the request page.
     pub evidence: Option<IssueQuery>,
-    /// Why 查看证据 is disabled; empty when `evidence` is `Some`.
+    /// 网关在不同进程中可能复用轮次号，完整记录还须匹配运行编号。
+    pub login: Option<LoginEvidence>,
+    /// 无法直接定位时说明查看位置。
     pub evidence_note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginEvidence {
+    pub round: u64,
+    pub key: String,
 }
 
 /// One read of the recent-issues card.
@@ -260,6 +268,7 @@ impl IssueRow {
                 result,
                 window: TimeRange::Today,
             }),
+            login: None,
             evidence_note: String::new(),
         }
     }
@@ -271,6 +280,7 @@ impl IssueRow {
             detail,
             tone: Tone::Bad,
             evidence: None,
+            login: None,
             evidence_note,
         }
     }
@@ -398,7 +408,7 @@ fn login_issue(login: &LoginRounds, rows: &mut Vec<IssueRow>, failures: &mut Vec
     };
     let mut failed = 0i64;
     let mut manual = 0i64;
-    let mut latest: Option<(f64, String)> = None;
+    let mut latest: Option<(i64, String, &Value)> = None;
     for round in rounds {
         let outcome = round.get("outcome").and_then(Value::as_str);
         let state = round.get("state").and_then(Value::as_str).unwrap_or("");
@@ -425,13 +435,9 @@ fn login_issue(login: &LoginRounds, rows: &mut Vec<IssueRow>, failures: &mut Vec
             _ => false,
         };
         if counted {
-            let started = round
-                .get("startedAt")
-                .and_then(Value::as_i64)
-                .map(|millis| millis as f64 / 1000.0)
-                .unwrap_or(0.0);
-            if latest.as_ref().is_none_or(|(known, _)| started > *known) {
-                latest = Some((started, login_round_label(outcome, state, round)));
+            let started = round.get("startedAt").and_then(Value::as_i64).unwrap_or(0);
+            if latest.as_ref().is_none_or(|(known, _, _)| started > *known) {
+                latest = Some((started, login_round_label(outcome, state, round), round));
             }
         }
     }
@@ -445,15 +451,23 @@ fn login_issue(login: &LoginRounds, rows: &mut Vec<IssueRow>, failures: &mut Vec
     if manual > 0 {
         parts.push(format!("人工接管 {manual} 轮"));
     }
-    if let Some((_, label)) = latest {
+    let login = latest.and_then(|(_, label, record)| {
         parts.push(format!("最近 {label}"));
-    }
+        let round = record.get("round")?.as_u64()?;
+        let run = record.get("runId")?.as_str()?.trim();
+        let key = format!("{run}:{round}");
+        if run.is_empty() || record.get("key")?.as_str()? != key {
+            return None;
+        }
+        Some(LoginEvidence { round, key })
+    });
     rows.push(IssueRow {
         title: "登录失败或人工接管".to_string(),
         count: format!("{} 轮", failed + manual),
         detail: parts.join(" · "),
         tone: Tone::Warn,
         evidence: None,
+        login,
         evidence_note: "在「运行日志」的「UM 登录轮次」中查看".to_string(),
     });
 }
@@ -511,6 +525,7 @@ fn service_issue(
             detail: service.gateway_detail.clone(),
             tone: Tone::Bad,
             evidence: None,
+            login: None,
             evidence_note: "证据不在请求页：本机网关状态在网关卡与维护菜单".to_string(),
         });
         return;
@@ -533,6 +548,7 @@ fn service_issue(
         detail: service.detail.clone(),
         tone: service.tone,
         evidence: None,
+        login: None,
         evidence_note: "证据不在请求页：服务状态在总览服务卡与维护菜单".to_string(),
     });
 }
@@ -610,6 +626,7 @@ fn catalog_test_issue(
             Tone::Bad
         },
         evidence: None,
+        login: None,
         evidence_note: "在「模型目录」中查看目录和上下文探测结果".to_string(),
     });
 }
