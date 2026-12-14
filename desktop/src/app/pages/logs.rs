@@ -170,6 +170,7 @@ struct HistoryState {
 }
 
 struct RoundsState {
+    target_key: Option<String>,
     query: LoginRoundsQuery,
     view: Option<LoginRoundsView>,
     loading: bool,
@@ -253,6 +254,7 @@ impl LogsPage {
                 retry_cursor: None,
             },
             rounds: RoundsState {
+                target_key: None,
                 query: LoginRoundsQuery::default(),
                 view: None,
                 loading: false,
@@ -385,9 +387,10 @@ impl LogsPage {
                 self.history.query.levels = LogLevels::from_flags(true, true, true, true);
                 self.set_tab(LogsTab::History, cx);
             }
-            Target::Login(round) => {
+            Target::Login { round, key } => {
+                self.rounds.target_key = key;
                 self.rounds.query = LoginRoundsQuery {
-                    round,
+                    round: round.to_string(),
                     q: String::new(),
                 };
                 self.set_tab(LogsTab::LoginRounds, cx);
@@ -605,6 +608,9 @@ impl LogsPage {
         if self.rounds.query == query {
             return;
         }
+        self.rounds.target_key = None;
+        self.expanded_round = None;
+        self.rounds.view = None;
         self.rounds.query = query;
         self.load_rounds(cx);
     }
@@ -841,9 +847,11 @@ impl LogsPage {
     }
 
     fn load_rounds(&mut self, cx: &mut Context<Self>) {
+        self.rounds.epoch = self.rounds.epoch.wrapping_add(1);
         let token = match self.services.control_token() {
             Ok(token) => token,
             Err(reason) => {
+                self.rounds.loading = false;
                 self.rounds.view = Some(LoginRoundsView::failed(reason));
                 cx.notify();
                 return;
@@ -852,7 +860,6 @@ impl LogsPage {
         let api = Arc::clone(&self.sources.login_rounds);
         let base = self.services.base_url();
         let query = self.rounds.query.clone();
-        self.rounds.epoch = self.rounds.epoch.wrapping_add(1);
         let epoch = self.rounds.epoch;
         self.rounds.loading = true;
         cx.notify();
@@ -866,11 +873,31 @@ impl LogsPage {
         .detach();
     }
 
-    fn finish_rounds(&mut self, epoch: u64, view: LoginRoundsView, cx: &mut Context<Self>) {
+    fn finish_rounds(&mut self, epoch: u64, mut view: LoginRoundsView, cx: &mut Context<Self>) {
         if epoch != self.rounds.epoch {
             return;
         }
         self.rounds.loading = false;
+        if let (Some(key), LoginRoundsView::Loaded(page)) = (&self.rounds.target_key, &mut view) {
+            // 同一轮号可能属于另一轮网关进程。只展示原始证据，清理后不得替换。
+            page.rows.retain(|row| &row.key == key);
+            page.scope.clear();
+            page.table_visible = !page.rows.is_empty();
+            if page.table_visible {
+                self.expanded_round = Some(key.clone());
+                page.status = "已定位对应的 UM 登录轮次".into();
+            } else {
+                self.expanded_round = None;
+                page.status = "未找到对应的 UM 登录轮次".into();
+                page.tone = Tone::Warn;
+                page.empty_text = if page.truncated {
+                    "本页未找到目标记录，查询结果已达上限。"
+                } else {
+                    "原记录可能已清理。更改筛选可查看其他轮次。"
+                }
+                .into();
+            }
+        }
         self.rounds.view = Some(view);
         cx.notify();
     }

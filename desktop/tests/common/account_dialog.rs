@@ -387,3 +387,61 @@ fn banner_recovery_saves_the_verified_update_and_returns_to_the_original_page(
         assert_eq!(app.read(cx).page(), Page::Help);
     });
 }
+
+#[gpui_kit::test]
+fn recent_login_opens_the_exact_run_and_never_substitutes_a_reused_number(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("login-evidence");
+    let upstream = Upstream::start();
+    let svc = services(&dir, LoadOutcome::Missing);
+    {
+        let mut config = svc.config.lock().unwrap();
+        config.settings.auto_refresh = um_desktop::config::AutoRefresh::Off;
+        config.retention.login_round_days = None;
+    }
+    let _server = upstream.gateway(&svc, Arc::new(Edge::default()), Duration::from_secs(20));
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00+08:00")
+        .unwrap()
+        .timestamp();
+    let record = |run: &str, age: i64, result: &str| {
+        serde_json::json!({
+            "run_id": run, "round": 7, "state": "completed", "outcome": result,
+            "started_epoch": now - age, "ended_epoch": now - age + 1
+        })
+    };
+    // 同一轮号在重启后可复用。最新的一轮成功，不是总览里的失败证据。
+    let newer = record("other-run", 2, "restored");
+    let target = record("issue-run", 6, "rejected");
+    std::fs::write(&svc.paths.login_history, format!("{target}\n{newer}\n")).unwrap();
+    let (mut window, app, _) = open_window(cx, svc.clone(), size(px(1060.), px(2000.)));
+    window.cx.run_until_parked();
+    window.update(|_, cx| app.update(cx, |app, cx| app.refresh_overview_at(now * 1000, cx)));
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("overview-issue-login").is_some());
+        w.click("overview-issue-login", cx);
+    });
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(app.read(cx).page(), Page::Logs);
+        assert!(w.try_find("logs-rounds-detail-issue-run:7").is_some());
+        assert!(w.try_find("logs-rounds-row-other-run:7").is_none());
+        w.click("evidence-back", cx);
+    });
+    window.cx.run_until_parked();
+    std::fs::write(&svc.paths.login_history, format!("{newer}\n")).unwrap();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(app.read(cx).page(), Page::Overview);
+        w.click("overview-issue-login", cx);
+    });
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("logs-rounds-empty").is_some());
+        assert!(w.try_find("logs-rounds-row-other-run:7").is_none());
+        assert!(w.try_find("logs-rounds-detail-issue-run:7").is_none());
+    });
+}

@@ -53,7 +53,7 @@ use crate::usage::{
     read_scoped_requests, scoped_usage, Coverage, Range, RequestSource, RequestSummary, UsageView,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageEvent {
     /// The first-open 「配置账号」 entry asks the shell for the settings page.
     ConfigureAccount,
@@ -61,6 +61,7 @@ pub enum PageEvent {
     AccountChanged,
     /// The recent-issues 「查看证据」 entry asks for the request page.
     OpenRequests(RequestPreset),
+    OpenLogin(crate::recent_issues::LoginEvidence),
 }
 
 impl EventEmitter<PageEvent> for OverviewPage {}
@@ -1111,6 +1112,15 @@ fn issue_row(
                             }));
                         })),
                 ),
+        );
+    } else if let Some(login) = row.login.clone() {
+        card = card.child(
+            Button::new("overview-issue-login")
+                .compact()
+                .label("查看登录记录")
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(PageEvent::OpenLogin(login.clone()));
+                })),
         );
     } else if !row.evidence_note.is_empty() {
         card = card.child(

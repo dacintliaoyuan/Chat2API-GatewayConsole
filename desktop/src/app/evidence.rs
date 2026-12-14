@@ -5,7 +5,7 @@ pub(crate) enum Target {
     Request(String),
     History(String),
     Group(RequestPreset),
-    Login(String),
+    Login { round: u64, key: Option<String> },
 }
 impl EventEmitter<Target> for LogsPage {}
 impl EventEmitter<Target> for RequestsPage {}
@@ -75,7 +75,7 @@ impl ConsoleApp {
                 self.page = Page::Requests;
                 (page.clone().into(), connect(&page, w, cx))
             }
-            Target::History(_) | Target::Login(_) => {
+            Target::History(_) | Target::Login { .. } => {
                 let page = cx.new(|cx| LogsPage::new(cx, self.services.clone()));
                 page.update(cx, |p, cx| p.locate(target, cx));
                 self.page = Page::Logs;

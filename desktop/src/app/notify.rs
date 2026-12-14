@@ -169,7 +169,7 @@ impl ConsoleApp {
                                 tag.split_once(':').and_then(|(_, n)| n.parse::<u64>().ok())
                             {
                                 app.open_evidence(
-                                    evidence::Target::Login(round.to_string()),
+                                    evidence::Target::Login { round, key: None },
                                     w,
                                     cx,
                                 );

@@ -537,7 +537,7 @@ impl ConsoleApp {
                             .label("查看登录记录")
                             .on_click(cx.listener(move |app, _, w, cx| {
                                 app.open_evidence(
-                                    super::evidence::Target::Login(round.to_string()),
+                                    super::evidence::Target::Login { round, key: None },
                                     w,
                                     cx,
                                 )

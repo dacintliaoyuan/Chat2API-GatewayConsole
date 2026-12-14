@@ -172,6 +172,16 @@ impl ConsoleApp {
                 pages::overview::PageEvent::ConfigureAccount => {
                     this.open_login(false, window, cx);
                 }
+                pages::overview::PageEvent::OpenLogin(login) => {
+                    this.open_evidence(
+                        evidence::Target::Login {
+                            round: login.round,
+                            key: Some(login.key.clone()),
+                        },
+                        window,
+                        cx,
+                    );
+                }
                 pages::overview::PageEvent::OpenRequests(preset) => {
                     this.navigate_to_requests(Some(*preset), window, cx);
                 }
