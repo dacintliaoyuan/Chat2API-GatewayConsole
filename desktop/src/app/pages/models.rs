@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::list::{List, ListState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, IconName};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
@@ -57,6 +58,7 @@ impl ModelSources {
 
 pub struct ModelsPage {
     page_scroll: gpui_kit::ScrollHandle,
+    columns_scroll: gpui_kit::ScrollHandle,
     speed: speed::Speed,
     now: fn() -> i64,
     services: Arc<Services>,
@@ -92,6 +94,7 @@ impl ModelsPage {
     pub fn with_clock(services: Arc<Services>, sources: ModelSources, now: fn() -> i64) -> Self {
         Self {
             page_scroll: Default::default(),
+            columns_scroll: Default::default(),
             speed: speed::Speed::load(&services.paths.instance_dir.join("model-speed.jsonl")),
             now,
             services,
@@ -885,6 +888,37 @@ impl Render for ModelsPage {
                 });
             }
         });
+        // A vertical wheel must move the list or page, never the model ID column.
+        // Keep the scrollbar outside the moving content so it stays reachable.
+        let catalog_table = div()
+            .relative()
+            .w_full()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id("models-table-wrap")
+                    .w_full()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.columns_scroll)
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w(crate::app::theme::metric(cx, 790., 790.))
+                            .child(header)
+                            .child(
+                                div()
+                                    .id("models-table")
+                                    .test_support()
+                                    .w_full()
+                                    .h(px(320.))
+                                    .child(
+                                        List::new(&list_state).scrollbar_visible(true).size_full(),
+                                    ),
+                            ),
+                    ),
+            )
+            .horizontal_scrollbar(&self.columns_scroll);
         v_flex()
             .id("page-models")
             .test_support()
@@ -932,6 +966,7 @@ impl Render for ModelsPage {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .track_scroll(&self.page_scroll)
                     .px_4()
                     .py_2()
@@ -1026,30 +1061,7 @@ impl Render for ModelsPage {
                                             .child(catalog_status),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .id("models-table-wrap")
-                                    .w_full()
-                                    .overflow_x_scroll()
-                                    .child(
-                                        v_flex()
-                                            .w_full()
-                                            .min_w(crate::app::theme::metric(cx, 790., 790.))
-                                            .child(header)
-                                            .child(
-                                                div()
-                                                    .id("models-table")
-                                                    .test_support()
-                                                    .w_full()
-                                                    .h(px(320.))
-                                                    .child(
-                                                        List::new(&list_state)
-                                                            .scrollbar_visible(true)
-                                                            .size_full(),
-                                                    ),
-                                            ),
-                                    ),
-                            )
+                            .child(catalog_table)
                             .child(div().text_xs().text_color(muted).child(
                                 "实测下界仅表示已验证的 Token 数，目录声明不代表调用成功。",
                             )),
