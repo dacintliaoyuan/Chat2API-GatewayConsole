@@ -745,6 +745,14 @@ impl Dialog {
                 v_flex()
                     .id("login-dialog")
                     .test_support()
+                    .on_key_down(cx.listener(|app, event: &gpui_kit::KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape"
+                            && app.login.as_ref().is_some_and(|d| d.progress.is_none())
+                        {
+                            app.dismiss_login(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .aria_label(if self.changing {
                         "更换 UM 账号"
                     } else {
