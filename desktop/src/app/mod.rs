@@ -179,6 +179,12 @@ impl ConsoleApp {
         );
         app._subscriptions.push(configure);
         app._subscriptions
+            .push(cx.observe(&models, |this, models, cx| {
+                let issues = models.read(cx).recent_issues();
+                this._overview
+                    .update(cx, |page, cx| page.update_model_issues(issues, cx));
+            }));
+        app._subscriptions
             .push(evidence::connect(&requests, window, cx));
         app._subscriptions
             .push(evidence::connect(&logs, window, cx));

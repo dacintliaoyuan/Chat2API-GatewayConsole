@@ -1071,3 +1071,22 @@ fn removed_request_never_opens_an_unrelated_drawer(cx: &mut TestAppContext) {
     render(&mut win);
     assert_eq!(win.update(|_, cx| app.read(cx).page()), Page::Logs);
 }
+
+#[gpui_kit::test]
+fn recent_issues_use_the_models_page_read_result(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-model-issues");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.set_port(0);
+    services.gateway.lock().unwrap().state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    let (mut window, _app) = open_console(cx, services);
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    // 隔离实例没有管理令牌，模型页会给出实际的读取错误。
+    let status = label(&mut window, "overview-issues-status").unwrap();
+    assert!(status.contains("上下文探测读取失败"), "{status}");
+    assert!(!status.contains("目录/测试读取失败") && !status.contains("尚未读取"));
+}

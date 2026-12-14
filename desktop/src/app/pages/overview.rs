@@ -45,8 +45,8 @@ use crate::overview::{
     read_fault_history, read_overview, status_line, FaultHistory, Overview, Probe, Tone,
 };
 use crate::recent_issues::{
-    read_login_rounds, read_recent_issues, HttpLoginRoundsReader, LoginRounds, LoginRoundsReader,
-    RecentIssues,
+    read_issue_sources, read_login_rounds, HttpLoginRoundsReader, IssueSources, LoginRounds,
+    LoginRoundsReader, ModelIssues,
 };
 use crate::um_service::ServiceView;
 use crate::usage::{
@@ -112,7 +112,7 @@ struct OverviewRead {
     usage: UsageView,
     source: RequestSource,
     scope: RequestSummary,
-    issues: RecentIssues,
+    issues: IssueSources,
     faults: FaultHistory,
 }
 
@@ -142,7 +142,8 @@ pub struct OverviewPage {
     scope: RequestSummary,
     hidden_models: std::collections::HashSet<String>,
     scope_error: Option<String>,
-    issues: Option<RecentIssues>,
+    issues: Option<IssueSources>,
+    model_issues: ModelIssues,
     faults: Option<FaultHistory>,
     range: Range,
     metric: ChartMetric,
@@ -206,6 +207,7 @@ impl OverviewPage {
             hidden_models: Default::default(),
             scope_error: None,
             issues: None,
+            model_issues: ModelIssues::new(None, None),
             faults: None,
             range: Range::Today,
             metric: ChartMetric::Tokens,
@@ -347,8 +349,7 @@ impl OverviewPage {
                         Err(reason) => LoginRounds::Unavailable(reason.clone()),
                     };
                     let service = service_view(&overview);
-                    let issues =
-                        read_recent_issues(&ledger, now, &login, Some(&service), None, None);
+                    let issues = read_issue_sources(&ledger, now, &login, Some(&service));
                     let faults = read_fault_history(&faults_path);
                     OverviewRead {
                         now,
@@ -761,12 +762,11 @@ impl OverviewPage {
         .detach();
     }
 
-    fn evidence_preset(&self, index: usize) -> Option<RequestPreset> {
-        let evidence = self.issues.as_ref()?.rows.get(index)?.evidence?;
-        Some(RequestPreset {
-            result: evidence.result,
-            range: evidence.window,
-        })
+    pub(crate) fn update_model_issues(&mut self, issues: ModelIssues, cx: &mut Context<Self>) {
+        if self.model_issues != issues {
+            self.model_issues = issues;
+            cx.notify();
+        }
     }
 }
 
@@ -1061,7 +1061,6 @@ fn issue_row(
     row: &crate::recent_issues::IssueRow,
     cx: &mut Context<OverviewPage>,
 ) -> AnyElement {
-    let has_evidence = row.evidence.is_some();
     let mut card = v_flex()
         .id(format!("overview-issue-row-{index}"))
         .test_support()
@@ -1095,7 +1094,7 @@ fn issue_row(
                 .text_color(cx.theme().muted_foreground)
                 .child(row.detail.clone()),
         );
-    if has_evidence {
+    if let Some(evidence) = row.evidence {
         card = card.child(
             div()
                 .id(format!("overview-issue-evidence-{index}"))
@@ -1105,10 +1104,11 @@ fn issue_row(
                     Button::new(format!("overview-issue-evidence-{index}-button"))
                         .compact()
                         .label("查看证据")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(preset) = this.evidence_preset(index) {
-                                cx.emit(PageEvent::OpenRequests(preset));
-                            }
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(PageEvent::OpenRequests(RequestPreset {
+                                result: evidence.result,
+                                range: evidence.window,
+                            }));
                         })),
                 ),
         );
@@ -1238,7 +1238,10 @@ impl Render for OverviewPage {
                     .then(|| usage_chart::placeholder(self.metric))
             });
 
-        let issues = self.issues.as_ref();
+        let issues = self
+            .issues
+            .as_ref()
+            .map(|i| i.summarize(&self.model_issues));
         let faults = self.faults.as_ref();
 
         let mono = cx.theme().mono_font_family.clone();
