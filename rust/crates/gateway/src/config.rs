@@ -406,6 +406,10 @@ pub struct GatewayConfig {
     /// A separately supervised, loopback-only desktop instance.
     pub desktop_instance: bool,
     pub desktop_limits: Option<DesktopLimits>,
+    /// Per-instance temporary visible-text capture root.
+    pub capture_dir: Option<PathBuf>,
+    /// Maximum is 720 hours.
+    pub capture_retention_hours: u32,
     /// The broker instance key file; `None` disables the instance channel.
     pub instance_key_file: Option<PathBuf>,
     /// The instance-channel AF_UNIX socket path prefix.
@@ -477,6 +481,8 @@ impl Default for GatewayConfig {
             run_mode: RunMode::Gateway,
             desktop_instance: false,
             desktop_limits: None,
+            capture_dir: None,
+            capture_retention_hours: crate::capture::DEFAULT_CAPTURE_RETENTION_HOURS,
             instance_key_file: None,
             instance_pipe_prefix: None,
             registration_file: None,
@@ -752,6 +758,21 @@ impl GatewayConfig {
 
     /// Fail closed before binding a socket.
     pub fn validate_bind_policy(&self) -> Result<(), ConfigError> {
+        if self.capture_dir.is_some()
+            && (!self.desktop_instance || self.role != Role::Local || self.run_mode != RunMode::Gateway)
+        {
+            return Err(ConfigError(
+                "capture directory requires the local desktop gateway".into(),
+            ));
+        }
+        if self.capture_retention_hours == 0
+            || self.capture_retention_hours > crate::capture::MAX_CAPTURE_RETENTION_HOURS
+        {
+            return Err(ConfigError(format!(
+                "capture retention must be 1-{} hours",
+                crate::capture::MAX_CAPTURE_RETENTION_HOURS
+            )));
+        }
         if let Some(limits) = self.desktop_limits {
             if !self.desktop_instance || self.role != Role::Local || self.run_mode != RunMode::Gateway {
                 return Err(ConfigError("desktop limits require the local desktop gateway".into()));

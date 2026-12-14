@@ -684,7 +684,13 @@ fn forward_stream_inner(
         }
         if outcome.committed {
             if !outcome.status.is_success() {
-                write_stream_error(stream, outcome.status, &outcome, context.http_request_id);
+                write_stream_error(
+                    stream,
+                    outcome.status,
+                    &outcome,
+                    context.http_request_id,
+                    context,
+                );
             }
         } else if !outcome.status.is_success() {
             record_stream_usage(context, &outcome);
@@ -987,8 +993,12 @@ fn process_event(
         if !state.saw_finish_reason {
             return EventAction::Stop(StreamStatus::UpstreamMissingFinishReason);
         }
-        if state.committed && write_chunk(stream, &raw).is_err() {
-            return EventAction::Stop(StreamStatus::ClientDisconnected);
+        if state.committed {
+            if write_chunk(stream, &raw).is_err() {
+                context.dispatch.capture_write_failed();
+                return EventAction::Stop(StreamStatus::ClientDisconnected);
+            }
+            context.dispatch.capture_stream_event(&raw);
         }
         return EventAction::Stop(StreamStatus::Ok);
     }
@@ -997,8 +1007,10 @@ fn process_event(
             return EventAction::Stop(StreamStatus::ClientDisconnected);
         }
         if write_chunk(stream, &raw).is_err() {
+            context.dispatch.capture_write_failed();
             return EventAction::Stop(StreamStatus::ClientDisconnected);
         }
+        context.dispatch.capture_stream_event(&raw);
         if has_output {
             state.output.observe(context.started_at);
         }
@@ -1006,8 +1018,10 @@ fn process_event(
     }
     if state.committed {
         if write_chunk(stream, &raw).is_err() {
+            context.dispatch.capture_write_failed();
             return EventAction::Stop(StreamStatus::ClientDisconnected);
         }
+        context.dispatch.capture_stream_event(&raw);
     } else {
         state.staged.extend_from_slice(&raw);
         if state.staged.len() > PRELUDE_MAX_BYTES {
@@ -1032,12 +1046,15 @@ fn commit(stream: &mut TcpStream, context: &ChatContext<'_, '_>, state: &mut Sse
         headers.push(("Access-Control-Allow-Origin".to_string(), origin.clone()));
     }
     if write_response_head(stream, 200, &headers).is_err() {
+        context.dispatch.capture_write_failed();
         return false;
     }
     let staged = std::mem::take(&mut state.staged);
     if write_chunk(stream, &staged).is_err() {
+        context.dispatch.capture_write_failed();
         return false;
     }
+    context.dispatch.capture_stream_event(&staged);
     true
 }
 
@@ -1106,6 +1123,7 @@ fn write_stream_error(
     status: StreamStatus,
     outcome: &StreamOutcome,
     request_id: &str,
+    context: &ChatContext<'_, '_>,
 ) {
     let payload = json!({"error": GatewayError::new(502, status.message(), status.reason())
         .with_detail(stream_error_detail(outcome, request_id))
@@ -1115,7 +1133,9 @@ fn write_stream_error(
     event.extend_from_slice(b"data: ");
     event.extend_from_slice(&raw);
     event.extend_from_slice(b"\n\n");
-    let _ = write_chunk(stream, &event);
+    if write_chunk(stream, &event).is_err() {
+        context.dispatch.capture_write_failed();
+    }
 }
 
 fn stream_error_detail(outcome: &StreamOutcome, request_id: &str) -> Value {
