@@ -27,6 +27,7 @@ use std::{
 pub(super) struct Dialog {
     opened: std::time::Instant,
     first: bool,
+    recovering: bool,
     changing: bool,
     progress: Option<String>,
     saving: bool,
@@ -83,6 +84,7 @@ impl ConsoleApp {
         self.login = Some(Dialog {
             opened: std::time::Instant::now(),
             first,
+            recovering: false,
             changing: false,
             progress: None,
             saving: false,
@@ -96,6 +98,22 @@ impl ConsoleApp {
             _subscriptions: subscriptions,
         });
         cx.notify();
+    }
+
+    pub(super) fn open_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.login.is_some() {
+            return;
+        }
+        let resume = self.auth_status.as_ref().is_some_and(|auth| {
+            account::manual_takeover_status(auth) && !auth.needs_credential_update()
+        });
+        self.open_login(false, window, cx);
+        if let Some(dialog) = self.login.as_mut() {
+            dialog.recovering = true;
+        }
+        if resume {
+            self.run_login(None, cx);
+        }
     }
 
     fn saved_name(&self) -> Option<String> {
@@ -452,9 +470,12 @@ impl ConsoleApp {
         self.login_result = Some(message);
         self.auth_status = Some(status);
         self.signed_in = true;
+        let recovering = self.login.as_ref().is_some_and(|dialog| dialog.recovering);
         self.dismiss_login(cx);
         self._overview.update(cx, |page, cx| page.refresh_now(cx));
-        self.set_page_inner(Page::Overview, cx);
+        if !recovering {
+            self.set_page_inner(Page::Overview, cx);
+        }
     }
 
     pub(super) fn login_banner(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
@@ -463,21 +484,14 @@ impl ConsoleApp {
             return None;
         }
         let manual = account::manual_takeover_status(auth);
-        let update = matches!(
-            auth.manual_reason.as_deref(),
-            Some(
-                "umpass_account_mismatch"
-                    | "umpass_credentials_rejected"
-                    | "umpass_password_rejected"
-            )
-        );
+        let update = auth.needs_credential_update();
         let (message, action) = match auth.state {
             AuthState::Valid => return None,
             _ if auth.manual_reason.as_deref() == Some("duo_prompt_waiting") => (
                 "请在手机上确认 Duo 推送，确认后将自动继续".to_string(),
                 None,
             ),
-            _ if manual => (
+            _ if manual || update => (
                 auth.manual_reason_label()
                     .unwrap_or_else(|| "需要本人完成登录".into()),
                 Some(if update {
@@ -529,10 +543,7 @@ impl ConsoleApp {
                             .compact()
                             .label(label)
                             .on_click(cx.listener(move |app, _, window, cx| {
-                                app.open_login(false, window, cx);
-                                if manual && !update {
-                                    app.run_login(None, cx);
-                                }
+                                app.open_recovery(window, cx);
                             })),
                     )
                 })

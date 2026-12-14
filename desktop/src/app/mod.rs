@@ -700,18 +700,7 @@ impl ConsoleApp {
                         window.activate_window();
                         match flag {
                             crate::tray::SETTINGS => app.set_page_inner(Page::Settings, cx),
-                            crate::tray::LOGIN => {
-                                if app.login.is_none() {
-                                    let manual = app
-                                        .auth_status
-                                        .as_ref()
-                                        .is_some_and(crate::account::manual_takeover_status);
-                                    app.open_login(false, window, cx);
-                                    if manual {
-                                        app.run_login(None, cx);
-                                    }
-                                }
-                            }
+                            crate::tray::LOGIN => app.open_recovery(window, cx),
                             _ => {
                                 app.set_page_inner(Page::Overview, cx);
                                 let action = match flag {
