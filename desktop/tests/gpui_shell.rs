@@ -527,6 +527,13 @@ fn changing_account_opens_an_empty_isolated_form_and_cancel_keeps_a(cx: &mut Tes
         assert!(w.find("login-account-error").visible());
         w.click("login-close", cx);
         assert_eq!(w.find("sidebar-account").label(), Some("alpha，已登录"));
+        w.click("sidebar-account", cx);
+        w.click("account-change", cx);
+        w.render_frame(cx);
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("login-dialog").is_none());
+        assert_eq!(w.find("sidebar-account").label(), Some("alpha，已登录"));
     });
 }
 
