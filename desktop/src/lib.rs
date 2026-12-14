@@ -10,6 +10,7 @@ pub mod access_info;
 pub mod account;
 pub mod app;
 pub mod clipboard;
+pub mod capture;
 pub mod config;
 pub mod dwm;
 pub mod gateway;
