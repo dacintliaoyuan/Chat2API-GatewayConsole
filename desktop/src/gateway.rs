@@ -1603,11 +1603,18 @@ impl GatewaySupervisor {
         if let Some(parent) = self.paths.supervision_log.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.paths.supervision_log)
-            .and_then(|mut file| file.write_all(text.as_bytes()));
+        let _ = um_gateway::retention_lock::RetentionLock::acquire(&self.paths.supervision_log)
+            .and_then(|_lock| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.paths.supervision_log)
+                    .map_err(|error| format!("{error}"))
+                    .and_then(|mut file| {
+                        file.write_all(text.as_bytes())
+                            .map_err(|error| format!("{error}"))
+                    })
+            });
     }
 }
 

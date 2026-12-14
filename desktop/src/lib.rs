@@ -25,6 +25,7 @@ pub mod models;
 pub mod overview;
 pub mod port_audit;
 pub mod recent_issues;
+pub mod retention;
 pub mod shell;
 pub mod tail;
 pub mod tray;

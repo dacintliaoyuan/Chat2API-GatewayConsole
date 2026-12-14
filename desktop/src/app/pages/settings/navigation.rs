@@ -67,6 +67,11 @@ impl SettingsPage {
                     .accessibility_label(title)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.navigation.active = Some(category);
+                        if category == Data {
+                            this.refresh_inventory(cx);
+                        } else {
+                            this.cancel_purge();
+                        }
                         if narrow {
                             this.navigation.back.focus(window, cx);
                         }
@@ -145,6 +150,7 @@ impl SettingsPage {
     }
 
     fn back_to_categories(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_purge();
         if let Some(category) = self.navigation.active.take() {
             self.navigation.buttons[category as usize].focus(window, cx);
             cx.notify();

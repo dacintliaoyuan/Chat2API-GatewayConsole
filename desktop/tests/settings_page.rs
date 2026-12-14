@@ -6,6 +6,8 @@
 //! config files live under a temp directory.
 
 mod common;
+#[path="common/retention_panel.rs"]
+mod retention_panel;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

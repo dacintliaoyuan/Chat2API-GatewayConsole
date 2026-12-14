@@ -37,6 +37,8 @@ use um_desktop::gateway::{
 #[cfg(windows)]
 use um_desktop::instance::{self, InstanceError};
 #[cfg(windows)]
+use um_desktop::retention::RetentionCategory;
+#[cfg(windows)]
 use um_desktop::{tray, window_icon};
 
 #[cfg(windows)]
@@ -136,6 +138,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(ThreadSleeper),
     );
     supervisor.set_limits(loaded_config.settings.gateway_limits);
+    supervisor.set_capture_retention_hours(loaded_config.retention.content_capture_hours);
     if let LoadOutcome::Loaded(credentials) = &saved_credentials {
         supervisor.set_credentials(Some(credentials.clone()));
     }
@@ -154,15 +157,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let status = Arc::clone(&gateway_status);
         let paths = paths.clone();
         let capture_startup = Arc::clone(&capture_startup);
+        let settings_path = config_path.clone();
+        let hours = loaded_config.retention.content_capture_hours;
         std::thread::spawn(move || {
-            let next = {
-                let mut guard = supervisor
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard
-                    .as_mut()
-                    .map(|supervisor| supervisor.start_or_attach())
-            };
+            // Keep the startup check ordered with later port or retention changes.
+            let mut guard = supervisor.lock().unwrap_or_else(|p| p.into_inner());
+            let next = guard
+                .as_mut()
+                .map(|supervisor| supervisor.start_or_attach());
             if let Some(next) = next {
                 let attached = matches!(
                     next.state,
@@ -176,11 +178,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if attached {
                     match gateway::load_control_token(&paths.control_token) {
                         Ok(token) => {
-                            CaptureClient::new(
+                            let client = CaptureClient::new(
                                 paths.base_url(loaded_config.model_api_port),
                                 token,
-                            )
-                            .reconcile_startup(&capture_startup);
+                            );
+                            let valid = settings_path
+                                .as_deref()
+                                .is_some_and(|path| config::write_blocker(path).is_none());
+                            client
+                                .reconcile_with_retention(&capture_startup, valid.then_some(hours));
                         }
                         Err(reason) => capture_startup.mark_unknown(reason),
                     }
@@ -198,6 +204,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&supervisor),
         capture_startup,
     ));
+
+    {
+        let retention = Arc::clone(&services);
+        std::thread::spawn(move || {
+            if let Err(error) = retention.cleanup_retention_at(
+                chrono::Utc::now().timestamp_millis(),
+                &RetentionCategory::ALL,
+                false,
+            ) {
+                eprintln!("um-desktop: 启动自动清理失败：{error}");
+            }
+        });
+    }
 
     let window_background = theme::window_background(loaded_config.settings.reduce_transparency);
     let services = Arc::clone(&services);

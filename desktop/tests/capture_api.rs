@@ -933,3 +933,24 @@ fn capture_only_belongs_to_the_local_desktop_and_tracks_accepted_model_calls() {
     capture.stop().unwrap();
     assert!(capture.status().unwrap().records.is_empty());
 }
+
+#[test]
+fn attached_gateway_ends_the_old_recording_before_the_saved_retention_is_applied() {
+    let dir = TempDir::new("capture-reconnect-retention");
+    let upstream = Upstream::start(json!({}));
+    let server = start_gateway(upstream.addr, &dir);
+    let old = client(&server, INSTANCE_A);
+    old.start(5).unwrap();
+    assert!(old.state().unwrap().active);
+    let attached = client(&server, INSTANCE_B);
+    let startup = CaptureStartup::new();
+    attached.reconcile_with_retention(&startup, Some(48));
+    let CaptureStartupState::Ready(state) = startup.state() else {
+        panic!("重连后应有明确的正文状态")
+    };
+    assert!(!state.active);
+    assert_eq!(state.retention_hours, 48);
+    assert!(!attached.state().unwrap().active);
+    attached.reconcile_with_retention(&startup, None);
+    assert_eq!(attached.state().unwrap().retention_hours, 48);
+}

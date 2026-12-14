@@ -56,6 +56,7 @@ impl GatewaySupervisor {
         drain: &Drain,
         preview: bool,
         cancelled: &std::sync::atomic::AtomicBool,
+        before_commit: impl FnOnce() -> Result<(), String>,
     ) -> Result<usize, String> {
         let send = |action| {
             self.http
@@ -66,24 +67,30 @@ impl GatewaySupervisor {
             cancel()?;
             return Err("网关端口已变更，已取消维护".into());
         }
-        let result = send(DrainAction::Wait);
-        if cancelled.load(std::sync::atomic::Ordering::Acquire)
-            || drain.started.elapsed() >= DRAIN_TIMEOUT
-        {
-            cancel()?;
-            return Err(if drain.started.elapsed() >= DRAIN_TIMEOUT {
-                "等待请求完成超时，已取消维护"
-            } else {
-                "已取消维护"
+        let ensure_active = || -> Result<(), String> {
+            if drain.started.elapsed() >= DRAIN_TIMEOUT {
+                cancel()?;
+                return Err("等待请求完成超时，已取消维护".into());
             }
-            .into());
-        }
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                cancel()?;
+                return Err("已取消维护".into());
+            }
+            Ok(())
+        };
+        let result = send(DrainAction::Wait);
+        ensure_active()?;
         match result {
             Err(e) => {
                 cancel()?;
                 Err(format!("无法确认在途请求数：{e}"))
             }
             Ok(0) => {
+                if let Err(reason) = before_commit() {
+                    cancel()?;
+                    return Err(reason);
+                }
+                ensure_active()?;
                 let commit = send(DrainAction::Commit);
                 if commit.is_err() {
                     let _ = cancel();

@@ -10,6 +10,7 @@
 mod capture;
 mod navigation;
 mod limits;
+mod retention;
 
 use navigation::Navigation;
 use std::path::PathBuf;
@@ -173,6 +174,7 @@ pub struct SettingsPage {
     services: Arc<Services>,
     sources: SettingsSources,
     navigation: Navigation,
+    retention: retention::Panel,
     limits: limits::Editor,
     capture: capture::Panel,
     started: bool,
@@ -227,6 +229,7 @@ impl SettingsPage {
             services,
             sources,
             navigation: Navigation::new(cx),
+            retention: Default::default(),
             limits: Default::default(),
             capture: Default::default(),
             started: false,
@@ -304,6 +307,8 @@ impl SettingsPage {
             return;
         }
         self.started = true;
+        self.observe_cleanup(cx);
+        self.schedule_retention(cx);
         self.check_config(cx);
         self.reconcile_capture(cx);
         self.reload_saved(cx);
@@ -1673,6 +1678,7 @@ impl SettingsPage {
                         .child(message.clone()),
                 )
             })
+            .child(self.retention_controls(cx))
     }
 }
 

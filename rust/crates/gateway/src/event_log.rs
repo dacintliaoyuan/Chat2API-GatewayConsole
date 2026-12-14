@@ -143,13 +143,19 @@ impl ModelStreamAttempt<'_> {
 
 /// Append-only runtime event log; a write failure never affects the response.
 pub struct EventLog {
+    desktop: bool,
     path: Option<PathBuf>,
     lock: Mutex<()>,
 }
 
 impl EventLog {
     pub fn new(path: Option<PathBuf>) -> Self {
+        Self::for_gateway(path, false)
+    }
+
+    pub(crate) fn for_gateway(path: Option<PathBuf>, desktop: bool) -> Self {
         Self {
+            desktop,
             path,
             lock: Mutex::new(()),
         }
@@ -286,6 +292,7 @@ impl EventLog {
             std::fs::create_dir_all(parent)?;
         }
         let _guard = self.lock.lock().expect("event log lock poisoned");
+        let _retention = crate::retention_lock::RetentionLock::for_writer(path, self.desktop)?;
         OpenOptions::new()
             .create(true)
             .append(true)

@@ -162,8 +162,21 @@ impl CaptureClient {
     }
 
     pub fn reconcile_startup(&self, startup: &CaptureStartup) {
+        self.reconcile_with_retention(startup, None);
+    }
+
+    /// A new app session first ends any outstanding recording. Never perform
+    /// retention cleanup using fallback values from an unreadable preference file.
+    pub fn reconcile_with_retention(&self, startup: &CaptureStartup, hours: Option<u32>) {
         startup.begin();
-        match self.state() {
+        let result = self.state().and_then(|status| {
+            let status = if status.active { self.stop()? } else { status };
+            match hours {
+                Some(hours) if hours != status.retention_hours => self.set_retention(hours),
+                _ => Ok(status),
+            }
+        });
+        match result {
             Ok(status) => startup.ready(status),
             Err(reason) => startup.mark_unknown(reason),
         }

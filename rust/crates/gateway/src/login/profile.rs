@@ -192,6 +192,39 @@ fn write_profile_lock_owner(lock: &ProfileLock) {
     let _ = file.set_len(1 + raw.len() as u64);
 }
 
+/// 等待同一实例的写入或清理完成。复用平台锁，兼容工作区 Rust 1.75。
+pub(crate) fn lock_exclusive(file: &File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if windows_lock::lock_exclusive(file) {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "该系统不支持记录清理锁",
+        ))
+    }
+}
+
 #[cfg(unix)]
 fn platform_try_lock(file: &File) -> bool {
     use std::os::unix::io::AsRawFd;
@@ -199,7 +232,7 @@ fn platform_try_lock(file: &File) -> bool {
 }
 
 #[cfg(unix)]
-fn platform_unlock(file: &File) {
+pub(crate) fn platform_unlock(file: &File) {
     use std::os::unix::io::AsRawFd;
     unsafe {
         libc::flock(file.as_raw_fd(), libc::LOCK_UN);
@@ -256,17 +289,16 @@ mod windows_lock {
     const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x2;
 
     pub fn try_lock(file: &File) -> bool {
+        lock(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY)
+    }
+
+    pub fn lock_exclusive(file: &File) -> bool {
+        lock(file, LOCKFILE_EXCLUSIVE_LOCK)
+    }
+
+    fn lock(file: &File, flags: u32) -> bool {
         let mut overlapped = Overlapped::default();
-        unsafe {
-            LockFileEx(
-                file.as_raw_handle().cast(),
-                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                0,
-                1,
-                0,
-                &mut overlapped,
-            ) != 0
-        }
+        unsafe { LockFileEx(file.as_raw_handle().cast(), flags, 0, 1, 0, &mut overlapped) != 0 }
     }
 
     pub fn unlock(file: &File) {
@@ -283,7 +315,7 @@ fn platform_try_lock(file: &File) -> bool {
 }
 
 #[cfg(windows)]
-fn platform_unlock(file: &File) {
+pub(crate) fn platform_unlock(file: &File) {
     windows_lock::unlock(file)
 }
 
@@ -293,7 +325,7 @@ fn platform_try_lock(_file: &File) -> bool {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn platform_unlock(_file: &File) {}
+pub(crate) fn platform_unlock(_file: &File) {}
 
 /// Whether a PID still exists; `EPERM` still means the process exists.
 pub fn process_alive(pid: u32) -> bool {
