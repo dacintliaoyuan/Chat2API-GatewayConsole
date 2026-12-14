@@ -171,7 +171,17 @@ impl OverviewPage {
                             );
                         };
                         let outcome = (|| {
+                            let before_stop = || {
+                                if op == Operation::Change && !matches!(mode, Mode::Check) {
+                                    candidate
+                                        .as_ref()
+                                        .ok_or("候选账号不可用")?
+                                        .confirm_after_wait()?;
+                                }
+                                Ok::<(), String>(())
+                            };
                             if matches!(mode, Mode::Force) {
+                                before_stop()?;
                                 let stopped = sup.stop(StopReason::UserRequested);
                                 if !matches!(stopped.state, GatewayState::Stopped) {
                                     return Err(stopped.state.detail());
@@ -181,11 +191,17 @@ impl OverviewPage {
                                     lease = sup.begin_drain()?;
                                 }
                                 if let Some(drain) = lease.as_ref() {
-                                    let n =
-                                        sup.poll_drain(drain, matches!(mode, Mode::Check), &flag)?;
+                                    let n = sup.poll_drain(
+                                        drain,
+                                        matches!(mode, Mode::Check),
+                                        &flag,
+                                        before_stop,
+                                    )?;
                                     if n > 0 {
                                         return Ok(n);
                                     }
+                                } else {
+                                    before_stop()?;
                                 }
                             }
                             if op == Operation::Change {

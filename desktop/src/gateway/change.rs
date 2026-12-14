@@ -11,7 +11,7 @@ use std::{
 use um_gateway::{
     config::{GatewayConfig, Role},
     login::{
-        CredentialSink, HttpCredentialProbe, LoginBrowserFactory, LoginService,
+        CredentialProbe, CredentialSink, HttpCredentialProbe, LoginBrowserFactory, LoginService,
         SystemBrowserFactory,
     },
 };
@@ -25,6 +25,8 @@ pub(crate) struct Candidate {
     root: tempfile::TempDir,
     paths: InstancePaths,
     saved: Option<Credentials>,
+    account: String,
+    base: String,
 }
 impl Candidate {
     pub(crate) fn verify(
@@ -104,22 +106,12 @@ impl Candidate {
             return Err("新会话身份不可确认".into());
         }
         progress("正在核对新会话的账号身份");
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout(Duration::from_secs(10))
-            .build();
-        let response = agent
-            .get(&format!("{}/api/v1/auths/", base.trim_end_matches('/')))
-            .set("Authorization", &format!("Bearer {}", document.token))
-            .call()
-            .map_err(|_| "无法核对新会话身份，原账号未变")?;
-        if response.status() != 200 {
-            return Err("身份接口未返回有效结果".into());
-        }
-        let user: serde_json::Value = response
-            .into_json()
-            .map_err(|_| "身份信息不可读，原账号未变")?;
-        check_identity(&pair.account, &user)?;
+        verify_identity(
+            base,
+            &pair.account,
+            &document.token,
+            Duration::from_secs(10),
+        )?;
         if cancel.load(Ordering::Acquire) {
             return Err("已取消更换账号".into());
         }
@@ -129,25 +121,81 @@ impl Candidate {
         Ok(Self {
             root,
             paths,
+            account: pair.account.clone(),
+            base: base.to_owned(),
             saved: remember.then_some(pair),
         })
     }
+
+    /// A user choice and the following drain can outlive a verified session.
+    /// Keep both requests inside the eight-second lease, before stopping A.
+    pub(crate) fn confirm_after_wait(&self) -> Result<(), String> {
+        let doc =
+            um_gateway::login::TokenStoreSeam::new(self.paths.token.clone(), self.base.clone())
+                .load()
+                .filter(|doc| !doc.token.is_empty() && doc.api_key.is_none())
+                .ok_or("新登录态已不可用，已保留原账号")?;
+        let cfg = GatewayConfig {
+            role: Role::Local,
+            desktop_instance: true,
+            candidate: true,
+            upstream_base_url: self.base.clone(),
+            ..Default::default()
+        };
+        let probe = HttpCredentialProbe::from_config(&cfg).map_err(|_| "无法初始化身份核验")?;
+        let budget = Duration::from_secs(3);
+        match probe.classify_with_budget(&doc.token, budget).verdict {
+            "valid" => verify_identity(&self.base, &self.account, &doc.token, budget),
+            "rejected" | "needs_login" => Err("等待期间新账号已失效，已保留原账号".into()),
+            _ => Err("无法复核新账号的模型权限，已保留原账号".into()),
+        }
+    }
+}
+
+fn verify_identity(
+    base: &str,
+    expected: &str,
+    token: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(timeout)
+        .build();
+    let response = agent
+        .get(&format!("{}/api/v1/auths/", base.trim_end_matches('/')))
+        .set("Authorization", &format!("Bearer {}", token))
+        .call()
+        .map_err(|_| "无法核对新会话身份，原账号未变")?;
+    if response.status() != 200 {
+        return Err("身份接口未返回有效结果".into());
+    }
+    let user: serde_json::Value = response
+        .into_json()
+        .map_err(|_| "身份信息不可读，原账号未变")?;
+    check_identity(expected, &user)
 }
 
 fn check_identity(expected: &str, user: &serde_json::Value) -> Result<(), String> {
     let account = expected.trim();
     let email = user["email"].as_str().unwrap_or_default();
     let username = user["username"].as_str().unwrap_or_default();
-    let matches = if account.contains('@') {
+    let short = account.split_once('@').map_or(account, |(name, _)| name);
+    // If both UM identifiers are present they must agree. A matching name
+    // must not override an address for a different UM account (or vice versa).
+    let name_matches =
+        username.eq_ignore_ascii_case(short) || username.eq_ignore_ascii_case(account);
+    let email_matches = if account.contains('@') {
         account.eq_ignore_ascii_case(email)
-    } else if !username.is_empty() {
-        account.eq_ignore_ascii_case(username)
     } else {
         email.split_once('@').is_some_and(|(name, domain)| {
             name.eq_ignore_ascii_case(account) && domain.eq_ignore_ascii_case("um.edu.mo")
         })
     };
-    if matches && !account.is_empty() {
+    let matches = (username.is_empty() || name_matches)
+        && (email.is_empty() || email_matches)
+        && (email_matches || (!account.contains('@') && name_matches));
+    if matches && !short.is_empty() {
         Ok(())
     } else {
         Err("新会话与输入账号不匹配或身份未知，已保留原账号".into())
@@ -310,7 +358,7 @@ mod tests {
             io::{Read, Write},
             net::TcpListener,
         };
-        for accepted in [false, true] {
+        for (accepted, revoked) in [(false, false), (true, false), (true, true)] {
             let dir = tempfile::tempdir().unwrap();
             let live = InstancePaths::under(dir.path());
             live.ensure_dirs().unwrap();
@@ -319,7 +367,14 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
             let server = std::thread::spawn(move || {
-                for path in ["/api/models", "/api/v1/auths/"] {
+                let mut routes = vec!["/api/models", "/api/v1/auths/"];
+                if accepted {
+                    routes.push("/api/models");
+                    if !revoked {
+                        routes.push("/api/v1/auths/");
+                    }
+                }
+                for (index, path) in routes.into_iter().enumerate() {
                     let (mut conn, _) = listener.accept().unwrap();
                     let mut bytes = Vec::new();
                     conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -333,6 +388,10 @@ mod tests {
                     assert!(request
                         .to_ascii_lowercase()
                         .contains("authorization: bearer fixture-session"));
+                    if revoked && index == 2 {
+                        write!(conn, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        continue;
+                    }
                     let body = if path == "/api/models" {
                         r#"{"data":[]}"#
                     } else if accepted {
@@ -361,8 +420,14 @@ mod tests {
             assert!(fs::read_to_string(&live.token).unwrap().contains("old-key"));
             assert!(live.profile_dir.join("cookie").exists());
             let candidate_error = candidate.as_ref().err().cloned().unwrap_or_default();
-            if accepted {
+            if revoked {
                 let c = candidate.unwrap();
+                assert!(c.confirm_after_wait().unwrap_err().contains("失效"));
+                assert!(fs::read_to_string(&live.token).unwrap().contains("old-key"));
+                assert!(live.profile_dir.join("cookie").exists());
+            } else if accepted {
+                let c = candidate.unwrap();
+                c.confirm_after_wait().expect("等待后身份及权限均有效");
                 let mut tx = Exchange { moves: vec![] };
                 tx.install(&live, &c).unwrap();
                 drop(c);
@@ -476,6 +541,8 @@ mod tests {
             root,
             paths,
             saved: None,
+            account: "beta".into(),
+            base: base.clone(),
         };
         assert_eq!(request(&a), "alpha");
         drop(a);
@@ -540,6 +607,8 @@ mod tests {
         let candidate = Candidate {
             root,
             paths,
+            account: "beta".into(),
+            base: String::new(),
             saved: Some(Credentials {
                 account: "beta".into(),
                 password: "test-only".into(),
@@ -563,10 +632,16 @@ mod tests {
             json!({"email":"alpha@um.edu.mo"}),
             json!({"email":"beta@other.example"}),
             json!({"username":"alpha","email":"beta@um.edu.mo"}),
+            json!({"username":"beta","email":"alpha@um.edu.mo"}),
         ] {
             assert!(check_identity("beta", &user).is_err());
         }
         assert!(check_identity("beta", &json!({"email":"BETA@um.edu.mo"})).is_ok());
+        assert!(check_identity(
+            "beta@um.edu.mo",
+            &json!({"email":"beta@um.edu.mo","username":"alpha"})
+        )
+        .is_err());
         assert!(check_identity(
             "beta@um.edu.mo",
             &json!({"email":"alpha@um.edu.mo","username":"beta"})
