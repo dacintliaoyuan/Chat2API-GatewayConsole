@@ -549,6 +549,40 @@ fn auto_refresh_off_stops_refreshing_and_re_enabling_resumes(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn cancelling_request_export_before_work_preserves_previous_export(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("cancel-requests-export");
+    let sources = sources(&dir);
+    write_rows(
+        &sources.ledger,
+        &[ledger_row(&beijing(noon_ms(), 1), "alpha", "ok", REQUEST_A)],
+    );
+    let out = dir.path().join("instance/exports");
+    std::fs::create_dir_all(&out).unwrap();
+    let original = out.join("requests.csv");
+    std::fs::write(&original, "previous").unwrap();
+    let (mut window, page, _) = open_page(cx, services(&dir), sources);
+    refresh(&mut window, &page);
+    // 同一轮用户操作，后台任务尚未获调度。第二次点击应明确取消。
+    window.update(|w, cx| {
+        w.click("requests-export", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("requests-export").label(), Some("取消导出"));
+        w.click("requests-export", cx);
+    });
+    render(&mut window);
+    window.update(|w, _| {
+        assert!(w
+            .find("requests-notice")
+            .label()
+            .unwrap()
+            .contains("已取消"))
+    });
+    assert_eq!(std::fs::read_to_string(original).unwrap(), "previous");
+    assert_eq!(std::fs::read_dir(out).unwrap().count(), 1);
+}
+
+#[gpui_kit::test]
 fn export_csv_writes_every_page_of_the_current_filter(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("requests-page-export-all");
