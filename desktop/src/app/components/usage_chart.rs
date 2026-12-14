@@ -66,6 +66,43 @@ pub fn max_value(values: &[Option<i64>]) -> i64 {
     values.iter().flatten().copied().max().unwrap_or(0).max(1)
 }
 
+// Render a monotone cubic Hermite curve as short linear segments. The kit's
+// natural spline can dip below zero on both sides of a single nonzero hour.
+// Only the area uses these points. Hit testing and labels use real buckets.
+fn line_samples(values: &[Option<i64>]) -> Vec<f64> {
+    let Some(last) = values.len().checked_sub(1) else {
+        return Vec::new();
+    };
+    let value = |i: usize| values[i].unwrap_or_default().max(0) as f64;
+    let tangent = |i: usize| {
+        if i == 0 || i == last {
+            return 0.;
+        }
+        let a = value(i) - value(i - 1);
+        let b = value(i + 1) - value(i);
+        if a * b <= 0. {
+            0.
+        } else {
+            2. * a * b / (a + b)
+        }
+    };
+    // Keep the number of display samples bounded for long ranges.
+    let steps = (360 / values.len()).clamp(1, 12);
+    let mut result = Vec::with_capacity(steps * last + 1);
+    for i in 0..last {
+        let (a, b) = (value(i), value(i + 1));
+        let (left, right) = (tangent(i), tangent(i + 1));
+        for j in 0..steps {
+            let t = j as f64 / steps as f64;
+            let u = 1. - t;
+            let y = a + (b - a) * t * t * (3. - 2. * t) + t * u * (u * left - t * right);
+            result.push(y.clamp(a.min(b), a.max(b)));
+        }
+    }
+    result.push(value(last));
+    result
+}
+
 pub fn bar_height(value: Option<i64>, max: i64) -> f32 {
     let value = value.unwrap_or(0).max(0) as f32;
     2. + (value / max as f32) * 124.
@@ -187,7 +224,12 @@ impl RenderOnce for UsageChart {
         }
 
         let vals = values(&self.buckets, self.metric);
-        let max = max_value(&vals);
+        let peak = max_value(&vals);
+        let max = if peak > 1 {
+            peak.saturating_add(peak % 2)
+        } else {
+            peak
+        };
         let bucket_count = self.buckets.len();
         let series_color = self.metric.series_color(cx);
         let grid_color = cx.theme().chart_grid;
@@ -202,7 +244,19 @@ impl RenderOnce for UsageChart {
         let focus_click = focus.clone();
 
         let axis_width = crate::app::theme::metric(cx, 48., 48.);
+        let mut ticks = vec![String::from("0")];
+        if max > 1 {
+            ticks.push(format_axis_num(max / 2));
+        }
+        ticks.push(format_axis_num(max));
         let y_ticks = v_flex()
+            .id(format!("{id}-scale"))
+            .test_support()
+            .aria_label(format!(
+                "{}，刻度 {}",
+                self.metric.label(),
+                ticks.join("、")
+            ))
             .w(axis_width)
             .h(px(152.))
             .flex_shrink_0()
@@ -212,9 +266,7 @@ impl RenderOnce for UsageChart {
             .font_family(mono.clone())
             .text_xs()
             .text_color(muted.opacity(0.8))
-            .child(format_axis_num(max))
-            .child(format_axis_num(max / 2))
-            .child("0");
+            .children(ticks.into_iter().rev());
 
         // Labels need their own width. Hourly buckets are often narrower than "00:00".
         // Keep the exact date in the readout when only month and day fit on the axis.
@@ -376,15 +428,15 @@ impl RenderOnce for UsageChart {
                     .into_any_element()
             }
             ChartMode::Line => {
-                let metric = self.metric;
-                let area_data = self.buckets.clone();
+                let area_data = line_samples(&vals)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, y)| (SharedString::from(i.to_string()), y))
+                    .collect::<Vec<_>>();
                 let area = AreaChart::new(area_data)
                     .id(format!("{id}-area"))
-                    .x(|bucket: &Bucket| SharedString::from(bucket.label.clone()))
-                    .y(move |bucket: &Bucket| match metric {
-                        ChartMetric::Tokens => bucket.token_count.unwrap_or(0) as f64,
-                        ChartMetric::Requests => bucket.request_count.unwrap_or(0) as f64,
-                    })
+                    .x(|p: &(SharedString, f64)| p.0.clone())
+                    .y(|p: &(SharedString, f64)| p.1)
                     .stroke(series_color)
                     .fill(linear_gradient(
                         0.,
@@ -393,7 +445,7 @@ impl RenderOnce for UsageChart {
                     ))
                     .y_domain(0., max as f64)
                     .y_padding(8., 8.)
-                    .natural()
+                    .linear()
                     .grid(true)
                     .x_axis(false)
                     .interactive(false)
@@ -489,6 +541,30 @@ impl RenderOnce for UsageChart {
                     .child(h_flex().w_full().items_end().child(y_ticks).child(overlay))
                     .child(x_labels)
                     .into_any_element()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line_samples;
+
+    #[test]
+    fn smoothing_keeps_peaks_plateaus_and_zero_hours_inside_their_neighbors() {
+        assert!(line_samples(&[]).is_empty());
+        assert_eq!(line_samples(&[Some(7)]), [7.]);
+        for raw in [[0, 0, 98, 0, 0], [8, 1, 2, 12, 12], [5, 8, 3, 2, 0]] {
+            let samples = line_samples(&raw.map(Some));
+            let stride = (samples.len() - 1) / (raw.len() - 1);
+            assert!(stride > 1);
+            for (i, values) in raw.windows(2).enumerate() {
+                let part = &samples[i * stride..=(i + 1) * stride];
+                let a = values[0] as f64;
+                let b = values[1] as f64;
+                assert_eq!((part[0], part[stride]), (a, b));
+                assert!(part.iter().all(|y| (a.min(b)..=a.max(b)).contains(y)));
+                assert!(part.windows(2).all(|p| (p[1] - p[0]) * (b - a) >= 0.));
             }
         }
     }
