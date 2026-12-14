@@ -152,7 +152,8 @@
       "id": 14,
       "title": "任意页处理异常并恢复原页",
       "automation": [
-        "gpui_shell::recovery_banner_follows_the_round_and_preserves_navigation"
+        "gpui_shell::recovery_banner_follows_the_round_and_preserves_navigation",
+        "gpui_shell::account_dialog::banner_recovery_saves_the_verified_update_and_returns_to_the_original_page"
       ],
       "windows": [
         "通知点击返回原页面"
@@ -163,7 +164,8 @@
       "title": "按范围查看请求、成功率、Token、缓存与性能",
       "automation": [
         "overview_page::usage_scope_tracks_yesterday_and_excludes_cancelled",
-        "usage::request_metric_cards_keep_exact_totals_in_the_detail"
+        "usage::request_metric_cards_keep_exact_totals_in_the_detail",
+        "usage::fractional_first_token_averages_remain_visible_in_totals_and_per_model"
       ],
       "windows": [
         "用量范围切换与持久化"
@@ -208,7 +210,8 @@
       "automation": [
         "models_page::catalog_sorts_numeric_declarations_separately_from_verified_floors",
         "models_page::copying_a_model_id_shows_the_copied_feedback",
-        "models_page::selecting_models_runs_a_batch_and_stops_it"
+        "models_page::selecting_models_runs_a_batch_and_stops_it",
+        "models_page::a_failed_probe_read_keeps_the_reason_and_retry_recovers"
       ],
       "windows": [
         "模型表排序、多选和复制"
@@ -242,7 +245,8 @@
       "automation": [
         "requests_page::an_interleaved_filter_keeps_the_old_list_and_pauses_paging",
         "requests_page::diagnostics_retry_filter_includes_successful_retries_across_pages",
-        "requests_page::a_failed_read_keeps_the_last_result_and_retry_recovers"
+        "requests_page::a_failed_read_keeps_the_last_result_and_retry_recovers",
+        "requests_page::narrow_diagnostics_keep_per_model_readings_under_their_own_label"
       ],
       "windows": [
         "失败、截断和重试筛选"
@@ -277,7 +281,8 @@
       "automation": [
         "logs_page::live_stream_backfills_incrementally_without_duplicates",
         "logs_page::scrolling_up_pauses_follow_and_the_new_log_button_resumes_it",
-        "logs_page::keyword_reaches_older_pages_without_manual_loading"
+        "logs_page::keyword_reaches_older_pages_without_manual_loading",
+        "logs_page::small_window_keeps_each_log_list_reachable_below_wrapped_filters"
       ],
       "windows": [
         "实时流延迟、暂停和复制"
@@ -313,7 +318,8 @@
       "title": "宽窗分类设置，窄窗逐级进入",
       "automation": [
         "settings_page::settings_wide_categories_show_only_selected_rows_and_version",
-        "settings_page::settings_narrow_keyboard_and_back_preserve_gateway_draft"
+        "settings_page::settings_narrow_keyboard_and_back_preserve_gateway_draft",
+        "settings_page::narrow_settings_show_category_destinations_and_wrap_the_full_config_path"
       ],
       "windows": [
         "设置宽窄两种布局"
@@ -458,7 +464,8 @@
       "id": 41,
       "title": "独立调节应用缩放并快捷键恢复默认",
       "automation": [
-        "gpui_shell::keyboard_zoom_changes_logical_size_and_restores_default"
+        "gpui_shell::keyboard_zoom_changes_logical_size_and_restores_default",
+        "gpui_shell::enlarged_narrow_overview_scrolls_past_the_toolbar_even_with_an_alert"
       ],
       "windows": [
         "Ctrl 加减与 Ctrl 0"
