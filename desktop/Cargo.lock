@@ -7542,6 +7542,7 @@ dependencies = [
  "gpui-kit",
  "serde",
  "serde_json",
+ "tempfile",
  "um-console",
  "um-gateway",
  "ureq",

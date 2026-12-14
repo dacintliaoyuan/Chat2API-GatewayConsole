@@ -17,6 +17,8 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+um-gateway = { path = "../rust/crates/gateway" }
+tempfile = "3"
 chrono = "0.4"
 getrandom = "0.2"
 gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
@@ -43,7 +45,6 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
-um-gateway = { path = "../rust/crates/gateway" }
 gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support"] }
 
 [build-dependencies]

@@ -27,6 +27,7 @@ use std::{
 pub(super) struct Dialog {
     opened: std::time::Instant,
     first: bool,
+    changing: bool,
     progress: Option<String>,
     cancel: Arc<AtomicBool>,
     account: Entity<InputState>,
@@ -74,6 +75,7 @@ impl ConsoleApp {
         self.login = Some(Dialog {
             opened: std::time::Instant::now(),
             first,
+            changing: false,
             progress: None,
             cancel: Arc::new(AtomicBool::new(false)),
             account,
@@ -113,12 +115,103 @@ impl ConsoleApp {
                 return;
             }
         };
+        if dialog.changing {
+            if saved.is_some_and(|name| name.eq_ignore_ascii_case(&pair.account)) {
+                dialog.error = Some("请输入另一个 UM 账号".into());
+                cx.notify();
+                return;
+            }
+            self.verify_change(pair, cx);
+            return;
+        }
         if saved.is_some_and(|name| !name.eq_ignore_ascii_case(&pair.account)) {
             dialog.error = Some("账号与本实例不一致，请使用更换账号".into());
             cx.notify();
             return;
         }
         self.run_login(Some(pair), cx);
+    }
+
+    fn verify_change(&mut self, pair: Credentials, cx: &mut Context<Self>) {
+        let Some(handle) = self.window_handle else {
+            return;
+        };
+        let Some(dialog) = self.login.as_mut() else {
+            return;
+        };
+        dialog.progress = Some("正在隔离核验新账号，当前账号继续服务".into());
+        dialog.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = dialog.cancel.clone();
+        let remember = dialog.remember;
+        let paths = self.services.paths.clone();
+        // The login worker reports stage changes on a background thread.
+        // Forward them at the same cadence as the existing login status UI.
+        let progress = Arc::new(std::sync::Mutex::new(String::new()));
+        let reporter = progress.clone();
+        let flag = cancel.clone();
+        cx.spawn(async move |this, cx| {
+            let task = cx.background_spawn(async move {
+                crate::gateway::change::Candidate::verify(&paths, pair, remember, &flag, |msg| {
+                    *reporter.lock().unwrap_or_else(|e| e.into_inner()) = msg.to_owned();
+                })
+            });
+            let tracker = this.clone();
+            let watching = cancel.clone();
+            let _progress = cx.spawn(async move |cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                if watching.load(Ordering::Acquire) {
+                    break;
+                }
+                let message =
+                    std::mem::take(&mut *progress.lock().unwrap_or_else(|e| e.into_inner()));
+                if !message.is_empty() {
+                    let _ = tracker.update(cx, |app, cx| {
+                        if let Some(d) = app.login.as_mut() {
+                            if Arc::ptr_eq(&d.cancel, &watching) {
+                                d.progress = Some(message);
+                                cx.notify();
+                            }
+                        }
+                    });
+                }
+            });
+            let result = task.await;
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    let Some(d) = app.login.as_mut() else {
+                        return;
+                    };
+                    if !Arc::ptr_eq(&d.cancel, &cancel) {
+                        return;
+                    }
+                    let result = if cancel.load(Ordering::Acquire) {
+                        Err("已取消更换账号".into())
+                    } else {
+                        result
+                    };
+                    match result {
+                        Err(error) => {
+                            d.progress = None;
+                            d.error = Some(error);
+                        }
+                        Ok(next) => {
+                            app.login = None;
+                            if let Err(e) = app
+                                ._overview
+                                .update(cx, |page, cx| page.change_verified(next, window, cx))
+                            {
+                                app.login_result = Some(e);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(super) fn run_login(&mut self, pair: Option<Credentials>, cx: &mut Context<Self>) {
@@ -375,6 +468,17 @@ impl ConsoleApp {
                     })),
             )
             .child(
+                Button::new("account-change")
+                    .label("更换账号")
+                    .on_click(cx.listener(|app, _, w, cx| {
+                        app.open_login(false, w, cx);
+                        if let Some(d) = app.login.as_mut() {
+                            d.changing = true;
+                            d.account.update(cx, |input, cx| input.set_value("", w, cx));
+                        }
+                    })),
+            )
+            .child(
                 Button::new("account-signout")
                     .label("退出登录")
                     .on_click(cx.listener(|app, _, window, cx| {
@@ -485,7 +589,11 @@ impl Dialog {
                 v_flex()
                     .id("login-dialog")
                     .test_support()
-                    .aria_label("登录 UM 账号")
+                    .aria_label(if self.changing {
+                        "更换 UM 账号"
+                    } else {
+                        "登录 UM 账号"
+                    })
                     .w(px(382. + 8. * t))
                     .opacity(t)
                     .max_w_full()
@@ -523,7 +631,11 @@ impl Dialog {
                             h_flex()
                                 .items_center()
                                 .justify_between()
-                                .child(div().font_semibold().child("登录 UM 账号"))
+                                .child(div().font_semibold().child(if self.changing {
+                                    "更换 UM 账号"
+                                } else {
+                                    "登录 UM 账号"
+                                }))
                                 .child(
                                     Button::new("login-close")
                                         .ghost()
@@ -612,15 +724,23 @@ impl Dialog {
                         .child(
                             Button::new("login-submit")
                                 .primary()
-                                .label("登录")
+                                .label(if self.changing {
+                                    "验证并更换"
+                                } else {
+                                    "登录"
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| this.submit_login(cx))),
                         )
-                        .child(
-                            Button::new("login-browser")
-                                .ghost()
-                                .label("使用浏览器登录")
-                                .on_click(cx.listener(|this, _, _, cx| this.run_login(None, cx))),
-                        )
+                        .when(!self.changing, |form| {
+                            form.child(
+                                Button::new("login-browser")
+                                    .ghost()
+                                    .label("使用浏览器登录")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.run_login(None, cx)),
+                                    ),
+                            )
+                        })
                         .when(self.first, |s| {
                             s.child(
                                 Button::new("login-skip")
