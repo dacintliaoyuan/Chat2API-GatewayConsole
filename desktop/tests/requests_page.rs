@@ -720,6 +720,30 @@ fn diagnostics_retry_filter_includes_successful_retries_across_pages(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn request_trend_uses_whole_counts_from_zero_for_sparse_and_busy_hours(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-whole-counts");
+    let data = sources(&dir);
+    let ledger = data.ledger.clone();
+    let (mut window, page, _) = open_page(cx, services(&dir), data);
+    for (count, expected) in [
+        (1, "请求数，0 到 1，每格 1 次"),
+        (3, "请求数，0 到 3，每格 1 次"),
+        (9, "请求数，0 到 12，每格 3 次"),
+        (16, "请求数，0 到 16，每格 4 次"),
+    ] {
+        let rows: Vec<_> = (0..count)
+            .map(|i| ledger_row(&beijing(noon_ms(), 1), "alpha", "ok", &format!("{i:032x}")))
+            .collect();
+        write_rows(&ledger, &rows);
+        refresh(&mut window, &page);
+        window.update(|w, _| {
+            assert_eq!(w.find("requests-chart-chart").label(), Some(expected));
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn narrow_diagnostics_keep_per_model_readings_under_their_own_label(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("requests-narrow-analysis");

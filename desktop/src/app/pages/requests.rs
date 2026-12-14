@@ -1172,10 +1172,22 @@ impl RequestsPage {
                     .child("所选范围没有趋势数据。"),
             );
         } else {
+            // Count ticks must be integers. A spline can dip below zero beside a lone request.
+            let peak = chart
+                .points
+                .iter()
+                .filter_map(|point| point.request_count)
+                .max()
+                .unwrap_or_default()
+                .max(1) as u64;
+            let intervals = peak.min(4);
+            let step = peak.div_ceil(intervals);
+            let upper = step * intervals;
             body = body.child(
                 div()
                     .id("requests-chart-chart")
                     .test_support()
+                    .aria_label(format!("请求数，0 到 {upper}，每格 {step} 次"))
                     .h(px(176.))
                     .w_full()
                     .rounded_md()
@@ -1200,7 +1212,11 @@ impl RequestsPage {
                                 linear_color_stop(series_color.opacity(0.32), 0.),
                                 linear_color_stop(series_color.opacity(0.02), 1.),
                             ))
-                            .natural()
+                            .linear()
+                            .y_domain(0., upper as f64)
+                            .y_padding(0., 0.)
+                            .y_tick_count(intervals as usize + 1)
+                            .y_tick_format(|value| format!("{value:.0}"))
                             .grid(true)
                             .y_axis(true)
                             .x_tick_count(if narrow { 3 } else { 6 })
