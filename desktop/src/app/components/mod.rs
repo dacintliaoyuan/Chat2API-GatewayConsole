@@ -14,3 +14,24 @@ pub mod section_card;
 pub mod status_card;
 pub mod status_dot;
 pub mod usage_chart;
+
+use gpui_kit::component::{
+    button::{Button, ButtonVariants as _},
+    IconName,
+};
+use gpui_kit::{ElementId, SharedString};
+
+/// Give icon actions a stable hit area and the same spoken and visible hint.
+pub(crate) fn icon_button(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    name: impl Into<SharedString>,
+) -> Button {
+    let name = name.into();
+    Button::new(id)
+        .compact()
+        .ghost()
+        .icon(icon)
+        .accessibility_label(name.clone())
+        .tooltip(name)
+}

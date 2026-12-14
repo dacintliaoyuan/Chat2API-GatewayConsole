@@ -35,6 +35,7 @@ pub(super) struct Dialog {
     account: Entity<InputState>,
     password: Entity<InputState>,
     masked: bool,
+    owner: Option<String>,
     remember: bool,
     field: Option<FormError>,
     error: Option<String>,
@@ -53,7 +54,22 @@ impl ConsoleApp {
         self.login_generation = self.login_generation.wrapping_add(1);
         self.account_menu = false;
         self.login_result = None;
-        let saved = self.account_name().unwrap_or_default();
+        let owner = self.account_name();
+        if let Some(mut dialog) = self
+            .paused_login
+            .take()
+            .filter(|d| d.owner == owner && !d.changing)
+        {
+            dialog.opened = std::time::Instant::now();
+            dialog.first = first;
+            dialog
+                .account
+                .update(cx, |input, cx| input.focus(window, cx));
+            self.login = Some(dialog);
+            cx.notify();
+            return;
+        }
+        let saved = owner.clone().unwrap_or_default();
         let account = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("UM 账号")
@@ -67,9 +83,9 @@ impl ConsoleApp {
         let subscriptions = [&account, &password]
             .into_iter()
             .map(|input| {
-                cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| {
+                cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. }) {
-                        this.submit_login(cx);
+                        this.submit_login(window, cx);
                     } else if matches!(event, InputEvent::Change) {
                         if let Some(dialog) = this.login.as_mut() {
                             dialog.field = None;
@@ -92,6 +108,7 @@ impl ConsoleApp {
             account,
             password,
             masked: true,
+            owner,
             remember: true,
             field: None,
             error: None,
@@ -112,6 +129,7 @@ impl ConsoleApp {
             dialog.recovering = true;
         }
         if resume {
+            self.conceal_password(window, cx);
             self.run_login(None, cx);
         }
     }
@@ -126,7 +144,18 @@ impl ConsoleApp {
         }
     }
 
-    fn submit_login(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn conceal_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.login.as_mut().filter(|d| !d.masked) {
+            dialog.masked = true;
+            dialog
+                .password
+                .update(cx, |input, cx| input.set_masked(true, window, cx));
+            cx.notify();
+        }
+    }
+
+    fn submit_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.conceal_password(window, cx);
         let saved = self.account_name();
         let Some(dialog) = self.login.as_mut() else {
             return;
@@ -589,6 +618,7 @@ impl ConsoleApp {
                 Button::new("account-relogin")
                     .label("重新登录")
                     .on_click(cx.listener(|app, _, w, cx| {
+                        app.paused_login = None;
                         app.open_login(false, w, cx);
                         app.run_login(None, cx);
                     })),
@@ -597,6 +627,7 @@ impl ConsoleApp {
                 Button::new("account-change")
                     .label("更换账号")
                     .on_click(cx.listener(|app, _, w, cx| {
+                        app.paused_login = None;
                         app.open_login(false, w, cx);
                         if let Some(d) = app.login.as_mut() {
                             d.changing = true;
@@ -609,6 +640,7 @@ impl ConsoleApp {
                     .label("退出登录")
                     .on_click(cx.listener(|app, _, window, cx| {
                         app.account_menu = false;
+                        app.paused_login = None;
                         app._overview.update(cx, |page, cx| {
                             page.protect(super::pages::overview::Operation::SignOut, window, cx)
                         });
@@ -622,8 +654,23 @@ impl ConsoleApp {
             )
     }
 
+    // Closing just the form can be followed by resuming this login. Explicit
+    // cancellation, a different account or a completed flow discards it.
+    fn pause_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.conceal_password(window, cx);
+        let first = self.login.as_ref().is_some_and(|d| d.first);
+        self.paused_login = self.login.take().filter(|d| !d.changing);
+        self.finish_intro(first, cx);
+    }
+
     fn dismiss_login(&mut self, cx: &mut Context<Self>) {
-        if self.login.take().is_some_and(|dialog| dialog.first) {
+        self.paused_login = None;
+        let first = self.login.take().is_some_and(|d| d.first);
+        self.finish_intro(first, cx);
+    }
+
+    fn finish_intro(&mut self, first: bool, cx: &mut Context<Self>) {
+        if first {
             let mut config = self.services.config_snapshot();
             config.intro_dismissed = true;
             if let Err(reason) = self.services.save_config(&config) {
@@ -780,9 +827,15 @@ impl Dialog {
                         )
                         .when(!self.saving, |bar| {
                             bar.child(Button::new("login-cancel").label("取消").on_click(
-                                cx.listener(|app, _, _, cx| {
+                                cx.listener(|app, _, window, cx| {
                                     if let Some(d) = app.login.as_mut() {
                                         d.cancel.store(true, Ordering::Release);
+                                        d.account.update(cx, |field, cx| {
+                                            field.set_value("", window, cx)
+                                        });
+                                        d.password.update(cx, |field, cx| {
+                                            field.set_value("", window, cx)
+                                        });
                                         d.progress = Some("正在取消…".into());
                                         cx.notify();
                                     }
@@ -807,9 +860,9 @@ impl Dialog {
                                         .icon(IconName::Close)
                                         .accessibility_label("关闭")
                                         .tooltip("关闭")
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.dismiss_login(cx)),
-                                        ),
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.pause_login(window, cx)
+                                        })),
                                 ),
                         )
                         .child(
@@ -825,37 +878,40 @@ impl Dialog {
                             ))
                         })
                         .child(
-                            h_flex()
-                                .gap_1()
-                                .child(
-                                    div().flex_1().min_w_0().child(
-                                        Input::new(&self.password)
-                                            .id("login-password")
-                                            .tab_index(2)
-                                            .aria_label(if masked {
-                                                "UM 密码，已隐藏"
-                                            } else {
-                                                "UM 密码，已显示"
-                                            }),
-                                    ),
-                                )
-                                .child(
-                                    Button::new("login-toggle")
-                                        .ghost()
-                                        .label(if masked {
+                            Input::new(&self.password)
+                                .id("login-password")
+                                .tab_index(2)
+                                .aria_label(if masked {
+                                    "UM 密码，已隐藏"
+                                } else {
+                                    "UM 密码，已显示"
+                                })
+                                .suffix(
+                                    super::components::icon_button(
+                                        "login-toggle",
+                                        if masked {
+                                            IconName::Eye
+                                        } else {
+                                            IconName::EyeOff
+                                        },
+                                        if masked {
                                             "显示密码"
                                         } else {
                                             "隐藏密码"
-                                        })
-                                        .on_click(cx.listener(|this, _, w, cx| {
-                                            if let Some(d) = &mut this.login {
-                                                d.masked = !d.masked;
-                                                d.password.update(cx, |input, cx| {
-                                                    input.set_masked(d.masked, w, cx)
+                                        },
+                                    )
+                                    .tab_index(3)
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            if let Some(dialog) = this.login.as_mut() {
+                                                dialog.masked = !dialog.masked;
+                                                dialog.password.update(cx, |input, cx| {
+                                                    input.set_masked(dialog.masked, window, cx);
                                                 });
                                                 cx.notify();
                                             }
-                                        })),
+                                        },
+                                    )),
                                 ),
                         )
                         .when(self.field == Some(FormError::PasswordRequired), |s| {
@@ -893,7 +949,11 @@ impl Dialog {
                                 } else {
                                     "登录"
                                 })
-                                .on_click(cx.listener(|this, _, _, cx| this.submit_login(cx))),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.submit_login(window, cx)
+                                    }),
+                                ),
                         )
                         .when(!self.changing, |form| {
                             form.child(div().w_full().h(px(1.)).bg(cx.theme().border))
@@ -901,9 +961,10 @@ impl Dialog {
                                     Button::new("login-browser")
                                         .ghost()
                                         .label("使用浏览器登录")
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.run_login(None, cx)),
-                                        ),
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.conceal_password(window, cx);
+                                            this.run_login(None, cx)
+                                        })),
                                 )
                         })
                         .when(self.first, |s| {

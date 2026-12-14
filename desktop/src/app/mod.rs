@@ -54,6 +54,7 @@ pub struct ConsoleApp {
     services: Arc<Services>,
     page: Page,
     login: Option<login::Dialog>,
+    paused_login: Option<login::Dialog>,
     login_result: Option<String>,
     signed_in: bool,
     pub(super) auth_status: Option<AuthStatus>,
@@ -110,6 +111,7 @@ impl ConsoleApp {
         let sidebar_collapsed = config.settings.sidebar == crate::config::SidebarMode::IconsOnly;
         let mut app = Self {
             login: None,
+            paused_login: None,
             login_result: None,
             signed_in: false,
             auth_status: None,
@@ -156,6 +158,7 @@ impl ConsoleApp {
             window,
             |this, _, event: &pages::overview::PageEvent, window, cx| match event {
                 pages::overview::PageEvent::AccountChanged => {
+                    this.paused_login = None;
                     this.login_generation = this.login_generation.wrapping_add(1);
                     this.auth_status = None;
                     this.signed_in = true;
@@ -164,6 +167,7 @@ impl ConsoleApp {
                     cx.notify();
                 }
                 pages::overview::PageEvent::SignedOut => {
+                    this.paused_login = None;
                     this.login_generation = this.login_generation.wrapping_add(1);
                     this.auth_status = None;
                     this.signed_in = false;
@@ -288,6 +292,12 @@ impl ConsoleApp {
             }
         });
         app._subscriptions.push(appearance);
+        app._subscriptions
+            .push(cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.conceal_password(window, cx);
+                }
+            }));
 
         overview.update(cx, |page, cx| page.start(cx));
         app.requests.update(cx, |page, cx| page.start(cx));
@@ -442,6 +452,9 @@ impl ConsoleApp {
         if matches!(event, ShellEvent::TrayQuit) {
             self.request_quit(_window, cx);
             return ShellAction::Quit;
+        }
+        if event == ShellEvent::CloseRequested {
+            self.conceal_password(_window, cx);
         }
         // A hidden window must have a working way back, even if Explorer
         // disappeared between the last health update and this click.

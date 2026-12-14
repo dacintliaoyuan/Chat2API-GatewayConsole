@@ -261,6 +261,17 @@ fn cancelled_duo_does_not_save_login(cx: &mut TestAppContext) {
     });
     window.update(|w, cx| w.click("login-cancel", cx));
     until(&mut window, |w| w.try_find("login-error").is_some());
+    window.update(|w, cx| {
+        w.click("login-submit", cx);
+        assert!(
+            w.try_find("login-account-error").is_some(),
+            "取消后应清除这次登录的临时输入"
+        );
+        w.click("login-account", cx);
+        w.input("again", cx);
+        w.click("login-submit", cx);
+        assert!(w.try_find("login-password-error").is_some());
+    });
     assert!(!account::credentials_path(dir.path()).exists());
     assert_eq!(edge.launches.load(SeqCst), 1);
 }

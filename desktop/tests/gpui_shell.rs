@@ -716,3 +716,57 @@ fn losing_the_tray_never_leaves_a_hidden_console(cx: &mut TestAppContext) {
         assert_eq!(window.find("close").label(), Some("关闭到系统托盘"));
     });
 }
+
+#[gpui_kit::test]
+fn password_eye_is_inline_and_hides_on_blur_submit_and_resume(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("password-eye");
+    let (mut window, _, _) = open_window(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        size(px(540.), px(420.)),
+    );
+    window.update(|w, cx| {
+        w.activate_window();
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        w.click("login-account", cx);
+        w.input("sample", cx);
+        w.click("login-password", cx);
+        w.input("demo-input", cx);
+        let field = w.find("login-password").bounds();
+        let eye = w.find("login-toggle").bounds();
+        assert!(
+            field.contains(&eye.center()),
+            "密码切换按钮应位于输入框内部"
+        );
+        w.click("login-toggle", cx);
+        assert_eq!(w.find("login-password").label(), Some("UM 密码，已显示"));
+    });
+    window.deactivate_window();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("login-password").label(), Some("UM 密码，已隐藏"));
+        w.activate_window();
+        w.click("login-toggle", cx);
+        w.click("login-close", cx);
+        w.click("sidebar-account", cx);
+        assert_eq!(w.find("login-password").label(), Some("UM 密码，已隐藏"));
+        w.click("login-toggle", cx);
+        w.click("login-submit", cx);
+        assert_eq!(w.find("login-password").label(), Some("UM 密码，已隐藏"));
+        assert!(
+            w.find("login-error").label().unwrap().contains("网关"),
+            "关闭后继续同一次登录，已填字段应通过非空校验"
+        );
+        w.click("login-password", cx);
+        w.press("escape", cx);
+        assert!(w.try_find("login-dialog").is_none());
+        w.click("sidebar-account", cx);
+        w.click("login-submit", cx);
+        assert!(
+            w.try_find("login-account-error").is_some(),
+            "取消后不应复用输入"
+        );
+    });
+}
