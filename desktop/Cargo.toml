@@ -28,6 +28,7 @@ um-console = { path = "../rust/crates/console" }
 ureq = { version = "2.12", features = ["json"] }
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

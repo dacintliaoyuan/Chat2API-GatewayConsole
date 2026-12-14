@@ -440,6 +440,7 @@ impl ConsoleApp {
     }
 
     pub(super) fn render_account_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = self.saved_name().unwrap_or_else(|| "UM 账号".into());
         v_flex()
             .id("account-menu")
             .test_support()
@@ -456,8 +457,14 @@ impl ConsoleApp {
             .border_color(cx.theme().border)
             .child(
                 div()
+                    .id("account-menu-name")
+                    .test_support()
+                    .aria_label(name.clone())
+                    .w_full()
+                    .truncate()
                     .text_sm()
-                    .child(self.saved_name().unwrap_or_else(|| "UM 账号".into())),
+                    .child(name.clone())
+                    .tooltip(move |w, cx| Tooltip::new(name.clone()).build(w, cx)),
             )
             .child(
                 Button::new("account-relogin")
@@ -515,34 +522,64 @@ impl ConsoleApp {
         collapsed: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let label = if self.signed_in {
-            format!(
-                "{}，已登录",
-                self.saved_name().unwrap_or_else(|| "UM 账号".into())
-            )
+        let name = if self.signed_in {
+            self.saved_name().unwrap_or_else(|| "UM 账号".into())
         } else {
             "登录 UM 账号".to_string()
+        };
+        let label = if self.signed_in {
+            format!("{name}，已登录")
+        } else {
+            name.clone()
+        };
+        let height = if self.signed_in && !collapsed {
+            px(44.).max(cx.theme().font_size * 2.65)
+        } else {
+            px(44.)
         };
         h_flex()
             .id("sidebar-account")
             .test_support()
             .aria_label(label.clone())
             .items_center()
-            .gap_2()
-            .px_2()
-            .h(px(44.))
+            .gap(px(8.))
+            .px(px(8.))
+            .h(height)
             .flex_shrink_0()
             .rounded_md()
             .cursor_pointer()
             .hover(|s| s.bg(cx.theme().secondary_hover))
-            .child(Icon::from(IconName::User).size(px(18.)))
+            .child(Icon::from(IconName::User).size(px(18.)).flex_shrink_0())
             .when(!collapsed, |s| {
-                s.child(div().text_sm().child(label.clone()))
+                s.child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .id("sidebar-account-name")
+                                .test_support()
+                                .aria_label(name.clone())
+                                .w_full()
+                                .truncate()
+                                .text_sm()
+                                .child(name),
+                        )
+                        .when(self.signed_in, |column| {
+                            column.child(
+                                div()
+                                    .id("sidebar-account-status")
+                                    .test_support()
+                                    .aria_label("已登录")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("已登录"),
+                            )
+                        }),
+                )
             })
-            .when(collapsed, |s| {
-                s.justify_center()
-                    .tooltip(move |w, c| Tooltip::new(label.clone()).build(w, c))
-            })
+            .when(collapsed, |s| s.justify_center())
+            .tooltip(move |w, c| Tooltip::new(label.clone()).build(w, c))
             .on_click(cx.listener(|this, _, w, cx| {
                 if this.signed_in {
                     this.account_menu = !this.account_menu;

@@ -211,7 +211,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             cx.spawn(async move |cx| {
                 match open.await {
-                    Ok((_, app)) => {
+                    Ok((handle, app)) => {
                         if let Some(tray) = tray {
                             app.update(cx, |app, cx| app.attach_tray(tray, silent, cx));
                         }
@@ -222,7 +222,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cx.background_executor()
                             .timer(Duration::from_millis(250))
                             .await;
-                        cx.update(|_| window_icon::apply());
+                        let _ = handle.update(cx, |_, window, _| window_icon::apply(window));
                     }
                     Err(error) => eprintln!("um-desktop: 打开窗口失败：{error}"),
                 }

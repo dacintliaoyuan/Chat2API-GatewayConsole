@@ -228,7 +228,7 @@ impl OverviewPage {
                             {
                                 page.services.set_paused(false);
                                 cx.activate(true);
-                                crate::app::native_window_visibility(true);
+                                crate::app::native_window_visibility(window, true);
                                 window.activate_window();
                             }
                             if op == Operation::Restart {
