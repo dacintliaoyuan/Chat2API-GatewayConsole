@@ -1865,3 +1865,34 @@ fn gateway_limits_validate_before_saving_and_restore_defaults(cx: &mut TestAppCo
     let json: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
     assert_eq!(json["gateway_limits"]["total"], 540);
 }
+
+#[gpui_kit::test]
+fn damaged_settings_remain_visible_and_protected_when_preferences_change(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("damaged-settings");
+    let path = dir.path().join("desktop.json");
+    let invalid = "{\"model_api_port\":7999,";
+    std::fs::write(&path, invalid).unwrap();
+    let svc = services(
+        &dir,
+        Some(path.clone()),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut window, _) = open_page(cx, svc, isolated_sources());
+    render(&mut window);
+    let initial = window.update(|w, _| {
+        w.try_find("settings-config-warning")
+            .and_then(|node| node.label().map(str::to_string))
+    });
+    click(&mut window, "settings-nav-appearance");
+    render(&mut window);
+    click(&mut window, "settings-theme-dark-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+    assert!(initial.unwrap_or_default().contains("原文件"));
+    assert!(label(&mut window, "settings-preference-status")
+        .unwrap()
+        .contains("未覆盖"));
+}
