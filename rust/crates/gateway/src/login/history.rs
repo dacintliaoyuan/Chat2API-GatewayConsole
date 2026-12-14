@@ -470,6 +470,8 @@ impl LoginHistory {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         fs::create_dir_all(&parent)?;
+        let _retention =
+            crate::retention_lock::RetentionLock::acquire(path).map_err(io::Error::other)?;
         self.prune_if_needed_locked(now)?;
         let raw = serde_json::to_string(&record.as_json())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;

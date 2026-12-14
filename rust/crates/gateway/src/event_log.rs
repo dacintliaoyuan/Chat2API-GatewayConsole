@@ -286,6 +286,8 @@ impl EventLog {
             std::fs::create_dir_all(parent)?;
         }
         let _guard = self.lock.lock().expect("event log lock poisoned");
+        let _retention =
+            crate::retention_lock::RetentionLock::acquire(path).map_err(io::Error::other)?;
         OpenOptions::new()
             .create(true)
             .append(true)

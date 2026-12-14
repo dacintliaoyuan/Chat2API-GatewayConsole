@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use crate::retention::RetentionConfig;
+
 pub const DEFAULT_MODEL_API_PORT: u16 = 7999;
 pub const MODEL_API_HOST: &str = "127.0.0.1";
 pub const CONFIG_VERSION: i64 = 2;
@@ -607,6 +609,7 @@ pub struct DesktopConfig {
     pub intro_dismissed: bool,
     pub theme: ThemeMode,
     pub settings: Settings,
+    pub retention: RetentionConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -626,6 +629,7 @@ impl Default for DesktopConfig {
             intro_dismissed: false,
             theme: ThemeMode::System,
             settings: Settings::default(),
+            retention: RetentionConfig::default(),
         }
     }
 }
@@ -697,15 +701,64 @@ pub fn parse_config_with_warnings(text: &str) -> Result<(DesktopConfig, Vec<Stri
         _ => ThemeMode::System,
     };
     let (settings, warnings) = parse_settings(&body);
+    let (retention, retention_warnings) = parse_retention(&body);
+    let mut warnings = warnings;
+    warnings.extend(retention_warnings);
     Ok((
         DesktopConfig {
             model_api_port: port as u16,
             intro_dismissed,
             theme,
             settings,
+            retention,
         },
         warnings,
     ))
+}
+
+fn parse_retention(body: &Value) -> (RetentionConfig, Vec<String>) {
+    let mut retention = RetentionConfig::default();
+    let mut warnings = Vec::new();
+    let Some(values) = body.get("retention") else {
+        return (retention, warnings);
+    };
+    if !values.is_object() {
+        warnings.push("配置 retention 无效（需要对象），已使用默认值".to_string());
+        return (retention, warnings);
+    }
+    let mut days = |field: &str, target: &mut Option<u32>| {
+        let Some(value) = values.get(field) else {
+            return;
+        };
+        if value.is_null() {
+            *target = None;
+            return;
+        }
+        match value.as_u64().and_then(|value| u32::try_from(value).ok()) {
+            Some(value) if RetentionConfig::is_valid_days(value) => *target = Some(value),
+            _ => warnings.push(invalid_setting(field, "null 或 1-3650", "长期保留")),
+        }
+    };
+    days("usage_ledger_days", &mut retention.usage_ledger_days);
+    days(
+        "request_metadata_days",
+        &mut retention.request_metadata_days,
+    );
+    days(
+        "model_test_history_days",
+        &mut retention.model_test_history_days,
+    );
+    days("runtime_log_days", &mut retention.runtime_log_days);
+    days("login_round_days", &mut retention.login_round_days);
+    if let Some(value) = values.get("content_capture_hours") {
+        match value.as_u64().and_then(|value| u32::try_from(value).ok()) {
+            Some(value) if RetentionConfig::is_valid_capture_hours(value) => {
+                retention.content_capture_hours = value
+            }
+            _ => warnings.push(invalid_setting("content_capture_hours", "1-720", "24 小时")),
+        }
+    }
+    (retention, warnings)
 }
 
 fn parse_settings(body: &Value) -> (Settings, Vec<String>) {
@@ -926,6 +979,7 @@ pub fn load_from_with_warnings(path: &Path) -> (LoadOutcome, Vec<String>) {
 /// the error instead of leaving a half-protected config behind.
 pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
     config.settings.gateway_limits.validate()?;
+    config.retention.validate()?;
     if config.model_api_port == 0 {
         return Err("端口必须在 1-65535".to_string());
     }
@@ -957,6 +1011,14 @@ pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
         "gateway_limits":settings.gateway_limits,
         "auto_recovery":!settings.disable_recovery,
         "launch_at_login": settings.launch_at_login,
+        "retention": {
+            "usage_ledger_days": config.retention.usage_ledger_days,
+            "request_metadata_days": config.retention.request_metadata_days,
+            "model_test_history_days": config.retention.model_test_history_days,
+            "runtime_log_days": config.retention.runtime_log_days,
+            "login_round_days": config.retention.login_round_days,
+            "content_capture_hours": config.retention.content_capture_hours,
+        },
     });
     if let Some(dir) = &settings.export_dir {
         body["export_dir"] = json!(dir.to_string_lossy());

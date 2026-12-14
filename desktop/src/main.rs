@@ -36,6 +36,8 @@ use um_desktop::gateway::{
 #[cfg(windows)]
 use um_desktop::instance::{self, InstanceError};
 #[cfg(windows)]
+use um_desktop::retention::RetentionCategory;
+#[cfg(windows)]
 use um_desktop::{tray, window_icon};
 
 #[cfg(windows)]
@@ -175,6 +177,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&gateway_status),
         Arc::clone(&supervisor),
     ));
+
+    {
+        let retention = Arc::clone(&services);
+        std::thread::spawn(move || {
+            if let Err(error) = retention.cleanup_retention_at(
+                chrono::Utc::now().timestamp_millis(),
+                &RetentionCategory::ALL,
+                false,
+            ) {
+                eprintln!("um-desktop: 启动自动清理失败：{error}");
+            }
+        });
+    }
 
     let window_background = theme::window_background(loaded_config.settings.reduce_transparency);
     let services = Arc::clone(&services);

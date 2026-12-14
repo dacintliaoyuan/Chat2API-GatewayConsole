@@ -464,6 +464,8 @@ fn persist_probe_records(
         {
             fs::create_dir_all(parent)?;
         }
+        let _retention =
+            crate::retention_lock::RetentionLock::acquire(path).map_err(std::io::Error::other)?;
         let state = ProbeStateFile {
             version: 1,
             records,

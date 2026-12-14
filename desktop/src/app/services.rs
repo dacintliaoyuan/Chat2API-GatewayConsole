@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 use crate::account::LoadOutcome;
 use crate::config::{self, DesktopConfig};
 use crate::gateway::{self, ControlToken, GatewayStatus, GatewaySupervisor, InstancePaths};
+use crate::retention::{
+    CleanupReport, RetentionCategory, RetentionCoordinator, RetentionInventory, RetentionRun,
+};
 
 /// The one state bundle the console pages and the shell share.
 pub struct Services {
@@ -24,6 +27,7 @@ pub struct Services {
     request_source: Mutex<crate::usage::RequestSource>,
     refresh_epoch: AtomicU64,
     paused: AtomicBool,
+    pub retention: RetentionCoordinator,
 }
 
 impl Services {
@@ -36,6 +40,7 @@ impl Services {
         supervisor: Arc<Mutex<Option<GatewaySupervisor>>>,
     ) -> Self {
         let port = AtomicU16::new(config.model_api_port);
+        let retention = RetentionCoordinator::new(paths.clone());
         Self {
             paths,
             config_path,
@@ -47,6 +52,7 @@ impl Services {
             request_source: Mutex::default(),
             refresh_epoch: AtomicU64::new(0),
             paused: AtomicBool::new(false),
+            retention,
         }
     }
 
@@ -78,6 +84,17 @@ impl Services {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         matches!(status.state, gateway::GatewayState::Running { .. })
+    }
+
+    fn gateway_files_active(&self) -> bool {
+        let status = self
+            .gateway
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !matches!(
+            status.state,
+            gateway::GatewayState::Stopped | gateway::GatewayState::SetupFailed { .. }
+        )
     }
 
     pub fn config_snapshot(&self) -> DesktopConfig {
@@ -138,5 +155,60 @@ impl Services {
 
     pub fn is_paused(&self) -> bool {
         self.paused()
+    }
+
+    pub fn retention_generation(&self) -> u64 {
+        self.retention.generation()
+    }
+
+    pub fn last_retention_report(&self) -> Option<CleanupReport> {
+        self.retention.last_report()
+    }
+
+    pub fn retention_inventory_at(
+        &self,
+        now_ms: i64,
+    ) -> Result<RetentionInventory, String> {
+        let config = self.config_snapshot();
+        self.retention
+            .inventory_at(now_ms, &config.retention)
+    }
+
+    pub fn cleanup_retention_at(
+        &self,
+        now_ms: i64,
+        categories: &[RetentionCategory],
+        model_tests_running: bool,
+    ) -> Result<RetentionRun, String> {
+        let config = self.config_snapshot();
+        let result = self.retention.cleanup_at(
+            now_ms,
+            &config.retention,
+            categories,
+            model_tests_running,
+            self.gateway_files_active(),
+        );
+        if let Err(error) = &result {
+            self.retention.record_failure(categories, error);
+        }
+        result
+    }
+
+    pub fn clear_retention_at(
+        &self,
+        cutoff_ms: i64,
+        categories: &[RetentionCategory],
+        model_tests_running: bool,
+    ) -> Result<RetentionRun, String> {
+        let result = self.retention.clear_at(
+            cutoff_ms,
+            categories,
+            model_tests_running,
+            self.gateway_files_active(),
+        );
+        if let Err(error) = &result {
+            self.retention.record_failure(categories, error);
+        }
+        result
     }
 }

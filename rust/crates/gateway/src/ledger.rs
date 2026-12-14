@@ -400,6 +400,8 @@ impl Ledger {
                 }
             }
             let _guard = self.lock.lock().expect("ledger lock poisoned");
+            let _retention =
+                crate::retention_lock::RetentionLock::acquire(path).map_err(std::io::Error::other)?;
             let mut file = OpenOptions::new().create(true).append(true).open(path)?;
             file.write_all(line.as_bytes())
         })();
