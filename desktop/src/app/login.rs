@@ -53,7 +53,7 @@ impl ConsoleApp {
         self.login_generation = self.login_generation.wrapping_add(1);
         self.account_menu = false;
         self.login_result = None;
-        let saved = self.saved_name().unwrap_or_default();
+        let saved = self.account_name().unwrap_or_default();
         let account = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("UM 账号")
@@ -116,7 +116,10 @@ impl ConsoleApp {
         }
     }
 
-    fn saved_name(&self) -> Option<String> {
+    fn account_name(&self) -> Option<String> {
+        if let Some(name) = self.services.session_name() {
+            return Some(name);
+        }
         match &*self.services.credentials.lock().unwrap() {
             LoadOutcome::Loaded(pair) => Some(pair.account.clone()),
             _ => None,
@@ -124,7 +127,7 @@ impl ConsoleApp {
     }
 
     fn submit_login(&mut self, cx: &mut Context<Self>) {
-        let saved = self.saved_name();
+        let saved = self.account_name();
         let Some(dialog) = self.login.as_mut() else {
             return;
         };
@@ -341,12 +344,14 @@ impl ConsoleApp {
                                     d.progress = Some("正在同步本机登录偏好…".into());
                                     app.sync_login(
                                         status,
+                                        pair.account.clone(),
                                         remember.then(|| pair.clone()),
                                         token.clone(),
                                         cancel.clone(),
                                         cx,
                                     );
                                 } else {
+                                    app.services.set_session_name(None);
                                     app.login_completed(status, "已通过浏览器登录".into(), cx);
                                 }
                                 false
@@ -375,6 +380,7 @@ impl ConsoleApp {
     fn sync_login(
         &mut self,
         status: account::AuthStatus,
+        account: String,
         credentials: Option<Credentials>,
         token: Arc<crate::gateway::ControlToken>,
         cancel: Arc<AtomicBool>,
@@ -433,6 +439,7 @@ impl ConsoleApp {
                         sup.set_credentials(next);
                     }
                     services.set_credentials(state);
+                    services.set_session_name(Some(account));
                     Ok(message)
                 })
                 .await;
@@ -507,7 +514,7 @@ impl ConsoleApp {
             AuthState::Unknown => ("暂时无法核验 UM 登录状态".into(), None),
             AuthState::Cancelled => ("已取消登录".into(), Some("重新登录")),
             AuthState::Failed => (auth.label.clone(), Some("继续登录")),
-            AuthState::NeedsLogin if self.saved_name().is_some() => {
+            AuthState::NeedsLogin if self.account_name().is_some() => {
                 ("UM 需要重新登录".into(), Some("继续登录"))
             }
             AuthState::NeedsLogin => return None,
@@ -552,7 +559,7 @@ impl ConsoleApp {
     }
 
     pub(super) fn render_account_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let name = self.saved_name().unwrap_or_else(|| "UM 账号".into());
+        let name = self.account_name().unwrap_or_else(|| "UM 账号".into());
         v_flex()
             .id("account-menu")
             .test_support()
@@ -635,7 +642,7 @@ impl ConsoleApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let name = if self.signed_in {
-            self.saved_name().unwrap_or_else(|| "UM 账号".into())
+            self.account_name().unwrap_or_else(|| "UM 账号".into())
         } else {
             "登录 UM 账号".to_string()
         };
