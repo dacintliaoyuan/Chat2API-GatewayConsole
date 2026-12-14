@@ -542,8 +542,7 @@ pub struct Settings {
     /// `<instance_dir>/exports/usage.csv`.
     pub export_dir: Option<PathBuf>,
     /// The request page's manual chart disclosure choice. `None` means no
-    /// explicit choice yet, so the window follows its viewport height and the
-    /// failure filter.
+    /// explicit choice yet. The request chart starts expanded.
     pub request_chart_collapsed: Option<bool>,
 }
 
@@ -701,7 +700,7 @@ pub fn parse_config_with_warnings(text: &str) -> Result<(DesktopConfig, Vec<Stri
         _ => ThemeMode::System,
     };
     let (settings, warnings) = parse_settings(&body);
-    let (retention, retention_warnings) = parse_retention(&body);
+    let (retention, retention_warnings) = parse_retention(&body, RetentionConfig::default());
     let mut warnings = warnings;
     warnings.extend(retention_warnings);
     Ok((
@@ -716,8 +715,21 @@ pub fn parse_config_with_warnings(text: &str) -> Result<(DesktopConfig, Vec<Stri
     ))
 }
 
-fn parse_retention(body: &Value) -> (RetentionConfig, Vec<String>) {
-    let mut retention = RetentionConfig::default();
+pub(crate) fn retention_values(retention: &RetentionConfig) -> Value {
+    serde_json::json!({
+                "usage_ledger_days": retention.usage_ledger_days,
+                "request_metadata_days": retention.request_metadata_days,
+                "model_test_history_days": retention.model_test_history_days,
+                "runtime_log_days": retention.runtime_log_days,
+                "login_round_days": retention.login_round_days,
+                "content_capture_hours": retention.content_capture_hours,
+    })
+}
+
+pub(crate) fn parse_retention(
+    body: &Value,
+    mut retention: RetentionConfig,
+) -> (RetentionConfig, Vec<String>) {
     let mut warnings = Vec::new();
     let Some(values) = body.get("retention") else {
         return (retention, warnings);
@@ -938,7 +950,7 @@ fn parse_settings(body: &Value) -> (Settings, Vec<String>) {
             None => warnings.push(invalid_setting(
                 "request_chart_collapsed",
                 "布尔值",
-                "跟随窗口高度",
+                "默认展开",
             )),
         }
     }
@@ -1025,20 +1037,12 @@ pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
         "gateway_limits":settings.gateway_limits,
         "auto_recovery":!settings.disable_recovery,
         "launch_at_login": settings.launch_at_login,
-        "retention": {
-            "usage_ledger_days": config.retention.usage_ledger_days,
-            "request_metadata_days": config.retention.request_metadata_days,
-            "model_test_history_days": config.retention.model_test_history_days,
-            "runtime_log_days": config.retention.runtime_log_days,
-            "login_round_days": config.retention.login_round_days,
-            "content_capture_hours": config.retention.content_capture_hours,
-        },
+        "retention": retention_values(&config.retention),
     });
     if let Some(dir) = &settings.export_dir {
         body["export_dir"] = json!(dir.to_string_lossy());
     }
-    // An absent key means the window still follows its height; writing false
-    // would turn an auto default into a manual choice.
+    // Preserve the distinction between the default and a manual expansion.
     if let Some(collapsed) = settings.request_chart_collapsed {
         body["request_chart_collapsed"] = json!(collapsed);
     }
