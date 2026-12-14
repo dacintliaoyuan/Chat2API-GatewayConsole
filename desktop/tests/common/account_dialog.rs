@@ -333,3 +333,46 @@ fn later_round_success_never_saves_the_previous_form(cx: &mut TestAppContext) {
     assert!(!account::credentials_path(dir.path()).exists());
     window.update(|w, _| assert!(w.find("login-error").label().unwrap().contains("轮次")));
 }
+
+#[gpui_kit::test]
+fn banner_recovery_saves_the_verified_update_and_returns_to_the_original_page(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("login-recovery-page");
+    let upstream = Upstream::start();
+    let edge = Arc::new(Edge::default());
+    let svc = services(&dir, LoadOutcome::Missing);
+    let _server = upstream.gateway(&svc, edge.clone(), Duration::from_secs(20));
+    let (mut window, app, _) = open_window(cx, svc, size(px(1060.), px(720.)));
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("nav-help", cx);
+        let rejected = account::AuthStatus::parse(&serde_json::json!({
+            "state":"failed", "error":"upstream_credential_rejected"
+        }))
+        .unwrap();
+        app.update(cx, |app, cx| {
+            app.handle_auth_notification(&rejected, false, cx);
+        });
+        w.render_frame(cx);
+        assert!(w.find("login-banner").label().unwrap().contains("密码"));
+        w.click("login-banner-continue", cx);
+        w.render_frame(cx);
+        w.click("login-account", cx);
+        w.input(ACCOUNT, cx);
+        w.press("tab", cx);
+        w.input(PASSWORD, cx);
+        w.press("enter", cx);
+    });
+    until(&mut window, |w| {
+        w.find("login-progress").label().unwrap().contains("Duo")
+    });
+    edge.allow_session.store(true, SeqCst);
+    until(&mut window, |w| w.try_find("login-dialog").is_none());
+    window.update(|w, cx| {
+        assert!(w.try_find("login-banner").is_none());
+        assert!(w.find("login-result").label().unwrap().contains("已保存"));
+        assert_eq!(app.read(cx).page(), Page::Help);
+    });
+}

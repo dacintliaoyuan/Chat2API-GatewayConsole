@@ -50,9 +50,7 @@ pub fn notification_for(auth: &AuthStatus, paused: bool) -> Option<Notification>
             body: "自动登录正在等待本人批准 Duo 推送，请在手机上确认。".to_string(),
         });
     }
-    if auth.manual_reason.as_deref() == Some("upstream_credential_rejected")
-        || auth.error.as_deref() == Some("upstream_credential_rejected")
-    {
+    if auth.credentials_rejected() {
         return Some(Notification {
             tag: "um-password",
             title: "UM 账号密码被拒绝".into(),
@@ -156,8 +154,12 @@ impl ConsoleApp {
                             }
                         }
                         "um-password" => {
-                            if app.login.is_none() {
-                                app.open_login(false, w, cx);
+                            if app
+                                .auth_status
+                                .as_ref()
+                                .is_some_and(|auth| auth.credentials_rejected())
+                            {
+                                app.open_recovery(w, cx);
                             }
                         }
                         tag if tag.starts_with("um-desktop-duo-wait")

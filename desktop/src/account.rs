@@ -618,7 +618,28 @@ impl AuthStatus {
         })
     }
 
+    pub(crate) fn credentials_rejected(&self) -> bool {
+        self.state != AuthState::Valid
+            && (self.error.as_deref() == Some("upstream_credential_rejected")
+                || matches!(
+                    self.manual_reason.as_deref(),
+                    Some(
+                        "upstream_credential_rejected"
+                            | "umpass_credentials_rejected"
+                            | "umpass_password_rejected"
+                    )
+                ))
+    }
+
+    pub(crate) fn needs_credential_update(&self) -> bool {
+        self.credentials_rejected()
+            || self.manual_reason.as_deref() == Some("umpass_account_mismatch")
+    }
+
     pub fn manual_reason_label(&self) -> Option<String> {
+        if self.credentials_rejected() {
+            return Some("UM 拒绝了账号或密码，请检查后重试".into());
+        }
         self.manual_reason.as_deref().map(manual_reason_label)
     }
 }
