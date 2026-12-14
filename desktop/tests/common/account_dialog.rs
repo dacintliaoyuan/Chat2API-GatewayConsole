@@ -278,3 +278,58 @@ fn signed_out_gateway_rejects_inference_until_verified_login(cx: &mut TestAppCon
     assert!(!marker.exists());
     assert!(upstream.checks.load(SeqCst) > 0);
 }
+
+#[gpui_kit::test]
+fn later_round_success_never_saves_the_previous_form(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("login-replaced-round");
+    let svc = services(&dir, LoadOutcome::Missing);
+    svc.paths.ensure_dirs().unwrap();
+    um_desktop::gateway::ensure_control_token(&svc.paths.control_token).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    svc.set_port(address.port());
+    let server = std::thread::spawn(move || {
+        let mut submitted = false;
+        for socket in listener.incoming() {
+            let mut socket = socket.unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap() == 0 || header.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            std::io::Read::read_exact(&mut reader, &mut vec![0; length]).unwrap();
+            let body = if line.starts_with("POST /admin/auth/login ") {
+                submitted = true;
+                r#"{"state":"logging_in","recovery":{"round":7}}"#
+            } else if submitted && line.starts_with("GET /admin/auth/status ") {
+                r#"{"state":"valid","recovery":{"round":8}}"#
+            } else {
+                r#"{"state":"needs_login"}"#
+            };
+            let _=write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+        }
+    });
+    let (mut window, _, _) = open_window(cx, svc, size(px(1060.), px(720.)));
+    submit(&mut window, true);
+    until(&mut window, |w| {
+        w.try_find("login-error").is_some() || w.try_find("login-result").is_some()
+    });
+    drop(TcpStream::connect(address));
+    server.join().unwrap();
+    assert!(!account::credentials_path(dir.path()).exists());
+    window.update(|w, _| assert!(w.find("login-error").label().unwrap().contains("轮次")));
+}

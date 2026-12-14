@@ -179,6 +179,7 @@ impl ConsoleApp {
         app._subscriptions
             .push(evidence::connect(&models, window, cx));
 
+        app._subscriptions.push(cx.observe(&settings_page, |_, _, cx| cx.notify()));
         let settings_events = cx.subscribe_in(
             &settings_page,
             window,
@@ -237,7 +238,8 @@ impl ConsoleApp {
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
             if let Some(this) = weak.upgrade() {
-                this.update(cx, |this, _| {
+                this.update(cx, |this, cx| {
+                    this.hide_request_body(cx);
                     this.shell_action(ShellEvent::CloseRequested);
                     this.services.set_paused(true);
                 });
@@ -266,6 +268,7 @@ impl ConsoleApp {
         if self.page != page {
             self.page_changed = Some(std::time::Instant::now());
         }
+        self.hide_request_body(cx);
         self.trail.clear();
         if page == Page::Logs {
             self.logs.update(cx, |logs, cx| logs.refresh_now(cx));
@@ -383,6 +386,7 @@ impl ConsoleApp {
         self.apply_shell_pause(action);
         match action {
             ShellAction::HideWindow => {
+                self.hide_request_body(cx);
                 cx.hide();
                 native_window_visibility(_window, false);
             }
@@ -462,6 +466,10 @@ impl ConsoleApp {
                 break;
             };
 
+            entity.update(cx, |app, cx| {
+                app.settings
+                    .update(cx, |page, cx| page.reconcile_capture(cx))
+            });
             let owned = Arc::clone(&services);
             let recovered = cx
                 .background_spawn(async move {
@@ -535,9 +543,10 @@ impl ConsoleApp {
                         .as_ref()
                         .map(|s| s.state.label().to_string())
                         .unwrap_or_else(|_| "登录状态未知".into());
+                    let capture = app.settings.read(cx).capture_tooltip();
                     tray.set_tooltip(
                         &format!(
-                            "AI 网关控制台 · {} · {label} · 并发 {count}",
+                            "AI 网关控制台 · {} · {label} · 并发 {count}{capture}",
                             services.port.load(std::sync::atomic::Ordering::Acquire)
                         ),
                         !app.services.gateway_running()
@@ -738,6 +747,7 @@ impl Render for ConsoleApp {
             .min_h_0()
             .bg(surface)
             .child(shell::render_title_bar(collapsed, surface, on_toggle, cx))
+            .children(pages::SettingsPage::capture_banner(&self.settings, cx))
             .children(self.login_banner(cx))
             .when(!self.trail.is_empty(), |root| {
                 root.child(

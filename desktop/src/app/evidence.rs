@@ -15,6 +15,7 @@ impl EventEmitter<Target> for ModelsPage {}
 pub(super) struct Visit {
     origin: Page,
     pub view: AnyView,
+    requests: Option<gpui_kit::WeakEntity<RequestsPage>>,
     pub preset: Option<RequestPreset>,
     _events: Subscription,
 }
@@ -30,6 +31,18 @@ pub(super) fn connect<T: EventEmitter<Target> + 'static>(
     })
 }
 impl ConsoleApp {
+    pub(super) fn hide_request_body(&self, cx: &mut Context<Self>) {
+        if self.page != Page::Requests {
+            return;
+        }
+        let page = match self.trail.last() {
+            Some(visit) => visit.requests.as_ref().and_then(|v| v.upgrade()),
+            None => Some(self.requests.clone()),
+        };
+        if let Some(page) = page {
+            page.update(cx, |page, cx| page.hide_capture(cx));
+        }
+    }
     pub(super) fn return_to_origin(&mut self, cx: &mut Context<Self>) {
         if let Some(v) = self.trail.pop() {
             self.page = v.origin;
@@ -37,6 +50,8 @@ impl ConsoleApp {
         }
     }
     pub(super) fn open_evidence(&mut self, target: Target, w: &mut Window, cx: &mut Context<Self>) {
+        self.hide_request_body(cx);
+        let mut requests = None;
         let origin = self.page;
         let mut preset = None;
         let (view, events): (AnyView, Subscription) = match target {
@@ -56,6 +71,7 @@ impl ConsoleApp {
                     None
                 };
                 page.update(cx, |p, cx| p.locate(id, preset, now, cx));
+                requests = Some(page.downgrade());
                 self.page = Page::Requests;
                 (page.clone().into(), connect(&page, w, cx))
             }
@@ -68,6 +84,7 @@ impl ConsoleApp {
         };
         self.trail.push(Visit {
             origin,
+            requests,
             view,
             preset,
             _events: events,

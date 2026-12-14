@@ -7,6 +7,8 @@
 //! query against the same snapshot. The page only renders that state and starts the
 //! reads on the background executor.
 
+mod capture;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,9 +42,10 @@ use crate::app::RequestPreset;
 use crate::config::RequestResult;
 use crate::overview::Tone;
 use crate::usage::{
-    export_request_rows, export_requests_csv, read_request_logs, request_detail, Coverage,
-    MetricCard, ModelSpeed, Range, RequestChart, RequestDetailRead, RequestFilters, RequestLogs,
-    RequestNav, RequestPage, RequestRead, RequestReadOutcome, RequestRow, RequestSummary,
+    export_request_rows_with_cancel, export_requests_csv_with_cancel, read_request_logs,
+    request_detail, Coverage, MetricCard, ModelSpeed, Range, RequestChart, RequestDetailRead,
+    RequestFilters, RequestLogs, RequestNav, RequestPage, RequestRead, RequestReadOutcome,
+    RequestRow, RequestSummary,
 };
 use gpui_kit::base::Disableable as _;
 
@@ -67,6 +70,7 @@ struct DetailState {
     opened: std::time::Instant,
     read: Arc<RequestDetailRead>,
     logs: Option<RequestLogs>,
+    captured: capture::Detail,
     copy: Option<Entity<CopyButton>>,
 }
 
@@ -352,7 +356,7 @@ pub struct RequestsPage {
     chart_open: bool,
     notice: Option<String>,
     locate: Option<String>,
-    exporting: bool,
+    exporting: Option<crate::usage::ExportCancel>,
     failure: Option<String>,
     table: Option<Entity<TableState<RequestsTableDelegate>>>,
     table_subscription: Option<Subscription>,
@@ -403,7 +407,7 @@ impl RequestsPage {
             chart_open: true,
             notice: None,
             locate: None,
-            exporting: false,
+            exporting: None,
             failure: None,
             table: None,
             table_subscription: None,
@@ -588,7 +592,9 @@ impl RequestsPage {
     /// The read and the write run off the UI thread; the status line reports the
     /// real count or the reason the export was refused.
     pub fn export_csv(&mut self, cx: &mut Context<Self>) {
-        if self.exporting {
+        if let Some(job) = &self.exporting {
+            job.cancel();
+            cx.notify();
             return;
         }
         let Some((filters, now)) = self.sources.nav.export_snapshot() else {
@@ -596,7 +602,8 @@ impl RequestsPage {
             cx.notify();
             return;
         };
-        self.exporting = true;
+        let cancel = crate::usage::ExportCancel::new();
+        self.exporting = Some(cancel.clone());
         self.notice = Some("正在导出当前筛选…".to_string());
         let ledger = self.sources.ledger.clone();
         let path = crate::config::usage_export_path(
@@ -605,18 +612,17 @@ impl RequestsPage {
         )
         .with_file_name("requests.csv");
         cx.spawn(async move |this, cx| {
-            let (rows, failure) = cx
-                .background_spawn(async move { export_request_rows(&ledger, &filters, now) })
+            let outcome = cx
+                .background_spawn(async move {
+                    let rows = export_request_rows_with_cancel(&ledger, &filters, now, &cancel)?;
+                    export_requests_csv_with_cancel(&rows, &path, &cancel)
+                })
                 .await;
-            let outcome = match failure {
-                Some(reason) => Err(reason),
-                None => export_requests_csv(&rows, &path),
-            };
             this.update(cx, |this, cx| {
-                this.exporting = false;
+                this.exporting = None;
                 this.notice = Some(match outcome {
                     Ok(message) => message,
-                    Err(reason) => reason,
+                    Err(reason) => reason.to_string(),
                 });
                 cx.notify();
             })
@@ -673,6 +679,7 @@ impl RequestsPage {
             opened: std::time::Instant::now(),
             read: Arc::clone(&read),
             logs: None,
+            captured: Default::default(),
             copy,
         });
         let log = self.sources.history_log.clone();
@@ -693,6 +700,7 @@ impl RequestsPage {
 
     pub fn close_detail(&mut self, cx: &mut Context<Self>) {
         self.sources.nav.close_detail();
+        self.hide_capture(cx);
         self.leaving = self
             .detail
             .take()
@@ -1590,6 +1598,11 @@ impl RequestsPage {
                         .child("正在读取关联运行日志…"),
                 ),
         };
+        if exit.is_none() {
+            if let Some(body) = self.capture_section(detail, cx) {
+                children.push(body);
+            }
+        }
         children.push(logs.into_any_element());
         let weak = cx.entity().downgrade();
         Some(
@@ -1640,12 +1653,16 @@ impl Render for RequestsPage {
             let weak = weak.clone();
             Button::new("requests-export")
                 .small()
-                .label(if self.exporting {
-                    "正在导出…"
-                } else {
-                    "导出 CSV"
+                .label(match &self.exporting {
+                    Some(job) if job.is_cancelled() => "正在取消…",
+                    Some(_) => "取消导出",
+                    None => "导出 CSV",
                 })
-                .disabled(self.exporting)
+                .disabled(
+                    self.exporting
+                        .as_ref()
+                        .is_some_and(|job| job.is_cancelled()),
+                )
                 .on_click(move |_, _, cx| {
                     if let Some(this) = weak.upgrade() {
                         this.update(cx, |this, cx| this.export_csv(cx));

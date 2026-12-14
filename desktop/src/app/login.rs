@@ -29,6 +29,7 @@ pub(super) struct Dialog {
     first: bool,
     changing: bool,
     progress: Option<String>,
+    saving: bool,
     cancel: Arc<AtomicBool>,
     account: Entity<InputState>,
     password: Entity<InputState>,
@@ -41,6 +42,13 @@ pub(super) struct Dialog {
 
 impl ConsoleApp {
     pub(super) fn open_login(&mut self, first: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .login
+            .as_ref()
+            .is_some_and(|dialog| dialog.progress.is_some())
+        {
+            return;
+        }
         self.login_generation = self.login_generation.wrapping_add(1);
         self.account_menu = false;
         self.login_result = None;
@@ -77,6 +85,7 @@ impl ConsoleApp {
             first,
             changing: false,
             progress: None,
+            saving: false,
             cancel: Arc::new(AtomicBool::new(false)),
             account,
             password,
@@ -236,20 +245,21 @@ impl ConsoleApp {
         cx.spawn(async move |this, cx| {
             let admin = Arc::new(HttpAuthAdmin::new());
             let token = Arc::new(token);
+            let mut round = None;
             let mut first = true;
             loop {
                 let (a, b, t, input, stop) = (
                     admin.clone(),
                     base.clone(),
                     token.clone(),
-                    pair.clone(),
+                    if first { pair.clone() } else { None },
                     cancel.clone(),
                 );
                 let result = cx
                     .background_spawn(async move {
                         if stop.load(Ordering::Acquire) {
-                            if !first {
-                                a.cancel(&b, &t)?;
+                            if let Some(expected) = round {
+                                a.cancel_round(&b, &t, expected)?;
                             }
                             return Err("登录已取消".to_string());
                         }
@@ -260,26 +270,35 @@ impl ConsoleApp {
                         }
                     })
                     .await;
-                first = false;
+                if first {
+                    round = result.as_ref().ok().and_then(|status| status.round);
+                    first = false;
+                }
                 let again = this
                     .update(cx, |app, cx| {
-                        let Some(d) = app.login.as_mut() else {
+                        let Some(d) = app
+                            .login
+                            .as_mut()
+                            .filter(|d| Arc::ptr_eq(&cancel, &d.cancel))
+                        else {
                             return false;
                         };
-                        if !Arc::ptr_eq(&cancel, &d.cancel) {
-                            return false;
-                        }
                         cx.notify();
-                        if cancel.load(Ordering::Acquire) && result.is_ok() {
-                            return true;
-                        }
                         let status = match result {
-                            Ok(status) => status,
-                            Err(e) => {
+                            Err(error) => {
                                 d.progress = None;
-                                d.error = Some(e);
+                                d.error = Some(error);
                                 return false;
                             }
+                            Ok(status)
+                                if app.services.base_url() != base || status.round != round =>
+                            {
+                                d.progress = None;
+                                d.error = Some("网关或登录轮次已变化，未保存本次输入".into());
+                                return false;
+                            }
+                            Ok(_) if cancel.load(Ordering::Acquire) => return true,
+                            Ok(status) => status,
                         };
                         match status.state {
                             AuthState::LoggingIn => {
@@ -294,46 +313,24 @@ impl ConsoleApp {
                                 true
                             }
                             AuthState::Valid => {
-                                let path = account::credentials_path(&app.services.paths.app_data);
-                                let msg = if let Some(c) = pair.as_ref() {
-                                    let saved = if remember {
-                                        account::save_to(&path, c)
-                                    } else {
-                                        account::clear(&path).map(|_| ())
-                                    };
-                                    match saved {
-                                        Ok(()) => {
-                                            let credentials = remember.then(|| c.clone());
-                                            let mut supervisor = app
-                                                .services
-                                                .supervisor
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner());
-                                            if let Some(sup) = supervisor.as_mut() {
-                                                sup.set_credentials(credentials.clone());
-                                            }
-                                            app.services.set_credentials(
-                                                credentials
-                                                    .map(LoadOutcome::Loaded)
-                                                    .unwrap_or(LoadOutcome::Missing),
-                                            );
-                                            if remember {
-                                                "已登录，账号密码已保存".to_string()
-                                            } else {
-                                                "已登录，未保存密码".to_string()
-                                            }
-                                        }
-                                        Err(e) => format!("已登录，本机凭据更新失败：{e}"),
+                                if let Some(pair) = pair.as_ref() {
+                                    if round.is_none() {
+                                        d.progress = None;
+                                        d.error = Some("网关未返回登录轮次，未保存本次输入".into());
+                                        return false;
                                     }
+                                    d.saving = true;
+                                    d.progress = Some("正在同步本机登录偏好…".into());
+                                    app.sync_login(
+                                        status,
+                                        remember.then(|| pair.clone()),
+                                        token.clone(),
+                                        cancel.clone(),
+                                        cx,
+                                    );
                                 } else {
-                                    "已通过浏览器登录".into()
-                                };
-                                app.login_result = Some(msg);
-                                app.auth_status = Some(status);
-                                app.signed_in = true;
-                                app.dismiss_login(cx);
-                                app._overview.update(cx, |page, cx| page.refresh_now(cx));
-                                app.set_page_inner(Page::Overview, cx);
+                                    app.login_completed(status, "已通过浏览器登录".into(), cx);
+                                }
                                 false
                             }
                             _ => {
@@ -354,6 +351,110 @@ impl ConsoleApp {
             }
         })
         .detach();
+    }
+
+    /// 登录核验后再写本机偏好。这段时间不能把已经提交的写入显示为可取消。
+    fn sync_login(
+        &mut self,
+        status: account::AuthStatus,
+        credentials: Option<Credentials>,
+        token: Arc<crate::gateway::ControlToken>,
+        cancel: Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        let services = self.services.clone();
+        let base = services.base_url();
+        let round = status.round.expect("提交表单前已经核对轮次");
+        cx.spawn(async move |this, cx| {
+            let address = base.clone();
+            let result = cx
+                .background_spawn(async move {
+                    use account::LoginCredentialSyncError as Error;
+                    let path = account::credentials_path(&services.paths.app_data);
+                    let mut supervisor = services
+                        .supervisor
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if services.base_url() != address {
+                        return Err("网关已切换，未保存本次输入".to_string());
+                    }
+                    let outcome = account::sync_verified_login_credentials(
+                        &HttpAuthAdmin::new(),
+                        &address,
+                        &token,
+                        round,
+                        &path,
+                        credentials.as_ref(),
+                    );
+                    let (next, state, message) = match outcome {
+                        Ok(_) => {
+                            let state = credentials
+                                .clone()
+                                .map(LoadOutcome::Loaded)
+                                .unwrap_or(LoadOutcome::Missing);
+                            let message = if credentials.is_some() {
+                                "已登录，账号密码已保存"
+                            } else {
+                                "已登录，未保存密码"
+                            };
+                            (credentials, state, message.to_string())
+                        }
+                        Err(
+                            error @ (Error::StaleRound(_)
+                            | Error::RoundNotVerified(_)
+                            | Error::RoundChanged { .. }),
+                        ) => {
+                            return Err(error.to_string());
+                        }
+                        Err(error) => {
+                            let reason = format!("已登录，本机凭据更新失败：{error}");
+                            (None, LoadOutcome::Unusable(reason.clone()), reason)
+                        }
+                    };
+                    if let Some(sup) = supervisor.as_mut() {
+                        sup.set_credentials(next);
+                    }
+                    services.set_credentials(state);
+                    Ok(message)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let Some(dialog) = app
+                    .login
+                    .as_mut()
+                    .filter(|d| Arc::ptr_eq(&d.cancel, &cancel))
+                else {
+                    return;
+                };
+                dialog.saving = false;
+                dialog.progress = None;
+                if app.services.base_url() != base {
+                    dialog.error = Some("网关已切换，请重新确认登录状态".into());
+                } else {
+                    match result {
+                        Ok(message) => app.login_completed(status, message, cx),
+                        Err(reason) => dialog.error = Some(reason),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn login_completed(
+        &mut self,
+        status: account::AuthStatus,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.login_generation = self.login_generation.wrapping_add(1);
+        self.login_result = Some(message);
+        self.auth_status = Some(status);
+        self.signed_in = true;
+        self.dismiss_login(cx);
+        self._overview.update(cx, |page, cx| page.refresh_now(cx));
+        self.set_page_inner(Page::Overview, cx);
     }
 
     pub(super) fn login_banner(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
@@ -651,17 +752,17 @@ impl Dialog {
                                 .aria_label(msg.clone())
                                 .child(msg),
                         )
-                        .child(
-                            Button::new("login-cancel")
-                                .label("取消")
-                                .on_click(cx.listener(|app, _, _, cx| {
+                        .when(!self.saving, |bar| {
+                            bar.child(Button::new("login-cancel").label("取消").on_click(
+                                cx.listener(|app, _, _, cx| {
                                     if let Some(d) = app.login.as_mut() {
                                         d.cancel.store(true, Ordering::Release);
                                         d.progress = Some("正在取消…".into());
                                         cx.notify();
                                     }
-                                })),
-                        )
+                                }),
+                            ))
+                        })
                     })
                     .when(self.progress.is_none(), |s| {
                         s.child(
@@ -769,14 +870,15 @@ impl Dialog {
                                 .on_click(cx.listener(|this, _, _, cx| this.submit_login(cx))),
                         )
                         .when(!self.changing, |form| {
-                            form.child(
-                                Button::new("login-browser")
-                                    .ghost()
-                                    .label("使用浏览器登录")
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.run_login(None, cx)),
-                                    ),
-                            )
+                            form.child(div().w_full().h(px(1.)).bg(cx.theme().border))
+                                .child(
+                                    Button::new("login-browser")
+                                        .ghost()
+                                        .label("使用浏览器登录")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.run_login(None, cx)),
+                                        ),
+                                )
                         })
                         .when(self.first, |s| {
                             s.child(

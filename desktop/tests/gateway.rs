@@ -113,6 +113,10 @@ fn gateway_args_pin_the_instance_cli_contract() {
             paths.profile_dir.to_string_lossy().into_owned(),
             "--auth-state-file".to_string(),
             paths.auth_state.to_string_lossy().into_owned(),
+            "--capture-dir".to_string(),
+            paths.capture_dir.to_string_lossy().into_owned(),
+            "--capture-retention-hours".to_string(),
+            "24".to_string(),
         ]
     );
     assert!(

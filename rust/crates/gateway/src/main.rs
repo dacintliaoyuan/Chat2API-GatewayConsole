@@ -33,6 +33,7 @@ fn main() -> ExitCode {
     let mut recovery_queue_max_bytes = DEFAULT_RECOVERY_QUEUE_MAX_BYTES;
     let mut boot_id = None;
     let mut port_cli = None;
+    let mut capture_retention_cli = false;
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         match argument.as_str() {
@@ -93,6 +94,33 @@ fn main() -> ExitCode {
                 match serde_json::from_str::<um_gateway::config::DesktopLimits>(&value) {
                     Ok(limits) if limits.validate().is_ok() => config.desktop_limits = Some(limits),
                     _ => return usage("invalid desktop gateway limits"),
+                }
+            }
+            "--capture-dir" => match args.next() {
+                Some(value) => config.capture_dir = Some(value.into()),
+                None => return usage("--capture-dir requires a path"),
+            },
+            "--capture-retention-hours" => {
+                capture_retention_cli = true;
+                match args.next().as_deref() {
+                    Some(value) => match value.parse::<u32>() {
+                        Ok(hours)
+                            if (1..=um_gateway::capture::MAX_CAPTURE_RETENTION_HOURS)
+                                .contains(&hours) =>
+                        {
+                            config.capture_retention_hours = hours
+                        }
+                        _ => {
+                            return usage(
+                                "--capture-retention-hours requires 1-720",
+                            )
+                        }
+                    },
+                    None => {
+                        return usage(
+                            "--capture-retention-hours requires 1-720",
+                        )
+                    }
                 }
             }
             "--role" => match args.next().as_deref().and_then(Role::parse) {
@@ -194,6 +222,7 @@ fn main() -> ExitCode {
                      [--auth-state-file PATH] \
                      [--profile-dir PATH] [--login-display-file PATH] \
                      [--login-timeout SECONDS] [--no-browser] \
+                     [--capture-dir PATH] [--capture-retention-hours 1-720] \
                      [--auth-wait-budget-seconds SECONDS] \
                      [--effort-model MODEL] \
                      [--worker-port-file PATH] [--desired-state-file PATH] \
@@ -213,6 +242,14 @@ fn main() -> ExitCode {
     config.run_mode = run_mode;
     if config.desktop_limits.is_some() && (!config.desktop_instance || run_mode != RunMode::Gateway) {
         return usage("--desktop-limits requires --desktop-instance in gateway mode");
+    }
+    if (config.capture_dir.is_some() || capture_retention_cli)
+        && (!config.desktop_instance || run_mode != RunMode::Gateway)
+    {
+        return usage("capture options require --desktop-instance in gateway mode");
+    }
+    if capture_retention_cli && config.capture_dir.is_none() {
+        return usage("--capture-retention-hours requires --capture-dir");
     }
     if run_mode == RunMode::Ingress {
         let desired_state_file = desired_state_file.or_else(|| {
