@@ -270,6 +270,93 @@ fn filtered_export_and_related_logs_preserve_the_request_context(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn returning_from_a_request_preserves_the_narrow_log_viewport(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("acceptance-log-position");
+    let services = services(
+        &dir,
+        DesktopConfig {
+            intro_dismissed: true,
+            ..DesktopConfig::default()
+        },
+    );
+    let at = beijing(noon_ms(), 1);
+    write_rows(
+        &services.paths.usage_log,
+        &[ledger_row(&at, "upstream_unavailable", "fixture", REQUEST_A)],
+    );
+    write_rows(
+        &services.paths.service_log,
+        &[json!({
+            "time": at,
+            "request_id": REQUEST_A,
+            "event": "request_summary",
+            "protocol": "chat",
+            "final": "upstream_unavailable",
+            "tries": 1
+        })],
+    );
+    let (mut window, app) = open_console(cx, services);
+    let handle = window.update(|w, cx| {
+        app.update(cx, |app, cx| app.navigate(Page::Logs, w, cx));
+        w.window_handle()
+    });
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(540.), px(420.)));
+    render(&mut window);
+    render(&mut window);
+    let top = |win: &mut VisualTestContext| {
+        win.update(|w, _| w.find("logs-live-status").bounds().top())
+    };
+    let initial = top(&mut window);
+    window.update(|w, cx| {
+        w.scroll(
+            "page-logs",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-700.))),
+            cx,
+        );
+    });
+    render(&mut window);
+    let reading = top(&mut window);
+    assert!(reading < initial, "未能滚到实时日志");
+    click(&mut window, "log-request-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert_eq!(window.update(|_, cx| app.read(cx).page()), Page::Requests);
+    render(&mut window);
+    let id_top = |win: &mut VisualTestContext| {
+        win.update(|w, _| w.find("requests-drawer-request-id").bounds().top())
+    };
+    let start = id_top(&mut window);
+    window.update(|w, cx| {
+        w.scroll(
+            "requests-drawer",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-48.))),
+            cx,
+        );
+    });
+    render(&mut window);
+    let detail = id_top(&mut window);
+    assert!(detail < start, "详情必须可滚动");
+    window
+        .cx
+        .simulate_system_notification_response(SystemNotificationResponse {
+            tag: format!("request_failed:{REQUEST_B}").into(),
+            action_id: None,
+        });
+    render(&mut window);
+    assert!(label(&mut window, "requests-notice")
+        .unwrap_or_default()
+        .contains("未找到"));
+    window.update(|w, cx| w.press("alt-left", cx));
+    render(&mut window);
+    assert_eq!(id_top(&mut window), detail, "返回时保留详情阅读位置");
+    click(&mut window, "evidence-back");
+    render(&mut window);
+    assert_eq!(window.update(|_, cx| app.read(cx).page()), Page::Logs);
+    assert_eq!(top(&mut window), reading);
+}
+
+#[gpui_kit::test]
 fn a_cleaned_request_notification_returns_to_logs_without_an_unrelated_drawer(
     cx: &mut TestAppContext,
 ) {

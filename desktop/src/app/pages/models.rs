@@ -56,6 +56,7 @@ impl ModelSources {
 }
 
 pub struct ModelsPage {
+    page_scroll: gpui_kit::ScrollHandle,
     speed: speed::Speed,
     now: fn() -> i64,
     services: Arc<Services>,
@@ -90,6 +91,7 @@ impl ModelsPage {
 
     pub fn with_clock(services: Arc<Services>, sources: ModelSources, now: fn() -> i64) -> Self {
         Self {
+            page_scroll: Default::default(),
             speed: speed::Speed::load(&services.paths.instance_dir.join("model-speed.jsonl")),
             now,
             services,
@@ -930,6 +932,7 @@ impl Render for ModelsPage {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
+                    .track_scroll(&self.page_scroll)
                     .px_4()
                     .py_2()
                     .flex()

@@ -67,6 +67,7 @@ pub enum QueryState {
 }
 
 struct DetailState {
+    scroll: ScrollHandle,
     opened: std::time::Instant,
     read: Arc<RequestDetailRead>,
     logs: Option<RequestLogs>,
@@ -694,6 +695,7 @@ impl RequestsPage {
         let read = Arc::new(read);
         self.leaving = None;
         self.detail = Some(DetailState {
+            scroll: ScrollHandle::new(),
             opened: std::time::Instant::now(),
             read: Arc::clone(&read),
             logs: None,
@@ -1682,7 +1684,7 @@ impl RequestsPage {
         children.push(logs.into_any_element());
         let weak = cx.entity().downgrade();
         Some(
-            Drawer::new(id, "请求详情")
+            Drawer::new(id, "请求详情", &detail.scroll)
                 .opened(detail.opened, exit)
                 .on_close(move |_, _, cx| {
                     if let Some(this) = weak.upgrade() {
