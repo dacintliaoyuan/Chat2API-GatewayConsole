@@ -131,6 +131,23 @@ impl ModelsPage {
         Arc::clone(&self.services)
     }
 
+    pub(crate) fn testing(&self) -> bool {
+        self.speed.running || self.probe.as_ref().is_some_and(|p| p.running)
+    }
+
+    pub(crate) fn reload_test_history(&mut self, cx: &mut Context<Self>) {
+        if self.testing() {
+            return;
+        }
+        let standard = self.speed.standard;
+        self.speed =
+            speed::Speed::load(&self.services.paths.instance_dir.join("model-speed.jsonl"));
+        self.speed.standard = standard;
+        self.sync_table(cx);
+        self.read_probe_snapshot(cx);
+        cx.notify();
+    }
+
     fn spawn_refresh_loop(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
             let (seconds, enabled) = this

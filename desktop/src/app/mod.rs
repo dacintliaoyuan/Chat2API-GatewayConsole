@@ -43,6 +43,7 @@ pub enum SettingsEvent {
     SidebarMode(SidebarMode),
     /// A theme, accent or transparency change needs a shell re-render.
     AppearanceChanged,
+    RecordsCleared(crate::retention::RetentionCategory),
 }
 
 pub struct ConsoleApp {
@@ -90,6 +91,7 @@ impl ConsoleApp {
         let models = cx.new(|cx| ModelsPage::new(cx, services.clone()));
         let settings_page = cx.new(|cx| SettingsPage::new(cx, services.clone()));
         let help = cx.new(|cx| HelpPage::new(cx, services.clone()));
+        settings_page.update(cx, |s, _| s.bind_models(&models));
 
         let pages: Vec<AnyView> = vec![
             overview.clone().into(),
@@ -183,6 +185,38 @@ impl ConsoleApp {
             &settings_page,
             window,
             |this, _, event: &SettingsEvent, _window, cx| {
+                if let SettingsEvent::RecordsCleared(category) = *event {
+                    use crate::retention::RetentionCategory::*;
+                    if category != ModelTestHistory {
+                        this.trail.clear();
+                    }
+                    match category {
+                        ModelTestHistory => this
+                            .models
+                            .update(cx, |page, cx| page.reload_test_history(cx)),
+                        RuntimeLogs | LoginRounds => {
+                            this.logs
+                                .update(cx, |page, cx| page.discard_records(category, cx));
+                            if category == RuntimeLogs {
+                                this.requests.update(cx, |page, cx| page.close_detail(cx));
+                            }
+                            this._overview.update(cx, |page, cx| page.refresh_now(cx));
+                        }
+                        UsageLedger | RequestMetadata | ContentCapture => {
+                            this.requests.update(cx, |page, cx| {
+                                page.close_detail(cx);
+                                if category != ContentCapture {
+                                    page.refresh_now(cx);
+                                }
+                            });
+                            if category != ContentCapture {
+                                this._overview.update(cx, |page, cx| page.refresh_now(cx));
+                            }
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
                 theme::apply_metrics(&this.services.config_snapshot(), _window, cx);
                 if let SettingsEvent::SidebarMode(mode) = event {
                     this.sidebar_collapsed = *mode == SidebarMode::IconsOnly;
@@ -462,6 +496,9 @@ impl ConsoleApp {
                 break;
             };
 
+            entity.update(cx, |app, cx| {
+                app.settings.update(cx, |page, cx| page.observe_cleanup(cx))
+            });
             let owned = Arc::clone(&services);
             let recovered = cx
                 .background_spawn(async move {
