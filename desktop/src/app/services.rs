@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::account::LoadOutcome;
+use crate::capture::CaptureStartup;
 use crate::config::{self, DesktopConfig};
 use crate::gateway::{self, ControlToken, GatewayStatus, GatewaySupervisor, InstancePaths};
 use crate::retention::{
@@ -22,6 +23,7 @@ pub struct Services {
     pub config: Mutex<DesktopConfig>,
     pub gateway: Arc<Mutex<GatewayStatus>>,
     pub supervisor: Arc<Mutex<Option<GatewaySupervisor>>>,
+    pub capture_startup: Arc<CaptureStartup>,
     pub port: Arc<AtomicU16>,
     pub credentials: Arc<Mutex<LoadOutcome>>,
     request_source: Mutex<crate::usage::RequestSource>,
@@ -39,6 +41,26 @@ impl Services {
         gateway: Arc<Mutex<GatewayStatus>>,
         supervisor: Arc<Mutex<Option<GatewaySupervisor>>>,
     ) -> Self {
+        Self::new_with_capture_startup(
+            paths,
+            config_path,
+            config,
+            credentials,
+            gateway,
+            supervisor,
+            Arc::new(CaptureStartup::new()),
+        )
+    }
+
+    pub fn new_with_capture_startup(
+        paths: InstancePaths,
+        config_path: Option<PathBuf>,
+        config: DesktopConfig,
+        credentials: LoadOutcome,
+        gateway: Arc<Mutex<GatewayStatus>>,
+        supervisor: Arc<Mutex<Option<GatewaySupervisor>>>,
+        capture_startup: Arc<CaptureStartup>,
+    ) -> Self {
         let port = AtomicU16::new(config.model_api_port);
         let retention = RetentionCoordinator::new(paths.clone());
         Self {
@@ -47,6 +69,7 @@ impl Services {
             config: Mutex::new(config),
             gateway,
             supervisor,
+            capture_startup,
             port: Arc::new(port),
             credentials: Arc::new(Mutex::new(credentials)),
             request_source: Mutex::default(),

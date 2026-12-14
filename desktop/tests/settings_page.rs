@@ -1867,3 +1867,97 @@ fn gateway_limits_validate_before_saving_and_restore_defaults(cx: &mut TestAppCo
     let json: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
     assert_eq!(json["gateway_limits"]["total"], 540);
 }
+
+#[gpui_kit::test]
+fn damaged_settings_remain_visible_and_protected_when_preferences_change(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("damaged-settings");
+    let path = dir.path().join("desktop.json");
+    let invalid = "{\"model_api_port\":7999,";
+    std::fs::write(&path, invalid).unwrap();
+    let svc = services(
+        &dir,
+        Some(path.clone()),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut window, _) = open_page(cx, svc, isolated_sources());
+    render(&mut window);
+    let initial = window.update(|w, _| {
+        w.try_find("settings-config-warning")
+            .and_then(|node| node.label().map(str::to_string))
+    });
+    click(&mut window, "settings-nav-appearance");
+    render(&mut window);
+    click(&mut window, "settings-theme-dark-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+    assert!(initial.unwrap_or_default().contains("原文件"));
+    assert!(label(&mut window, "settings-preference-status")
+        .unwrap()
+        .contains("未覆盖"));
+}
+
+#[gpui_kit::test]
+fn temporary_capture_is_opt_in_and_not_part_of_saved_settings(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("capture-preferences");
+    let file = dir.path().join("desktop.json");
+    let svc = services(
+        &dir,
+        Some(file.clone()),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    write_control_token(&dir);
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = um_gateway::GatewayServer::start(um_gateway::GatewayConfig {
+        candidate: true,
+        desktop_instance: true,
+        role: um_gateway::Role::Local,
+        upstream_base_url: format!("http://{}", upstream.local_addr().unwrap()),
+        control_token_file: Some(svc.paths.control_token.clone()),
+        capture_dir: Some(svc.paths.instance_dir.join("capture")),
+        ..Default::default()
+    })
+    .unwrap();
+    svc.set_port(gateway.addr().port());
+    svc.gateway.lock().unwrap().state = GatewayState::Running {
+        ownership: um_desktop::gateway::Ownership::Managed,
+    };
+    let (mut w, _) = open_sized_page(cx, svc.clone(), isolated_sources(), 1060., 1500.);
+    render(&mut w);
+    click(&mut w, "settings-nav-data");
+    render(&mut w);
+    assert!(label(&mut w, "capture-state").unwrap().contains("未开启"));
+    click(&mut w, "capture-toggle");
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert!(label(&mut w, "capture-state").unwrap().contains("15 分钟"));
+    assert!(!file.exists());
+    click(&mut w, "capture-toggle");
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert!(label(&mut w, "capture-state").unwrap().contains("未开启"));
+    click(&mut w, "capture-5");
+    render(&mut w);
+    click(&mut w, "capture-toggle");
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert!(label(&mut w, "capture-state").unwrap().contains("5 分钟"));
+    let fresh = services(
+        &dir,
+        Some(file),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut second, _) = open_sized_page(cx, fresh, isolated_sources(), 1060., 1500.);
+    render(&mut second);
+    click(&mut second, "settings-nav-data");
+    render(&mut second);
+    assert!(label(&mut second, "capture-state")
+        .unwrap()
+        .contains("未开启"));
+}

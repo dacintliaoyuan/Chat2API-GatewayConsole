@@ -549,6 +549,40 @@ fn auto_refresh_off_stops_refreshing_and_re_enabling_resumes(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn cancelling_request_export_before_work_preserves_previous_export(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("cancel-requests-export");
+    let sources = sources(&dir);
+    write_rows(
+        &sources.ledger,
+        &[ledger_row(&beijing(noon_ms(), 1), "alpha", "ok", REQUEST_A)],
+    );
+    let out = dir.path().join("instance/exports");
+    std::fs::create_dir_all(&out).unwrap();
+    let original = out.join("requests.csv");
+    std::fs::write(&original, "previous").unwrap();
+    let (mut window, page, _) = open_page(cx, services(&dir), sources);
+    refresh(&mut window, &page);
+    // 同一轮用户操作，后台任务尚未获调度。第二次点击应明确取消。
+    window.update(|w, cx| {
+        w.click("requests-export", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("requests-export").label(), Some("取消导出"));
+        w.click("requests-export", cx);
+    });
+    render(&mut window);
+    window.update(|w, _| {
+        assert!(w
+            .find("requests-notice")
+            .label()
+            .unwrap()
+            .contains("已取消"))
+    });
+    assert_eq!(std::fs::read_to_string(original).unwrap(), "previous");
+    assert_eq!(std::fs::read_dir(out).unwrap().count(), 1);
+}
+
+#[gpui_kit::test]
 fn export_csv_writes_every_page_of_the_current_filter(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("requests-page-export-all");
@@ -800,4 +834,110 @@ fn request_source_distinguishes_unmarked_rows_from_daily_and_tests(cx: &mut Test
         render(&mut window);
         assert_eq!(window.update(|_, cx| page.read(cx).rows().len()), count);
     }
+}
+
+#[gpui_kit::test]
+fn temporary_body_is_explicit_and_deletion_needs_confirmation(cx: &mut TestAppContext) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("requests-body-privacy");
+    let services = services(&dir);
+    let sources = sources(&dir);
+    let now = noon_ms();
+    write_rows(
+        &sources.ledger,
+        &[ledger_row(&beijing(now, 1), "alpha", "ok", REQUEST_A)],
+    );
+    um_desktop::gateway::ensure_control_token(&services.paths.control_token).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    services.set_port(listener.local_addr().unwrap().port());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let worker = std::thread::spawn(move || {
+        for (index, method) in ["GET", "DELETE", "GET", "GET"].into_iter().enumerate() {
+            let mut stream = listener.accept().unwrap().0;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+            assert_eq!(
+                lines.next().unwrap(),
+                format!("{method} /admin/desktop/capture/requests/{REQUEST_A} HTTP/1.1")
+            );
+            for line in lines {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let body = if index == 2 {
+                json!({"error":{"code":"capture_not_found","message":"Capture record not found"}})
+            } else if index == 3 {
+                json!({"error":{"code":"unavailable","message":"synthetic-private-error"}})
+            } else if method == "GET" {
+                json!({
+                    "version":1,"id":REQUEST_A,"created_at_ms":now-60000,"finished_at_ms":now,
+                    "path":"/v1/chat/completions","protocol":"chat","model":"alpha",
+                    "request_format":"json","response_format":"sse","response_status":200,
+                    "request_body":"合成问题","response_body":"合成片段","state":"truncated",
+                    "request_truncated":false,"response_truncated":true
+                })
+            } else {
+                json!({"id":REQUEST_A,"deleted":true})
+            }
+            .to_string();
+            count.fetch_add(1, Ordering::SeqCst);
+            let status = match index {
+                2 => "404 Not Found",
+                3 => "500 Internal Server Error",
+                _ => "200 OK",
+            };
+            write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        }
+    });
+    let (mut w, page, _) = open_page(cx, services, sources);
+    refresh(&mut w, &page);
+    click(&mut w, "requests-row-0");
+    render(&mut w);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    click(&mut w, "request-show-body");
+    render(&mut w);
+    w.update(|w, _| {
+        let text = w.find("request-body-text").label().unwrap().to_owned();
+        assert!(text.contains("合成问题") && text.contains("合成片段"));
+        assert!(w
+            .find("request-body-state")
+            .label()
+            .unwrap()
+            .contains("截断"));
+    });
+    click(&mut w, "request-delete-body");
+    click(&mut w, "request-cancel-delete");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    click(&mut w, "request-delete-body");
+    click(&mut w, "request-confirm-delete");
+    render(&mut w);
+    w.update(|w, _| {
+        assert!(w.try_find("request-body-text").is_none());
+        assert!(w
+            .find("request-body-message")
+            .label()
+            .unwrap()
+            .contains("已删除"));
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    for label in ["本条请求没有可用的临时正文", "读取临时正文失败"] {
+        click(&mut w, "request-show-body");
+        render(&mut w);
+        w.update(|w, _| {
+            let shown = w.find("request-body-message").label().unwrap().to_owned();
+            assert!(shown.contains(label), "{shown}");
+            assert!(!shown.contains("synthetic-private-error"));
+            assert!(w.try_find("request-body-text").is_none());
+        });
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    worker.join().unwrap();
 }

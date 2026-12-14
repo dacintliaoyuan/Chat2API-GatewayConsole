@@ -11,6 +11,7 @@
 pub mod admin;
 pub mod auth_state;
 pub mod body;
+pub mod capture;
 pub mod chat;
 pub mod config;
 pub mod embeddings;

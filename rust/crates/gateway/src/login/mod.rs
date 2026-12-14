@@ -19,7 +19,7 @@ pub mod token;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -149,6 +149,8 @@ const AUTH_LABELS: [(&str, &str); 6] = [
     ("failed", "登录失败"),
     ("cancelled", "已取消登录"),
 ];
+const LOGIN_CREDENTIAL_PREPARATION_TTL: Duration = Duration::from_secs(30);
+static LOGIN_CREDENTIAL_PREPARATION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 /// The upstream authentication state the console reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -532,6 +534,30 @@ struct LoginSession {
     condvar: Condvar,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DesktopLoginCredentials {
+    Remembered(String, String),
+    Cleared,
+}
+
+#[derive(Clone)]
+struct LoginCredentialPreparation {
+    token: String,
+    round: u64,
+    expires: Instant,
+}
+
+impl std::fmt::Debug for LoginCredentialPreparation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LoginCredentialPreparation")
+            .field("token", &"<redacted>")
+            .field("round", &self.round)
+            .field("expires", &self.expires)
+            .finish()
+    }
+}
+
 struct LoginInner {
     config: LoginConfig,
     factory: Arc<dyn LoginBrowserFactory>,
@@ -545,6 +571,8 @@ struct LoginInner {
     attempts: Mutex<VecDeque<Instant>>,
     retry_attempts: Mutex<VecDeque<Instant>>,
     watch: Arc<WatchStatus>,
+    desktop_credentials: Mutex<Option<DesktopLoginCredentials>>,
+    credential_preparation: Mutex<Option<LoginCredentialPreparation>>,
 }
 
 /// One shared UM login executor.
@@ -661,6 +689,8 @@ impl LoginService {
                 attempts: Mutex::new(VecDeque::new()),
                 retry_attempts: Mutex::new(VecDeque::new()),
                 watch,
+                desktop_credentials: Mutex::new(None),
+                credential_preparation: Mutex::new(None),
             }),
         };
         service.persist_auth_state();
@@ -787,6 +817,19 @@ impl LoginService {
     pub(crate) fn start_desktop_login(&self, visible: bool, supplied: Option<(String,String)>) -> Value {
         {
             let mut state = self.inner.state.lock().expect("login state poisoned");
+            if self
+                .inner
+                .credential_preparation
+                .lock()
+                .expect("credential preparation poisoned")
+                .as_ref()
+                .is_some_and(|preparation| preparation.expires > Instant::now())
+            {
+                return json!({
+                    "state": "failed",
+                    "label": "正在同步登录凭据，请稍后重试",
+                });
+            }
             if self.inner.config.browser_disabled {
                 state.auth_state = AuthState::Failed;
                 state.error = Some("BrowserDisabled".to_string());
@@ -837,54 +880,201 @@ impl LoginService {
     /// Cancel THIS round; the service keeps running.
     pub fn cancel(&self) -> Value {
         let mut state = self.inner.state.lock().expect("login state poisoned");
-        let active = state.session.is_some() || state.auth_state == AuthState::LoggingIn;
-        if !active {
-            if state.auth_state == AuthState::Cancelled {
-                return json!({
-                    "cancelled": false,
-                    "state": "cancelled",
-                    "detail": "本轮登录已取消；服务继续运行",
-                });
+        cancel_locked(&self.inner, &mut state)
+    }
+
+    /// 仅取消调用方指定的当前轮次。
+    ///
+    /// 轮次比较与取消在同一状态锁内完成，因此旧窗口的取消不会误伤新轮次。
+    pub fn cancel_round(&self, round: u64) -> Result<Value, crate::GatewayError> {
+        if !self.inner.config.desktop_instance || self.inner.config.role != Role::Local {
+            return Err(crate::GatewayError::new(
+                403,
+                "desktop_login_only",
+                "desktop_login_only",
+            ));
+        }
+        if round == 0 {
+            return Err(crate::GatewayError::invalid_request(
+                "invalid desktop login round",
+            ));
+        }
+        let mut state = self.inner.state.lock().expect("login state poisoned");
+        if state.round != round {
+            return Err(crate::GatewayError::new(
+                409,
+                "login_round_stale",
+                "login_round_stale",
+            ));
+        }
+        Ok(cancel_locked(&self.inner, &mut state))
+    }
+
+    /// 预检一次已经核验成功的轮次，为随后落盘和提交建立短时栅栏。
+    ///
+    /// 预检只读登录状态，不写磁盘、不修改运行态凭据。预检成功后，新的
+    /// 登录轮次会暂缓，直到提交、取消或 30 秒租约到期。
+    pub fn prepare_desktop_login_credentials(
+        &self,
+        round: u64,
+        remember: bool,
+    ) -> Result<Value, crate::GatewayError> {
+        if !self.inner.config.desktop_instance || self.inner.config.role != Role::Local {
+            return Err(crate::GatewayError::new(
+                403,
+                "desktop_login_only",
+                "desktop_login_only",
+            ));
+        }
+        if round == 0 {
+            return Err(crate::GatewayError::invalid_request(
+                "invalid desktop login credentials",
+            ));
+        }
+        let state = self.inner.state.lock().expect("login state poisoned");
+        if state.round != round {
+            return Err(crate::GatewayError::new(
+                409,
+                "login_round_stale",
+                "login_round_stale",
+            ));
+        }
+        if state.auth_state != AuthState::Valid || state.session.is_some() {
+            return Err(crate::GatewayError::new(
+                409,
+                "login_round_not_verified",
+                "login_round_not_verified",
+            ));
+        }
+        let mut preparation = self
+            .inner
+            .credential_preparation
+            .lock()
+            .expect("credential preparation poisoned");
+        if let Some(existing) = preparation
+            .as_ref()
+            .filter(|preparation| preparation.expires > Instant::now())
+        {
+            if existing.round == round {
+                return Ok(json!({
+                    "prepared": true,
+                    "round": round,
+                    "remember": remember,
+                    "sync_token": existing.token.clone(),
+                    "expires_in_s": existing
+                        .expires
+                        .saturating_duration_since(Instant::now())
+                        .as_secs(),
+                }));
             }
-            return json!({
-                "cancelled": false,
-                "state": "no_login_in_progress",
-                "detail": "当前没有进行中的登录",
-            });
+            return Err(crate::GatewayError::new(
+                409,
+                "login_round_stale",
+                "login_round_stale",
+            ));
         }
-        if let Some(session) = &state.session {
-            session.cancel.store(true, Ordering::SeqCst);
-            session.condvar.notify_all();
-        }
-        // Invalidate the round so a worker that is still unwinding cannot
-        // overwrite the cancelled state with its own outcome.
-        let round = state.round;
-        self.inner.history.finish(
+        let sequence = LOGIN_CREDENTIAL_PREPARATION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let token = format!("{:x}-{:x}", std::process::id(), sequence);
+        let expires = Instant::now() + LOGIN_CREDENTIAL_PREPARATION_TTL;
+        *preparation = Some(LoginCredentialPreparation {
+            token: token.clone(),
             round,
-            "cancelled",
-            Some("cancelled"),
-            state.evidence.upstream_status,
-            state.evidence.verdict.as_deref(),
-        );
-        state.round += 1;
-        state.recovery.round = state.round;
-        state.session = None;
-        state.auth_state = AuthState::Cancelled;
-        state.error = Some("cancelled".to_string());
-        state.primary = None;
-        state.login = None;
-        state.recovery.state = "exhausted".to_string();
-        state.recovery.next_attempt_epoch = None;
-        state.recovery.pause_reason = Some("cancelled".to_string());
-        state.recovery.last_outcome = Some("cancelled".to_string());
-        state.recovery.retry_scheduled = false;
-        self.inner.condvar.notify_all();
-        persist_auth_state_locked(&self.inner, &state);
-        json!({
-            "cancelled": true,
-            "state": "cancelled",
-            "detail": "已取消本轮登录；服务继续运行，普通请求不会自动重开",
-        })
+            expires,
+        });
+        Ok(json!({
+            "prepared": true,
+            "round": round,
+            "remember": remember,
+            "sync_token": token,
+            "expires_in_s": LOGIN_CREDENTIAL_PREPARATION_TTL.as_secs(),
+        }))
+    }
+
+    /// 提交一次已预检轮次的运行态凭据。
+    ///
+    /// 本方法不启动或取消登录轮次，也不替换当前 token；已经接收的模型
+    /// 请求继续使用原凭据。轮次、令牌、租约或核验状态任一不匹配时不更新。
+    pub fn set_desktop_login_credentials(
+        &self,
+        sync_token: &str,
+        round: u64,
+        remembered: Option<(String, String)>,
+    ) -> Result<Value, crate::GatewayError> {
+        if !self.inner.config.desktop_instance || self.inner.config.role != Role::Local {
+            return Err(crate::GatewayError::new(
+                403,
+                "desktop_login_only",
+                "desktop_login_only",
+            ));
+        }
+        let remembered = remembered
+            .map(|(account, password)| (account.trim().to_string(), password))
+            .filter(|(account, password)| !account.is_empty() && !password.is_empty());
+        if round == 0 {
+            return Err(crate::GatewayError::invalid_request(
+                "invalid desktop login credentials",
+            ));
+        }
+        let next = match remembered {
+            Some((account, password)) => {
+                DesktopLoginCredentials::Remembered(account, password)
+            }
+            None => DesktopLoginCredentials::Cleared,
+        };
+        let state = self.inner.state.lock().expect("login state poisoned");
+        let mut preparations = self
+            .inner
+            .credential_preparation
+            .lock()
+            .expect("credential preparation poisoned");
+        let Some(preparation) = preparations.as_ref() else {
+            return Err(crate::GatewayError::new(
+                409,
+                "login_credentials_not_prepared",
+                "login_credentials_not_prepared",
+            ));
+        };
+        if preparation.expires <= Instant::now() {
+            *preparations = None;
+            return Err(crate::GatewayError::new(
+                409,
+                "login_credentials_expired",
+                "login_credentials_expired",
+            ));
+        }
+        if preparation.token != sync_token || preparation.round != round {
+            return Err(crate::GatewayError::invalid_request(
+                "invalid desktop login credentials",
+            ));
+        }
+        if state.round != round {
+            return Err(crate::GatewayError::new(
+                409,
+                "login_round_stale",
+                "login_round_stale",
+            ));
+        }
+        if state.auth_state != AuthState::Valid || state.session.is_some() {
+            return Err(crate::GatewayError::new(
+                409,
+                "login_round_not_verified",
+                "login_round_not_verified",
+            ));
+        }
+        preparations
+            .take()
+            .expect("validated credential preparation");
+        let remember = matches!(next, DesktopLoginCredentials::Remembered(_, _));
+        *self
+            .inner
+            .desktop_credentials
+            .lock()
+            .expect("desktop credentials poisoned") = Some(next);
+        Ok(json!({
+            "updated": true,
+            "remember": remember,
+            "round": round,
+        }))
     }
 
     /// Record one auth-watch probe so `/admin/auth/status` carries evidence
@@ -1025,6 +1215,19 @@ impl LoginService {
         if self.signed_out(){return ReauthProviderResult::Unavailable{reason:"signed_out".into(),retry_after:None};}
         let session = {
             let mut state = self.inner.state.lock().expect("login state poisoned");
+            if self
+                .inner
+                .credential_preparation
+                .lock()
+                .expect("credential preparation poisoned")
+                .as_ref()
+                .is_some_and(|preparation| preparation.expires > Instant::now())
+            {
+                return ReauthProviderResult::Unavailable {
+                    reason: "login_credentials_preparing".to_string(),
+                    retry_after: Some(1),
+                };
+            }
             if self.inner.config.browser_disabled {
                 return ReauthProviderResult::Unavailable {
                     reason: "BrowserDisabled".to_string(),
@@ -1239,6 +1442,55 @@ impl LoginInner {
             "checked_epoch": profile::epoch_now(),
         })
     }
+}
+
+fn cancel_locked(inner: &Arc<LoginInner>, state: &mut LoginState) -> Value {
+    let active = state.session.is_some() || state.auth_state == AuthState::LoggingIn;
+    if !active {
+        if state.auth_state == AuthState::Cancelled {
+            return json!({
+                "cancelled": false,
+                "state": "cancelled",
+                "detail": "本轮登录已取消；服务继续运行",
+            });
+        }
+        return json!({
+            "cancelled": false,
+            "state": "no_login_in_progress",
+            "detail": "当前没有进行中的登录",
+        });
+    }
+    if let Some(session) = &state.session {
+        session.cancel.store(true, Ordering::SeqCst);
+        session.condvar.notify_all();
+    }
+    let round = state.round;
+    inner.history.finish(
+        round,
+        "cancelled",
+        Some("cancelled"),
+        state.evidence.upstream_status,
+        state.evidence.verdict.as_deref(),
+    );
+    state.round += 1;
+    state.recovery.round = state.round;
+    state.session = None;
+    state.auth_state = AuthState::Cancelled;
+    state.error = Some("cancelled".to_string());
+    state.primary = None;
+    state.login = None;
+    state.recovery.state = "exhausted".to_string();
+    state.recovery.next_attempt_epoch = None;
+    state.recovery.pause_reason = Some("cancelled".to_string());
+    state.recovery.last_outcome = Some("cancelled".to_string());
+    state.recovery.retry_scheduled = false;
+    inner.condvar.notify_all();
+    persist_auth_state_locked(inner, state);
+    json!({
+        "cancelled": true,
+        "state": "cancelled",
+        "detail": "已取消本轮登录；服务继续运行，普通请求不会自动重开",
+    })
 }
 
 fn quota_retry_after(release: Instant) -> u64 {
@@ -1992,10 +2244,23 @@ fn drive_login(
     request: &mut LaunchRequest,
     mut visible: bool,
 ) -> LoginOutcome {
-    let (um_account,um_password) = match &session.supplied {
-        Some((name,password)) => (name,password),
-        None => (&inner.config.um_account,&inner.config.um_password),
+    let runtime = inner
+        .desktop_credentials
+        .lock()
+        .expect("desktop credentials poisoned")
+        .clone();
+    let (um_account, um_password) = match &session.supplied {
+        Some((name, password)) => (name.clone(), password.clone()),
+        None => match runtime {
+            Some(DesktopLoginCredentials::Remembered(name, password)) => (name, password),
+            Some(DesktopLoginCredentials::Cleared) => (String::new(), String::new()),
+            None => (
+                inner.config.um_account.clone(),
+                inner.config.um_password.clone(),
+            ),
+        },
     };
+    let (um_account, um_password) = (&um_account, &um_password);
     let page = browser.as_ref().expect("active login browser").page();
     navigate_login_page(inner, round, page);
     let deadline = session.deadline;
