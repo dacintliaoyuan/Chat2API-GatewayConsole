@@ -1125,7 +1125,7 @@ fn issue_row(
 impl Render for OverviewPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let base = self.services.base_url();
-        let narrow = window.viewport_size().width < px(800.);
+        let narrow = window.viewport_size().width < crate::app::theme::metric(cx, 800., 800.);
         let loading = !self.loaded_once;
         let credentials = self
             .services
@@ -1453,6 +1453,16 @@ impl Render for OverviewPage {
             .filter(|usage| usage.coverage == Coverage::Unavailable)
             .map(|usage| usage.message.clone());
 
+        // A wrapped toolbar can occupy the entire page at high zoom. In a narrow or
+        // short window keep it in the same scroll region as the status cards.
+        let header = PageHeader::new("page-overview-header", "总览").actions(header_actions);
+        let (fixed, inline) = if narrow
+            || window.viewport_size().height < crate::app::theme::metric(cx, 460., 460.)
+        {
+            (None, Some(div().flex_shrink_0().w_full().child(header)))
+        } else {
+            (Some(div().px_5().pt_4().pb_2().child(header)), None)
+        };
         v_flex()
             .id("page-overview")
             .test_support()
@@ -1460,13 +1470,7 @@ impl Render for OverviewPage {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .child(
-                div()
-                    .px_5()
-                    .pt_4()
-                    .pb_2()
-                    .child(PageHeader::new("page-overview-header", "总览").actions(header_actions)),
-            )
+            .children(fixed)
             .child(
                 div()
                     .id("page-overview-scroll")
@@ -1482,6 +1486,7 @@ impl Render for OverviewPage {
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .children(inline)
                     .child(
                         div()
                             .id("overview-status-cards")

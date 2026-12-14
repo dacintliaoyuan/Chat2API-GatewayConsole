@@ -1084,7 +1084,7 @@ impl RequestsPage {
             .into_any_element()
     }
 
-    fn analysis_card(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn analysis_card(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let chart_open = self.chart_open;
         let state_label = if chart_open { "已展开" } else { "已收起" };
         let toggle_label = if chart_open { "收起" } else { "展开" };
@@ -1113,7 +1113,9 @@ impl RequestsPage {
         let mut card =
             SectionCard::new("requests-analysis", "分析（所选范围）").header_right(header_controls);
         if chart_open {
-            card = card.child(self.chart_body(cx)).child(self.model_speeds(cx));
+            card = card
+                .child(self.chart_body(narrow, cx))
+                .child(self.model_speeds(narrow, cx));
         } else {
             card = card.child(
                 div()
@@ -1128,7 +1130,7 @@ impl RequestsPage {
         card.into_any_element()
     }
 
-    fn chart_body(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn chart_body(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let chart = self.view.chart.clone();
         let series_color = cx.theme().chart_2;
         let mut body = v_flex()
@@ -1201,6 +1203,7 @@ impl RequestsPage {
                             .natural()
                             .grid(true)
                             .y_axis(true)
+                            .x_tick_count(if narrow { 3 } else { 6 })
                             .appear(false),
                     ),
             );
@@ -1208,7 +1211,7 @@ impl RequestsPage {
         body.into_any_element()
     }
 
-    fn model_speeds(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn model_speeds(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let speeds = self.view.model_speeds.clone();
         let mut section = v_flex()
             .id("requests-model-speeds")
@@ -1229,6 +1232,37 @@ impl RequestsPage {
                     .text_color(cx.theme().muted_foreground)
                     .child("所选范围没有按模型的速度数据。"),
             );
+        } else if narrow {
+            for (index, speed) in speeds.into_iter().enumerate() {
+                let totals = format!("请求 {} · 输出 {} Token", speed.requests, speed.output);
+                let rate = format!(
+                    "整次平均 {} Token/s · 首字耗时 {}",
+                    speed.speed, speed.first_token
+                );
+                section = section.child(
+                    v_flex()
+                        .id(format!("requests-model-speed-{index}"))
+                        .test_support()
+                        .w_full()
+                        .min_w_0()
+                        .py_2()
+                        .gap_1()
+                        .border_t_1()
+                        .border_color(cx.theme().table_row_border)
+                        .child(div().text_sm().font_medium().truncate().child(speed.model))
+                        .child(
+                            v_flex()
+                                .id(format!("requests-model-readings-{index}"))
+                                .test_support()
+                                .aria_label(format!("{totals} · {rate}"))
+                                .w_full()
+                                .text_xs()
+                                .font_family(mono.clone())
+                                .child(totals)
+                                .child(rate),
+                        ),
+                );
+            }
         } else {
             section = section.child(
                 h_flex()
@@ -1256,7 +1290,14 @@ impl RequestsPage {
                         .text_sm()
                         .border_t_1()
                         .border_color(cx.theme().table_row_border)
-                        .child(div().flex_1().font_medium().child(speed.model))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_medium()
+                                .child(speed.model),
+                        )
                         .child(
                             div()
                                 .w(px(64.))
@@ -1514,6 +1555,7 @@ impl RequestsPage {
         let mut id_row = h_flex()
             .id("requests-drawer-request-id")
             .test_support()
+            .flex_wrap()
             .gap_2()
             .items_center()
             .child(
@@ -1689,7 +1731,8 @@ impl Render for RequestsPage {
         };
         let filters = self.filters_card(cx);
         let kpis = self.kpi_row();
-        let analysis = self.analysis_card(cx);
+        let narrow = window.viewport_size().width < crate::app::theme::metric(cx, 840., 840.);
+        let analysis = self.analysis_card(narrow, cx);
         let table = self.table_card(cx);
         let notice = self.notice.clone();
 
