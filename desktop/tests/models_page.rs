@@ -157,7 +157,7 @@ impl ProbeClient for FakeProbe {
     fn read_probes(&self, _base_url: &str, _token: &ControlToken) -> Result<Value, String> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         if self.fail_next_read.swap(false, Ordering::SeqCst) {
-            return Err("connection refused".to_string());
+            return Err("connection refused，本机网关未运行，暂时无法读取当前上下文探测状态，请检查网关后重试".to_string());
         }
         Ok(self
             .snapshot
@@ -458,9 +458,16 @@ fn a_failed_probe_read_keeps_the_reason_and_retry_recovers(cx: &mut TestAppConte
         catalog: catalog.clone(),
         probe: probe.clone(),
     };
-    let (mut window, _page, _) = open_page(cx, services(&dir), sources);
-
+    let (mut window, _page, handle) = open_page(cx, services(&dir), sources);
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(484.), px(420.)));
+    window.update(|w, cx| w.render_frame(cx));
+    let panel = find(&mut window, "models-probe-panel").bounds();
     let status = find(&mut window, "models-probe-status");
+    assert!(status.bounds().right() < panel.right(), "错误说明应换行");
+    assert!(status.bounds().size.height > px(27.), "长错误不能压成一行");
+    assert!(find(&mut window, "models-start-probe").bounds().right() <= panel.right());
     assert!(
         status
             .label()

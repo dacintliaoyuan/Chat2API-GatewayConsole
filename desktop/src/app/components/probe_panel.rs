@@ -154,7 +154,7 @@ impl RenderOnce for ProbePanel {
                     .gap_3()
                     .child(
                         h_flex()
-                            .flex_1()
+                            .w_full()
                             .min_w_0()
                             .items_center()
                             .gap_2()
@@ -163,6 +163,9 @@ impl RenderOnce for ProbePanel {
                                 div()
                                     .id("models-probe-status")
                                     .test_support()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
                                     .aria_label(self.status.clone())
                                     .text_sm()
                                     .child(self.status.clone()),
@@ -170,6 +173,7 @@ impl RenderOnce for ProbePanel {
                     )
                     .child(
                         h_flex()
+                            .w_full()
                             .flex_wrap()
                             .gap_2()
                             .child(
