@@ -628,13 +628,16 @@ impl RetentionStore {
             return skipped(category, "运行日志配置为长期保留");
         };
         let mut result = empty_outcome();
-        let mut warnings = Vec::new();
+        let mut stderr_pending = false;
         for path in self.log_paths() {
-            if gateway_running && path == self.paths.stderr_log {
-                warnings.push(format!(
-                    "{} 正由网关子进程写入，未清理；停止网关后重试",
-                    path.display()
-                ));
+            if path == self.paths.stderr_log {
+                match cleanup_stderr(&path, cutoff, manual, gateway_running) {
+                    Ok((outcome, pending)) => {
+                        merge_outcome(&mut result, outcome);
+                        stderr_pending = pending;
+                    }
+                    Err(error) => return failed_with_outcome(category, result, error),
+                }
                 continue;
             }
             match rewrite_lines(&path, |_, timestamp| {
@@ -648,8 +651,8 @@ impl RetentionStore {
             }
         }
         let mut item = completed(category, result);
-        if !warnings.is_empty() {
-            item.error = Some(warnings.join("；"));
+        if stderr_pending {
+            item.error = Some("网关正在使用错误日志，已保留该文件。请停止网关后重试".into());
         }
         item
     }
@@ -1183,6 +1186,70 @@ fn filter_probe_state(
         records.remove(&model);
     }
     Ok((value, outcome))
+}
+
+/// 子进程直接写入 stderr，既有带时间的 JSON，也有无时间的纯文本。
+/// 无时间的行以最后一次写入为准。确认后还有写入时，宁可留到下一轮。
+fn cleanup_stderr(
+    path: &Path,
+    cutoff: i64,
+    manual: bool,
+    running: bool,
+) -> Result<(Outcome, bool), String> {
+    use std::io::Read;
+
+    let _lock = RetentionLock::acquire(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    if !running {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        // 即使状态刚好过期，也不能替换已有写入句柄的文件。
+        options.share_mode(FILE_SHARE_READ.0);
+    }
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Outcome::default(), false));
+        }
+        Err(error) => return Err(format!("打开网关错误日志失败：{error}")),
+    };
+    let modified = file
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .map_err(|error| format!("读取网关错误日志写入时间失败：{error}"))?;
+    let last_write = DateTime::<Utc>::from(modified).timestamp_millis();
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|error| format!("读取网关错误日志失败：{error}"))?;
+    let mut outcome = Outcome::default();
+    let mut pending = false;
+    let mut kept = String::new();
+    for line in text.split_inclusive('\n') {
+        let timestamp = serde_json::from_str::<Value>(line)
+            .ok()
+            .as_ref()
+            .and_then(line_timestamp)
+            .unwrap_or(last_write);
+        let eligible = !line.trim().is_empty() && line_age(Some(timestamp), cutoff, manual);
+        if running {
+            pending |= eligible;
+        } else if eligible {
+            outcome.removed_records += 1;
+            outcome.removed_bytes += line.len() as u64;
+            continue;
+        } else {
+            kept.push_str(line);
+        }
+        outcome.preserved_records += u64::from(!line.trim().is_empty());
+    }
+    if outcome.removed_records > 0 {
+        // Windows 不能原子替换仍由本进程打开的文件。启动网关也持有同一把保留锁。
+        drop(file);
+        write_file(path, kept.as_bytes())?;
+    }
+    Ok((outcome, pending))
 }
 
 fn rewrite_lines<F>(path: &Path, mut filter: F) -> Result<Outcome, String>
