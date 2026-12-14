@@ -609,6 +609,8 @@ impl ProcessLauncher for SystemLauncher {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("创建网关 stderr 目录失败：{error}"))?;
         }
+        // 清理错误日志关闭读取句柄并原子替换时，不得在中途重建它。
+        let _stderr_guard = um_gateway::retention_lock::RetentionLock::acquire(stderr_log)?;
         let stderr = std::fs::File::create(stderr_log).map_err(|error| {
             format!(
                 "创建网关 stderr 日志失败（{}）：{error}",

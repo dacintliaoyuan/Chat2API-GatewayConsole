@@ -589,6 +589,104 @@ fn automatic_cleanup_deletes_a_marked_row_after_its_last_view_expires() {
 }
 
 #[test]
+fn automatic_cleanup_does_not_ask_to_stop_for_absent_empty_or_recent_stderr() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = InstancePaths::under(dir.path());
+    let store = RetentionStore::new(paths.clone());
+    let now = time("2026-12-15T12:00:00+08:00");
+    let cleanup = || {
+        store
+            .cleanup_at(
+                now,
+                &RetentionConfig::default(),
+                &[RetentionCategory::RuntimeLogs],
+                false,
+                true,
+            )
+            .expect("runtime cleanup")
+    };
+    let recent = r#"{"time":"2026-12-15T02:10:00+08:00","event":"recent"}"#;
+    for sample in [None, Some(""), Some(recent)] {
+        if let Some(text) = sample {
+            write(&paths.stderr_log, text);
+        }
+        let report = cleanup();
+        let logs = report.completed(RetentionCategory::RuntimeLogs).unwrap();
+        assert!(logs.error.is_none(), "没有到期日志，无需停网关：{logs:?}");
+        assert_eq!(
+            std::fs::read_to_string(&paths.stderr_log).ok().as_deref(),
+            sample
+        );
+    }
+    std::fs::remove_file(&paths.stderr_log).unwrap();
+    std::fs::create_dir(&paths.stderr_log).unwrap();
+    let report = cleanup();
+    assert_eq!(report.items[0].status, CleanupStatus::Failed);
+    assert!(report.items[0].error.is_some());
+}
+
+#[test]
+fn undated_stderr_uses_the_file_time_and_keeps_post_confirmation_output() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = InstancePaths::under(dir.path());
+    let store = RetentionStore::new(paths.clone());
+    let now = time("2026-12-15T12:00:00+08:00");
+    let logs = [RetentionCategory::RuntimeLogs];
+    let text = "fixture stderr line\n";
+    let stamp = |at: i64| {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&paths.stderr_log)
+            .unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(at as u64))
+            .unwrap();
+    };
+    write(&paths.stderr_log, text);
+    stamp(time("2026-10-01T00:00:00+08:00"));
+    let running = store
+        .cleanup_at(now, &RetentionConfig::default(), &logs, false, true)
+        .unwrap();
+    assert!(running.items[0].error.is_some(), "到期但正在写入时提示用户");
+    assert_eq!(read(&paths.stderr_log), text);
+    let stopped = store
+        .cleanup_at(now, &RetentionConfig::default(), &logs, false, false)
+        .unwrap();
+    assert_eq!(stopped.items[0].removed_records, 1, "{:?}", stopped.items[0]);
+    assert!(read(&paths.stderr_log).is_empty());
+    write(&paths.stderr_log, text);
+    stamp(now + 1000);
+    let report = store.clear_at(now, &logs, false, false).unwrap();
+    assert_eq!(report.items[0].removed_records, 0);
+    assert_eq!(read(&paths.stderr_log), text);
+    let report = store.clear_at(now + 2000, &logs, false, false).unwrap();
+    assert_eq!(report.items[0].removed_records, 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn stale_stopped_status_cannot_replace_a_live_stderr_writer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = InstancePaths::under(dir.path());
+    let store = RetentionStore::new(paths.clone());
+    let old = r#"{"time":"2026-10-01T00:00:00Z","event":"old"}"#;
+    write(&paths.stderr_log, old);
+    let _writer = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&paths.stderr_log)
+        .unwrap();
+    let report = store
+        .clear_at(
+            time("2026-12-15T12:00:00+08:00"),
+            &[RetentionCategory::RuntimeLogs],
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(report.items[0].status, CleanupStatus::Failed);
+    assert_eq!(read(&paths.stderr_log), old);
+}
+
+#[test]
 fn gateway_running_cleans_cooperative_logs_and_reports_stderr_timing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = InstancePaths::under(dir.path());
