@@ -152,44 +152,91 @@ pub fn read_recent_issues(
     catalog: Option<&CatalogView>,
     probe: Option<&ProbeView>,
 ) -> RecentIssues {
+    read_issue_sources(ledger, now_ms, login, service).summarize(&ModelIssues::new(catalog, probe))
+}
+
+// 模型目录与上下文探测由模型页异步读取。保留两类来源各自的最近结果，
+// 即使自动刷新已关闭，较晚返回的模型结果也能替换「尚未读取」。
+#[derive(Clone)]
+pub(crate) struct IssueSources {
+    rows: Vec<IssueRow>,
+    failures: Vec<String>,
+    failure_count: Option<i64>,
+}
+
+pub(crate) fn read_issue_sources(
+    ledger: &Path,
+    now_ms: i64,
+    login: &LoginRounds,
+    service: Option<&ServiceView>,
+) -> IssueSources {
     let mut rows = Vec::new();
     let mut failures = Vec::new();
-
     let failure_count = request_issues(ledger, now_ms, &mut rows, &mut failures);
     login_issue(login, &mut rows, &mut failures);
     service_issue(service, &mut rows, &mut failures);
-    catalog_test_issue(catalog, probe, &mut rows, &mut failures);
-
-    let total = rows.iter().map(IssueRow::count_number).sum();
-    let status = if !failures.is_empty() {
-        if rows.is_empty() {
-            format!("近期问题读取失败：{}", failures.join("；"))
-        } else {
-            format!("近期问题 {total} 项 · 读取不完整：{}", failures.join("；"))
-        }
-    } else if rows.is_empty() {
-        "近期无问题".to_string()
-    } else {
-        format!("近期问题 {total} 项")
-    };
-    let tone = if rows.iter().any(|row| row.tone == Tone::Bad)
-        || rows.is_empty() && !failures.is_empty()
-    {
-        Tone::Bad
-    } else if rows.iter().any(|row| row.tone == Tone::Warn) {
-        Tone::Warn
-    } else if rows.is_empty() {
-        Tone::Good
-    } else {
-        Tone::Neutral
-    };
-    RecentIssues {
-        status,
-        tone,
+    IssueSources {
         rows,
-        total,
         failures,
         failure_count,
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct ModelIssues {
+    rows: Vec<IssueRow>,
+    failures: Vec<String>,
+}
+
+impl ModelIssues {
+    pub(crate) fn new(catalog: Option<&CatalogView>, probe: Option<&ProbeView>) -> Self {
+        let mut rows = Vec::new();
+        let mut failures = Vec::new();
+        catalog_test_issue(catalog, probe, &mut rows, &mut failures);
+        Self { rows, failures }
+    }
+}
+
+impl IssueSources {
+    pub(crate) fn summarize(&self, models: &ModelIssues) -> RecentIssues {
+        let Self {
+            mut rows,
+            mut failures,
+            failure_count,
+        } = self.clone();
+        rows.extend_from_slice(&models.rows);
+        failures.extend_from_slice(&models.failures);
+        let total = rows.iter().map(IssueRow::count_number).sum();
+        let status = if !failures.is_empty() {
+            if total == 0 {
+                format!("近期问题读取不完整：{}", failures.join("；"))
+            } else {
+                format!("近期问题 {total} 项 · 读取不完整：{}", failures.join("；"))
+            }
+        } else if rows.is_empty() {
+            "近期无问题".to_string()
+        } else {
+            format!("近期问题 {total} 项")
+        };
+        let tone = if rows.iter().any(|row| row.tone == Tone::Bad)
+            || rows.is_empty() && !failures.is_empty()
+        {
+            Tone::Bad
+        } else if rows.iter().any(|row| row.tone == Tone::Warn) {
+            Tone::Warn
+        } else if rows.is_empty() {
+            Tone::Good
+        } else {
+            Tone::Neutral
+        };
+        RecentIssues {
+            status,
+            tone,
+            rows,
+            total,
+            failures,
+            failure_count,
+        }
     }
 }
 
@@ -407,7 +454,7 @@ fn login_issue(login: &LoginRounds, rows: &mut Vec<IssueRow>, failures: &mut Vec
         detail: parts.join(" · "),
         tone: Tone::Warn,
         evidence: None,
-        evidence_note: "证据不在请求页：登录轮次在设置页".to_string(),
+        evidence_note: "在「运行日志」的「UM 登录轮次」中查看".to_string(),
     });
 }
 
@@ -518,9 +565,14 @@ fn catalog_test_issue(
     if let Some(status) = &catalog_failure {
         count += 1;
         parts.push(format!("目录刷新失败：{status}"));
-    } else if catalog_unread && probe_failed.is_empty() && probe_read_failure.is_none() {
-        failures.push("目录/测试读取失败".to_string());
-        parts.push("不可用（本机实例无操作记录来源）：尚未读取模型目录".to_string());
+    } else if catalog_unread {
+        let pending = if probe_unread {
+            "尚未读取模型目录和上下文探测"
+        } else {
+            "尚未读取模型目录"
+        };
+        failures.push(pending.to_string());
+        parts.push(format!("不可用（本机实例无操作记录来源）：{pending}"));
     }
     if let Some(status) = &probe_read_failure {
         failures.push("上下文探测读取失败".to_string());
@@ -536,14 +588,14 @@ fn catalog_test_issue(
             "上下文探测未通过 {} 个模型：{models}",
             probe_failed.len()
         ));
-    } else if probe_unread && catalog_failure.is_none() && !catalog_unread {
-        failures.push("目录/测试读取失败".to_string());
+    } else if probe_unread && !catalog_unread {
+        failures.push("尚未读取上下文探测".to_string());
         parts.push("不可用（本机实例无操作记录来源）：尚未读取上下文探测".to_string());
     }
     if parts.is_empty() {
         return;
     }
-    let unavailable = probe_read_failure.is_some() || (catalog_unread && probe_failed.is_empty());
+    let unavailable = count == 0;
     rows.push(IssueRow {
         title: "目录/测试".to_string(),
         count: if unavailable {
@@ -552,9 +604,13 @@ fn catalog_test_issue(
             format!("{count} 项")
         },
         detail: parts.join("；"),
-        tone: Tone::Bad,
+        tone: if unavailable && probe_read_failure.is_none() {
+            Tone::Neutral
+        } else {
+            Tone::Bad
+        },
         evidence: None,
-        evidence_note: "证据不在请求页：目录与测试在设置页".to_string(),
+        evidence_note: "在「模型目录」中查看目录和上下文探测结果".to_string(),
     });
 }
 

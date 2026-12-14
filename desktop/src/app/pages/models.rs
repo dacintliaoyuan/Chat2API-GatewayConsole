@@ -136,6 +136,14 @@ impl ModelsPage {
         Arc::clone(&self.services)
     }
 
+    pub(crate) fn recent_issues(&self) -> crate::recent_issues::ModelIssues {
+        if !self.services.gateway_running() {
+            // 网关停机时没有发起模型读取，避免把同一次停机再计为刷新失败。
+            return crate::recent_issues::ModelIssues::new(None, None);
+        }
+        crate::recent_issues::ModelIssues::new(self.catalog.as_ref(), self.probe.as_ref())
+    }
+
     pub(crate) fn testing(&self) -> bool {
         self.speed.running || self.probe.as_ref().is_some_and(|p| p.running)
     }
