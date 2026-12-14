@@ -303,6 +303,39 @@ fn refreshing_the_catalog_never_starts_a_probe(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn vertical_wheel_over_the_catalog_does_not_hide_the_model_ids(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("catalog-scroll-axis");
+    let sources = ModelSources {
+        catalog: Arc::new(FakeCatalog::new(catalog_payload())),
+        probe: Arc::new(FakeProbe::new(empty_probe_snapshot())),
+    };
+    let (mut window, _, handle) = open_page(cx, services(&dir), sources);
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(484.), px(1100.)));
+    render(&mut window);
+    let id_left = |win: &mut VisualTestContext| {
+        win.update(|w, _| w.find("model-id-fixture-model-a").bounds().left())
+    };
+    let original = id_left(&mut window);
+    let scroll = |win: &mut VisualTestContext, dx, dy| {
+        win.update(|w, cx| {
+            w.scroll(
+                "models-sort-name",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(dx), px(dy))),
+                cx,
+            );
+        });
+        render(win);
+    };
+    scroll(&mut window, 0., -96.);
+    assert_eq!(id_left(&mut window), original);
+    scroll(&mut window, -96., 0.);
+    assert!(id_left(&mut window) < original, "横向滚动仍应显示后续列");
+}
+
+#[gpui_kit::test]
 fn zoomed_catalog_keeps_model_identity_inside_its_row(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("models-zoom");
