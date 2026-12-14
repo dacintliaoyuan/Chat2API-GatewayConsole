@@ -58,6 +58,7 @@ pub enum PageEvent {
     /// The first-open 「配置账号」 entry asks the shell for the settings page.
     ConfigureAccount,
     SignedOut,
+    AccountChanged,
     /// The recent-issues 「查看证据」 entry asks for the request page.
     OpenRequests(RequestPreset),
 }
@@ -152,6 +153,7 @@ pub struct OverviewPage {
     copy_base: Entity<CopyButton>,
     copy_v1: Entity<CopyButton>,
     access_modal: Entity<AccessModal>,
+    candidate: Option<Arc<crate::gateway::change::Candidate>>,
     protection: Option<protection::Protection>,
     maintenance_open: bool,
     maintenance_confirm: Option<i32>,
@@ -213,6 +215,7 @@ impl OverviewPage {
             copy_base,
             copy_v1,
             access_modal,
+            candidate: None,
             protection: None,
             maintenance_open: false,
             maintenance_confirm: None,

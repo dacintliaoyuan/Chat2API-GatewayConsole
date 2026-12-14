@@ -147,6 +147,14 @@ impl ConsoleApp {
             &overview,
             window,
             |this, _, event: &pages::overview::PageEvent, window, cx| match event {
+                pages::overview::PageEvent::AccountChanged => {
+                    this.login_generation = this.login_generation.wrapping_add(1);
+                    this.auth_status = None;
+                    this.signed_in = true;
+                    this.login_result = Some("已切换到核验通过的新账号".into());
+                    this.settings.update(cx, |page, cx| page.refresh_now(cx));
+                    cx.notify();
+                }
                 pages::overview::PageEvent::SignedOut => {
                     this.login_generation = this.login_generation.wrapping_add(1);
                     this.auth_status = None;

@@ -488,3 +488,40 @@ fn recovery_banner_follows_the_round_and_preserves_navigation(cx: &mut TestAppCo
         assert_eq!(app.read(cx).page(), Page::Help);
     });
 }
+
+#[gpui_kit::test]
+fn changing_account_opens_an_empty_isolated_form_and_cancel_keeps_a(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("switch-form");
+    um_desktop::account::save_to(
+        &um_desktop::account::credentials_path(dir.path()),
+        &um_desktop::account::Credentials {
+            account: "alpha".into(),
+            password: "fixture".into(),
+        },
+    )
+    .unwrap();
+    let svc = services(
+        &dir,
+        LoadOutcome::Loaded(um_desktop::account::Credentials {
+            account: "alpha".into(),
+            password: "fixture".into(),
+        }),
+    );
+    let (mut w, app, _) = open_window(cx, svc.clone(), size(px(1060.), px(720.)));
+    let valid =
+        um_desktop::account::AuthStatus::parse(&serde_json::json!({"state":"valid"})).unwrap();
+    app.update(cx, |app, cx| {
+        app.handle_auth_notification(&valid, false, cx);
+    });
+    w.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        w.click("account-change", cx);
+        assert_eq!(w.find("login-dialog").label(), Some("更换 UM 账号"));
+        w.click("login-submit", cx);
+        assert!(w.find("login-account-error").visible());
+        w.click("login-close", cx);
+        assert_eq!(w.find("sidebar-account").label(), Some("alpha，已登录"));
+    });
+}

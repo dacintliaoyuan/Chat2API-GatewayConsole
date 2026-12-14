@@ -8,12 +8,14 @@ pub(crate) enum Operation {
     Restart,
     Quit,
     SignOut,
+    Change,
 }
 impl Operation {
     fn title(self) -> &'static str {
         match self {
             Self::Stop => "停止网关",
             Self::Restart => "重启网关",
+            Self::Change => "更换账号",
             Self::SignOut => "退出登录",
             Self::Quit => "退出并停止网关",
         }
@@ -33,6 +35,20 @@ enum Mode {
 }
 
 impl OverviewPage {
+    pub(crate) fn change_verified(
+        &mut self,
+        next: crate::gateway::change::Candidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.protection.is_some() {
+            return Err("正在执行网关维护，已取消更换".into());
+        }
+        self.candidate = Some(Arc::new(next));
+        self.protect(Operation::Change, window, cx);
+        Ok(())
+    }
+
     pub(crate) fn protect(&mut self, op: Operation, window: &mut Window, cx: &mut Context<Self>) {
         if self.protection.is_some() {
             return;
@@ -107,6 +123,7 @@ impl OverviewPage {
                                 flag.store(true, Ordering::Release);
                                 page.protection = Some(Protection::Checking);
                             } else {
+                                page.candidate = None;
                                 page.protection = None;
                                 window.close_dialog(cx);
                             }
@@ -128,17 +145,20 @@ impl OverviewPage {
         let cancel = Arc::new(AtomicBool::new(false));
         self.protection = Some(Protection::Checking);
         let services = self.services.clone();
+        let mut pending = self.candidate.take();
         cx.spawn_in(window, async move |this, cx| {
             let mut lease: Option<Drain> = None;
             loop {
                 let services = services.clone();
                 let flag = cancel.clone();
-                let (next, result) = cx
+                let candidate = pending.take();
+                let (next, result, returned) = cx
                     .background_spawn(async move {
                         let mut guard = services
                             .supervisor
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
+                        let mut candidate = candidate;
                         let Some(sup) = guard.as_mut() else {
                             return (
                                 None,
@@ -147,6 +167,7 @@ impl OverviewPage {
                                 } else {
                                     Err("网关监督不可用".to_string())
                                 },
+                                None,
                             );
                         };
                         let outcome = (|| {
@@ -167,6 +188,19 @@ impl OverviewPage {
                                     }
                                 }
                             }
+                            if op == Operation::Change {
+                                let next = candidate
+                                    .take()
+                                    .and_then(|c| Arc::try_unwrap(c).ok())
+                                    .ok_or("候选账号不可用")?;
+                                let (saved, cleanup) = sup.install_candidate(next)?;
+                                services.set_credentials(
+                                    saved
+                                        .map(LoadOutcome::Loaded)
+                                        .unwrap_or(LoadOutcome::Missing),
+                                );
+                                cleanup?;
+                            }
                             if op == Operation::SignOut {
                                 sup.clear_login()?;
                                 services.set_credentials(LoadOutcome::Missing);
@@ -180,10 +214,11 @@ impl OverviewPage {
                             Ok(0)
                         })();
                         *services.gateway.lock().unwrap_or_else(|e| e.into_inner()) = sup.status();
-                        (lease, outcome)
+                        (lease, outcome, candidate)
                     })
                     .await;
                 lease = next;
+                pending = returned;
                 let again = cx
                     .update(|window, cx| {
                         this.update(cx, |page, cx| {
@@ -208,6 +243,9 @@ impl OverviewPage {
                             page.protection = match result {
                                 Ok(0) => {
                                     window.close_dialog(cx);
+                                    if op == Operation::Change {
+                                        cx.emit(PageEvent::AccountChanged);
+                                    }
                                     if op == Operation::SignOut {
                                         cx.emit(PageEvent::SignedOut);
                                     }
@@ -218,7 +256,10 @@ impl OverviewPage {
                                     }
                                     None
                                 }
-                                Ok(n) if matches!(mode, Mode::Check) => Some(Protection::Choice(n)),
+                                Ok(n) if matches!(mode, Mode::Check) => {
+                                    page.candidate = pending.take();
+                                    Some(Protection::Choice(n))
+                                }
                                 Ok(n) => {
                                     again = true;
                                     Some(Protection::Waiting(n, cancel.clone()))

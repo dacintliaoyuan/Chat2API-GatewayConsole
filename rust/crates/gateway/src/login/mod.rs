@@ -730,6 +730,57 @@ impl LoginService {
         self.start_desktop_login(visible, None)
     }
 
+    /// 在独立桌面登录实例中核验候选账号，等浏览器工作线程退出后才释放临时目录。
+    pub fn verify_desktop_candidate(
+        &self,
+        account: String,
+        password: String,
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(&str),
+    ) -> Result<(), String> {
+        if !self.inner.config.desktop_instance || self.inner.config.role != Role::Local {
+            return Err("仅允许本机桌面实例核验".into());
+        }
+        let initial = self.start_desktop_login(false, Some((account, password)));
+        let session = self.inner.state.lock().expect("login state poisoned").session.clone();
+        if let Some(session) = session {
+            loop {
+                let status = self.status();
+                let reason = status["login"]["manual_reason"].as_str();
+                if cancel.load(Ordering::Acquire)
+                    || reason.is_some_and(|value| value != "duo_prompt_waiting")
+                {
+                    session.cancel.store(true, Ordering::SeqCst);
+                    self.inner.condvar.notify_all();
+                } else if reason == Some("duo_prompt_waiting") {
+                    progress("请在手机上确认新账号的 Duo 推送");
+                } else if status["login"]["phase"] == "awaiting_duo" {
+                    progress("正在完成新账号的 Duo 验证");
+                }
+                let result = session.result.lock().expect("login session poisoned");
+                if result.is_some() {
+                    break;
+                }
+                // 窗口取消标志无法唤醒登录条件变量。短时等待只用于读取该信号，
+                // 登录总截止时间仍由原有会话控制。
+                let _wait = session.condvar.wait_timeout(result, Duration::from_millis(150))
+                    .expect("login session poisoned");
+            }
+        } else if initial["state"] != "valid" {
+            return Err("无法启动新账号核验，原账号未变".into());
+        }
+        let status = self.status();
+        if cancel.load(Ordering::Acquire) {
+            Err("已取消更换账号".into())
+        } else if status["state"] == "valid" {
+            Ok(())
+        } else if status["error"].as_str().is_some_and(|v| v.contains("timeout")) {
+            Err("新账号登录超时，原账号未变".into())
+        } else {
+            Err("新账号认证未通过，请检查账号、密码和验证状态".into())
+        }
+    }
+
     pub(crate) fn start_desktop_login(&self, visible: bool, supplied: Option<(String,String)>) -> Value {
         {
             let mut state = self.inner.state.lock().expect("login state poisoned");
