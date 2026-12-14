@@ -17,11 +17,12 @@ use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, relative, AnyElement, App, ClickEvent, IntoElement, ParentElement, RenderOnce,
-    SharedString, Styled, Window,
+    ScrollHandle, SharedString, Styled, Window,
 };
 
 #[derive(IntoElement)]
 pub struct Drawer {
+    scroll: ScrollHandle,
     opened: Option<std::time::Instant>,
     exit: Option<std::time::Instant>,
     id: SharedString,
@@ -36,8 +37,13 @@ impl Drawer {
         self.exit = exit;
         self
     }
-    pub fn new(id: impl Into<SharedString>, title: impl Into<SharedString>) -> Self {
+    pub fn new(
+        id: impl Into<SharedString>,
+        title: impl Into<SharedString>,
+        scroll: &ScrollHandle,
+    ) -> Self {
         Self {
+            scroll: scroll.clone(),
             opened: None,
             exit: None,
             id: id.into(),
@@ -129,9 +135,16 @@ impl RenderOnce for Drawer {
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .overflow_y_scrollbar()
-                            .p_4()
-                            .children(self.children),
+                            .relative()
+                            .child(
+                                div()
+                                    .id(format!("{}-scroll", self.id))
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll)
+                                    .child(div().p_4().children(self.children)),
+                            )
+                            .vertical_scrollbar(&self.scroll),
                     ),
             )
     }

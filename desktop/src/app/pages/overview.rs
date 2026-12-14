@@ -124,6 +124,7 @@ enum RestartState {
 }
 
 pub struct OverviewPage {
+    page_scroll: gpui_kit::ScrollHandle,
     services: Arc<Services>,
     sources: OverviewSources,
     /// The page clock; a test pins it with [`Self::refresh_at`].
@@ -187,6 +188,7 @@ impl OverviewPage {
         });
         let chart_focus = cx.focus_handle();
         Self {
+            page_scroll: Default::default(),
             services,
             sources,
             now: chrono::Utc::now().timestamp_millis(),
@@ -1480,6 +1482,7 @@ impl Render for OverviewPage {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
+                    .track_scroll(&self.page_scroll)
                     .px_5()
                     .pb_5()
                     .pt_2()

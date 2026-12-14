@@ -658,6 +658,7 @@ fn the_upstream_fault_rows_open_requests_with_the_failed_preset(cx: &mut TestApp
 
     assert!(visible(&mut window, "overview-fault-active-diagnose"));
     assert!(visible(&mut window, "overview-fault-diagnose-0"));
+    let original = window.update(|w, _| w.find("overview-fault-diagnose-0").bounds().top());
     click(&mut window, "overview-fault-diagnose-0");
     render(&mut window);
 
@@ -668,6 +669,13 @@ fn the_upstream_fault_rows_open_requests_with_the_failed_preset(cx: &mut TestApp
             result: RequestResult::Failed,
             range: TimeRange::Today,
         })
+    );
+    window.update(|w, cx| w.press("alt-left", cx));
+    render(&mut window);
+    assert_eq!(window.update(|_, cx| app.read(cx).page()), Page::Overview);
+    assert_eq!(
+        window.update(|w, _| w.find("overview-fault-diagnose-0").bounds().top()),
+        original
     );
 }
 

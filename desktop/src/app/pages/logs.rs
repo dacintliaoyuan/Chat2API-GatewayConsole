@@ -177,6 +177,10 @@ struct RoundsState {
 }
 
 pub struct LogsPage {
+    // Page entities survive evidence navigation. Window-owned offsets do not.
+    page_scroll: gpui_kit::ScrollHandle,
+    history_scroll: gpui_kit::ScrollHandle,
+    rounds_scroll: gpui_kit::ScrollHandle,
     export_status: Option<String>,
     exporting: Option<crate::usage::ExportCancel>,
     services: Arc<Services>,
@@ -207,6 +211,9 @@ impl LogsPage {
     ) -> Self {
         let config = services.config_snapshot();
         Self {
+            page_scroll: Default::default(),
+            history_scroll: Default::default(),
+            rounds_scroll: Default::default(),
             services,
             sources,
             tab: LogsTab::Live,
@@ -1481,6 +1488,7 @@ impl LogsPage {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
+                    .track_scroll(&self.history_scroll)
                     .child(
                         v_flex()
                             .w_full()
@@ -1839,6 +1847,7 @@ impl LogsPage {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
+                    .track_scroll(&self.rounds_scroll)
                     .child(
                         v_flex()
                             .w_full()
@@ -1931,7 +1940,9 @@ impl Render for LogsPage {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .when(stacked, |root| root.overflow_y_scroll())
+            .when(stacked, |root| {
+                root.overflow_y_scroll().track_scroll(&self.page_scroll)
+            })
             .child(
                 div().px_5().pt_4().pb_2().flex_shrink_0().child(
                     PageHeader::new("page-logs-header", "运行日志")
