@@ -229,10 +229,12 @@ fn theme_modes_switch_between_dark_light_and_system(cx: &mut TestAppContext) {
 
     cx.update(|cx| theme::apply_theme_mode(ThemeMode::Dark, None, cx));
     assert!(cx.update(|cx| Theme::global(cx).is_dark()));
+    assert!(!cx.update(|cx| Theme::global(cx).focus_ring));
     window.update(|window, cx| window.render_frame(cx));
 
     cx.update(|cx| theme::apply_theme_mode(ThemeMode::Light, None, cx));
     assert!(!cx.update(|cx| Theme::global(cx).is_dark()));
+    assert!(!cx.update(|cx| Theme::global(cx).focus_ring));
     window.update(|window, cx| window.render_frame(cx));
 
     cx.update(|cx| theme::apply_theme_mode(ThemeMode::System, None, cx));
@@ -525,6 +527,37 @@ fn changing_account_opens_an_empty_isolated_form_and_cancel_keeps_a(cx: &mut Tes
         assert!(w.find("login-account-error").visible());
         w.click("login-close", cx);
         assert_eq!(w.find("sidebar-account").label(), Some("alpha，已登录"));
+    });
+}
+
+#[gpui_kit::test]
+fn enlarged_narrow_overview_scrolls_past_the_toolbar_even_with_an_alert(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("large-overview-toolbar");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let mut cfg = svc.config_snapshot();
+    cfg.settings.zoom = um_desktop::config::Zoom::new(150).unwrap();
+    cfg.settings.compact = true;
+    svc.store_config(&cfg);
+    let (mut w, app, handle) = open_window(cx, svc, size(px(540.), px(420.)));
+    w.cx.simulate_window_scale_factor_change(handle, 1.5);
+    let auth = um_desktop::account::AuthStatus::parse(
+        &serde_json::json!({"state":"failed","error":"upstream_credential_rejected"}),
+    )
+    .unwrap();
+    app.update(cx, |app, cx| app.handle_auth_notification(&auth, false, cx));
+    w.update(|window, cx| {
+        window.render_frame(cx);
+        let scroll = window.find("page-overview-scroll").bounds();
+        let header = window.find("page-overview-header").bounds();
+        assert!(
+            scroll.size.height >= px(200.),
+            "可滚动区域仅有 {:?}",
+            scroll.size.height
+        );
+        assert!(header.top() >= scroll.top());
+        assert!(header.right() <= scroll.right());
+        assert!(window.find("overview-refresh").bounds().right() <= scroll.right());
     });
 }
 

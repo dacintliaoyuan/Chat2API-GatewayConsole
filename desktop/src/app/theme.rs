@@ -140,6 +140,8 @@ pub fn shell_surface(config: &DesktopConfig, cx: &App) -> Hsla {
 pub fn apply_palette(cx: &mut App) {
     let dark = Theme::global(cx).is_dark();
     Theme::update(cx, |theme| {
+        // Use GPUI's single edge for focus. The outer halo is clipped in scrolled cards.
+        theme.focus_ring = false;
         if dark {
             // Deep charcoal canvas + subtly lifted slate cards (Argus dark).
             theme.background = hex(0x1c1d20);
@@ -148,7 +150,7 @@ pub fn apply_palette(cx: &mut App) {
             theme.muted_foreground = hex(0x9aa1ad);
             theme.border = hex_rgba(0xffffff, 0.085);
             theme.input = hex_rgba(0xffffff, 0.14);
-            theme.ring = hex_rgba(0x4da3ff, 0.45);
+            theme.ring = hex(0xa9afb9);
 
             // Cards & elevated controls
             theme.secondary = hex(0x25262b);
@@ -229,7 +231,7 @@ pub fn apply_palette(cx: &mut App) {
             theme.muted_foreground = hex(0x5f6672);
             theme.border = hex_rgba(0x0f172a, 0.08);
             theme.input = hex_rgba(0x0f172a, 0.14);
-            theme.ring = hex_rgba(0x005fb8, 0.35);
+            theme.ring = hex(0x606872);
 
             // Cards & elevated controls — brighter than the canvas!
             theme.secondary = hex(0xfcfdfe);
