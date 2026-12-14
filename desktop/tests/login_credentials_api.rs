@@ -224,6 +224,25 @@ impl CredentialProbe for ValidProbe {
     }
 }
 
+// Only the second, explicit browser round needs a display. The injected
+// browser never opens it. Keep these markers inside this gateway's fixture
+// so headless test runners exercise the same path without a global DISPLAY.
+fn prepare_manual_login_display(temp: &TempDir) {
+    let auth = temp.path().join("fixture-xauthority");
+    let socket = temp.path().join("fixture-socket");
+    std::fs::write(&auth, []).unwrap();
+    std::fs::write(&socket, []).unwrap();
+    std::fs::write(
+        temp.path().join("display.env"),
+        format!(
+            "UM_LOGIN_DISPLAY=:99\nUM_LOGIN_XAUTHORITY={}\nUM_LOGIN_DISPLAY_SOCKET={}\n",
+            auth.display(),
+            socket.display()
+        ),
+    )
+    .unwrap();
+}
+
 fn gateway(temp: &TempDir, page: FixturePage) -> (ServerHandle, HttpAuthAdmin, ControlToken) {
     gateway_at(temp, page, "http://127.0.0.1:9")
 }
@@ -317,6 +336,7 @@ fn remembered_credentials_apply_to_the_next_round_in_the_same_process() {
     .unwrap();
 
     page.reset("second-token");
+    prepare_manual_login_display(&temp);
     admin.submit(&base, &control, None).unwrap();
     let second_round = wait_valid(&admin, &base, &control).round.unwrap();
     assert!(second_round > first_round);
@@ -346,6 +366,7 @@ fn clearing_remembered_credentials_stops_the_next_round_from_reusing_old_passwor
     let path = temp.path().join("credentials.json");
     sync_verified_login_credentials(&admin, &base, &control, first_round, &path, None).unwrap();
     page.reset("unused-token");
+    prepare_manual_login_display(&temp);
     admin.submit(&base, &control, None).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -415,6 +436,7 @@ fn cancel_round_cannot_cancel_a_newer_round() {
     .unwrap();
 
     page.pending();
+    prepare_manual_login_display(&temp);
     admin.submit(&base, &control, None).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     let second_round = loop {
