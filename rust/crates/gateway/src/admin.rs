@@ -24,6 +24,7 @@ use crate::config::GatewayConfig;
 use crate::error::GatewayError;
 use crate::login::history::{read_records, sanitize_reason};
 use crate::readonly::ProxyState;
+use crate::retention_lock::RetentionLock;
 
 /// The declared-context probe ladder, in input characters.
 pub const PROBE_INPUT_STEPS: [i64; 4] = [4000, 16000, 64000, 256000];
@@ -108,6 +109,7 @@ pub struct AdminState {
     budget: Mutex<(i64, i64)>,
     state_file: Option<PathBuf>,
     state_error: Arc<Mutex<Option<String>>>,
+    desktop_instance: bool,
 }
 
 impl AdminState {
@@ -122,6 +124,7 @@ impl AdminState {
             budget: Mutex::new((PROBE_DEFAULT_MAX_REQUESTS, PROBE_MAX_TOKENS)),
             state_file,
             state_error: Arc::new(Mutex::new(state_error)),
+            desktop_instance: config.desktop_instance,
         }
     }
 
@@ -141,11 +144,48 @@ impl AdminState {
             .unwrap_or(Value::Null)
     }
 
+    fn reload_desktop_probe_state(
+        &self,
+    ) -> Option<(BTreeMap<String, ProbeRecord>, Option<String>)> {
+        if !self.desktop_instance {
+            return None;
+        }
+        let path = self.state_file.as_deref()?;
+        match RetentionLock::acquire(path) {
+            Ok(_lock) => Some(load_probe_state(Some(path))),
+            Err(error) => Some((
+                BTreeMap::new(),
+                Some(format!("probe_state_sync_unreadable: {error}")),
+            )),
+        }
+    }
+
+    fn sync_desktop_probe_state_without_run_lock(&self) {
+        let Some((records, state_error)) = self.reload_desktop_probe_state() else {
+            return;
+        };
+        *self.records.lock().expect("admin records poisoned") = records;
+        *self.state_error.lock().expect("admin state error poisoned") = state_error;
+    }
+
+    fn sync_desktop_probe_state(&self) {
+        if !self.desktop_instance {
+            return;
+        }
+        let run = self.run.lock().expect("admin run poisoned");
+        if run.is_some() {
+            return;
+        }
+        self.sync_desktop_probe_state_without_run_lock();
+    }
+
     /// The probe history and queue. With a state file the history survives a
     /// gateway restart; without one it is process-local.
     pub fn probes_snapshot(&self) -> Value {
+        self.sync_desktop_probe_state();
+        let run = self.run.lock().expect("admin run poisoned");
+        let running = run.is_some();
         let records = self.records.lock().expect("admin records poisoned");
-        let running = self.run.lock().expect("admin run poisoned").is_some();
         let queue: Vec<Value> = records
             .iter()
             .filter(|(_, record)| matches!(record.status.as_str(), "pending" | "running"))
@@ -203,19 +243,15 @@ impl AdminState {
             ));
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        {
-            let mut run = self.run.lock().expect("admin run poisoned");
-            if run.is_some() {
-                return Err(GatewayError::new(
-                    409,
-                    "A context probe batch is already running",
-                    "probe_run_in_progress",
-                ));
-            }
-            *run = Some(ProbeRun {
-                cancel: Arc::clone(&cancel),
-            });
+        let mut run = self.run.lock().expect("admin run poisoned");
+        if run.is_some() {
+            return Err(GatewayError::new(
+                409,
+                "A context probe batch is already running",
+                "probe_run_in_progress",
+            ));
         }
+        self.sync_desktop_probe_state_without_run_lock();
         *self.last_stop.lock().expect("admin stop poisoned") = None;
         *self.budget.lock().expect("admin budget poisoned") = (max_requests, max_tokens);
         let mut queued = 0;
@@ -231,6 +267,10 @@ impl AdminState {
                 queued += 1;
             }
         }
+        *run = Some(ProbeRun {
+            cancel: Arc::clone(&cancel),
+        });
+        drop(run);
         let records = Arc::clone(&self.records);
         let run_slot = Arc::clone(&self.run);
         let last_stop = Arc::clone(&self.last_stop);
@@ -1348,6 +1388,7 @@ pub fn model_catalog(proxy: &ProxyState, raw_target: &str) -> Result<Value, Gate
         Some(_) => return Err(GatewayError::invalid_request("fresh must be 1 or 0")),
     };
     let (payload, _marker) = proxy.models(fresh)?;
+    proxy.admin_state().sync_desktop_probe_state();
     let mut models = Vec::new();
     if let Some(items) = payload.get("data").and_then(Value::as_array) {
         for item in items {
