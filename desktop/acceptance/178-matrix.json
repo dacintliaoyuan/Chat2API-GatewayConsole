@@ -265,7 +265,8 @@
       "title": "右侧抽屉展示时间线、重试、性能与用量",
       "automation": [
         "requests_page::sorted_request_opens_its_own_recorded_timeline",
-        "request_detail::retry_steps_expand_with_each_retry_and_logs_keep_only_this_request"
+        "request_detail::retry_steps_expand_with_each_retry_and_logs_keep_only_this_request",
+        "usage::interrupted_without_usage_is_not_a_zero_speed_sample"
       ],
       "windows": [
         "请求详情抽屉"
