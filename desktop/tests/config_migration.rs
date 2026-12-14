@@ -352,3 +352,70 @@ fn a_stale_preview_or_failed_port_switch_has_no_candidate_side_effect() {
     assert_eq!(switches, vec![(7999, 8123)]);
     assert_eq!(saves, vec![current]);
 }
+
+#[test]
+fn all_retention_fields_round_trip_and_a_partial_update_keeps_other_choices() {
+    use um_desktop::config_migration::{export_json, preview_text, FORMAT, VERSION};
+    use um_desktop::retention::RetentionConfig;
+    let current = DesktopConfig {
+        retention: RetentionConfig {
+            usage_ledger_days: Some(3650),
+            request_metadata_days: Some(20),
+            model_test_history_days: Some(1),
+            runtime_log_days: None,
+            login_round_days: Some(7),
+            content_capture_hours: 720,
+        },
+        ..Default::default()
+    };
+    let text = export_json(&current).unwrap();
+    let preview = preview_text(&text, &DesktopConfig::default()).unwrap();
+    assert_eq!(preview.candidate, current);
+    assert_eq!(preview.changes.len(), 6);
+    assert!(preview
+        .changes
+        .iter()
+        .any(|c| c.field.contains("临时正文") && c.imported == "720 小时"));
+    assert!(preview
+        .changes
+        .iter()
+        .any(|c| c.field.contains("运行日志") && c.imported == "长期"));
+    let doc = serde_json::json!({
+        "format": FORMAT, "version": VERSION,
+        "settings":{"retention":{"usage_ledger_days":null, "content_capture_hours":1}}
+    });
+    let partial = preview_text(&doc.to_string(), &current).unwrap();
+    let mut expected = current.clone();
+    expected.retention.usage_ledger_days = None;
+    expected.retention.content_capture_hours = 1;
+    assert_eq!(partial.candidate, expected);
+    assert_eq!(partial.changes.len(), 2);
+}
+
+#[test]
+fn rejects_invalid_retention_and_never_echoes_untrusted_fields_or_values() {
+    use serde_json::json;
+    use um_desktop::config_migration::{preview_text, FORMAT, VERSION};
+    for settings in [
+        json!({"retention":null}),
+        json!({"retention":{"runtime_log_days":"30"}}),
+        json!({"retention":{"request_metadata_days":0}}),
+        json!({"retention":{"usage_ledger_days":3651}}),
+        json!({"retention":{"login_round_days":-1}}),
+        json!({"retention":{"content_capture_hours":null}}),
+        json!({"retention":{"content_capture_hours":721}}),
+        json!({"retention":{"content_capture_hours":false}}),
+        json!({"retention":{"capture_enabled":true}}),
+        json!({"fixture-private-data":true}),
+        json!({"theme":"fixture-private-data"}),
+        json!({"gateway_limits":{"queue":"fixture-private-data"}}),
+        json!({"notifications":{"fixture-private-data":false}}),
+    ] {
+        let doc = json!({"format":FORMAT, "version":VERSION, "settings":settings});
+        let error = preview_text(&doc.to_string(), &DesktopConfig::default()).unwrap_err();
+        assert!(
+            !error.contains("fixture-private-data"),
+            "导入错误回显了原始字段或值"
+        );
+    }
+}

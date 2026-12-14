@@ -5,7 +5,6 @@
 //! this module. Import validation is strict so a damaged document cannot partially
 //! change the live configuration.
 
-use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
@@ -39,6 +38,7 @@ const SETTINGS_FIELDS: &[&str] = &[
     "accent",
     "notifications",
     "gateway_limits",
+    "retention",
     "auto_recovery",
     "request_chart_collapsed",
 ];
@@ -143,7 +143,7 @@ pub fn preview_text(text: &str, current: &DesktopConfig) -> Result<Preview, Stri
         .and_then(Value::as_str)
         .ok_or_else(|| "设置文件缺少字符串字段 format".to_string())?;
     if format != FORMAT {
-        return Err(format!("设置文件格式不匹配：需要 {FORMAT}，实际 {format}"));
+        return Err(format!("设置文件格式不匹配，需要 {FORMAT}"));
     }
     let version = root
         .get("version")
@@ -286,7 +286,7 @@ where
 
 fn exported_settings(config: &DesktopConfig) -> Value {
     let settings = &config.settings;
-    let mut body = json!({
+    json!({
         "model_api_port": config.model_api_port,
         "theme": config.theme.key(),
         "compact": settings.compact,
@@ -304,11 +304,9 @@ fn exported_settings(config: &DesktopConfig) -> Value {
         "notifications": notification_values(settings),
         "gateway_limits": settings.gateway_limits,
         "auto_recovery": !settings.disable_recovery,
-    });
-    if let Some(collapsed) = settings.request_chart_collapsed {
-        body["request_chart_collapsed"] = json!(collapsed);
-    }
-    body
+        "retention": config::retention_values(&config.retention),
+        "request_chart_collapsed": settings.request_chart_collapsed,
+    })
 }
 
 fn parse_settings(
@@ -333,7 +331,7 @@ fn parse_settings(
             "system" => ThemeMode::System,
             "light" => ThemeMode::Light,
             "dark" => ThemeMode::Dark,
-            other => return Err(format!("settings.theme 取值无效：{other}")),
+            _ => return Err("主题必须为跟随系统、浅色或深色".into()),
         };
     }
     if let Some(value) = body.get("compact") {
@@ -394,11 +392,24 @@ fn parse_settings(
     }
     if let Some(value) = body.get("gateway_limits") {
         let limits: um_gateway::config::DesktopLimits = serde_json::from_value(value.clone())
-            .map_err(|error| format!("settings.gateway_limits 无效：{error}"))?;
+            .map_err(|_| "网关限制包含无效字段或类型".to_string())?;
         limits
             .validate()
             .map_err(|error| format!("settings.gateway_limits 无效：{error}"))?;
         settings.gateway_limits = limits;
+    }
+    if let Some(value) = body.get("retention") {
+        let values = value.as_object().ok_or("数据保留期限必须是对象")?;
+        let known = config::retention_values(&current.retention);
+        if values.keys().any(|key| known.get(key).is_none()) {
+            return Err("数据保留包含不支持的设置项".into());
+        }
+        let (updated, warnings) =
+            config::parse_retention(&json!({"retention": value}), current.retention.clone());
+        if !warnings.is_empty() {
+            return Err("保留天数须为 1–3650 或长期（null），临时正文须为 1–720 小时".into());
+        }
+        candidate.retention = updated;
     }
     if let Some(value) = body.get("auto_recovery") {
         settings.disable_recovery = !boolean(value, "settings.auto_recovery")?;
@@ -449,12 +460,8 @@ fn reject_unknown(
     allowed: &[&str],
     context: &str,
 ) -> Result<(), String> {
-    let allowed: BTreeSet<&str> = allowed.iter().copied().collect();
-    if let Some(field) = object
-        .keys()
-        .find(|field| !allowed.contains(field.as_str()))
-    {
-        return Err(format!("{context} 包含不支持的字段 {field}"));
+    if object.keys().any(|field| !allowed.contains(&field.as_str())) {
+        return Err(format!("{context} 包含不支持的字段"));
     }
     Ok(())
 }
@@ -566,6 +573,35 @@ fn differences(current: &DesktopConfig, candidate: &DesktopConfig) -> Vec<Change
         );
         let _ = key;
     }
+    let before = &current.retention;
+    let after = &candidate.retention;
+    let days = |value: Option<u32>| value.map_or_else(|| "长期".into(), |n| format!("{n} 天"));
+    for (label, from, to) in [
+        (
+            "用量账本",
+            before.usage_ledger_days,
+            after.usage_ledger_days,
+        ),
+        (
+            "请求元数据",
+            before.request_metadata_days,
+            after.request_metadata_days,
+        ),
+        (
+            "模型测试历史",
+            before.model_test_history_days,
+            after.model_test_history_days,
+        ),
+        ("运行日志", before.runtime_log_days, after.runtime_log_days),
+        ("登录轮次", before.login_round_days, after.login_round_days),
+    ] {
+        push(&format!("{label}保留期限"), days(from), days(to));
+    }
+    push(
+        "临时正文保留期限",
+        format!("{} 小时", before.content_capture_hours),
+        format!("{} 小时", after.content_capture_hours),
+    );
     let current_limits = current.settings.gateway_limits;
     let imported_limits = candidate.settings.gateway_limits;
     push(
@@ -599,7 +635,7 @@ fn differences(current: &DesktopConfig, candidate: &DesktopConfig) -> Vec<Change
         format_switch(!candidate.settings.disable_recovery),
     );
     push(
-        "请求图表展开",
+        "请求趋势图",
         format_chart(current.settings.request_chart_collapsed),
         format_chart(candidate.settings.request_chart_collapsed),
     );
@@ -714,7 +750,7 @@ fn format_auto_refresh(value: AutoRefresh) -> String {
 
 fn format_chart(value: Option<bool>) -> String {
     match value {
-        None => "跟随窗口高度",
+        None => "默认展开",
         Some(true) => "折叠",
         Some(false) => "展开",
     }

@@ -146,6 +146,13 @@ impl SettingsPage {
             return;
         };
         let switching = preview.base.model_api_port != preview.candidate.model_api_port;
+        let from = &preview.base.settings;
+        let to = &preview.candidate.settings;
+        let imported = SettingsEvent::Imported {
+            requests: from.request_range != to.request_range
+                || from.request_result != to.request_result,
+            history: from.log_range != to.log_range || from.log_level != to.log_level,
+        };
         self.switching_port = switching;
         self.migration.busy = true;
         self.migration.status = Some(("正在应用设置…".into(), Tone::Neutral));
@@ -172,7 +179,8 @@ impl SettingsPage {
                     page.switching_port = false;
                     page.port_progress_text = None;
                     match result {
-                        Ok(config) => {
+                        Ok((config, sync_error)) => {
+                            page.cancel_purge();
                             page.limits = Default::default();
                             page.port_input = config.model_api_port.to_string();
                             if let Some(input) = &page.port_input_state {
@@ -189,9 +197,15 @@ impl SettingsPage {
                                 page.refresh_access(cx);
                             }
                             cx.emit(SettingsEvent::SidebarMode(config.settings.sidebar));
-                            cx.emit(SettingsEvent::AppearanceChanged);
-                            page.migration
-                                .finish("设置已导入，网关限制在下次启动时生效".into(), Tone::Good);
+                            cx.emit(imported);
+                            if let Some(reason) = sync_error {
+                                page.migration.finish(
+                                    format!("设置已保存，当前网关未确认正文保留期限。请重启网关。{reason}"),
+                                    Tone::Warn,
+                                );
+                            } else {
+                                page.migration.finish("设置已导入，网关限制在下次启动时生效".into(), Tone::Good);
+                            }
                         }
                         Err(error) => page
                             .migration
@@ -298,6 +312,14 @@ impl SettingsPage {
                         .child(div().text_sm().font_family(mono.clone()).child(values)),
                 );
             }
+            if preview.base.retention != preview.candidate.retention {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("应用后按新期限自动清理到期记录。导入不会开启正文记录。"),
+                );
+            }
             if preview.base.model_api_port != preview.candidate.model_api_port {
                 card = card.child(
                     div()
@@ -344,7 +366,7 @@ fn import(
     backend: &dyn PortSwitchBackend,
     preview: &Preview,
     progress: &mut dyn FnMut(PortSwitchProgress),
-) -> Result<DesktopConfig, String> {
+) -> Result<(DesktopConfig, Option<String>), String> {
     let current = services.config_snapshot();
     let path = services.config_path.as_deref().ok_or("无法定位配置文件")?;
     let result = migration::apply(
@@ -392,7 +414,14 @@ fn import(
             {
                 sup.set_limits(applied.current.settings.gateway_limits);
             }
-            Ok(applied.current)
+            let changed = applied.previous.retention.content_capture_hours
+                != applied.current.retention.content_capture_hours;
+            let sync_error = if changed {
+                services.sync_capture_retention().err()
+            } else {
+                None
+            };
+            Ok((applied.current, sync_error))
         }
         Err(mut error) => {
             if !error.rollback_errors.is_empty() {

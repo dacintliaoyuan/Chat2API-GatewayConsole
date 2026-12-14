@@ -164,3 +164,73 @@ fn migration_refuses_stale_changes_and_keeps_memory_after_a_failed_write(cx: &mu
     assert_eq!(load_config(&backup), ConfigLoadOutcome::Loaded(latest));
     assert_eq!(switch.calls(), 0);
 }
+
+#[gpui_kit::test]
+fn migration_previews_retention_and_updates_the_running_gateway_without_starting_capture(cx: &mut TestAppContext) {
+    use um_desktop::capture::CaptureClient;
+    let dir = TempDir::new("migration-retention");
+    let (mut window, svc, _) = panel(cx, &dir);
+    write_control_token(&dir);
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = um_gateway::GatewayServer::start(um_gateway::GatewayConfig {
+        candidate: true,
+        desktop_instance: true,
+        role: um_gateway::Role::Local,
+        upstream_base_url: format!("http://{}", upstream.local_addr().unwrap()),
+        control_token_file: Some(svc.paths.control_token.clone()),
+        capture_dir: Some(svc.paths.capture_dir.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    drop(upstream);
+    svc.set_port(gateway.addr().port());
+    svc.gateway.lock().unwrap().state = GatewayState::Running {
+        ownership: um_desktop::gateway::Ownership::Managed,
+    };
+    let client = CaptureClient::new(svc.base_url(), svc.control_token().unwrap());
+    let file = dir.path().join("new.json");
+    let mut incoming = svc.config_snapshot();
+    incoming.retention.content_capture_hours = 48;
+    um_desktop::config_migration::export_to(&file, &incoming).unwrap();
+    enter_path(&mut window, &file);
+    act(&mut window, "migration-preview");
+    assert!(label(&mut window, "migration-change-0")
+        .unwrap()
+        .contains("24 小时 改为 48 小时"));
+    assert_eq!(client.state().unwrap().retention_hours, 24);
+    act(&mut window, "migration-apply");
+    let state = client.state().unwrap();
+    assert_eq!(state.retention_hours, 48);
+    assert!(!state.active);
+    assert_eq!(
+        load_config(svc.config_path.as_ref().unwrap()),
+        ConfigLoadOutcome::Loaded(incoming)
+    );
+}
+
+#[gpui_kit::test]
+fn saved_import_warns_if_the_active_gateway_cannot_acknowledge_retention(cx: &mut TestAppContext) {
+    let dir = TempDir::new("migration-no-confirmation");
+    let (mut window, svc, _) = panel(cx, &dir);
+    // No control file exists in this directory, so no HTTP call is attempted.
+    svc.set_port(0);
+    svc.gateway.lock().unwrap().state = GatewayState::Running {
+        ownership: um_desktop::gateway::Ownership::Attached,
+    };
+    let mut incoming = svc.config_snapshot();
+    incoming.retention.content_capture_hours = 36;
+    let path =
+        um_desktop::config_migration::export_to(&dir.path().join("new.json"), &incoming).unwrap();
+    enter_path(&mut window, &path);
+    act(&mut window, "migration-preview");
+    act(&mut window, "migration-apply");
+    let status = label(&mut window, "migration-status").unwrap();
+    assert!(
+        status.contains("已保存") && status.contains("未确认"),
+        "{status}"
+    );
+    assert_eq!(
+        load_config(svc.config_path.as_ref().unwrap()),
+        ConfigLoadOutcome::Loaded(incoming)
+    );
+}
