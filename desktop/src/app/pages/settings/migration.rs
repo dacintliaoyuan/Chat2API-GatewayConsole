@@ -1,0 +1,405 @@
+//! 只预览一次读取并校验过的快照，确认时不会重新打开可能已被替换的文件。
+use super::*;
+use crate::config::DesktopConfig;
+use crate::config_migration::{self as migration, Preview};
+
+#[derive(Default)]
+pub(super) struct Panel {
+    file: Option<Entity<InputState>>,
+    preview: Option<Preview>,
+    busy: bool,
+    status: Option<(String, Tone)>,
+}
+
+impl Panel {
+    fn finish(&mut self, message: String, tone: Tone) {
+        self.busy = false;
+        self.status = Some((message, tone));
+    }
+}
+
+impl SettingsPage {
+    pub(super) fn init_migration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let file =
+            cx.new(|cx| InputState::new(window, cx).placeholder("选择文件或粘贴 JSON 文件路径"));
+        self.subscriptions.push(cx.subscribe_in(
+            &file,
+            window,
+            |page, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) && !page.migration.busy {
+                    page.migration.preview = None;
+                    page.migration.status = None;
+                    cx.notify();
+                }
+            },
+        ));
+        self.migration.file = Some(file);
+    }
+
+    fn choose_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择桌面设置文件".into()),
+        });
+        let handle = window.window_handle();
+        self.migration.busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = dialog.await;
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |page, cx| {
+                    let panel = &mut page.migration;
+                    panel.busy = false;
+                    match result {
+                        Ok(Ok(Some(paths))) if paths.len() == 1 => {
+                            panel.preview = None;
+                            panel.status = None;
+                            if let Some(input) = &panel.file {
+                                input.update(cx, |input, cx| {
+                                    input.set_value(paths[0].display().to_string(), window, cx)
+                                });
+                            }
+                        }
+                        Ok(Ok(None)) => panel.finish("已取消选择文件".into(), Tone::Neutral),
+                        _ => panel.finish("无法选择文件，请直接输入路径".into(), Tone::Bad),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn export_settings(&mut self, cx: &mut Context<Self>) {
+        let config = self.services.config_snapshot();
+        let path = config::usage_export_path(&config, &self.services.paths.instance_dir)
+            .with_file_name("desktop-settings.json");
+        self.migration.busy = true;
+        self.migration.status = Some(("正在导出设置…".into(), Tone::Neutral));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { migration::export_to(&path, &config) })
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                match result {
+                    Ok(actual) => page
+                        .migration
+                        .finish(format!("已导出至 {}", actual.display()), Tone::Good),
+                    Err(reason) => page
+                        .migration
+                        .finish(format!("导出失败：{reason}"), Tone::Bad),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn preview_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self.migration.file.as_ref() else {
+            return;
+        };
+        let path = PathBuf::from(input.read(cx).value().trim().trim_matches('"'));
+        self.migration.preview = None;
+        if path.as_os_str().is_empty() {
+            self.migration.finish("请先选择设置文件".into(), Tone::Warn);
+            cx.notify();
+            return;
+        }
+        let config = self.services.config_snapshot();
+        self.migration.busy = true;
+        self.migration.status = Some(("正在读取设置…".into(), Tone::Neutral));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { migration::preview_file(&path, &config) })
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                let panel = &mut page.migration;
+                match result {
+                    Ok(preview) if preview.changes.is_empty() => {
+                        panel.finish("与当前设置一致，无需导入".into(), Tone::Neutral)
+                    }
+                    Ok(preview) => {
+                        panel.finish(
+                            format!("将更改 {} 项，请核对后应用", preview.changes.len()),
+                            Tone::Neutral,
+                        );
+                        panel.preview = Some(preview);
+                    }
+                    Err(reason) => panel.finish(format!("预览失败：{reason}"), Tone::Bad),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.migration.busy || self.switching_port {
+            return;
+        }
+        let Some(preview) = self.migration.preview.take() else {
+            return;
+        };
+        let switching = preview.base.model_api_port != preview.candidate.model_api_port;
+        self.switching_port = switching;
+        self.migration.busy = true;
+        self.migration.status = Some(("正在应用设置…".into(), Tone::Neutral));
+        let progress = self.port_progress.clone();
+        if switching {
+            *progress.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.port_progress_text = Some("正在检查新端口…".into());
+            self.watch_port_switch(cx);
+        }
+        let handle = window.window_handle();
+        let backend = self.sources.port_switch.clone();
+        let services = self.services.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    import(&services, backend.as_ref(), &preview, &mut |step| {
+                        *progress.lock().unwrap_or_else(|e| e.into_inner()) = Some(step);
+                    })
+                })
+                .await;
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |page, cx| {
+                    page.switching_port = false;
+                    page.port_progress_text = None;
+                    match result {
+                        Ok(config) => {
+                            page.limits = Default::default();
+                            page.port_input = config.model_api_port.to_string();
+                            if let Some(input) = &page.port_input_state {
+                                input.update(cx, |input, cx| {
+                                    input.set_value(page.port_input.clone(), window, cx)
+                                });
+                            }
+                            theme::apply_appearance(&config, window, cx);
+                            if config.settings.accent != AccentMode::System {
+                                theme::apply_accent_mode(config.settings.accent, Some(window), cx);
+                            }
+                            page.services.bump_refresh();
+                            if switching {
+                                page.refresh_access(cx);
+                            }
+                            cx.emit(SettingsEvent::SidebarMode(config.settings.sidebar));
+                            cx.emit(SettingsEvent::AppearanceChanged);
+                            page.migration
+                                .finish("设置已导入，网关限制在下次启动时生效".into(), Tone::Good);
+                        }
+                        Err(error) => page
+                            .migration
+                            .finish(format!("导入失败：{error}"), Tone::Bad),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn migration_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = &self.migration;
+        let busy = panel.busy || self.switching_port;
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
+        let mut card = v_flex()
+            .id("migration-card")
+            .test_support()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().font_semibold().child("迁移桌面设置"))
+                    .child(
+                        Button::new("migration-export")
+                            .compact()
+                            .label("导出 JSON")
+                            .disabled(busy)
+                            .on_click(cx.listener(|page, _, _, cx| page.export_settings(cx))),
+                    ),
+            )
+            .child(div().text_xs().text_color(muted).child(
+                "只迁移普通偏好，不包含账号、登录态、密钥或对话正文。导出文件保存到当前导出目录。",
+            ))
+            .when_some(panel.file.as_ref(), |card, input| {
+                card.child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(input)
+                                    .id("migration-file")
+                                    .aria_label("设置文件路径")
+                                    .disabled(busy),
+                            ),
+                        )
+                        .child(
+                            Button::new("migration-choose")
+                                .compact()
+                                .label("选择文件")
+                                .disabled(busy)
+                                .on_click(cx.listener(|page, _, w, cx| page.choose_file(w, cx))),
+                        )
+                        .child(
+                            Button::new("migration-preview")
+                                .compact()
+                                .label("预览差异")
+                                .disabled(busy)
+                                .on_click(cx.listener(|page, _, _, cx| page.preview_settings(cx))),
+                        ),
+                )
+            });
+        if let Some((message, tone)) = &panel.status {
+            let text = if panel.busy && self.switching_port {
+                self.port_progress_text.as_ref().unwrap_or(message).clone()
+            } else {
+                message.clone()
+            };
+            card = card.child(
+                div()
+                    .id("migration-status")
+                    .test_support()
+                    .aria_label(text.clone())
+                    .text_xs()
+                    .text_color(theme::tone_color(*tone, cx.theme()))
+                    .child(text),
+            );
+        }
+        if let Some(preview) = &panel.preview {
+            for (index, change) in preview.changes.iter().enumerate() {
+                let values = format!("{} 改为 {}", change.current, change.imported);
+                card = card.child(
+                    h_flex()
+                        .id(format!("migration-change-{index}"))
+                        .test_support()
+                        .aria_label(format!("{}，{values}", change.field))
+                        .flex_wrap()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .pt_2()
+                        .child(div().text_sm().child(change.field.clone()))
+                        .child(div().text_sm().font_family(mono.clone()).child(values)),
+                );
+            }
+            if preview.base.model_api_port != preview.candidate.model_api_port {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("切换端口前会等待已接收的请求完成。端口被占用时会保留原设置。"),
+                );
+            }
+            card = card.child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        Button::new("migration-cancel")
+                            .ghost()
+                            .compact()
+                            .label("取消")
+                            .disabled(busy)
+                            .on_click(cx.listener(|page, _, _, cx| {
+                                page.migration.preview = None;
+                                page.migration
+                                    .finish("已取消，未更改设置".into(), Tone::Neutral);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("migration-apply")
+                            .compact()
+                            .primary()
+                            .label("应用更改")
+                            .disabled(busy)
+                            .on_click(cx.listener(|page, _, w, cx| page.apply_settings(w, cx))),
+                    ),
+            );
+        }
+        card
+    }
+}
+
+// 导入和手工切换共用网关的端口占用检查、在途等待和旧端口恢复。
+// 等待期间用户可能去别处改偏好，落盘时必须再次比对，避免覆盖后改的设置。
+fn import(
+    services: &Services,
+    backend: &dyn PortSwitchBackend,
+    preview: &Preview,
+    progress: &mut dyn FnMut(PortSwitchProgress),
+) -> Result<DesktopConfig, String> {
+    let current = services.config_snapshot();
+    let path = services.config_path.as_deref().ok_or("无法定位配置文件")?;
+    let result = migration::apply(
+        preview,
+        &current,
+        |next| {
+            let mut guard = services.config.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard == *next {
+                return Ok(());
+            }
+            let mut expected = current.clone();
+            expected.model_api_port = guard.model_api_port;
+            if *guard != expected {
+                return Err("预览后本机偏好已更改，已保留最新偏好，请重新预览".into());
+            }
+            config::save_to(path, next)?;
+            *guard = next.clone();
+            Ok(())
+        },
+        |from, to| {
+            if services.port.load(Ordering::SeqCst) != from {
+                return Err("网关端口已变化，请重新预览".into());
+            }
+            gateway::port_available(to)?;
+            let outcome = backend.switch_port(to, progress);
+            match outcome {
+                PortSwitch::Switched { to: actual, .. }
+                | PortSwitch::Unchanged { port: actual }
+                    if actual == to =>
+                {
+                    services.set_port(to);
+                    Ok(())
+                }
+                _ => Err(switch_message(&outcome).0),
+            }
+        },
+    );
+    match result {
+        Ok(applied) => {
+            if let Some(sup) = services
+                .supervisor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+            {
+                sup.set_limits(applied.current.settings.gateway_limits);
+            }
+            Ok(applied.current)
+        }
+        Err(mut error) => {
+            if !error.rollback_errors.is_empty() {
+                error.message.push_str("。");
+                error.message.push_str(&error.rollback_errors.join("。"));
+            }
+            Err(error.message)
+        }
+    }
+}

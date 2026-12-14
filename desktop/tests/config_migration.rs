@@ -164,6 +164,7 @@ fn malformed_or_out_of_range_imports_are_rejected_before_apply() {
         "{not json",
         r#"{"format":"chat2api.desktop-settings","version":99,"settings":{}}"#,
         r#"{"format":"chat2api.desktop-settings","version":1,"settings":{"model_api_port":0}}"#,
+        r#"{"format":"chat2api.desktop-settings","version":1,"settings":{"model_api_port":8000}}"#,
         r#"{"format":"chat2api.desktop-settings","version":1,"settings":{"theme":"sepia"}}"#,
         r#"{"format":"chat2api.desktop-settings","version":1,"settings":{"zoom_percent":101}}"#,
         r#"{"format":"chat2api.desktop-settings","version":1,"settings":{"gateway_limits":{"concurrency":999,"queue":0,"first":60,"silence":60,"total":600}}}"#,

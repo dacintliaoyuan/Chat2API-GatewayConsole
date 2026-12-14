@@ -9,6 +9,7 @@
 
 mod navigation;
 mod limits;
+mod migration;
 
 use navigation::Navigation;
 use std::path::PathBuf;
@@ -85,7 +86,10 @@ impl PortSwitchBackend for SupervisorPortSwitch {
             &mut |port| {
                 let mut config = services.config_snapshot();
                 config.model_api_port = port;
-                services.save_config(&config)
+                let path = services.config_path.as_deref().ok_or("无法定位配置文件")?;
+                config::save_to(path, &config)?;
+                services.store_config(&config);
+                Ok(())
             },
             progress,
             &|| false,
@@ -173,6 +177,7 @@ pub struct SettingsPage {
     sources: SettingsSources,
     navigation: Navigation,
     limits: limits::Editor,
+    migration: migration::Panel,
     started: bool,
     saved: LoadOutcome,
     auth: Option<AuthRead>,
@@ -225,6 +230,7 @@ impl SettingsPage {
             sources,
             navigation: Navigation::new(cx),
             limits: Default::default(),
+            migration: Default::default(),
             started: false,
             saved,
             auth: None,
@@ -646,6 +652,10 @@ impl SettingsPage {
         })
         .detach();
 
+        self.watch_port_switch(cx);
+    }
+
+    fn watch_port_switch(&self, cx: &mut Context<Self>) {
         let progress = Arc::clone(&self.port_progress);
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| loop {
@@ -927,6 +937,7 @@ impl SettingsPage {
                 .placeholder("留空使用默认导出目录")
                 .default_value(export_dir)
         });
+        self.init_migration(window, cx);
         self.port_input_state = Some(port);
         self.export_dir_input = Some(export_dir_input);
         self.subscriptions.push(port_subscription);
@@ -1520,7 +1531,7 @@ impl SettingsPage {
             ))
     }
 
-    fn paths_card(&self, cx: &App) -> impl IntoElement {
+    fn paths_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
         let instance_dir = self.services.paths.instance_dir.display().to_string();
@@ -1534,6 +1545,7 @@ impl SettingsPage {
             .w_full()
             .gap(px(6.))
             .child(setting_group_title("高级", cx))
+            .child(self.migration_card(cx))
             .child(setting_row_card(
                 "settings-data-paths-row",
                 IconName::Folder,

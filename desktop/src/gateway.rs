@@ -1586,7 +1586,7 @@ impl GatewaySupervisor {
     }
 }
 
-fn desktop_port_reserved(port: u16) -> bool {
+pub(crate) fn desktop_port_reserved(port: u16) -> bool {
     matches!(
         port,
         0 | 5173 | 5901 | 8000..=8009 | 8090..=8119 | 8300..=8399 | 18096

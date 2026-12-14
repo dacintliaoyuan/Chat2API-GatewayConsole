@@ -1865,3 +1865,6 @@ fn gateway_limits_validate_before_saving_and_restore_defaults(cx: &mut TestAppCo
     let json: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
     assert_eq!(json["gateway_limits"]["total"], 540);
 }
+
+#[path = "common/migration_panel.rs"]
+mod migration_panel;

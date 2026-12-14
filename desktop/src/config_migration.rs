@@ -6,7 +6,7 @@
 //! change the live configuration.
 
 use std::collections::BTreeSet;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -102,49 +102,10 @@ pub fn export_json(config: &DesktopConfig) -> Result<String, String> {
 /// Writes a new export without replacing any existing file.
 ///
 /// `path` is a requested name. On collision, a numeric suffix is added and the
-/// actual path is returned. The JSON is first written and synced to a temporary
-/// sibling, then claimed atomically with `persist_noclobber`.
+/// actual path is returned. JSON and CSV use the same no-clobber writer.
 pub fn export_to(path: &Path, config: &DesktopConfig) -> Result<PathBuf, String> {
     let text = export_json(config)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| "导出路径没有父目录".to_string())?;
-    std::fs::create_dir_all(parent).map_err(|error| format!("创建导出目录失败：{error}"))?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| "导出路径缺少文件名".to_string())?;
-    let stem = path
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .unwrap_or("desktop-settings");
-    let extension = path.extension().and_then(|extension| extension.to_str());
-    for index in 0..10_000 {
-        let actual = if index == 0 {
-            path.to_path_buf()
-        } else {
-            let name = match extension {
-                Some(extension) => format!("{stem}-{index}.{extension}"),
-                None => format!("{stem}-{index}"),
-            };
-            parent.join(name)
-        };
-        if actual.exists() {
-            continue;
-        }
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)
-            .map_err(|error| format!("创建设置导出临时文件失败：{error}"))?;
-        temporary
-            .write_all(text.as_bytes())
-            .and_then(|_| temporary.as_file().sync_all())
-            .map_err(|error| format!("写入设置导出失败：{error}"))?;
-        match temporary.persist_noclobber(&actual) {
-            Ok(_) => return Ok(actual),
-            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("提交设置导出 {file_name} 失败：{}", error.error)),
-        }
-    }
-    Err("设置导出文件名冲突过多，未写入文件".to_string())
+    crate::usage::write_export(path, text.as_bytes())
 }
 
 pub fn preview_file(path: &Path, current: &DesktopConfig) -> Result<Preview, String> {
@@ -362,6 +323,9 @@ fn parse_settings(
             .as_u64()
             .filter(|port| (1..=u16::MAX as u64).contains(port))
             .ok_or_else(|| "settings.model_api_port 必须是 1-65535 的整数".to_string())?;
+        if crate::gateway::desktop_port_reserved(port as u16) {
+            return Err(format!("端口 {port} 是保留端口，请选用其他本机端口"));
+        }
         candidate.model_api_port = port as u16;
     }
     if let Some(value) = body.get("theme") {
