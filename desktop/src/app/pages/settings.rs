@@ -1590,11 +1590,14 @@ impl SettingsPage {
                 "本实例数据与配置路径",
                 "桌面版独立的本地账本、日志与配置位置。",
                 v_flex()
-                    .items_end()
-                    .gap(px(2.))
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
                     .child(
                         div()
                             .id("settings-data-instance-dir")
+                            .w_full()
+                            .whitespace_normal()
                             .test_support()
                             .aria_label(instance_dir.clone())
                             .font_family(mono.clone())
@@ -1605,6 +1608,8 @@ impl SettingsPage {
                     .child(
                         div()
                             .id("settings-data-config-path")
+                            .w_full()
+                            .whitespace_normal()
                             .test_support()
                             .aria_label(config_path.clone())
                             .font_family(mono.clone())
