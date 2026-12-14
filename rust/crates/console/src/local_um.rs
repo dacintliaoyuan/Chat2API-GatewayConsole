@@ -2225,7 +2225,16 @@ fn read_request_page(
     let search: String = search.chars().take(UM_MAX_SEARCH_CHARS).collect();
     let limit = limit.clamp(1, UM_MAX_PAGE);
     let cursor_at_key = cursor.map(decode_cursor).transpose()?;
-    let read = source.read_requests(ledger);
+    let mut read = source.read_requests(ledger);
+    if desktop_analytics {
+        // 与 token_reading 一致，none 行的 0 是占位值。桌面汇总、图表和单条
+        // 请求共用这份读视图。保留耗时和请求数，有输出读数才参与速度计算。
+        for event in &mut read.events {
+            if event.usage_source.as_deref() == Some("none") {
+                event.output_tokens = None;
+            }
+        }
+    }
     let (status, note) = ledger_status(&read);
     let (start, end, label) = window_bounds(window, now_ms)?;
     let scope = if window == "all" {
