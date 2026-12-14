@@ -178,7 +178,7 @@ struct RoundsState {
 
 pub struct LogsPage {
     export_status: Option<String>,
-    exporting: bool,
+    exporting: Option<crate::usage::ExportCancel>,
     services: Arc<Services>,
     sources: LogSources,
     tab: LogsTab,
@@ -211,7 +211,7 @@ impl LogsPage {
             sources,
             tab: LogsTab::Live,
             export_status: None,
-            exporting: false,
+            exporting: None,
             live: LiveState {
                 keyword: String::new(),
                 input: None,
@@ -1055,7 +1055,9 @@ impl LogsPage {
     }
 
     fn export_logs(&mut self, cx: &mut Context<Self>) {
-        if self.exporting {
+        if let Some(job) = &self.exporting {
+            job.cancel();
+            cx.notify();
             return;
         }
         let mut query = self.history.query.clone();
@@ -1079,7 +1081,8 @@ impl LogsPage {
         let client = self.sources.history.clone();
         let token = self.services.control_token();
         let base = self.services.base_url();
-        self.exporting = true;
+        let cancel = crate::usage::ExportCancel::new();
+        self.exporting = Some(cancel.clone());
         self.export_status = Some("正在导出…".into());
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1090,6 +1093,9 @@ impl LogsPage {
                         let mut cursors = std::collections::HashSet::new();
                         let mut seen = std::collections::HashSet::new();
                         loop {
+                            if cancel.is_cancelled() {
+                                return Err(crate::usage::ExportError::Cancelled.to_string());
+                            }
                             let page = parse_history_payload(
                                 &client.read_history(&base, &token, &query)?,
                             )?;
@@ -1119,12 +1125,17 @@ impl LogsPage {
                     if lines.is_empty() {
                         return Err("没有可导出的日志".into());
                     }
-                    let file = crate::usage::write_export(&path, lines.join("\n").as_bytes())?;
+                    let file = crate::usage::write_export_with_cancel(
+                        &path,
+                        lines.join("\n").as_bytes(),
+                        &cancel,
+                    )
+                    .map_err(|err| err.to_string())?;
                     Ok(format!("已导出 {} 条至 {}", lines.len(), file.display()))
                 })
                 .await;
             this.update(cx, |page, cx| {
-                page.exporting = false;
+                page.exporting = None;
                 page.export_status =
                     Some(result.unwrap_or_else(|e| crate::logs::diagnostic_text(&e)));
                 cx.notify();
@@ -1862,13 +1873,22 @@ impl Render for LogsPage {
             .child(
                 div().px_6().pt_6().pb_2().child(
                     PageHeader::new("page-logs-header", "运行日志")
-                        .actions(h_flex().when(self.tab != LogsTab::LoginRounds, |bar| {
-                            bar.child(
-                                Button::new("logs-export")
-                                    .label("导出日志")
-                                    .on_click(cx.listener(|page, _, _, cx| page.export_logs(cx))),
-                            )
-                        }))
+                        .actions(h_flex().when(
+                            self.tab != LogsTab::LoginRounds || self.exporting.is_some(),
+                            |bar| {
+                                bar.child(
+                                    Button::new("logs-export")
+                                        .label(match &self.exporting {
+                                            Some(job) if job.is_cancelled() => "正在取消…",
+                                            Some(_) => "取消导出",
+                                            None => "导出日志",
+                                        })
+                                        .on_click(
+                                            cx.listener(|page, _, _, cx| page.export_logs(cx)),
+                                        ),
+                                )
+                            },
+                        ))
                         .description("实时流、历史检索与本机 UM 登录轮次；只呈现运行事件。"),
                 ),
             )

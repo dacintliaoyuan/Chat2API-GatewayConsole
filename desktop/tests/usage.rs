@@ -1113,3 +1113,16 @@ fn request_metric_cards_keep_exact_totals_in_the_detail() {
         missing[1].detail
     );
 }
+
+#[test]
+fn usage_export_refuses_partial_buckets_instead_of_reporting_complete() {
+    let tmp = common::TempDir::new("usage-export-partial");
+    let ledger = tmp.path().join("usage.jsonl");
+    let out = tmp.path().join("output.csv");
+    let now = time("2026-11-23T19:00:00+08:00");
+    let ok = row("2026-11-23T09:00:00+08:00", "ok", 1000, 200);
+    std::fs::write(&ledger, format!("{ok}\n{{bad JSON\n")).unwrap();
+    let error = export_usage_csv(&ledger, Range::Today, now, &out).unwrap_err();
+    assert!(error.contains("不完整"), "{error}");
+    assert!(!out.exists());
+}

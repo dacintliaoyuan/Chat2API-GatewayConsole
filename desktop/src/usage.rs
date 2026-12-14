@@ -1051,6 +1051,12 @@ pub fn export_usage_csv_with_cancel(
             range.label()
         )));
     }
+    if view.coverage == Coverage::Partial {
+        return Err(ExportError::Read(format!(
+            "用量记录不完整，未导出：{}",
+            crate::logs::diagnostic_text(&view.message)
+        )));
+    }
     let mut csv = String::from("时间,Token,请求数\n");
     for bucket in &view.buckets {
         csv.push_str(&format!(
@@ -1225,6 +1231,9 @@ pub fn export_requests_csv_with_cancel(
     }
     let mut csv = String::from("时间,模型,结果,首字耗时,请求 ID\n");
     for row in rows {
+        if cancel.is_cancelled() {
+            return Err(ExportError::Cancelled);
+        }
         csv.push_str(&format!(
             "{},{},{},{},{}\n",
             csv_field(&row.at),
