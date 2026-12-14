@@ -12,6 +12,7 @@ pub mod app;
 pub mod clipboard;
 pub mod capture;
 pub mod config;
+pub mod config_migration;
 pub mod dwm;
 pub mod gateway;
 pub mod instance;

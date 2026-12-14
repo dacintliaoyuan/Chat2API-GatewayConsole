@@ -1868,6 +1868,9 @@ fn gateway_limits_validate_before_saving_and_restore_defaults(cx: &mut TestAppCo
     assert_eq!(json["gateway_limits"]["total"], 540);
 }
 
+#[path = "common/migration_panel.rs"]
+mod migration_panel;
+
 #[gpui_kit::test]
 fn damaged_settings_remain_visible_and_protected_when_preferences_change(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);

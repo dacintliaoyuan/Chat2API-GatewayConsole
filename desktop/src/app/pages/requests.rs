@@ -404,7 +404,7 @@ impl RequestsPage {
             view: empty_page(),
             detail: None,
             leaving: None,
-            chart_open: true,
+            chart_open: !config.settings.request_chart_collapsed.unwrap_or(false),
             notice: None,
             locate: None,
             exporting: None,
@@ -566,12 +566,30 @@ impl RequestsPage {
         self.view.summary.diagnostics()
     }
 
+    pub(crate) fn apply_import(&mut self, filters: bool, cx: &mut Context<Self>) {
+        let settings = self.services.config_snapshot().settings;
+        self.chart_open = !settings.request_chart_collapsed.unwrap_or(false);
+        if filters {
+            self.filters.range = Range::from_index(settings.request_range.index());
+            self.filters.result = settings.request_result.index();
+            self.preset = None;
+            self.locate = None;
+            self.query_now(self.now, cx);
+        }
+        cx.notify();
+    }
+
     pub fn chart_open(&self) -> bool {
         self.chart_open
     }
 
     pub fn toggle_chart(&mut self, cx: &mut Context<Self>) {
         self.chart_open = !self.chart_open;
+        let mut config = self.services.config_snapshot();
+        config.settings.request_chart_collapsed = Some(!self.chart_open);
+        if let Err(error) = self.services.save_config(&config) {
+            self.notice = Some(format!("图表已切换，本次选择未保存。{error}"));
+        }
         cx.notify();
     }
 

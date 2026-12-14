@@ -519,6 +519,23 @@ impl LogsPage {
         self.load_history(Some(cursor), true, cx);
     }
 
+    pub(crate) fn apply_import(&mut self, cx: &mut Context<Self>) {
+        let settings = self.services.config_snapshot().settings;
+        self.history.query.range = HistoryRange::from_log_range(settings.log_range);
+        self.history.query.levels = settings.log_level;
+        // Invalidate a pending read even when the new query cannot run yet.
+        self.history.epoch = self.history.epoch.wrapping_add(1);
+        self.history.loading = false;
+        self.history.retry_cursor = None;
+        self.history.query.cursor = None;
+        self.history.searched.clear();
+        self.history.view = None;
+        if self.tab == LogsTab::History {
+            self.load_history(None, false, cx);
+        }
+        cx.notify();
+    }
+
     pub fn set_history_range(&mut self, range: HistoryRange, cx: &mut Context<Self>) {
         if self.history.query.range == range {
             return;

@@ -2,6 +2,8 @@
 
 #[path = "common/account_dialog.rs"]
 mod account_dialog;
+#[path = "common/import_live.rs"]
+mod import_live;
 mod common;
 
 use std::sync::{Arc, Mutex};

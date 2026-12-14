@@ -43,6 +43,10 @@ pub enum SettingsEvent {
     SidebarMode(SidebarMode),
     /// A theme, accent or transparency change needs a shell re-render.
     AppearanceChanged,
+    Imported {
+        requests: bool,
+        history: bool,
+    },
     RecordsCleared(crate::retention::RetentionCategory),
 }
 
@@ -186,6 +190,13 @@ impl ConsoleApp {
             &settings_page,
             window,
             |this, _, event: &SettingsEvent, _window, cx| {
+                if let SettingsEvent::Imported { requests, history } = *event {
+                    this.requests
+                        .update(cx, |page, cx| page.apply_import(requests, cx));
+                    if history {
+                        this.logs.update(cx, |page, cx| page.apply_import(cx));
+                    }
+                }
                 if let SettingsEvent::RecordsCleared(category) = *event {
                     use crate::retention::RetentionCategory::*;
                     if category != ModelTestHistory {
