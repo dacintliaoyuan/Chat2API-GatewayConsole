@@ -522,6 +522,10 @@ fn pinned_usage_keeps_the_exact_count_and_compares_a_different_hour(cx: &mut Tes
     render(&mut window);
     let pinned = label(&mut window, "overview-chart-pinned").unwrap();
     assert!(pinned.contains("13,830"));
+    let position = |window: &mut VisualTestContext| {
+        window.update(|w, _| w.find("overview-chart-pinned").bounds().origin)
+    };
+    let fixed = position(&mut window);
     window.update(|w, _| {
         assert!(
             w.try_find("overview-chart-readout").is_none(),
@@ -530,6 +534,7 @@ fn pinned_usage_keeps_the_exact_count_and_compares_a_different_hour(cx: &mut Tes
     });
     window.update(|w, cx| w.hover("overview-chart-line-point-13", cx));
     render(&mut window);
+    assert_eq!(position(&mut window), fixed, "悬停其他时段不能挪动固定读数");
     let compare = label(&mut window, "overview-chart-readout").unwrap();
     assert!(
         compare.contains("13:00") && compare.contains("Token 0"),
