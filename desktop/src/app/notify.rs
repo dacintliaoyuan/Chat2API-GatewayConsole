@@ -143,6 +143,7 @@ impl ConsoleApp {
                     app.handle_shell_event(ShellEvent::TrayShow, w, cx);
                     w.activate_window();
                     match response.tag.as_ref() {
+                        "tray-guide" => {}
                         "batch" => {
                             app.set_page_inner(Page::Models, cx);
                             app.models.update(cx, |models, cx| models.show_history(cx));

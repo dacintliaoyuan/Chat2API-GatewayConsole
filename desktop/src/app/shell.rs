@@ -38,6 +38,7 @@ pub fn sidebar_width(collapsed: bool) -> Pixels {
 pub fn render_title_bar(
     collapsed: bool,
     surface: Hsla,
+    maximized: bool,
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     cx: &App,
 ) -> impl IntoElement {
@@ -46,46 +47,110 @@ pub fn render_title_bar(
     } else {
         "收起侧栏"
     };
-    TitleBar::new().bg(surface).child(
+    TitleBar::new()
+        .window_controls(!cfg!(windows))
+        .bg(surface)
+        .child(
+            h_flex()
+                .id("title-bar-app")
+                .aria_label("AI 网关控制台")
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(20.))
+                        .rounded_md()
+                        .bg(cx.theme().primary.opacity(0.14))
+                        .child(
+                            Icon::from(IconName::LayoutDashboard)
+                                .size(px(13.))
+                                .text_color(cx.theme().primary),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(cx.theme().foreground)
+                        .child("AI 网关控制台"),
+                )
+                .child(
+                    Button::new("sidebar-toggle")
+                        .ghost()
+                        .compact()
+                        .icon(if collapsed {
+                            IconName::PanelLeftOpen
+                        } else {
+                            IconName::PanelLeftClose
+                        })
+                        .accessibility_label(label)
+                        .tooltip(label)
+                        .on_click(move |_, window, cx| on_toggle(window, cx)),
+                ),
+        )
+        .when(cfg!(windows), |bar| {
+            bar.child(window_buttons(maximized, cx))
+        })
+}
+
+// Keep native hit testing (including Windows snap layouts) while giving the
+// close affordance the actual action name. TitleBar has no tooltip override.
+fn window_buttons(maximized: bool, cx: &App) -> impl IntoElement {
+    use gpui_kit::WindowControlArea;
+    let max = if maximized {
+        ("restore", "还原", IconName::WindowRestore)
+    } else {
+        ("maximize", "最大化", IconName::WindowMaximize)
+    };
+    let buttons = [
+        (
+            "minimize",
+            "最小化",
+            IconName::WindowMinimize,
+            WindowControlArea::Min,
+        ),
+        (max.0, max.1, max.2, WindowControlArea::Max),
+        (
+            "close",
+            "关闭到系统托盘",
+            IconName::WindowClose,
+            WindowControlArea::Close,
+        ),
+    ];
+    let buttons = buttons.into_iter().map(|(id, label, icon, area)| {
+        let close = id == "close";
+        let t = cx.theme();
+        let bg = if close {
+            t.danger_hover
+        } else {
+            t.secondary_hover
+        };
+        let fg = if close {
+            t.danger_foreground
+        } else {
+            t.foreground
+        };
         h_flex()
-            .id("title-bar-app")
-            .aria_label("AI 网关控制台")
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(20.))
-                    .rounded_md()
-                    .bg(cx.theme().primary.opacity(0.14))
-                    .child(
-                        Icon::from(IconName::LayoutDashboard)
-                            .size(px(13.))
-                            .text_color(cx.theme().primary),
-                    ),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .text_color(cx.theme().foreground)
-                    .child("AI 网关控制台"),
-            )
-            .child(
-                Button::new("sidebar-toggle")
-                    .ghost()
-                    .compact()
-                    .icon(if collapsed {
-                        IconName::PanelLeftOpen
-                    } else {
-                        IconName::PanelLeftClose
-                    })
-                    .tooltip(label)
-                    .on_click(move |_, window, cx| on_toggle(window, cx)),
-            ),
-    )
+            .id(id)
+            .test_support()
+            .aria_label(label)
+            .h_full()
+            .w(px(34.))
+            .justify_center()
+            .flex_shrink_0()
+            .window_control_area(area)
+            .hover(move |s| s.bg(bg).text_color(fg))
+            .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
+            .child(Icon::from(icon).size(px(16.)))
+    });
+    h_flex()
+        .id("window-controls")
+        .h_full()
+        .flex_shrink_0()
+        .children(buttons)
 }
 
 #[derive(IntoElement)]

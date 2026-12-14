@@ -64,6 +64,7 @@ pub struct ConsoleApp {
     sidebar_collapsed: bool,
     popup: Option<status::Popup>,
     save_error: Option<String>,
+    tray_error: Option<String>,
     trail: Vec<evidence::Visit>,
     pages: Vec<AnyView>,
     _overview: gpui_kit::Entity<OverviewPage>,
@@ -121,6 +122,7 @@ impl ConsoleApp {
             sidebar_collapsed,
             popup: None,
             save_error: None,
+            tray_error: None,
             trail: Vec::new(),
             pages,
             _overview: overview.clone(),
@@ -297,16 +299,12 @@ impl ConsoleApp {
         app.start_notifications(cx);
 
         let weak = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_window, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             if let Some(this) = weak.upgrade() {
                 this.update(cx, |this, cx| {
-                    this.hide_request_body(cx);
-                    this.shell_action(ShellEvent::CloseRequested);
-                    this.services.set_paused(true);
+                    this.handle_shell_event(ShellEvent::CloseRequested, window, cx);
                 });
             }
-            cx.hide();
-            native_window_visibility(_window, false);
             false
         });
 
@@ -427,8 +425,10 @@ impl ConsoleApp {
     pub fn apply_shell_pause(&mut self, action: ShellAction) {
         match action {
             ShellAction::HideWindow => self.services.set_paused(true),
-            ShellAction::ShowWindow => self.services.set_paused(false),
-            ShellAction::Quit => {}
+            ShellAction::ShowWindow | ShellAction::MinimizeToTaskbar => {
+                self.services.set_paused(false)
+            }
+            ShellAction::KeepWindow | ShellAction::Quit => {}
         }
     }
 
@@ -443,21 +443,72 @@ impl ConsoleApp {
             self.request_quit(_window, cx);
             return ShellAction::Quit;
         }
+        // A hidden window must have a working way back, even if Explorer
+        // disappeared between the last health update and this click.
+        let event = if event == ShellEvent::CloseRequested && !self.tray_ready() {
+            ShellEvent::TrayUnavailable
+        } else {
+            event
+        };
         let action = self.shell_action(event);
         self.apply_shell_pause(action);
         match action {
             ShellAction::HideWindow => {
                 self.hide_request_body(cx);
-                cx.hide();
+                self.tray_error = None;
                 native_window_visibility(_window, false);
+                let mut config = self.services.config_snapshot();
+                if !config.tray_hint_seen {
+                    let show = config.take_tray_hint();
+                    if let Err(reason) = self.services.save_config(&config) {
+                        self.save_error = Some(format!("托盘提示偏好保存失败：{reason}"));
+                    }
+                    if show {
+                        cx.show_system_notification(
+                            notify::Notification {
+                                tag: "tray-guide",
+                                title: "程序已在系统托盘中继续运行".into(),
+                                body: "点击任务栏右下角或上箭头菜单中的程序图标可恢复窗口。".into(),
+                            }
+                            .system(),
+                        );
+                    }
+                }
+                cx.notify();
             }
             ShellAction::ShowWindow => {
                 cx.activate(true);
                 native_window_visibility(_window, true);
             }
+            ShellAction::KeepWindow | ShellAction::MinimizeToTaskbar => {
+                if action == ShellAction::MinimizeToTaskbar {
+                    #[cfg(windows)]
+                    if let Some(hwnd) = crate::instance::native_handle(_window) {
+                        use windows::Win32::UI::WindowsAndMessaging::{
+                            ShowWindow, SW_SHOWMINNOACTIVE,
+                        };
+                        unsafe {
+                            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                        }
+                    }
+                }
+                self.tray_error = Some("系统托盘不可用，已保留任务栏窗口。".into());
+                cx.notify();
+            }
             ShellAction::Quit => self.request_quit(_window, cx),
         }
         action
+    }
+
+    fn tray_ready(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.tray.as_ref().is_some_and(crate::tray::Tray::ensure)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 
     fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -598,7 +649,7 @@ impl ConsoleApp {
                     .as_ref()
                     .and_then(|v| v["activity"]["in_flight"].as_u64());
                 #[cfg(windows)]
-                if let Some(tray) = &app.tray {
+                if let Some(tray) = &mut app.tray {
                     let count = activity
                         .map(|n| n.to_string())
                         .unwrap_or_else(|| "未知".into());
@@ -637,18 +688,32 @@ impl ConsoleApp {
     }
 
     #[cfg(windows)]
-    pub fn attach_tray(&mut self, tray: crate::tray::Tray, silent: bool, cx: &mut Context<Self>) {
-        if silent {
+    pub fn attach_tray(
+        &mut self,
+        tray: Result<crate::tray::Tray, String>,
+        silent: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if silent && tray.is_ok() {
             self.shell_action(ShellEvent::CloseRequested);
             self.services.set_paused(true);
         }
-        self.tray = Some(tray);
+        match tray {
+            Ok(tray) => self.tray = Some(tray),
+            Err(reason) => {
+                self.tray_error = Some(format!("系统托盘不可用：{reason}"));
+                cx.notify();
+            }
+        }
         self.poll_tray(cx);
     }
 
     #[cfg(windows)]
     fn poll_tray(&mut self, cx: &mut Context<Self>) {
         let weak = cx.entity().downgrade();
+        // HWND_MESSAGE does not receive TaskbarCreated. Probe the icon here,
+        // independently of network reads, including while a login dialog is open.
+        let mut last_check = std::time::Instant::now();
         cx.spawn(async move |_, cx| loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(120))
@@ -659,11 +724,34 @@ impl ConsoleApp {
             let quitting = this.update(cx, |this, _| this.shell.quitting());
             if quitting {
                 this.update(cx, |this, _| {
-                    if let Some(tray) = this.tray.take() {
-                        tray.remove();
-                    }
+                    drop(this.tray.take());
                 });
                 break;
+            }
+            if last_check.elapsed() >= Duration::from_secs(5) {
+                last_check = std::time::Instant::now();
+                let fallback = this.update(cx, |app, cx| {
+                    if app.tray.is_none() {
+                        app.tray = crate::tray::install().ok();
+                    }
+                    if app.tray_ready() {
+                        if app.tray_error.take().is_some() {
+                            cx.notify();
+                        }
+                        None
+                    } else if !app.shell.visible() || app.tray_error.is_none() {
+                        app.window_handle
+                    } else {
+                        None
+                    }
+                });
+                if let Some(window) = fallback {
+                    let _ = window.update(cx, |_, window, cx| {
+                        this.update(cx, |app, cx| {
+                            app.handle_shell_event(ShellEvent::TrayUnavailable, window, cx);
+                        });
+                    });
+                }
             }
             let flag = this.update(cx, |this, _| {
                 this.tray.as_ref().and_then(|tray| {
@@ -745,14 +833,21 @@ impl ConsoleApp {
 #[cfg(windows)]
 fn native_window_visibility(window: &Window, visible: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{
-        SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW,
+        IsIconic, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
     };
 
     let Some(hwnd) = crate::instance::native_handle(window) else {
         return;
     };
     unsafe {
-        let _ = ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+        let mode = if !visible {
+            SW_HIDE
+        } else if IsIconic(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        let _ = ShowWindow(hwnd, mode);
         if visible {
             let _ = SetForegroundWindow(hwnd);
         }
@@ -798,7 +893,36 @@ impl Render for ConsoleApp {
             .min_w_0()
             .min_h_0()
             .bg(surface)
-            .child(shell::render_title_bar(collapsed, surface, on_toggle, cx))
+            .child(shell::render_title_bar(
+                collapsed,
+                surface,
+                window.is_maximized(),
+                on_toggle,
+                cx,
+            ))
+            .when_some(self.tray_error.as_ref(), |root, message| {
+                root.child(
+                    h_flex()
+                        .id("tray-unavailable")
+                        .test_support()
+                        .aria_label(message.clone())
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(div().text_sm().child(message.clone()))
+                        .child(
+                            gpui_kit::component::button::Button::new("tray-fallback-quit")
+                                .compact()
+                                .label("退出并停止网关")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.request_quit(window, cx)
+                                    }),
+                                ),
+                        ),
+                )
+            })
             .children(pages::SettingsPage::capture_banner(&self.settings, cx))
             .children(self.login_banner(cx))
             .when(!self.trail.is_empty(), |root| {

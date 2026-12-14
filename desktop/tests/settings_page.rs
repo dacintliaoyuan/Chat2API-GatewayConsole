@@ -1659,6 +1659,7 @@ fn settings_wide_categories_show_only_selected_rows_and_version(cx: &mut TestApp
     );
     render(&mut window);
     assert!(visible(&mut window, "settings-launch-at-login"));
+    assert!(visible(&mut window, "settings-tray-guide"));
     assert!(window.update(|window, _| window.try_find("settings-port-input").is_none()));
     for (category, title, row) in [
         ("settings-nav-general", "常规", "settings-auto-refresh"),

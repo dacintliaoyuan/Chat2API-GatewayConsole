@@ -606,6 +606,7 @@ impl AccentMode {
 pub struct DesktopConfig {
     pub model_api_port: u16,
     pub intro_dismissed: bool,
+    pub tray_hint_seen: bool,
     pub theme: ThemeMode,
     pub settings: Settings,
     pub retention: RetentionConfig,
@@ -621,11 +622,20 @@ pub enum LoadOutcome {
     Invalid(String),
 }
 
+impl DesktopConfig {
+    /// Called only after the user has successfully hidden the main window.
+    pub fn take_tray_hint(&mut self) -> bool {
+        !std::mem::replace(&mut self.tray_hint_seen, true)
+            && self.settings.notifications.allows("enabled")
+    }
+}
+
 impl Default for DesktopConfig {
     fn default() -> Self {
         Self {
             model_api_port: DEFAULT_MODEL_API_PORT,
             intro_dismissed: false,
+            tray_hint_seen: false,
             theme: ThemeMode::System,
             settings: Settings::default(),
             retention: RetentionConfig::default(),
@@ -707,6 +717,14 @@ pub fn parse_config_with_warnings(text: &str) -> Result<(DesktopConfig, Vec<Stri
         DesktopConfig {
             model_api_port: port as u16,
             intro_dismissed,
+            tray_hint_seen: body
+                .get("tray_hint_seen")
+                .map(|v| {
+                    v.as_bool()
+                        .ok_or_else(|| "配置 tray_hint_seen 不是布尔值".to_string())
+                })
+                .transpose()?
+                .unwrap_or(false),
             theme,
             settings,
             retention,
@@ -1018,6 +1036,7 @@ pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
         "version": CONFIG_VERSION,
         "model_api_port": config.model_api_port,
         "intro_dismissed": config.intro_dismissed,
+        "tray_hint_seen": config.tray_hint_seen,
         "theme": config.theme.key(),
         "auto_refresh": settings.auto_refresh.seconds(),
         "compact":settings.compact,

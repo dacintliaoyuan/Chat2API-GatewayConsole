@@ -9,6 +9,7 @@
 pub enum ShellEvent {
     CloseRequested,
     TrayShow,
+    TrayUnavailable,
     TrayQuit,
 }
 
@@ -16,6 +17,8 @@ pub enum ShellEvent {
 pub enum ShellAction {
     HideWindow,
     ShowWindow,
+    KeepWindow,
+    MinimizeToTaskbar,
     Quit,
 }
 
@@ -49,6 +52,11 @@ impl ShellState {
             ShellEvent::CloseRequested => {
                 self.visible = false;
                 ShellAction::HideWindow
+            }
+            ShellEvent::TrayUnavailable if self.visible => ShellAction::KeepWindow,
+            ShellEvent::TrayUnavailable => {
+                self.visible = true;
+                ShellAction::MinimizeToTaskbar
             }
             ShellEvent::TrayShow => {
                 self.visible = true;

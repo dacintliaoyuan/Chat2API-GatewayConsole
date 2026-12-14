@@ -1318,6 +1318,15 @@ impl SettingsPage {
             .w_full()
             .gap(px(6.))
             .child(setting_group_title("常规", cx))
+            .child(
+                div()
+                    .id("settings-tray-guide")
+                    .test_support()
+                    .aria_label("关闭到系统托盘")
+                    .text_sm()
+                    .text_color(muted)
+                    .child("关闭主窗口后网关继续运行。点击任务栏右下角或上箭头菜单中的程序图标可恢复窗口。"),
+            )
             .child(setting_row_card(
                 "settings-launch-row",
                 IconName::LayoutDashboard,

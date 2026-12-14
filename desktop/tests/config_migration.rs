@@ -20,6 +20,7 @@ fn ordinary_config() -> DesktopConfig {
     DesktopConfig {
         model_api_port: 8123,
         intro_dismissed: false,
+        tray_hint_seen: false,
         retention: Default::default(),
         theme: ThemeMode::Dark,
         settings: Settings {
@@ -90,6 +91,7 @@ fn local_only_values_are_preserved_and_exports_never_overwrite() {
     std::fs::write(&requested, "existing file").expect("seed existing export");
     let exported = DesktopConfig {
         intro_dismissed: true,
+        tray_hint_seen: true,
         settings: Settings {
             request_search: "account@example.test".into(),
             log_keyword: "authorization=secret".into(),
@@ -126,10 +128,12 @@ fn local_only_values_are_preserved_and_exports_never_overwrite() {
         assert!(!settings.contains_key(*local_only), "{local_only} 不得导出");
     }
     assert!(document.get("intro_dismissed").is_none());
+    assert!(document.get("tray_hint_seen").is_none());
 
     let preview = um_desktop::config_migration::preview_file(&actual, &local)
         .expect("preview private export");
     assert_eq!(preview.candidate.intro_dismissed, local.intro_dismissed);
+    assert_eq!(preview.candidate.tray_hint_seen, local.tray_hint_seen);
     assert_eq!(
         preview.candidate.settings.request_search,
         local.settings.request_search

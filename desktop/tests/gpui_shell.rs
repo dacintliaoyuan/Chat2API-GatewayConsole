@@ -689,3 +689,30 @@ fn capture_banner_stops_the_same_session_from_another_page(cx: &mut TestAppConte
     assert!(!client.state().unwrap().active);
     assert!(!client.status().unwrap().active);
 }
+
+#[gpui_kit::test]
+fn losing_the_tray_never_leaves_a_hidden_console(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("no-tray");
+    let services = services(&dir, LoadOutcome::Missing);
+    let (mut window, app, _) = open_window(cx, services.clone(), size(px(540.), px(420.)));
+    assert!(!window.simulate_close());
+    window.update(|window, cx| {
+        let root = app.read(cx);
+        assert!(
+            root.shell_state().visible(),
+            "托盘不可用时，关闭按钮不能隐藏窗口"
+        );
+        assert!(!root.shell_state().quitting());
+        assert!(!services.paused());
+        assert!(!services.config_snapshot().tray_hint_seen);
+        window.render_frame(cx);
+        assert!(window
+            .find("tray-unavailable")
+            .label()
+            .unwrap()
+            .contains("托盘"));
+        #[cfg(windows)]
+        assert_eq!(window.find("close").label(), Some("关闭到系统托盘"));
+    });
+}

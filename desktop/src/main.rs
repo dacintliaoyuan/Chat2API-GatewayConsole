@@ -226,14 +226,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.set_app_identity("Chat2API.UmDesktop", "Chat2API 本机控制台");
-            let tray = match tray::install() {
-                Ok(tray) => Some(tray),
-                Err(error) => {
-                    eprintln!("um-desktop: 系统托盘不可用：{error}");
-                    None
-                }
-            };
-            let silent = tray.is_some() && std::env::args_os().any(|arg| arg == "--tray");
+            let tray = tray::install();
+            let silent = tray.is_ok() && std::env::args_os().any(|arg| arg == "--tray");
             let bounds = Bounds::centered(None, size(px(1060.), px(720.)), cx);
             let options = WindowOptions {
                 show: !silent,
@@ -254,9 +248,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cx.spawn(async move |cx| {
                 match open.await {
                     Ok((handle, app)) => {
-                        if let Some(tray) = tray {
-                            app.update(cx, |app, cx| app.attach_tray(tray, silent, cx));
-                        }
+                        app.update(cx, |app, cx| app.attach_tray(tray, silent, cx));
                         // The native window exists after the open task
                         // resolves; replace the class icon once. GPUI has no
                         // window-created callback, so this waits for the first

@@ -1,6 +1,9 @@
 //! Windows 托盘入口，通过消息窗口将操作交给 GPUI 主线程。
 
 #[cfg(windows)]
+mod badge;
+
+#[cfg(windows)]
 mod imp {
     use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -62,6 +65,8 @@ mod imp {
         hwnd: HWND,
         menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
         data: NOTIFYICONDATAW,
+        normal: windows::Win32::UI::WindowsAndMessaging::HICON,
+        warning: Option<super::badge::Badge>,
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -73,6 +78,8 @@ mod imp {
             let instance: HINSTANCE = GetModuleHandleW(None)
                 .map_err(|error| error.to_string())?
                 .into();
+            let icon = LoadIconW(Some(instance), crate::window_icon::APP_ICON)
+                .map_err(|error| error.to_string())?;
             let wnd_class = WNDCLASSW {
                 lpfnWndProc: Some(wnd_proc),
                 hInstance: instance,
@@ -96,10 +103,15 @@ mod imp {
                 Some(instance),
                 None,
             )
-            .map_err(|error| error.to_string())?;
-            let menu = CreatePopupMenu().map_err(|error| error.to_string())?;
-            let icon = LoadIconW(Some(instance), crate::window_icon::APP_ICON)
-                .map_err(|error| error.to_string())?;
+            .map_err(|error| {
+                let _ = UnregisterClassW(CLASS_NAME, Some(instance));
+                error.to_string()
+            })?;
+            let menu = CreatePopupMenu().map_err(|error| {
+                let _ = DestroyWindow(hwnd);
+                let _ = UnregisterClassW(CLASS_NAME, Some(instance));
+                error.to_string()
+            })?;
             let mut data = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
@@ -112,10 +124,17 @@ mod imp {
             let tip = wide("本机控制台");
             let length = tip.len().min(data.szTip.len());
             data.szTip[..length].copy_from_slice(&tip[..length]);
-            if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
-                return Err("Shell_NotifyIconW(NIM_ADD) failed".to_string());
+            let tray = Tray {
+                hwnd,
+                menu,
+                data,
+                normal: icon,
+                warning: super::badge::Badge::new(icon),
+            };
+            if !Shell_NotifyIconW(NIM_ADD, &tray.data).as_bool() {
+                return Err("Windows 暂未接受托盘图标".to_string());
             }
-            Ok(Tray { hwnd, menu, data })
+            Ok(tray)
         }
     }
 
@@ -197,24 +216,33 @@ mod imp {
             }
         }
 
-        pub fn set_tooltip(&self, text: &str, warning: bool) {
-            let tip = wide(text);
-            let length = tip.len().min(self.data.szTip.len());
-            let mut data = self.data;
-            if warning {
-                use windows::Win32::UI::WindowsAndMessaging::IDI_WARNING;
-                if let Ok(icon) = unsafe { LoadIconW(None, IDI_WARNING) } {
-                    data.hIcon = icon;
-                }
-            }
-            data.szTip.fill(0);
-            data.szTip[..length].copy_from_slice(&tip[..length]);
+        /// Explorer may have discarded the registration. Use the original
+        /// window, ID, callback, tip and icon when registering it again.
+        pub fn ensure(&self) -> bool {
             unsafe {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+                Shell_NotifyIconW(NIM_MODIFY, &self.data).as_bool()
+                    || Shell_NotifyIconW(NIM_ADD, &self.data).as_bool()
             }
         }
 
-        pub fn remove(&self) {
+        pub fn set_tooltip(&mut self, text: &str, warning: bool) {
+            self.data.hIcon = if warning {
+                self.warning.as_ref().map_or(self.normal, |icon| icon.0)
+            } else {
+                self.normal
+            };
+            self.data.szTip.fill(0);
+            let tip = wide(text);
+            let length = tip.len().min(self.data.szTip.len() - 1);
+            self.data.szTip[..length].copy_from_slice(&tip[..length]);
+            // The independent tray health check handles a missing shell,
+            // even when the gateway does not return a status.
+            self.ensure();
+        }
+    }
+
+    impl Drop for Tray {
+        fn drop(&mut self) {
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &self.data);
                 let _ = DestroyMenu(self.menu);
