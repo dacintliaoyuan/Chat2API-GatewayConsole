@@ -13,7 +13,7 @@ use gpui_kit::{
     KeyDownEvent, ParentElement, RenderOnce, SharedString, Styled, Window,
 };
 
-use crate::usage::Bucket;
+use crate::usage::{exact_grouped, Bucket};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChartMode {
@@ -109,12 +109,16 @@ pub fn bar_height(value: Option<i64>, max: i64) -> f32 {
 }
 
 pub fn readout(bucket: &Bucket, metric: ChartMetric, pinned: bool) -> String {
-    let value = match metric {
-        ChartMetric::Tokens => &bucket.tokens,
-        ChartMetric::Requests => &bucket.requests,
+    let (value, count) = match metric {
+        ChartMetric::Tokens => (&bucket.tokens, bucket.token_count),
+        ChartMetric::Requests => (&bucket.requests, bucket.request_count),
     };
+    let detail = count
+        .filter(|n| n.unsigned_abs() >= 10_000)
+        .map(|n| format!("（{}）", exact_grouped(n)))
+        .unwrap_or_default();
     let prefix = if pinned { "已固定 · " } else { "" };
-    format!("{prefix}{} · {} {value}", bucket.label, metric.label())
+    format!("{prefix}{} · {} {value}{detail}", bucket.label, metric.label())
 }
 
 pub fn placeholder(metric: ChartMetric) -> String {
@@ -133,7 +137,7 @@ fn format_axis_num(n: i64) -> String {
     }
 }
 
-type HoverHandler = Arc<dyn Fn(&Option<usize>, &mut Window, &mut App) + 'static>;
+type HoverHandler = Arc<dyn Fn(&(usize, bool), &mut Window, &mut App) + 'static>;
 type SelectHandler = Arc<dyn Fn(&usize, &mut Window, &mut App) + 'static>;
 type KeyHandler = Arc<dyn Fn(&KeyDownEvent, &mut Window, &mut App) + 'static>;
 
@@ -177,7 +181,7 @@ impl UsageChart {
 
     pub fn on_hover(
         mut self,
-        handler: impl Fn(&Option<usize>, &mut Window, &mut App) + 'static,
+        handler: impl Fn(&(usize, bool), &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_hover = Arc::new(handler);
         self
@@ -377,8 +381,6 @@ impl RenderOnce for UsageChart {
                     );
                     let on_hover = Arc::clone(&on_hover);
                     let on_select = Arc::clone(&on_select);
-                    let on_hover_bar = Arc::clone(&on_hover);
-                    let on_select_bar = Arc::clone(&on_select);
                     bars = bars.child(
                         v_flex()
                             .id(format!("{id}-bucket-{index}"))
@@ -391,11 +393,7 @@ impl RenderOnce for UsageChart {
                             .cursor_pointer()
                             .when(active, |this| this.bg(series_color.opacity(0.06)))
                             .on_hover(move |hovered, window, cx| {
-                                if *hovered {
-                                    on_hover(&Some(index), window, cx);
-                                } else {
-                                    on_hover(&None, window, cx);
-                                }
+                                on_hover(&(index, *hovered), window, cx);
                             })
                             .on_click(move |_, window, cx| on_select(&index, window, cx))
                             .child(
@@ -406,17 +404,7 @@ impl RenderOnce for UsageChart {
                                     .rounded_t(px(4.))
                                     .border_t_1()
                                     .border_color(series_color)
-                                    .bg(fill)
-                                    .on_hover(move |hovered, window, cx| {
-                                        if *hovered {
-                                            on_hover_bar(&Some(index), window, cx);
-                                        } else {
-                                            on_hover_bar(&None, window, cx);
-                                        }
-                                    })
-                                    .on_click(move |_, window, cx| {
-                                        on_select_bar(&index, window, cx)
-                                    }),
+                                    .bg(fill),
                             ),
                     );
                 }
@@ -526,11 +514,7 @@ impl RenderOnce for UsageChart {
                                 .w(relative(right - left))
                                 .cursor_pointer()
                                 .on_hover(move |hovered, window, cx| {
-                                    if *hovered {
-                                        on_hover(&Some(index), window, cx);
-                                    } else {
-                                        on_hover(&None, window, cx);
-                                    }
+                                    on_hover(&(index, *hovered), window, cx);
                                 })
                                 .on_click(move |_, window, cx| on_select(&index, window, cx)),
                         );

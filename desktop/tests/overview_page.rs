@@ -490,6 +490,69 @@ fn the_pulse_strip_never_invents_a_zero_for_missing_readings(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn pinned_usage_keeps_the_exact_count_and_compares_a_different_hour(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-precise-reading");
+    let mut row = ledger_row(
+        &beijing(noon_ms()),
+        "ok",
+        "fixture-model",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+    row["input_tokens"] = json!(13_828);
+    row["total_tokens"] = json!(13_830);
+    write_ledger(&dir, &[row]);
+    let (mut window, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+    let peak = "overview-chart-line-point-12";
+    window.update(|w, cx| w.hover(peak, cx));
+    render(&mut window);
+    let value = label(&mut window, "overview-chart-readout").unwrap();
+    assert!(value.contains("13,830"), "{value}");
+    click(&mut window, peak);
+    render(&mut window);
+    let pinned = label(&mut window, "overview-chart-pinned").unwrap();
+    assert!(pinned.contains("13,830"));
+    window.update(|w, _| {
+        assert!(
+            w.try_find("overview-chart-readout").is_none(),
+            "固定值只显示一次"
+        );
+    });
+    window.update(|w, cx| w.hover("overview-chart-line-point-13", cx));
+    render(&mut window);
+    let compare = label(&mut window, "overview-chart-readout").unwrap();
+    assert!(
+        compare.contains("13:00") && compare.contains("Token 0"),
+        "{compare}"
+    );
+    assert_eq!(
+        label(&mut window, "overview-chart-pinned"),
+        Some(pinned.clone())
+    );
+    window.update(|w, cx| w.hover("overview-chart-line-point-11", cx));
+    render(&mut window);
+    assert!(label(&mut window, "overview-chart-readout")
+        .unwrap()
+        .contains("11:00"));
+    click(&mut window, "overview-chart-mode-bar-button");
+    render(&mut window);
+    window.update(|w, cx| w.hover("overview-chart-bucket-13", cx));
+    render(&mut window);
+    assert_eq!(label(&mut window, "overview-chart-readout"), Some(compare));
+    assert_eq!(label(&mut window, "overview-chart-pinned"), Some(pinned));
+}
+
+#[gpui_kit::test]
 fn the_usage_chart_switches_metric_and_mode_and_pins_a_bucket(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-chart");
