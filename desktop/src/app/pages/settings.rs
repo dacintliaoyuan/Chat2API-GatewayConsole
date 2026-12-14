@@ -7,9 +7,11 @@
 //! through the injected [`SettingsSources`], so the GPUI window tests never touch
 //! a live gateway or the real startup registry.
 
+mod capture;
 mod navigation;
 mod limits;
 mod migration;
+mod retention;
 
 use navigation::Navigation;
 use std::path::PathBuf;
@@ -176,8 +178,10 @@ pub struct SettingsPage {
     services: Arc<Services>,
     sources: SettingsSources,
     navigation: Navigation,
+    retention: retention::Panel,
     limits: limits::Editor,
     migration: migration::Panel,
+    capture: capture::Panel,
     started: bool,
     saved: LoadOutcome,
     auth: Option<AuthRead>,
@@ -230,8 +234,10 @@ impl SettingsPage {
             services,
             sources,
             navigation: Navigation::new(cx),
+            retention: Default::default(),
             limits: Default::default(),
             migration: Default::default(),
+            capture: Default::default(),
             started: false,
             saved,
             auth: None,
@@ -307,7 +313,10 @@ impl SettingsPage {
             return;
         }
         self.started = true;
+        self.observe_cleanup(cx);
+        self.schedule_retention(cx);
         self.check_config(cx);
+        self.reconcile_capture(cx);
         self.reload_saved(cx);
         self.refresh_auth(cx);
         self.refresh_access(cx);
@@ -335,6 +344,7 @@ impl SettingsPage {
 
     pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
         self.check_config(cx);
+        self.reconcile_capture(cx);
         self.reload_saved(cx);
         self.refresh_auth(cx);
         self.refresh_access(cx);
@@ -1619,6 +1629,7 @@ impl SettingsPage {
             .aria_label("数据与导出")
             .w_full()
             .gap(px(6.))
+            .child(self.capture_controls(cx))
             .child(setting_group_title("数据与导出", cx))
             .child(setting_row_card(
                 "settings-export-dir-row",
@@ -1679,6 +1690,7 @@ impl SettingsPage {
                         .child(message.clone()),
                 )
             })
+            .child(self.retention_controls(cx))
     }
 }
 

@@ -49,6 +49,7 @@ pub struct InstancePaths {
     pub login_history: PathBuf,
     pub usage_log: PathBuf,
     pub service_log: PathBuf,
+    pub capture_dir: PathBuf,
     pub upstream_faults: PathBuf,
     pub stderr_log: PathBuf,
     pub supervision_log: PathBuf,
@@ -67,6 +68,7 @@ impl InstancePaths {
             login_history: instance_dir.join("login-history.jsonl"),
             usage_log: instance_dir.join("usage.jsonl"),
             service_log: instance_dir.join("gateway.log"),
+            capture_dir: instance_dir.join("capture"),
             upstream_faults: instance_dir.join("upstream-faults.json"),
             stderr_log: instance_dir.join("gateway-stderr.log"),
             supervision_log: logs_dir.join("desktop.log"),
@@ -343,6 +345,14 @@ fn executable(path: &Path) -> Result<(), ExecutableProblem> {
 /// The existing gateway CLI. The gateway has no `--login-history-file` flag, so the
 /// login history path travels through `CHAT2API_LOGIN_HISTORY_FILE`.
 pub fn gateway_args(port: u16, paths: &InstancePaths) -> Vec<OsString> {
+    gateway_args_with_capture_retention(port, paths, 24)
+}
+
+pub fn gateway_args_with_capture_retention(
+    port: u16,
+    paths: &InstancePaths,
+    capture_retention_hours: u32,
+) -> Vec<OsString> {
     let mut args = Vec::new();
     for value in [
         "--mode",
@@ -369,6 +379,10 @@ pub fn gateway_args(port: u16, paths: &InstancePaths) -> Vec<OsString> {
         args.push(OsString::from(flag));
         args.push(path.clone().into_os_string());
     }
+    args.push(OsString::from("--capture-dir"));
+    args.push(paths.capture_dir.clone().into_os_string());
+    args.push(OsString::from("--capture-retention-hours"));
+    args.push(OsString::from(capture_retention_hours.to_string()));
     args
 }
 
@@ -821,6 +835,7 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Owns the single app-instance gateway child.
 pub struct GatewaySupervisor {
     limits: um_gateway::config::DesktopLimits,
+    capture_retention_hours: u32,
     port: u16,
     paths: InstancePaths,
     program: Result<GatewayProgram, BinaryError>,
@@ -850,6 +865,7 @@ impl GatewaySupervisor {
             launcher,
             sleeper,
             limits:Default::default(),
+            capture_retention_hours: 24,
             token: None,
             credentials: None,
             child: None,
@@ -858,6 +874,11 @@ impl GatewaySupervisor {
     }
 
     pub fn set_limits(&mut self,limits:um_gateway::config::DesktopLimits){self.limits=limits;}
+
+    /// #197 supplies `DesktopConfig.retention.content_capture_hours`.
+    pub fn set_capture_retention_hours(&mut self, hours: u32) {
+        self.capture_retention_hours = hours;
+    }
 
     /// Only a confirmed exit of our managed child permits one recovery attempt.
     pub fn monitor_exit(&mut self,enabled:bool)->Option<GatewayStatus>{
@@ -975,7 +996,11 @@ impl GatewaySupervisor {
             }
         };
         self.token = Some(token);
-        let mut args = gateway_args(self.port, &self.paths);
+        let mut args = gateway_args_with_capture_retention(
+            self.port,
+            &self.paths,
+            self.capture_retention_hours,
+        );
         args.push("--desktop-limits".into());
         args.push(serde_json::to_string(&self.limits).expect("numeric limits").into());
         let envs = gateway_env(&self.paths, self.credentials.as_ref());
@@ -1578,11 +1603,18 @@ impl GatewaySupervisor {
         if let Some(parent) = self.paths.supervision_log.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.paths.supervision_log)
-            .and_then(|mut file| file.write_all(text.as_bytes()));
+        let _ = um_gateway::retention_lock::RetentionLock::acquire(&self.paths.supervision_log)
+            .and_then(|_lock| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.paths.supervision_log)
+                    .map_err(|error| format!("{error}"))
+                    .and_then(|mut file| {
+                        file.write_all(text.as_bytes())
+                            .map_err(|error| format!("{error}"))
+                    })
+            });
     }
 }
 

@@ -538,7 +538,7 @@ fn forward_stream_inner(
                 MessagesStreamStatus::UpstreamReadError
                     | MessagesStreamStatus::UpstreamEofWithoutEvent
             ) {
-                write_stream_error(stream, &outcome, context.http_request_id);
+                write_stream_error(stream, &outcome, context.http_request_id, context);
             }
             record_stream_usage(context, &outcome);
         } else if !outcome.committed && !outcome.status.is_success() {
@@ -887,8 +887,10 @@ fn process_event(
 
     if state.committed {
         if write_chunk(stream, &wire).is_err() {
+            context.dispatch.capture_write_failed();
             return EventAction::Stop(MessagesStreamStatus::ClientDisconnected);
         }
+        context.dispatch.capture_stream_event(&wire);
         if substantive {
             state.output.observe(context.started_at);
         }
@@ -951,8 +953,10 @@ fn flush_prelude(
     }
     let staged = std::mem::take(&mut state.staged);
     if write_chunk(stream, &staged).is_err() {
+        context.dispatch.capture_write_failed();
         return false;
     }
+    context.dispatch.capture_stream_event(&staged);
     if std::mem::take(&mut state.staged_has_output) {
         state.output.observe(context.started_at);
     }
@@ -980,7 +984,11 @@ fn commit_headers(
         headers.push(("Access-Control-Allow-Origin".to_string(), origin.clone()));
     }
     headers.push(("Connection".to_string(), "close".to_string()));
-    write_response_head(stream, 200, &headers).is_ok()
+    if write_response_head(stream, 200, &headers).is_err() {
+        context.dispatch.capture_write_failed();
+        return false;
+    }
+    true
 }
 
 fn stream_error_response(outcome: &MessagesStreamOutcome) -> Response {
@@ -997,7 +1005,12 @@ fn stream_error_response(outcome: &MessagesStreamOutcome) -> Response {
         .anthropic_response()
 }
 
-fn write_stream_error(stream: &mut TcpStream, outcome: &MessagesStreamOutcome, request_id: &str) {
+fn write_stream_error(
+    stream: &mut TcpStream,
+    outcome: &MessagesStreamOutcome,
+    request_id: &str,
+    context: &MessagesContext<'_, '_>,
+) {
     let (code, message, reason) = match outcome.status {
         MessagesStreamStatus::UpstreamReadError => {
             let name = outcome.exception.unwrap_or("ConnectionError");
@@ -1038,7 +1051,9 @@ fn write_stream_error(stream: &mut TcpStream, outcome: &MessagesStreamOutcome, r
         event.extend_from_slice(&raw);
     }
     event.extend_from_slice(b"\n\n");
-    let _ = write_chunk(stream, &event);
+    if write_chunk(stream, &event).is_err() {
+        context.dispatch.capture_write_failed();
+    }
 }
 
 fn passthrough_response(status: u16, upstream: &UpstreamResponse, raw: Vec<u8>) -> Response {

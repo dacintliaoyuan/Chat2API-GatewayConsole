@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::body::{read_json_body, BodyPolicy};
+use crate::capture::{CaptureDraft, CaptureState, CaptureStore};
 use crate::chat::{handle_chat_with_dispatch, ChatResult};
 use crate::config::{AuthMode, ConfigError, GatewayConfig, Role, RunMode};
 use crate::embeddings::handle_embeddings_with_dispatch;
@@ -72,6 +73,8 @@ pub struct AppState {
     /// Set by `POST /admin/shutdown`; the process entry waits on it and then
     /// performs the graceful stop (listener, login browser, instance channel).
     pub shutdown_request: Arc<AtomicBool>,
+    /// The desktop-only visible-text capture store.
+    pub capture: Option<Arc<CaptureStore>>,
     /// The desktop-only port-switch gate; `None` outside `--desktop-instance`.
     ///
     /// Handler tests construct `AppState` directly and pass `None`; the gateway
@@ -280,6 +283,13 @@ impl GatewayServer {
         let ledger = Arc::clone(&proxy.ledger);
         let event_log = Arc::clone(&proxy.event_log);
         let desktop_drain = config.desktop_instance.then(Mutex::<DesktopDrain>::default);
+        let capture = match &config.capture_dir {
+            Some(path) => Some(Arc::new(
+                CaptureStore::new(path.clone(), config.capture_retention_hours)
+                    .map_err(|error| ServerError::Config(ConfigError(error)))?,
+            )),
+            None => None,
+        };
         let state = Arc::new(AppState {
             config: config.clone(),
             proxy: Arc::clone(&proxy),
@@ -294,6 +304,7 @@ impl GatewayServer {
             watch,
             shutdown_request: Arc::new(AtomicBool::new(false)),
             desktop_drain,
+            capture,
         });
         let listener = TcpListener::bind((config.bind_host.as_str(), config.bind_port))
             .map_err(ServerError::Io)?;
@@ -531,6 +542,7 @@ pub(crate) struct ModelDispatch<'a> {
     capacity_slot: std::cell::Cell<bool>,
     pub(crate) first_sent:std::cell::Cell<Option<Instant>>,
     trace: Option<desktop_trace::DesktopTrace>,
+    capture: Option<CaptureDraft>,
     state: &'a AppState,
     request: &'a Request,
     client: Option<TcpStream>,
@@ -555,6 +567,12 @@ impl<'a> ModelDispatch<'a> {
             trace: (state.config.desktop_instance && state.config.role == Role::Local
                 && request.method == "POST" && is_model_path(request.path()))
                 .then(desktop_trace::DesktopTrace::start),
+            capture: state.capture.as_ref().filter(|_| {
+                request.method == "POST"
+                    && is_model_path(request.path())
+                    && local_key_allowed(state, request).is_ok()
+                    && origin_allowed(state, request).is_ok()
+            }).and_then(|store| store.begin_current_request(request, crate::capture::now_ms())),
             client,
             permit: std::cell::RefCell::new(None),
             sent: std::cell::Cell::new(false),
@@ -601,6 +619,30 @@ impl<'a> ModelDispatch<'a> {
 
     pub(crate) fn config(&self) -> &GatewayConfig {
         &self.state.config
+    }
+
+    pub(crate) fn capture_response(&self, response: &Response) {
+        if let Some(capture) = &self.capture {
+            capture.capture_response(response, crate::capture::now_ms());
+        }
+    }
+
+    pub(crate) fn capture_stream_event(&self, raw: &[u8]) {
+        if let Some(capture) = &self.capture {
+            capture.capture_stream_event(raw, crate::capture::now_ms());
+        }
+    }
+
+    pub(crate) fn finish_capture(&self, state: CaptureState) {
+        if let Some(capture) = &self.capture {
+            capture.finish(state, crate::capture::now_ms());
+        }
+    }
+
+    pub(crate) fn capture_write_failed(&self) {
+        if let Some(capture) = &self.capture {
+            capture.write_failed();
+        }
     }
 
     pub(crate) fn attempt_elapsed(&self, started_at: Instant) -> Duration {
@@ -685,8 +727,10 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAdd
                 "/v1/models" | "/v1/chat/completions" | "/v1/messages" | "/v1/responses"
             );
         if head.method != "OPTIONS" && !share_path_is_hidden {
-            let desktop_allow = (path == DESKTOP_PORT_SWITCH_PATH && state.desktop_drain.is_some())
-                .then_some("POST");
+            let desktop_allow = desktop_capture_method(&path, state.capture.is_some()).or_else(|| {
+                (path == DESKTOP_PORT_SWITCH_PATH && state.desktop_drain.is_some())
+                    .then_some("POST")
+            });
             if let Some(allow) = allowed_methods(&path).or(desktop_allow) {
                 if !method_allowed(allow, &head.method) {
                     let mut response =
@@ -767,12 +811,21 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAdd
                 let cancelled = model_dispatch.permit.borrow().is_some()
                     && model_dispatch.cancelled();
                 let written = !cancelled && write_response(&mut stream, &response).is_ok();
+                model_dispatch.finish_capture(if written {
+                    model_dispatch.capture_response(&response);
+                    CaptureState::Complete
+                } else {
+                    CaptureState::Interrupted
+                });
                 if path == DESKTOP_PORT_SWITCH_PATH && response.status == 202 {
                     state.shutdown_request.store(true, Ordering::SeqCst);
                 }
                 (close, written)
             }
-            RouteOutcome::Written { close } => (close, true),
+            RouteOutcome::Written { close } => {
+                model_dispatch.finish_capture(CaptureState::Complete);
+                (close, true)
+            }
         };
         model_dispatch.complete(write_ok);
         release_admission(&state, admission);
@@ -1242,6 +1295,8 @@ fn handle_get(state: &AppState, request: &Request) -> Response {
     let path = request.path();
     match path {
         "/" | "/health" => Response::json(200, &health_snapshot(state)),
+        "/admin/desktop/capture" => handle_capture_status(state, request),
+        "/admin/desktop/capture/state" => handle_capture_state(state, request),
         "/ready" => {
             let (ready, snapshot) = state.proxy.readiness_snapshot();
             Response::json(if ready { 200 } else { 503 }, &snapshot)
@@ -1365,6 +1420,7 @@ fn handle_get(state: &AppState, request: &Request) -> Response {
             }
             GatewayError::not_implemented("local_api_surface_s1a").response()
         }
+        path if capture_request_id(path).is_some() => handle_capture_request(state, request),
         _ => GatewayError::unknown_path(path).response(),
     }
 }
@@ -1372,6 +1428,9 @@ fn handle_get(state: &AppState, request: &Request) -> Response {
 fn handle_post(state: &AppState, request: &Request) -> Response {
     let path = request.path();
     match path {
+        "/admin/desktop/capture/start" => handle_capture_start(state, request),
+        "/admin/desktop/capture/stop" => handle_capture_stop(state, request),
+        "/admin/desktop/capture/retention" => handle_capture_retention(state, request),
         DESKTOP_PORT_SWITCH_PATH => handle_desktop_port_switch(state, request),
         "/admin/share/revoke" => {
             let Some(gate) = &state.gate else {
@@ -1643,6 +1702,7 @@ fn handle_post(state: &AppState, request: &Request) -> Response {
 
 fn handle_delete(state: &AppState, request: &Request) -> Response {
     match request.path() {
+        path if capture_request_id(path).is_some() => handle_capture_delete(state, request),
         "/admin/model-context/probes" => {
             if let Err(error) = control_allowed(state, request) {
                 return error.response();
@@ -1650,6 +1710,240 @@ fn handle_delete(state: &AppState, request: &Request) -> Response {
             Response::json(200, &state.proxy.admin_state().stop_probes())
         }
         _ => GatewayError::unknown_path(request.path()).response(),
+    }
+}
+
+fn desktop_capture_method(path: &str, enabled: bool) -> Option<&'static str> {
+    if !enabled {
+        return None;
+    }
+    match path {
+        "/admin/desktop/capture" | "/admin/desktop/capture/state" => Some("GET"),
+        "/admin/desktop/capture/start"
+        | "/admin/desktop/capture/stop"
+        | "/admin/desktop/capture/retention" => Some("POST"),
+        _ if capture_request_id(path).is_some() => Some("GET, DELETE"),
+        _ => None,
+    }
+}
+
+fn capture_request_id(path: &str) -> Option<&str> {
+    path.strip_prefix("/admin/desktop/capture/requests/")
+        .filter(|id| {
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        })
+}
+
+fn capture_owner(request: &Request) -> Result<&str, GatewayError> {
+    let owner = request
+        .headers
+        .get(crate::capture::CAPTURE_INSTANCE_HEADER)
+        .ok_or_else(|| {
+            GatewayError::invalid_request("missing desktop capture instance header")
+        })?;
+    crate::capture::validate_owner(owner)
+        .map_err(|_| GatewayError::invalid_request("invalid desktop capture instance header"))?;
+    Ok(owner)
+}
+
+fn capture_error(error: String) -> GatewayError {
+    if error == "capture_not_found" {
+        GatewayError::new(404, "Capture record not found", "capture_not_found")
+    } else if error.starts_with("采集记录损坏") {
+        GatewayError::new(500, error.clone(), "capture_corrupt")
+    } else {
+        GatewayError::new(500, error, "capture_storage_error")
+    }
+}
+
+fn handle_capture_status(state: &AppState, request: &Request) -> Response {
+    let Some(store) = &state.capture else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    if let Err(error) = control_allowed(state, request) {
+        return error.response();
+    }
+    let owner = match capture_owner(request) {
+        Ok(owner) => owner,
+        Err(error) => return error.response(),
+    };
+    store.refresh_index();
+    match store.status_at(owner, crate::capture::now_ms()) {
+        Ok(status) => Response::json(200, &status.json()),
+        Err(error) => capture_error(error).response(),
+    }
+}
+
+fn handle_capture_state(state: &AppState, request: &Request) -> Response {
+    let Some(store) = &state.capture else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    if let Err(error) = control_allowed(state, request) {
+        return error.response();
+    }
+    let owner = match capture_owner(request) {
+        Ok(owner) => owner,
+        Err(error) => return error.response(),
+    };
+    match store.state_at(owner, crate::capture::now_ms()) {
+        Ok(status) => Response::json(200, &status.state_json()),
+        Err(error) => capture_error(error).response(),
+    }
+}
+
+fn handle_capture_start(state: &AppState, request: &Request) -> Response {
+    let Some(store) = &state.capture else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    if let Err(error) = control_allowed(state, request) {
+        return error.response();
+    }
+    let owner = match capture_owner(request) {
+        Ok(owner) => owner,
+        Err(error) => return error.response(),
+    };
+    let body = match read_json_body(
+        request,
+        BodyPolicy::Console {
+            max_request_bytes: crate::body::console_max_request_bytes(),
+        },
+    ) {
+        Ok(Some(body)) => body,
+        Ok(None) => {
+            return GatewayError::invalid_request("capture duration is required").response()
+        }
+        Err(error) => return error.response(),
+    };
+    let Some(minutes) = body.get("minutes").and_then(Value::as_u64) else {
+        return GatewayError::new(
+            400,
+            "capture duration must be 5, 15, 30 or 60 minutes",
+            "invalid_capture_duration",
+        )
+        .response();
+    };
+    match store.start_at(owner, minutes, crate::capture::now_ms()) {
+        Ok(status) => Response::json(200, &status.json()),
+        Err(error) => GatewayError::new(
+            400,
+            error,
+            "invalid_capture_duration",
+        )
+        .response(),
+    }
+}
+
+fn handle_capture_stop(state: &AppState, request: &Request) -> Response {
+    let Some(store) = &state.capture else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    if let Err(error) = control_allowed(state, request) {
+        return error.response();
+    }
+    let owner = match capture_owner(request) {
+        Ok(owner) => owner,
+        Err(error) => return error.response(),
+    };
+    match store.stop_at(owner, crate::capture::now_ms()) {
+        Ok(status) => Response::json(200, &status.json()),
+        Err(error) => capture_error(error).response(),
+    }
+}
+
+fn handle_capture_retention(state: &AppState, request: &Request) -> Response {
+    let Some(store) = &state.capture else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    if let Err(error) = control_allowed(state, request) {
+        return error.response();
+    }
+    let owner = match capture_owner(request) {
+        Ok(owner) => owner,
+        Err(error) => return error.response(),
+    };
+    let body = match read_json_body(
+        request,
+        BodyPolicy::Console {
+            max_request_bytes: crate::body::console_max_request_bytes(),
+        },
+    ) {
+        Ok(Some(body)) => body,
+        Ok(None) => {
+            return GatewayError::invalid_request("capture retention is required").response()
+        }
+        Err(error) => return error.response(),
+    };
+    let Some(hours) = body.get("hours").and_then(Value::as_u64) else {
+        return GatewayError::new(
+            400,
+            "capture retention must be 1-720 hours",
+            "invalid_capture_retention",
+        )
+        .response();
+    };
+    let Ok(hours) = u32::try_from(hours) else {
+        return GatewayError::new(
+            400,
+            "capture retention must be 1-720 hours",
+            "invalid_capture_retention",
+        )
+        .response();
+    };
+    match store.set_retention_at(owner, hours, crate::capture::now_ms()) {
+        Ok(status) => Response::json(200, &status.json()),
+        Err(error) => GatewayError::new(
+            400,
+            error,
+            "invalid_capture_retention",
+        )
+        .response(),
+    }
+}
+
+fn handle_capture_request(state: &AppState, request: &Request) -> Response {
+    let Some(store) = &state.capture else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    if let Err(error) = control_allowed(state, request) {
+        return error.response();
+    }
+    let owner = match capture_owner(request) {
+        Ok(owner) => owner,
+        Err(error) => return error.response(),
+    };
+    let Some(id) = capture_request_id(request.path()) else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    match store.read(owner, id, crate::capture::now_ms()) {
+        Ok(record) => Response::json(
+            200,
+            &serde_json::to_value(record)
+                .unwrap_or_else(|_| json!({"error": "capture_serialization_failed"})),
+        ),
+        Err(error) => capture_error(error).response(),
+    }
+}
+
+fn handle_capture_delete(state: &AppState, request: &Request) -> Response {
+    let Some(store) = &state.capture else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    if let Err(error) = control_allowed(state, request) {
+        return error.response();
+    }
+    let owner = match capture_owner(request) {
+        Ok(owner) => owner,
+        Err(error) => return error.response(),
+    };
+    let Some(id) = capture_request_id(request.path()) else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    match store.delete(owner, id, crate::capture::now_ms()) {
+        Ok(deleted) => Response::json(200, &json!({"deleted": deleted, "id": id})),
+        Err(error) => capture_error(error).response(),
     }
 }
 

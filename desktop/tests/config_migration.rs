@@ -20,6 +20,7 @@ fn ordinary_config() -> DesktopConfig {
     DesktopConfig {
         model_api_port: 8123,
         intro_dismissed: false,
+        retention: Default::default(),
         theme: ThemeMode::Dark,
         settings: Settings {
             disable_recovery: true,

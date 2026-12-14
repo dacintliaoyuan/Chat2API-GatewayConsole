@@ -7,6 +7,8 @@
 //! query against the same snapshot. The page only renders that state and starts the
 //! reads on the background executor.
 
+mod capture;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,6 +70,7 @@ struct DetailState {
     opened: std::time::Instant,
     read: Arc<RequestDetailRead>,
     logs: Option<RequestLogs>,
+    captured: capture::Detail,
     copy: Option<Entity<CopyButton>>,
 }
 
@@ -676,6 +679,7 @@ impl RequestsPage {
             opened: std::time::Instant::now(),
             read: Arc::clone(&read),
             logs: None,
+            captured: Default::default(),
             copy,
         });
         let log = self.sources.history_log.clone();
@@ -696,6 +700,7 @@ impl RequestsPage {
 
     pub fn close_detail(&mut self, cx: &mut Context<Self>) {
         self.sources.nav.close_detail();
+        self.hide_capture(cx);
         self.leaving = self
             .detail
             .take()
@@ -1593,6 +1598,11 @@ impl RequestsPage {
                         .child("正在读取关联运行日志…"),
                 ),
         };
+        if exit.is_none() {
+            if let Some(body) = self.capture_section(detail, cx) {
+                children.push(body);
+            }
+        }
         children.push(logs.into_any_element());
         let weak = cx.entity().downgrade();
         Some(
