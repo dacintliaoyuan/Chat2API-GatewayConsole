@@ -148,6 +148,7 @@ impl SettingsPage {
         let switching = preview.base.model_api_port != preview.candidate.model_api_port;
         let from = &preview.base.settings;
         let to = &preview.candidate.settings;
+        let limits_changed = from.gateway_limits != to.gateway_limits;
         let imported = SettingsEvent::Imported {
             requests: from.request_range != to.request_range
                 || from.request_result != to.request_result,
@@ -204,7 +205,12 @@ impl SettingsPage {
                                     Tone::Warn,
                                 );
                             } else {
-                                page.migration.finish("设置已导入，网关限制在下次启动时生效".into(), Tone::Good);
+                                let message = if limits_changed {
+                                    "设置已导入，网关限制在下次启动时生效"
+                                } else {
+                                    "设置已导入"
+                                };
+                                page.migration.finish(message.into(), Tone::Good);
                             }
                         }
                         Err(error) => page

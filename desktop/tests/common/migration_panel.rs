@@ -85,6 +85,11 @@ fn migration_preview_can_be_cancelled_before_persisting_only_confirmed_choices(
     assert!(window.update(|w, _| w.try_find("migration-apply").is_none()));
     act(&mut window, "migration-preview");
     act(&mut window, "migration-apply");
+    assert_eq!(
+        label(&mut window, "migration-status").as_deref(),
+        Some("设置已导入"),
+        "只改外观无需等待网关重启"
+    );
     candidate.intro_dismissed = original.intro_dismissed;
     assert_eq!(svc.config_snapshot(), candidate);
     assert_eq!(load_config(path), ConfigLoadOutcome::Loaded(candidate));
@@ -93,6 +98,24 @@ fn migration_preview_can_be_cancelled_before_persisting_only_confirmed_choices(
     assert!(label(&mut window, "migration-status")
         .unwrap()
         .contains("一致"));
+}
+
+#[gpui_kit::test]
+fn importing_gateway_limits_explains_when_they_take_effect(cx: &mut TestAppContext) {
+    let dir = TempDir::new("preview-limits");
+    let (mut window, svc, switch) = panel(cx, &dir);
+    let mut candidate = svc.config_snapshot();
+    candidate.settings.gateway_limits.concurrency = 3;
+    let file = dir.path().join("limits.json");
+    um_desktop::config_migration::export_to(&file, &candidate).unwrap();
+    enter_path(&mut window, &file);
+    act(&mut window, "migration-preview");
+    act(&mut window, "migration-apply");
+    assert_eq!(svc.config_snapshot(), candidate);
+    assert_eq!(switch.calls(), 0);
+    assert!(label(&mut window, "migration-status")
+        .unwrap()
+        .contains("网关限制在下次启动时生效"));
 }
 
 #[gpui_kit::test]
