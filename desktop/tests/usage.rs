@@ -306,6 +306,43 @@ fn request_page_with_cursor(cursor: Option<&str>) -> um_desktop::usage::RequestP
 }
 
 #[test]
+fn only_a_successfully_applied_filter_can_be_exported() {
+    let mut nav = RequestNav::default();
+    let first = nav.query(request_filters(Range::Today), 1000);
+    nav.finish(&first, request_page_with_cursor(Some("more")))
+        .unwrap();
+    assert_eq!(
+        nav.export_snapshot(),
+        Some((request_filters(Range::Today), 1000))
+    );
+    let append = nav.append().unwrap();
+    nav.defer_query();
+    assert!(
+        nav.export_snapshot().is_none(),
+        "输入暂未提交时不能导出旧列表"
+    );
+    let next = nav.query(request_filters(Range::Week), 2000);
+    assert!(nav
+        .finish(&append, request_page_with_cursor(None))
+        .is_none());
+    assert!(nav.export_snapshot().is_none(), "旧追加返回不应开启导出");
+    let mut failed = request_page_with_cursor(None);
+    failed.coverage = Coverage::Unavailable;
+    nav.finish(&next, failed).unwrap();
+    assert!(
+        nav.export_snapshot().is_none(),
+        "新筛选读取失败时保留旧表但不能导出"
+    );
+    let retry = nav.retry().unwrap();
+    assert!(nav.export_snapshot().is_none());
+    nav.finish(&retry, request_page_with_cursor(None)).unwrap();
+    assert_eq!(
+        nav.export_snapshot(),
+        Some((request_filters(Range::Week), 2000))
+    );
+}
+
+#[test]
 fn refreshing_the_first_request_page_still_issues_a_request() {
     let mut nav = RequestNav::default();
     assert!(
@@ -1122,6 +1159,13 @@ fn request_export_reads_every_page_of_the_current_filter() {
     let page = read.load(&ledger);
     assert_eq!(page.rows.len(), 60, "the first page still holds 60 rows");
     nav.finish(&read, page).unwrap();
+
+    let progress = ExportCancel::new();
+    let collected =
+        export_request_rows_with_cancel(&ledger, &request_filters(Range::Today), now, &progress)
+            .unwrap();
+    assert_eq!(progress.processed(), 65);
+    assert_eq!(collected.len(), 65);
 
     let (exported, failure) = nav.export_rows(&ledger);
     assert_eq!(failure, None);

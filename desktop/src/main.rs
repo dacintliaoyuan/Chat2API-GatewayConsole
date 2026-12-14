@@ -222,7 +222,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let services = Arc::clone(&services);
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(um_desktop::app::components::DesktopIcons)
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.set_app_identity("Chat2API.UmDesktop", "Chat2API 本机控制台");

@@ -13,6 +13,7 @@ pub struct CopyButton {
     id: SharedString,
     text: SharedString,
     name: SharedString,
+    icon: gpui_kit::assets::IconName,
     error: Option<String>,
     copied: bool,
     reset_task: Option<Task<()>>,
@@ -28,6 +29,7 @@ impl CopyButton {
             id: id.into(),
             text: text.into(),
             name: "复制".into(),
+            icon: IconName::Copy.into(),
             error: None,
             copied: false,
             reset_task: None,
@@ -37,6 +39,11 @@ impl CopyButton {
     pub fn named(mut self, name: impl Into<SharedString>) -> Self {
         self.name = name.into();
         self
+    }
+
+    pub(crate) fn diagnostic(mut self, name: &'static str) -> Self {
+        self.icon = gpui_kit::assets::IconName::ClipboardCopy;
+        self.named(name)
     }
 
     fn complete(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
@@ -99,9 +106,9 @@ impl Render for CopyButton {
                 super::icon_button(
                     format!("{}-button", self.id),
                     if copied {
-                        IconName::Check
+                        IconName::Check.into()
                     } else {
-                        IconName::Copy
+                        self.icon
                     },
                     label,
                 )

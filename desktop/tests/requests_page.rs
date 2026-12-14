@@ -191,6 +191,7 @@ fn an_interleaved_filter_keeps_the_old_list_and_pauses_paging(cx: &mut TestAppCo
     // Start loading older rows, then change the range before the append
     // returns. The new filter must supersede the append read.
     click(&mut window, "requests-append");
+    click(&mut window, "requests-result-menu");
     click(&mut window, "requests-result-failed");
     window.update(|window, cx| window.render_frame(cx));
     window.update(|window, _cx| {
@@ -201,6 +202,7 @@ fn an_interleaved_filter_keeps_the_old_list_and_pauses_paging(cx: &mut TestAppCo
             "the old page stays visible while the new filter is pending"
         );
         assert_eq!(window.find("requests-append").disabled(), Some(true));
+        assert_eq!(window.find("requests-export").disabled(), Some(true));
         assert_eq!(window.find("requests-page-older").disabled(), Some(true));
     });
 
@@ -241,6 +243,7 @@ fn a_failed_read_keeps_the_last_result_and_retry_recovers(cx: &mut TestAppContex
     // A directory where the ledger file should be makes the read fail.
     std::fs::remove_file(&ledger).unwrap();
     std::fs::create_dir(&ledger).unwrap();
+    click(&mut window, "requests-range-menu");
     click(&mut window, "requests-range-7d");
     window.cx.run_until_parked();
     window.update(|window, cx| window.render_frame(cx));
@@ -250,6 +253,7 @@ fn a_failed_read_keeps_the_last_result_and_retry_recovers(cx: &mut TestAppContex
             Some("仍显示上次结果")
         );
         assert!(window.find("requests-retry").visible());
+        assert_eq!(window.find("requests-export").disabled(), Some(true));
         assert_eq!(
             window.find("requests-status").label(),
             Some("本页 1 条"),
@@ -266,11 +270,24 @@ fn a_failed_read_keeps_the_last_result_and_retry_recovers(cx: &mut TestAppContex
         ],
     );
     click(&mut window, "requests-retry");
+    window.update(|w, _| assert_eq!(w.find("requests-export").disabled(), Some(true)));
     window.cx.run_until_parked();
     window.update(|window, cx| window.render_frame(cx));
     window.update(|window, _cx| {
         assert_eq!(window.find("requests-state").label(), Some("空闲"));
         assert_eq!(window.find("requests-status").label(), Some("本页 2 条"));
+        assert_ne!(window.find("requests-export").disabled(), Some(true));
+    });
+    click(&mut window, "requests-export");
+    render(&mut window);
+    let csv = std::fs::read_to_string(dir.path().join("instance/exports/requests.csv")).unwrap();
+    assert!(csv.contains(REQUEST_A) && csv.contains(REQUEST_B));
+    window.update(|w, _| {
+        assert!(w
+            .find("requests-notice")
+            .label()
+            .unwrap()
+            .contains("2 条请求"))
     });
 }
 
@@ -312,6 +329,14 @@ fn reopening_details_drops_late_logs_for_an_earlier_request(cx: &mut TestAppCont
 
     window.update(|window, cx| {
         assert!(window.find("requests-drawer").visible());
+        assert_eq!(
+            window.find("copy-request-diagnostic").label(),
+            Some("复制诊断信息")
+        );
+        assert_eq!(
+            window.find("requests-detail-copy").label(),
+            Some("复制请求 ID")
+        );
         assert_eq!(page.read(cx).detail_request_id(), Some(REQUEST_B));
         let logs = page
             .read(cx)
@@ -357,7 +382,10 @@ fn the_status_line_counts_only_this_page_and_empty_hides_paging(cx: &mut TestApp
             window.find("requests-empty-expand").label(),
             Some("扩大时间范围")
         );
-        assert_eq!(window.find("requests-empty-refresh").label(), Some("刷新"));
+        assert_eq!(
+            window.find("requests-empty-refresh").label(),
+            Some("刷新请求列表")
+        );
     });
 
     click(&mut window, "requests-empty-expand");
@@ -417,6 +445,7 @@ fn keyword_filters_the_same_page_snapshot(cx: &mut TestAppContext) {
     let (mut window, page, _) = open_page(cx, services, sources);
     refresh(&mut window, &page);
 
+    click(&mut window, "requests-search");
     click(&mut window, "requests-keyword");
     window.update(|window, cx| window.input("alpha", cx));
     window.cx.run_until_parked();
@@ -568,6 +597,10 @@ fn cancelling_request_export_before_work_preserves_previous_export(cx: &mut Test
         w.click("requests-export", cx);
         w.render_frame(cx);
         assert_eq!(w.find("requests-export").label(), Some("取消导出"));
+        assert_eq!(
+            w.find("requests-export-progress").label(),
+            Some("正在导出…")
+        );
         w.click("requests-export", cx);
     });
     render(&mut window);
@@ -647,6 +680,7 @@ fn diagnostics_yesterday_is_the_previous_beijing_day(cx: &mut TestAppContext) {
     write_rows(&data.ledger, &rows);
     let (mut window, page, _) = open_page(cx, services(&dir), data);
     refresh(&mut window, &page);
+    click(&mut window, "requests-range-menu");
     click(&mut window, "requests-range-yesterday");
     render(&mut window);
     window.update(|window, _| {
@@ -660,6 +694,7 @@ fn diagnostics_yesterday_is_the_previous_beijing_day(cx: &mut TestAppContext) {
             Some("12-09 00:00:00")
         );
     });
+    click(&mut window, "requests-range-menu");
     click(&mut window, "requests-range-24h");
     render(&mut window);
     window.update(|window, _| {
@@ -701,6 +736,7 @@ fn diagnostics_retry_filter_includes_successful_retries_across_pages(cx: &mut Te
     write_rows(&data.ledger, &rows);
     let (mut window, page, _) = open_page(cx, services(&dir), data);
     refresh(&mut window, &page);
+    click(&mut window, "requests-result-menu");
     click(&mut window, "requests-result-retried");
     render(&mut window);
     window.update(|window, cx| {
@@ -708,6 +744,7 @@ fn diagnostics_retry_filter_includes_successful_retries_across_pages(cx: &mut Te
         assert_eq!(page.read(cx).rows()[0].model, "recovered");
         assert_eq!(page.read(cx).rows()[1].result, "截断");
     });
+    click(&mut window, "requests-result-menu");
     click(&mut window, "requests-result-truncated");
     render(&mut window);
     window.update(|window, cx| {
@@ -763,6 +800,12 @@ fn narrow_diagnostics_keep_per_model_readings_under_their_own_label(cx: &mut Tes
         .simulate_window_resize(handle, size(px(540.), px(1600.)));
     refresh(&mut window, &page);
     window.update(|w, _| {
+        let total = w.find("requests-kpi-requests").bounds();
+        let latency = w.find("requests-kpi-duration").bounds();
+        let speed = w.find("requests-kpi-speed").bounds();
+        assert_eq!(total.top(), latency.top(), "窄窗第一行三个指标");
+        assert!(speed.top() >= total.bottom());
+        assert!(speed.bottom() < px(420.), "窄窗首屏应看见五个指标");
         let row = w.find("requests-model-speed-0");
         let values = w.find("requests-model-readings-0");
         assert!(values.bounds().top() > row.bounds().top());
@@ -813,6 +856,7 @@ fn diagnostics_metrics_cover_the_whole_filter_and_ignore_missing_durations(
             Some("请求趋势")
         );
     });
+    click(&mut window, "requests-result-menu");
     click(&mut window, "requests-result-failed");
     render(&mut window);
     window.update(|_, cx| assert_eq!(page.read(cx).kpi_cards()[2].value, "7100 ms"));
@@ -883,6 +927,7 @@ fn request_source_distinguishes_unmarked_rows_from_daily_and_tests(cx: &mut Test
         ("requests-source-daily", 1),
         ("requests-source-all", 4),
     ] {
+        click(&mut window, "requests-source-menu");
         window.update(|w, cx| w.click(name, cx));
         window.cx.run_until_parked();
         render(&mut window);
@@ -994,4 +1039,100 @@ fn temporary_body_is_explicit_and_deletion_needs_confirmation(cx: &mut TestAppCo
     }
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     worker.join().unwrap();
+}
+
+#[gpui_kit::test]
+fn active_filters_survive_collapsing_and_can_be_removed_one_at_a_time(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("request-filter-actions");
+    let data = sources(&dir);
+    write_rows(
+        &data.ledger,
+        &[
+            ledger_row(
+                &beijing(noon_ms(), 1),
+                "alpha",
+                "upstream_unavailable",
+                REQUEST_A,
+            ),
+            ledger_row(&beijing(noon_ms(), 2), "beta", "ok", REQUEST_B),
+        ],
+    );
+    let (mut window, page, _) = open_page(cx, services(&dir), data);
+    refresh(&mut window, &page);
+    window.update(|w, _| {
+        assert!(w.try_find("requests-result-failed").is_none());
+        assert!(w.try_find("requests-keyword").is_none());
+        assert!(w.try_find("requests-model-menu").is_none());
+        assert_eq!(w.find("requests-filter").label(), Some("筛选请求"));
+        assert_eq!(
+            w.find("requests-export").label(),
+            Some("导出全部筛选结果为 CSV")
+        );
+        assert_eq!(w.find("requests-refresh").label(), Some("刷新请求列表"));
+    });
+    click(&mut window, "requests-result-menu");
+    click(&mut window, "requests-result-failed");
+    render(&mut window);
+    click(&mut window, "requests-filter");
+    click(&mut window, "requests-model-menu");
+    click(&mut window, "requests-model-0");
+    render(&mut window);
+    click(&mut window, "requests-filter");
+    window.update(|w, cx| {
+        assert_eq!(page.read(cx).filters().model, "alpha");
+        assert!(w.try_find("requests-model-menu").is_none());
+        assert_eq!(
+            w.find("requests-filter").label(),
+            Some("筛选请求，已应用 2 项")
+        );
+        assert_eq!(
+            w.find("requests-remove-model").label(),
+            Some("移除模型筛选 alpha")
+        );
+    });
+    click(&mut window, "requests-remove-model");
+    render(&mut window);
+    window.update(|w, _| {
+        assert_eq!(
+            w.find("requests-filter").label(),
+            Some("筛选请求，已应用 1 项")
+        )
+    });
+    click(&mut window, "requests-search");
+    window.update(|w, cx| w.input("alpha", cx));
+    render(&mut window);
+    click(&mut window, "requests-search");
+    window.update(|w, _| {
+        assert!(w.try_find("requests-keyword").is_none());
+        assert_eq!(
+            w.find("requests-remove-keyword").label(),
+            Some("移除搜索条件 alpha")
+        );
+    });
+    click(&mut window, "requests-clear-filters");
+    render(&mut window);
+    window.update(|w, cx| {
+        assert_eq!(page.read(cx).rows().len(), 2);
+        assert_eq!(w.find("requests-filter").label(), Some("筛选请求"));
+        assert!(w.try_find("requests-clear-filters").is_none());
+    });
+    click(&mut window, "requests-search");
+    window.update(|w, cx| w.input("beta", cx));
+    render(&mut window);
+    window.update(|w, cx| {
+        assert_eq!(page.read(cx).filters().keyword, "beta");
+        assert!(w.try_find("requests-search-clear").is_some());
+    });
+    click(&mut window, "requests-search-clear");
+    render(&mut window);
+    window.update(|w, cx| {
+        assert_eq!(page.read(cx).rows().len(), 2);
+        assert!(w.try_find("requests-search-clear").is_none());
+        w.click("requests-refresh", cx);
+        assert_eq!(w.find("requests-refresh").label(), Some("正在刷新请求列表"));
+        assert_eq!(w.find("requests-export").disabled(), Some(true));
+    });
+    render(&mut window);
+    window.update(|w, _| assert_eq!(w.find("requests-refresh").label(), Some("刷新请求列表")));
 }

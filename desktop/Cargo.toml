@@ -17,6 +17,7 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+async-channel = "2.5"
 um-gateway = { path = "../rust/crates/gateway" }
 tempfile = "3"
 chrono = "0.4"

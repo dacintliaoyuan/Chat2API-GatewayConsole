@@ -448,14 +448,17 @@ pub fn metric(cx: &App, standard: f32, compact: f32) -> gpui_kit::Pixels {
     gpui_kit::px(if m.compact { compact } else { standard }) * m.scale
 }
 
+pub(crate) fn motion_enabled(cx: &App) -> bool {
+    !cx.reduce_motion()
+        && !cx
+            .try_global::<Metrics>()
+            .is_some_and(|v| v.motion == MotionPreference::Reduced)
+}
+
 /// Functional transitions run only while a change is in progress.
 pub fn progress(start: Option<std::time::Instant>, ms: u64, window: &mut Window, cx: &App) -> f32 {
     let Some(start) = start else { return 1. };
-    if cx.reduce_motion()
-        || cx
-            .try_global::<Metrics>()
-            .is_some_and(|v| v.motion == MotionPreference::Reduced)
-    {
+    if !motion_enabled(cx) {
         return 1.;
     }
     let t = (start.elapsed().as_secs_f32() * 1000. / ms as f32).min(1.);

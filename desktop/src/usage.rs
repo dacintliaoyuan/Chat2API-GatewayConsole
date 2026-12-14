@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use chrono::{FixedOffset, TimeZone};
@@ -16,7 +16,11 @@ use crate::logstream::{DEFAULT_MAX_LINES, DEFAULT_TAIL_BYTES};
 use crate::tail::read_tail;
 
 #[derive(Clone, Debug, Default)]
-pub struct ExportCancel(Arc<AtomicBool>);
+pub struct ExportCancel {
+    cancelled: Arc<AtomicBool>,
+    processed: Arc<AtomicUsize>,
+    notify: Option<async_channel::Sender<()>>,
+}
 
 impl ExportCancel {
     pub fn new() -> Self {
@@ -24,11 +28,35 @@ impl ExportCancel {
     }
 
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn with_updates() -> (Self, async_channel::Receiver<()>) {
+        let (notify, updates) = async_channel::bounded(1);
+        (
+            Self {
+                notify: Some(notify),
+                ..Self::default()
+            },
+            updates,
+        )
+    }
+
+    pub fn processed(&self) -> usize {
+        self.processed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn report(&self, count: usize) {
+        self.processed.store(count, Ordering::Release);
+        if let Some(channel) = &self.notify {
+            // A pending repaint will see the latest count. Once the page is
+            // gone, its export must never block waiting for a UI receiver.
+            let _ = channel.try_send(());
+        }
     }
 }
 
@@ -599,13 +627,15 @@ impl RequestNav {
         Some(self.start(pending.read.snapshot.clone(), pending.change.clone()))
     }
 
-    /// The filters and clock of the displayed page; `None` before the first page.
-    /// The page copies this snapshot before an export so the background read uses
-    /// the same filter the user sees, not whatever arrives later.
+    /// The old result may still be on screen while a change or retry is pending.
+    pub fn applied_filters(&self) -> Option<&RequestFilters> {
+        self.displayed.as_ref().map(|page| &page.filters)
+    }
+
+    /// Only the last accepted, idle snapshot can start a new export.
     pub fn export_snapshot(&self) -> Option<(RequestFilters, i64)> {
-        self.displayed
-            .as_ref()
-            .map(|displayed| (displayed.filters.clone(), displayed.now))
+        self.idle_page()
+            .map(|page| (page.filters.clone(), page.now))
     }
 
     /// Reads every page of the displayed filter, oldest cursor last, for the CSV
@@ -614,7 +644,10 @@ impl RequestNav {
     pub fn export_rows(&self, ledger: &Path) -> (Vec<RequestRow>, Option<String>) {
         match self.export_snapshot() {
             Some((filters, now)) => export_request_rows(ledger, &filters, now),
-            None => (Vec::new(), Some("尚未加载请求列表，无法导出".to_string())),
+            None => (
+                Vec::new(),
+                Some("请等待当前筛选查询成功后再导出".to_string()),
+            ),
         }
     }
 
@@ -1056,6 +1089,7 @@ pub fn export_usage_csv_with_cancel(
             crate::logs::diagnostic_text(&view.message)
         )));
     }
+    cancel.report(view.buckets.len());
     let mut csv = String::from("时间,Token,请求数\n");
     for bucket in &view.buckets {
         csv.push_str(&format!(
@@ -1130,6 +1164,7 @@ pub fn export_request_rows_with_cancel(
                 rows.push(row);
             }
         }
+        cancel.report(rows.len());
         match page.earlier {
             Some(next) if rows.len() > before && cursors.insert(next.clone()) => {
                 cursor = Some(next)

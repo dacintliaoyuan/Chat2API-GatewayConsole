@@ -1,12 +1,13 @@
 //! Compact actions keep one name for the pointer, keyboard and screen reader.
+use gpui_kit::base::Disableable as _;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
-    ActiveTheme as _, Icon,
+    ActiveTheme as _, Icon, IconName, Sizable as _,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    anchored, deferred, div, point, px, App, ClickEvent, IntoElement, ParentElement, RenderOnce,
-    SharedString, Styled, TestSupportExt as _, Window,
+    anchored, deferred, div, point, px, AnyElement, App, ClickEvent, IntoElement, ParentElement,
+    RenderOnce, SharedString, Styled, TestSupportExt as _, Window,
 };
 
 #[derive(IntoElement)]
@@ -33,6 +34,11 @@ pub(crate) fn icon_button(
 }
 
 impl IconButton {
+    pub(crate) fn disabled(mut self, disabled: bool) -> Self {
+        self.button = self.button.disabled(disabled);
+        self
+    }
+
     pub(crate) fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -84,5 +90,154 @@ impl RenderOnce for IconButton {
                     .with_priority(3),
                 )
             })
+    }
+}
+
+/// Hand refresh runs with the real read, never with a cosmetic timer.
+pub(crate) fn refresh_button(
+    id: &'static str,
+    target: &'static str,
+    busy: bool,
+    cx: &App,
+) -> IconButton {
+    let name = if busy {
+        format!("正在刷新{target}")
+    } else {
+        format!("刷新{target}")
+    };
+    let mut action = icon_button(id, IconName::RefreshCw, name);
+    if busy {
+        action.button = if crate::app::theme::motion_enabled(cx) {
+            action
+                .button
+                .loading_icon(IconName::RefreshCw)
+                .loading(true)
+        } else {
+            action
+                .button
+                .icon(IconName::LoaderCircle)
+                .label("刷新中")
+                .disabled(true)
+        };
+    }
+    action
+}
+
+pub(crate) fn filter_button(
+    id: &'static str,
+    target: &'static str,
+    count: usize,
+    expanded: bool,
+    cx: &App,
+) -> IconButton {
+    let name = if count == 0 {
+        format!("筛选{target}")
+    } else {
+        format!("筛选{target}，已应用 {count} 项")
+    };
+    let mut action = icon_button(id, gpui_kit::assets::IconName::Funnel, name);
+    action.button = action
+        .button
+        .aria_expanded(expanded)
+        .when(expanded || count > 0, |b| {
+            b.bg(cx.theme().accent)
+                .text_color(cx.theme().accent_foreground)
+        })
+        .when(count > 0, |b| b.label(count.to_string()));
+    action
+}
+
+/// The worker reports completed pages. A repaint is requested only when
+/// progress changes, and the listener ends when the job is released.
+pub(crate) fn export_job<T: 'static>(cx: &mut gpui_kit::Context<T>) -> crate::usage::ExportCancel {
+    let (job, updates) = crate::usage::ExportCancel::with_updates();
+    cx.spawn(async move |this, cx| {
+        while updates.recv().await.is_ok() {
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+    job
+}
+
+pub(crate) fn export_button(
+    id: &'static str,
+    name: impl Into<SharedString>,
+    job: Option<&crate::usage::ExportCancel>,
+    ready: bool,
+    unit: &'static str,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    if let Some(job) = job {
+        let stopping = job.is_cancelled();
+        let count = job.processed();
+        let progress = if count > 0 {
+            format!("已读取 {count} {unit}")
+        } else {
+            "正在导出…".to_string()
+        };
+        return gpui_kit::component::h_flex()
+            .gap_1()
+            .items_center()
+            .flex_wrap()
+            .child(
+                div()
+                    .id(format!("{id}-progress"))
+                    .test_support()
+                    .aria_label(progress.clone())
+                    .text_xs()
+                    .child(progress),
+            )
+            .child(
+                Button::new(id)
+                    .small()
+                    .label(if stopping {
+                        "正在取消…"
+                    } else {
+                        "取消导出"
+                    })
+                    .disabled(stopping)
+                    .on_click(handler),
+            )
+            .into_any_element();
+    }
+    icon_button(id, gpui_kit::assets::IconName::Download, name)
+        .disabled(!ready)
+        .on_click(handler)
+        .into_any_element()
+}
+
+// Only the extra actions missing from GPUI's default subset need to be
+// added from the full, bundled Lucide catalog.
+gpui_kit::assets::icon_assets!(ExtraIcons, [Funnel, Download, ClipboardCopy]);
+pub struct DesktopIcons;
+impl gpui_kit::AssetSource for DesktopIcons {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        match ExtraIcons.load(path)? {
+            Some(icon) => Ok(Some(icon)),
+            None => gpui_kit::assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(ExtraIcons.list(path)?);
+        Ok(paths)
+    }
+}
+
+#[test]
+fn desktop_source_has_toolbar_and_default_component_icons() {
+    use gpui_kit::{assets::IconName, AssetSource as _};
+    for icon in [
+        IconName::ClipboardCopy,
+        IconName::Download,
+        IconName::Funnel,
+        IconName::RefreshCw,
+        IconName::Eye,
+    ] {
+        assert!(DesktopIcons.load(&icon.path()).unwrap().is_some());
     }
 }

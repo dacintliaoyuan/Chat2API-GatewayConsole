@@ -7536,6 +7536,7 @@ dependencies = [
 name = "um-desktop"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "chrono",
  "embed-resource",
  "getrandom 0.2.17",

@@ -6,13 +6,11 @@
 use std::rc::Rc;
 
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::h_flex;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::v_flex;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::IconName;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -120,14 +118,9 @@ impl RenderOnce for Drawer {
                             .border_color(cx.theme().border)
                             .child(div().font_semibold().child(self.title))
                             .child(
-                                Button::new(close_id)
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Close)
-                                    .accessibility_label("关闭详情")
-                                    .on_click(move |event, window, cx| {
-                                        on_button_close(event, window, cx)
-                                    }),
+                                super::icon_button(close_id, IconName::Close, "关闭详情").on_click(
+                                    move |event, window, cx| on_button_close(event, window, cx),
+                                ),
                             ),
                     )
                     .child(

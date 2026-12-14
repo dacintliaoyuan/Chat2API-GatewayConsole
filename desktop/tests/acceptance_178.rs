@@ -237,6 +237,7 @@ fn filtered_export_and_related_logs_preserve_the_request_context(cx: &mut TestAp
         app.update(cx, |app, cx| app.navigate(Page::Requests, window, cx))
     });
     render(&mut window);
+    click(&mut window, "requests-result-menu");
     click(&mut window, "requests-result-failed");
     assert_eq!(
         label(&mut window, "requests-status").as_deref(),

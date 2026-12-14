@@ -214,11 +214,12 @@ impl RequestsPage {
                                 .child(status),
                         )
                         .child(
-                            Button::new("request-hide-body")
-                                .ghost()
-                                .compact()
-                                .label("收起")
-                                .on_click(cx.listener(|p, _, _, cx| p.hide_capture(cx))),
+                            crate::app::components::icon_button(
+                                "request-hide-body",
+                                gpui_kit::component::IconName::ChevronUp,
+                                "收起临时正文",
+                            )
+                            .on_click(cx.listener(|p, _, _, cx| p.hide_capture(cx))),
                         )
                         .when(!*confirm, |row| {
                             row.child(
