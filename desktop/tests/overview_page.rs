@@ -542,6 +542,10 @@ fn the_usage_chart_switches_metric_and_mode_and_pins_a_bucket(cx: &mut TestAppCo
         .unwrap_or_default()
         .contains("请求"));
 
+    assert_eq!(
+        label(&mut window, "overview-chart-scale").as_deref(),
+        Some("请求，刻度 0、1")
+    );
     click(&mut window, "overview-chart-bucket-0");
     render(&mut window);
     assert!(visible(&mut window, "overview-chart-pinned"));
