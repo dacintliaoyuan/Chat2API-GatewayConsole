@@ -61,7 +61,30 @@ mod imp {
         DefWindowProcW(hwnd, message, wparam, lparam)
     }
 
+    // The menu and the badge must describe the same read. A missing status
+    // is a warning, but is not evidence that a login must be started.
+    struct TrayStatus {
+        login: &'static str,
+        needs_login: bool,
+        warning: bool,
+    }
+
+    impl TrayStatus {
+        fn new(running: bool, auth: Option<&crate::account::AuthStatus>, healthy: bool) -> Self {
+            let auth = auth.filter(|_| running);
+            let needs_login = auth.is_some_and(|s| {
+                crate::account::manual_takeover_status(s) || crate::account::first_login_needed(s)
+            });
+            Self {
+                login: auth.map_or("登录状态未知", |s| s.state.label()),
+                needs_login,
+                warning: !healthy || auth.is_none() || needs_login,
+            }
+        }
+    }
+
     pub struct Tray {
+        status: TrayStatus,
         hwnd: HWND,
         menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
         data: NOTIFYICONDATAW,
@@ -125,6 +148,7 @@ mod imp {
             let length = tip.len().min(data.szTip.len());
             data.szTip[..length].copy_from_slice(&tip[..length]);
             let tray = Tray {
+                status: TrayStatus::new(false, None, false),
                 hwnd,
                 menu,
                 data,
@@ -140,7 +164,7 @@ mod imp {
 
     impl Tray {
         /// Pumps the tray window's messages and returns the pending command.
-        pub fn pump(&self, running: bool, login: &str, needs_login: bool) -> Option<u8> {
+        pub fn pump(&self, running: bool) -> Option<u8> {
             unsafe {
                 let mut message = MSG::default();
                 while PeekMessageW(&mut message, Some(self.hwnd), 0, 0, PM_REMOVE).as_bool() {
@@ -155,6 +179,11 @@ mod imp {
                             DeleteMenu, MF_BYPOSITION, MF_DISABLED, MF_GRAYED, MF_SEPARATOR,
                         };
                         while DeleteMenu(self.menu, 0, MF_BYPOSITION).is_ok() {}
+                        let login = if running {
+                            self.status.login
+                        } else {
+                            "登录状态未知"
+                        };
                         let state = format!(
                             "网关{} · {login}",
                             if running { "运行中" } else { "未就绪" }
@@ -184,7 +213,7 @@ mod imp {
                         add(START as usize, "启动网关", !running)?;
                         add(STOP as usize, "停止网关", running)?;
                         add(RESTART as usize, "重启网关", running)?;
-                        if needs_login {
+                        if self.status.needs_login {
                             add(LOGIN as usize, "继续登录", running)?;
                         }
                         add(SETTINGS as usize, "设置", true)?;
@@ -225,20 +254,59 @@ mod imp {
             }
         }
 
-        pub fn set_tooltip(&mut self, text: &str, warning: bool) {
-            self.data.hIcon = if warning {
+        pub fn update_status(
+            &mut self,
+            port: u16,
+            running: bool,
+            auth: Option<&crate::account::AuthStatus>,
+            health: Option<&serde_json::Value>,
+            capture: &str,
+        ) {
+            let health = health.filter(|h| h["status"] == "ok");
+            self.status = TrayStatus::new(running, auth, health.is_some());
+            let count = health
+                .filter(|_| running)
+                .and_then(|v| v["activity"]["in_flight"].as_u64())
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "未知".into());
+            let text = format!(
+                "AI 网关控制台 · {port} · {} · 并发 {count}{capture}",
+                self.status.login
+            );
+            self.data.hIcon = if self.status.warning {
                 self.warning.as_ref().map_or(self.normal, |icon| icon.0)
             } else {
                 self.normal
             };
             self.data.szTip.fill(0);
-            let tip = wide(text);
+            let tip = wide(&text);
             let length = tip.len().min(self.data.szTip.len() - 1);
             self.data.szTip[..length].copy_from_slice(&tip[..length]);
             // The independent tray health check handles a missing shell,
             // even when the gateway does not return a status.
             self.ensure();
         }
+    }
+
+    #[test]
+    fn badge_and_menu_distinguish_unavailable_login_from_observed_failure() {
+        use crate::account::AuthStatus;
+        let ok = AuthStatus::parse(&serde_json::json!({"state":"valid"})).unwrap();
+        let failed = AuthStatus::parse(&serde_json::json!({"state":"failed"})).unwrap();
+        let active = AuthStatus::parse(&serde_json::json!({"state":"logging_in"})).unwrap();
+        let missing = TrayStatus::new(true, None, true);
+        assert!(missing.warning && !missing.needs_login);
+        assert_eq!(missing.login, "登录状态未知");
+        let rejected = TrayStatus::new(true, Some(&failed), true);
+        assert!(rejected.warning && rejected.needs_login);
+        assert_eq!(rejected.login, "登录失败");
+        let working = TrayStatus::new(true, Some(&active), true);
+        assert!(!working.warning && !working.needs_login);
+        assert!(TrayStatus::new(false, Some(&ok), false).warning);
+        assert!(TrayStatus::new(true, Some(&ok), false).warning);
+        let restored = TrayStatus::new(true, Some(&ok), true);
+        assert!(!restored.warning && !restored.needs_login);
+        assert_eq!(restored.login, "认证有效");
     }
 
     impl Drop for Tray {

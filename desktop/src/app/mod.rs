@@ -582,6 +582,26 @@ impl ConsoleApp {
         Some(notification)
     }
 
+    #[cfg(windows)]
+    fn update_tray_status(
+        &mut self,
+        auth: Option<&AuthStatus>,
+        health: Option<&serde_json::Value>,
+        cx: &App,
+    ) {
+        if let Some(tray) = &mut self.tray {
+            tray.update_status(
+                self.services
+                    .port
+                    .load(std::sync::atomic::Ordering::Acquire),
+                self.services.gateway_running(),
+                auth,
+                health,
+                &self.settings.read(cx).capture_tooltip(),
+            );
+        }
+    }
+
     /// Share one status snapshot between the shell, settings and tray.
     fn start_notifications(&mut self, cx: &mut Context<Self>) {
         let services = Arc::clone(&self.services);
@@ -622,7 +642,11 @@ impl ConsoleApp {
             let generation = entity.update(cx, |app, _| app.login_generation);
             let token = match services.control_token() {
                 Ok(token) => token,
-                Err(_) => continue,
+                Err(_) => {
+                    #[cfg(windows)]
+                    entity.update(cx, |app, cx| app.update_tray_status(None, None, cx));
+                    continue;
+                }
             };
             let base = services.base_url();
             let base_at_read = base.clone();
@@ -651,40 +675,17 @@ impl ConsoleApp {
                 })
                 .await;
             let _ = entity.update(cx, |app, cx| {
-                if app.login_generation != generation
-                    || services.base_url() != base_at_read
-                    || app.login.is_some()
-                {
+                if app.login_generation != generation || services.base_url() != base_at_read {
+                    return;
+                }
+                // A foreground login owns its own form and messages. The tray
+                // still needs current status when that form is hidden.
+                #[cfg(windows)]
+                app.update_tray_status(read.as_ref().ok(), health.as_ref(), cx);
+                if app.login.is_some() {
                     return;
                 }
                 app.observe_service(health.as_ref(), failure, cx);
-                let activity = health
-                    .as_ref()
-                    .and_then(|v| v["activity"]["in_flight"].as_u64());
-                #[cfg(windows)]
-                if let Some(tray) = &mut app.tray {
-                    let count = activity
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|| "未知".into());
-                    let label = read
-                        .as_ref()
-                        .map(|s| s.state.label().to_string())
-                        .unwrap_or_else(|_| "登录状态未知".into());
-                    let capture = app.settings.read(cx).capture_tooltip();
-                    tray.set_tooltip(
-                        &format!(
-                            "AI 网关控制台 · {} · {label} · 并发 {count}{capture}",
-                            services.port.load(std::sync::atomic::Ordering::Acquire)
-                        ),
-                        !app.services.gateway_running()
-                            || read.as_ref().is_ok_and(|s| {
-                                crate::account::manual_takeover_status(s)
-                                    || crate::account::first_login_needed(s)
-                            }),
-                    );
-                }
-                #[cfg(not(windows))]
-                let _ = activity;
                 match read {
                     Ok(status) => {
                         app.handle_auth_notification(&status, services.paused(), cx);
@@ -767,15 +768,9 @@ impl ConsoleApp {
                 }
             }
             let flag = this.update(cx, |this, _| {
-                this.tray.as_ref().and_then(|tray| {
-                    let auth = this.auth_status.as_ref();
-                    let label = auth.map(|s| s.state.label()).unwrap_or("登录状态未知");
-                    let needs = auth.is_some_and(|s| {
-                        crate::account::manual_takeover_status(s)
-                            || crate::account::first_login_needed(s)
-                    });
-                    tray.pump(this.services.gateway_running(), label, needs)
-                })
+                this.tray
+                    .as_ref()
+                    .and_then(|tray| tray.pump(this.services.gateway_running()))
             });
             let Some(flag) = flag else {
                 continue;
