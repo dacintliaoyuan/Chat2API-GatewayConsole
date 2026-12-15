@@ -6,7 +6,7 @@ The local App's 7999 gateway and the production 8000 ingress share the
 `um-gateway-candidate.exe` name. Stopping by name (or by `Get-Process | Stop-Process`)
 kills the production entry too, even when the preview runs on 7999. A safe stop
 matches the parent PID, the executable path and the start time instead; see
-`docs/agents/desktop-preview.md` and `output/desktop-sse-smoke.py`.
+`docs/agents/desktop-preview.md` and `scripts/check_desktop_native.py`.
 
 Exit codes: 0 clean; 1 dangerous stop pattern found.
 """

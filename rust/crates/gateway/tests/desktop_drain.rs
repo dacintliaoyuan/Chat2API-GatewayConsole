@@ -309,6 +309,9 @@ fn production_desktop_binary_finishes_a_real_sse_then_restarts_on_the_new_port()
         .unwrap();
     assert!(String::from_utf8_lossy(&head).contains("first-token"));
 
+    let activity=client_request(old.addr,&ClientRequest::get("/health")).unwrap().json();
+    assert_eq!(activity["activity"]["in_flight"],1);
+    assert_eq!(activity["activity"]["queued"],0);
     let reply = control(old.addr, "wait", LEASE, CONTROL_TOKEN);
     assert_eq!((reply.status, reply.json()), (200, json!({"in_flight": 1})));
     let refused = client_request(old.addr, &chat_request(false)).unwrap();
@@ -332,6 +335,8 @@ fn production_desktop_binary_finishes_a_real_sse_then_restarts_on_the_new_port()
         assert!(Instant::now() < deadline, "finished stream still counted");
         std::thread::sleep(Duration::from_millis(10));
     }
+    let ended=client_request(old.addr,&ClientRequest::get("/health")).unwrap().json();
+    assert_eq!(ended["activity"]["in_flight"],0);
     let reply = control(old.addr, "commit", LEASE, CONTROL_TOKEN);
     assert_eq!(
         (reply.status, reply.json()),
@@ -535,4 +540,44 @@ fn desktop_shutdown_closes_the_listener_before_the_auth_watch_stops() {
     }
     let status = gateway.wait_for_exit(Duration::from_secs(5));
     assert!(status.success(), "unexpected exit: {status}");
+}
+
+#[test]
+fn desktop_limits_control_the_actual_stream_deadlines(){
+    use um_gateway::config::DesktopLimits;
+    let temp=TempDir::new("desktop-limits-");
+    let stub=ChatStub::start();
+    let gateway=start_chat_gateway(&stub,&temp,false,|config|{
+        config.role=Role::Local;
+        config.desktop_instance=true;
+        config.desktop_limits=Some(DesktopLimits{first:1,silence:2,total:10,..Default::default()});
+        config.max_physical_attempts=1;
+        config.max_fast_retries=0;
+        config.max_slow_retries=0;
+    });
+    let health=client_request(gateway.addr,&ClientRequest::get("/health")).unwrap().json();
+    assert_eq!(health["desktop_limits"]["total"],10);
+    stub.push(ChatAttempt::HeadSilent{hold:Duration::from_secs(4)});
+    let started=Instant::now();
+    let response=support::client_request_with_timeout(gateway.addr,&chat_request(true),Duration::from_secs(5)).unwrap();
+    assert_eq!(response.status,504);
+    assert!(started.elapsed()<Duration::from_secs(3));
+    stub.push(ChatAttempt::Silent{hold:Duration::from_secs(3)});
+    let response=support::client_request_with_timeout(gateway.addr,&chat_request(true),Duration::from_secs(5)).unwrap();
+    assert_eq!(response.status,504);
+    assert_eq!(response.json()["error"]["detail"]["reason"],"upstream_first_byte_timeout");
+    let first=b"data: {\"choices\":[{\"delta\":{\"content\":\"begin\"}}]}\n\n";
+    stub.push(ChatAttempt::Sse{chunks:vec![ChatChunk::now(first.to_vec())],hold:Duration::from_secs(5)});
+    let started=Instant::now();
+    let mut client=StreamingClient::send(gateway.addr,&chat_request(true)).unwrap();
+    let body=client.read_all(Duration::from_secs(5)).unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("begin"));
+    assert!(started.elapsed()<Duration::from_secs(4));
+    // Keep the socket busy. The total budget still ends the response.
+    stub.push(ChatAttempt::Sse{chunks:std::iter::once(ChatChunk::now(first.to_vec()))
+        .chain((0..18).map(|_|ChatChunk::after(Duration::from_millis(800),b": ping\n\n".to_vec()))).collect(),hold:Duration::ZERO});
+    let mut client=StreamingClient::send(gateway.addr,&chat_request(true)).unwrap();
+    let raw=client.read_all(Duration::from_secs(13)).unwrap();
+    let text=String::from_utf8_lossy(&raw);
+    assert!(text.contains("request_deadline_exceeded"),"{text}");
 }

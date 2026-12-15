@@ -18,12 +18,32 @@ use crate::log_history::HistoryRow;
 use crate::login_rounds::LoginRoundRow;
 use crate::logstream::{format_log_time, StreamLine};
 
-/// One collapsed live row.
-pub const LIVE_ROW_HEIGHT: f32 = 36.;
-/// One live row with its expanded detail.
-pub const LIVE_DETAIL_HEIGHT: f32 = 148.;
-/// The height the expanded detail occupies.
-const LIVE_DETAIL_BODY: f32 = LIVE_DETAIL_HEIGHT - LIVE_ROW_HEIGHT;
+/// The list delegate and the row must reserve the same space at every zoom.
+#[derive(Clone, Copy)]
+pub struct RowLayout {
+    stacked: bool,
+    summary: f32,
+    detail: f32,
+}
+
+impl RowLayout {
+    pub fn new(stacked: bool, cx: &App) -> Self {
+        Self {
+            stacked,
+            summary: if stacked {
+                theme::metric(cx, 56., 52.)
+            } else {
+                theme::metric(cx, 38., 36.)
+            }
+            .as_f32(),
+            detail: theme::metric(cx, 112., 112.).as_f32(),
+        }
+    }
+
+    pub fn height(self, expanded: bool) -> f32 {
+        self.summary + if expanded { self.detail } else { 0. }
+    }
+}
 
 /// The semantic colour for a log level.
 pub fn level_color(level: &str, theme: &Theme) -> Hsla {
@@ -33,15 +53,6 @@ pub fn level_color(level: &str, theme: &Theme) -> Hsla {
         "info" => theme.info,
         "debug" => theme.muted_foreground,
         _ => theme.foreground,
-    }
-}
-
-/// The row height of one live line, including its expanded detail.
-pub fn live_row_height(expanded: bool) -> f32 {
-    if expanded {
-        LIVE_DETAIL_HEIGHT
-    } else {
-        LIVE_ROW_HEIGHT
     }
 }
 
@@ -64,6 +75,7 @@ fn row_shell(id: SharedString, height: Option<f32>) -> Stateful<Div> {
 }
 
 fn summary_row(
+    layout: RowLayout,
     time: String,
     level: String,
     level_color: Hsla,
@@ -72,45 +84,45 @@ fn summary_row(
     mono: SharedString,
     theme: &Theme,
 ) -> Div {
-    div()
+    let metadata = div()
         .flex()
-        .flex_row()
-        .w_full()
-        .min_w_0()
-        .h(px(LIVE_ROW_HEIGHT))
+        .flex_shrink_0()
         .items_center()
-        .gap_3()
-        .px_3()
-        .border_b_1()
-        .border_color(theme.border)
+        .gap_2()
+        .text_xs()
         .child(
             div()
-                .w(px(84.))
-                .flex_shrink_0()
+                .min_w(px(84.))
                 .font_family(mono.clone())
-                .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(time),
         )
+        .child(div().min_w(px(44.)).text_color(level_color).child(level))
         .child(
             div()
-                .w(px(44.))
-                .flex_shrink_0()
-                .text_xs()
-                .text_color(level_color)
-                .child(level),
-        )
-        .child(
-            div()
-                .w(px(56.))
-                .flex_shrink_0()
-                .text_xs()
+                .min_w(px(56.))
                 .text_color(theme.muted_foreground)
                 .child(source),
-        )
+        );
+    div()
+        .flex()
+        .when(layout.stacked, |r| {
+            r.flex_col().justify_center().gap_1().px_1()
+        })
+        .when(!layout.stacked, |r| {
+            r.flex_row().items_center().gap_3().px_3()
+        })
+        .w_full()
+        .min_w_0()
+        .h(px(layout.summary))
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(theme.border)
+        .child(metadata)
         .child(
             div()
-                .flex_1()
+                .when(!layout.stacked, |text| text.flex_1())
+                .when(layout.stacked, |text| text.w_full())
                 .min_w_0()
                 .truncate()
                 .font_family(mono)
@@ -120,12 +132,18 @@ fn summary_row(
         )
 }
 
-fn detail_body(id: SharedString, detail: String, mono: SharedString, theme: &Theme) -> AnyElement {
+fn detail_body(
+    layout: RowLayout,
+    id: SharedString,
+    detail: String,
+    mono: SharedString,
+    theme: &Theme,
+) -> AnyElement {
     div()
         .id(id)
         .test_support()
         .aria_label("日志详情")
-        .h(px(LIVE_DETAIL_BODY))
+        .h(px(layout.detail))
         .w_full()
         .min_w_0()
         .overflow_y_scroll()
@@ -141,6 +159,7 @@ fn detail_body(id: SharedString, detail: String, mono: SharedString, theme: &The
 /// Renders one live tail row. The caller supplies the click handler because it
 /// owns the expanded-row state.
 pub fn render_live_row<F>(
+    layout: RowLayout,
     line: &StreamLine,
     now: DateTime<Local>,
     expanded: bool,
@@ -157,10 +176,11 @@ where
     let offset = line.id.offset;
     let mut row = row_shell(
         format!("logs-live-row-{offset}").into(),
-        Some(live_row_height(expanded)),
+        Some(layout.height(expanded)),
     )
     .on_click(on_click)
     .child(summary_row(
+        layout,
         time.label,
         level.to_string(),
         level_color(&line.entry.level, theme),
@@ -171,6 +191,7 @@ where
     ));
     if expanded {
         row = row.child(detail_body(
+            layout,
             format!("logs-live-detail-{offset}").into(),
             line.detail.clone(),
             mono,
@@ -182,6 +203,7 @@ where
 
 /// Renders one history row.
 pub fn render_history_row<F>(
+    layout: RowLayout,
     row: &HistoryRow,
     now: DateTime<Local>,
     expanded: bool,
@@ -200,6 +222,7 @@ where
     let mut shell = row_shell(format!("logs-history-row-{}", row.key).into(), None)
         .on_click(on_click)
         .child(summary_row(
+            layout,
             time.label,
             row.level.clone(),
             level_color(&row.level, theme),
@@ -238,7 +261,12 @@ pub fn render_round_row<F>(
 where
     F: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 {
-    let state_color = theme::tone_color(row.state_tone, theme);
+    let browser_failure = crate::account::browser_launch_failure_reason(&row.reason);
+    let state_color = if browser_failure.is_some() {
+        theme.muted_foreground
+    } else {
+        theme::tone_color(row.state_tone, theme)
+    };
     let label = SharedString::from(format!(
         "第 {} 轮 {} {} {} {}",
         row.round, row.state, row.trigger, row.outcome, row.reason
@@ -302,8 +330,15 @@ where
                         .min_w_0()
                         .truncate()
                         .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(row.reason.clone()),
+                        .text_color(if browser_failure.is_some() {
+                            theme.danger
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .child(match browser_failure {
+                            Some((short, _)) => short.to_string(),
+                            None => row.reason.clone(),
+                        }),
                 ),
         );
     if expanded {
@@ -312,6 +347,12 @@ where
                 .id(format!("logs-rounds-detail-{}", row.key))
                 .test_support()
                 .aria_label("登录轮次详情")
+                .rounded_md()
+                .bg(theme.background.opacity(0.55))
+                .pt_2()
+                .when_some(browser_failure, |panel, (_, hint)| {
+                    panel.child(div().text_color(theme.danger).pb_2().child(hint))
+                })
                 .w_full()
                 .min_w_0()
                 .px_3()

@@ -291,6 +291,8 @@ pub fn mark_first_token(started_at: Instant, first_token_ms: &mut Option<u64>) {
 
 /// The append-only share ledger.
 pub struct Ledger {
+    latest:Mutex<(Option<u64>,Option<f64>)>,
+    desktop: bool,
     path: Option<PathBuf>,
     disabled: AtomicBool,
     lock: Mutex<()>,
@@ -298,11 +300,23 @@ pub struct Ledger {
 
 impl Ledger {
     pub fn new(path: Option<PathBuf>) -> Self {
+        Self::for_gateway(path, false)
+    }
+
+    pub fn for_gateway(path: Option<PathBuf>, desktop: bool) -> Self {
         Self {
+            latest:Mutex::default(),
+            desktop,
             path,
             disabled: AtomicBool::new(false),
             lock: Mutex::new(()),
         }
+    }
+
+    pub(crate) fn is_desktop(&self) -> bool { self.desktop }
+
+    pub(crate) fn latest_performance(&self)->(Option<u64>,Option<f64>){
+        *self.latest.lock().unwrap_or_else(|e|e.into_inner())
     }
 
     pub fn disabled(&self) -> bool {
@@ -311,13 +325,27 @@ impl Ledger {
 
     /// Append one row; a failure disables accounting and never blocks.
     pub fn record(&self, record: UsageRecord<'_>) {
+        self.record_from(record, "daily");
+    }
+
+    pub(crate) fn record_from(&self, record: UsageRecord<'_>, source: &str) {
+        self.record_with_trace(record,source,&[]);
+    }
+
+    pub(crate) fn record_with_trace(&self, record: UsageRecord<'_>, source:&str, trace:&[Value]) {
+        let fields=normalize_usage(record.usage);
+        if self.desktop && record.stream && source=="daily" && record.first_token_ms.is_some(){
+            let seconds=record.started_at.elapsed().as_secs_f64();
+            let rate=fields.completion_tokens.filter(|_|seconds>0.).map(|v|v as f64/seconds);
+            *self.latest.lock().unwrap_or_else(|e|e.into_inner())=(record.first_token_ms,rate);
+        }
         if self.disabled.load(Ordering::SeqCst) {
             return;
         }
         let Some(path) = &self.path else {
             return;
         };
-        let fields = normalize_usage(record.usage);
+
         let input_tokens = fields.prompt_tokens.unwrap_or(record.input_estimate);
         let output_tokens = fields.completion_tokens.unwrap_or(record.output_estimate);
         let total_tokens = fields.total_tokens.unwrap_or(input_tokens + output_tokens);
@@ -354,6 +382,12 @@ impl Ledger {
             "request_id": record.request_id,
             "attribution": record.attribution,
         });
+        if self.desktop {
+            row["request_source"] = json!(source);
+            if !trace.is_empty() {
+                row["desktop_trace"] = json!(trace);
+            }
+        }
         if let Some(first_token_ms) = record.first_token_ms {
             row["first_token_ms"] = json!(first_token_ms);
         }
@@ -366,6 +400,8 @@ impl Ledger {
                 }
             }
             let _guard = self.lock.lock().expect("ledger lock poisoned");
+            let _retention =
+                crate::retention_lock::RetentionLock::for_writer(path, self.desktop)?;
             let mut file = OpenOptions::new().create(true).append(true).open(path)?;
             file.write_all(line.as_bytes())
         })();

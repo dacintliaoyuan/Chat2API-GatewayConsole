@@ -2,16 +2,19 @@
 //! services. Later tickets replace the placeholder page bodies only.
 
 pub mod components;
+mod evidence;
+mod login;
 pub mod notify;
 pub mod pages;
 pub mod services;
 pub mod shell;
+mod status;
 pub mod theme;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -20,8 +23,7 @@ use gpui_kit::{
 };
 
 use crate::account::{AuthAdmin as _, AuthStatus, HttpAuthAdmin};
-use crate::config::{self, AutoRefresh, RequestResult, SidebarMode, TimeRange};
-use crate::gateway::StopReason;
+use crate::config::{self, RequestResult, SidebarMode, TimeRange};
 use crate::shell::{ShellAction, ShellEvent, ShellState};
 use pages::{HelpPage, LogsPage, ModelsPage, OverviewPage, Page, RequestsPage, SettingsPage};
 use services::Services;
@@ -34,13 +36,6 @@ pub struct RequestPreset {
     pub range: TimeRange,
 }
 
-/// Where the settings page should put its initial focus.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsFocus {
-    None,
-    Account,
-}
-
 /// One appearance change the settings page made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsEvent {
@@ -48,17 +43,45 @@ pub enum SettingsEvent {
     SidebarMode(SidebarMode),
     /// A theme, accent or transparency change needs a shell re-render.
     AppearanceChanged,
+    Imported {
+        requests: bool,
+        history: bool,
+    },
+    RecordsCleared(crate::retention::RetentionCategory),
 }
 
 pub struct ConsoleApp {
     services: Arc<Services>,
     page: Page,
+    login: Option<login::Dialog>,
+    paused_login: Option<login::Dialog>,
+    login_result: Option<String>,
+    signed_in: bool,
+    pub(super) auth_status: Option<AuthStatus>,
+    login_generation: u64,
+    account_menu: bool,
+    page_changed: Option<std::time::Instant>,
+    rail_changed: Option<std::time::Instant>,
+    rail_width: f32,
+    resizing_rail: bool,
+    dismissed_login_round: Option<u64>,
     sidebar_collapsed: bool,
+    popup: Option<status::Popup>,
+    save_error: Option<String>,
+    tray_error: Option<String>,
+    trail: Vec<evidence::Visit>,
     pages: Vec<AnyView>,
     _overview: gpui_kit::Entity<OverviewPage>,
+    logs: gpui_kit::Entity<LogsPage>,
     requests: gpui_kit::Entity<RequestsPage>,
     settings: gpui_kit::Entity<SettingsPage>,
     notifications: notify::NotificationTracker,
+    models: gpui_kit::Entity<ModelsPage>,
+    upstream_failures: u8,
+    gateway_failed: bool,
+
+    last_failed_request: Option<String>,
+    monitoring_since: i64,
     shell: ShellState,
     window_handle: Option<AnyWindowHandle>,
     #[cfg(windows)]
@@ -77,6 +100,7 @@ impl ConsoleApp {
         let models = cx.new(|cx| ModelsPage::new(cx, services.clone()));
         let settings_page = cx.new(|cx| SettingsPage::new(cx, services.clone()));
         let help = cx.new(|cx| HelpPage::new(cx, services.clone()));
+        settings_page.update(cx, |s, _| s.bind_models(&models));
 
         let pages: Vec<AnyView> = vec![
             overview.clone().into(),
@@ -89,14 +113,36 @@ impl ConsoleApp {
 
         let sidebar_collapsed = config.settings.sidebar == crate::config::SidebarMode::IconsOnly;
         let mut app = Self {
+            login: None,
+            paused_login: None,
+            login_result: None,
+            signed_in: false,
+            auth_status: None,
+            login_generation: 0,
+            account_menu: false,
             services,
             page: Page::Overview,
+            page_changed: None,
+            rail_changed: None,
+            rail_width: theme::SIDEBAR_EXPANDED_WIDTH,
+            resizing_rail: false,
+            dismissed_login_round: None,
             sidebar_collapsed,
+            popup: None,
+            save_error: None,
+            tray_error: None,
+            trail: Vec::new(),
             pages,
             _overview: overview.clone(),
-            requests,
+            logs: logs.clone(),
+            requests: requests.clone(),
             settings: settings_page.clone(),
             notifications: notify::NotificationTracker::new(),
+            models: models.clone(),
+            upstream_failures: 0,
+            gateway_failed: false,
+            last_failed_request: None,
+            monitoring_since: chrono::Utc::now().timestamp_millis(),
             shell: ShellState::new(),
             window_handle: Some(window.window_handle()),
             #[cfg(windows)]
@@ -104,12 +150,51 @@ impl ConsoleApp {
             _subscriptions: Vec::new(),
         };
 
+        app._subscriptions
+            .push(cx.observe(&overview, |_, _, cx| cx.notify()));
+        let first = crate::account::intro_visible(
+            config.intro_dismissed,
+            &app.services.credentials.lock().unwrap(),
+        );
+        if first {
+            app.open_login(true, window, cx);
+        }
         let configure = cx.subscribe_in(
             &overview,
             window,
             |this, _, event: &pages::overview::PageEvent, window, cx| match event {
+                pages::overview::PageEvent::AccountChanged => {
+                    this.paused_login = None;
+                    this.dismissed_login_round = None;
+                    this.login_generation = this.login_generation.wrapping_add(1);
+                    this.auth_status = None;
+                    this.signed_in = true;
+                    this.login_result = Some("已切换到核验通过的新账号".into());
+                    this.settings.update(cx, |page, cx| page.refresh_now(cx));
+                    cx.notify();
+                }
+                pages::overview::PageEvent::SignedOut => {
+                    this.paused_login = None;
+                    this.dismissed_login_round = None;
+                    this.login_generation = this.login_generation.wrapping_add(1);
+                    this.auth_status = None;
+                    this.signed_in = false;
+                    this.login_result = Some("已退出本实例的 UM 登录".into());
+                    this.settings.update(cx, |page, cx| page.refresh_now(cx));
+                    cx.notify();
+                }
                 pages::overview::PageEvent::ConfigureAccount => {
-                    this.navigate_to_settings(SettingsFocus::Account, window, cx);
+                    this.open_login(false, window, cx);
+                }
+                pages::overview::PageEvent::OpenLogin(login) => {
+                    this.open_evidence(
+                        evidence::Target::Login {
+                            round: login.round,
+                            key: Some(login.key.clone()),
+                        },
+                        window,
+                        cx,
+                    );
                 }
                 pages::overview::PageEvent::OpenRequests(preset) => {
                     this.navigate_to_requests(Some(*preset), window, cx);
@@ -117,11 +202,65 @@ impl ConsoleApp {
             },
         );
         app._subscriptions.push(configure);
+        app._subscriptions
+            .push(cx.observe(&models, |this, models, cx| {
+                let issues = models.read(cx).recent_issues();
+                this._overview
+                    .update(cx, |page, cx| page.update_model_issues(issues, cx));
+            }));
+        app._subscriptions
+            .push(evidence::connect(&requests, window, cx));
+        app._subscriptions
+            .push(evidence::connect(&logs, window, cx));
+        app._subscriptions
+            .push(evidence::connect(&models, window, cx));
 
+        app._subscriptions
+            .push(cx.observe(&settings_page, |_, _, cx| cx.notify()));
         let settings_events = cx.subscribe_in(
             &settings_page,
             window,
             |this, _, event: &SettingsEvent, _window, cx| {
+                if let SettingsEvent::Imported { requests, history } = *event {
+                    this.requests
+                        .update(cx, |page, cx| page.apply_import(requests, cx));
+                    if history {
+                        this.logs.update(cx, |page, cx| page.apply_import(cx));
+                    }
+                }
+                if let SettingsEvent::RecordsCleared(category) = *event {
+                    use crate::retention::RetentionCategory::*;
+                    if category != ModelTestHistory {
+                        this.trail.clear();
+                    }
+                    match category {
+                        ModelTestHistory => this
+                            .models
+                            .update(cx, |page, cx| page.reload_test_history(cx)),
+                        RuntimeLogs | LoginRounds => {
+                            this.logs
+                                .update(cx, |page, cx| page.discard_records(category, cx));
+                            if category == RuntimeLogs {
+                                this.requests.update(cx, |page, cx| page.close_detail(cx));
+                            }
+                            this._overview.update(cx, |page, cx| page.refresh_now(cx));
+                        }
+                        UsageLedger | RequestMetadata | ContentCapture => {
+                            this.requests.update(cx, |page, cx| {
+                                page.close_detail(cx);
+                                if category != ContentCapture {
+                                    page.refresh_now(cx);
+                                }
+                            });
+                            if category != ContentCapture {
+                                this._overview.update(cx, |page, cx| page.refresh_now(cx));
+                            }
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                theme::apply_metrics(&this.services.config_snapshot(), _window, cx);
                 if let SettingsEvent::SidebarMode(mode) = event {
                     this.sidebar_collapsed = *mode == SidebarMode::IconsOnly;
                 }
@@ -129,6 +268,26 @@ impl ConsoleApp {
             },
         );
         app._subscriptions.push(settings_events);
+        app._subscriptions
+            .push(cx.observe_keystrokes(|this, event, window, cx| {
+                let key = &event.keystroke;
+                if key.modifiers.alt && key.key == "left" && this.login.is_none() {
+                    this.return_to_origin(cx);
+                    return;
+                }
+                if !key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
+                    return;
+                }
+                let mut cfg = this.services.config_snapshot();
+                cfg.settings.zoom = match key.key.as_str() {
+                    "=" | "+" | "add" => cfg.settings.zoom.step(1),
+                    "-" | "subtract" => cfg.settings.zoom.step(-1),
+                    "0" => Default::default(),
+                    _ => return,
+                };
+                theme::apply_metrics(&cfg, window, cx);
+                this.persist_preferences(cfg, cx);
+            }));
 
         let weak = cx.entity().downgrade();
         let appearance = window.observe_window_appearance(move |window, cx| {
@@ -136,12 +295,18 @@ impl ConsoleApp {
                 this.update(cx, |this, cx| {
                     let config = this.services.config_snapshot();
                     if config.theme == crate::config::ThemeMode::System {
-                        theme::apply_theme_mode(config.theme, Some(window), cx);
+                        theme::apply_appearance(&config, window, cx);
                     }
                 });
             }
         });
         app._subscriptions.push(appearance);
+        app._subscriptions
+            .push(cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.conceal_password(window, cx);
+                }
+            }));
 
         overview.update(cx, |page, cx| page.start(cx));
         app.requests.update(cx, |page, cx| page.start(cx));
@@ -149,18 +314,16 @@ impl ConsoleApp {
         models.update(cx, |page, cx| page.start(cx));
         app.settings.update(cx, |page, cx| page.start(cx));
         help.update(cx, |page, cx| page.start(cx));
+        app.register_notification_actions(cx);
         app.start_notifications(cx);
 
         let weak = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_window, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             if let Some(this) = weak.upgrade() {
-                this.update(cx, |this, _| {
-                    this.shell_action(ShellEvent::CloseRequested);
-                    this.services.set_paused(true);
+                this.update(cx, |this, cx| {
+                    this.handle_shell_event(ShellEvent::CloseRequested, window, cx);
                 });
             }
-            cx.hide();
-            native_window_visibility(false);
             false
         });
 
@@ -180,7 +343,20 @@ impl ConsoleApp {
     }
 
     fn set_page_inner(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page_changed = Some(std::time::Instant::now());
+        }
+        self.hide_request_body(cx);
+        self.trail.clear();
+        if page == Page::Logs {
+            self.logs.update(cx, |logs, cx| logs.refresh_now(cx));
+        }
         self.page = page;
+        match page {
+            Page::Overview => self._overview.update(cx, |v, cx| v.sync_source(cx)),
+            Page::Requests => self.requests.update(cx, |v, cx| v.sync_source(cx)),
+            _ => (),
+        }
         self.services.bump_refresh();
         // The settings page is constructed before the supervised gateway has
         // created its control token. Re-read on every navigation so its account
@@ -197,7 +373,10 @@ impl ConsoleApp {
     }
 
     pub fn requests_preset(&self, cx: &App) -> Option<RequestPreset> {
-        self.requests.read(cx).preset()
+        self.trail
+            .last()
+            .and_then(|v| v.preset)
+            .or_else(|| self.requests.read(cx).preset())
     }
 
     /// Refreshes the overview at a fixed epoch; the overview page test uses a
@@ -214,23 +393,10 @@ impl ConsoleApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(preset) = preset {
-            self.requests
-                .update(cx, |page, cx| page.apply_preset(preset, cx));
+            self.open_evidence(evidence::Target::Group(preset), window, cx);
+        } else {
+            self.set_page(Page::Requests, window, cx);
         }
-        self.set_page(Page::Requests, window, cx);
-    }
-
-    pub fn navigate_to_settings(
-        &mut self,
-        focus: SettingsFocus,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.settings.update(cx, |page, cx| match focus {
-            SettingsFocus::None => {}
-            SettingsFocus::Account => page.focus_account(cx),
-        });
-        self.set_page(Page::Settings, window, cx);
     }
 
     pub fn toggle_sidebar(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -238,24 +404,20 @@ impl ConsoleApp {
     }
 
     fn toggle_sidebar_inner(&mut self, cx: &mut Context<Self>) {
+        let mut config = self.services.config_snapshot();
+        self.rail_changed = Some(std::time::Instant::now());
         self.sidebar_collapsed = !self.sidebar_collapsed;
-        cx.notify();
+        config.settings.sidebar = if self.sidebar_collapsed {
+            SidebarMode::IconsOnly
+        } else {
+            SidebarMode::Expanded
+        };
+        self.persist_preferences(config, cx);
     }
 
-    fn cycle_auto_refresh(&mut self, cx: &mut Context<Self>) {
-        let mut config = self.services.config_snapshot();
-        config.settings.auto_refresh = match config.settings.auto_refresh {
-            AutoRefresh::Five => AutoRefresh::Fifteen,
-            AutoRefresh::Fifteen => AutoRefresh::Thirty,
-            AutoRefresh::Thirty => AutoRefresh::Sixty,
-            AutoRefresh::Sixty => AutoRefresh::Off,
-            AutoRefresh::Off => AutoRefresh::Five,
-        };
-        if let Some(path) = self.services.config_path.as_deref() {
-            let _ = config::save_to(path, &config);
-        }
-        self.services.store_config(&config);
-        self.services.bump_refresh();
+    fn persist_preferences(&mut self, config: config::DesktopConfig, cx: &mut Context<Self>) {
+        self.save_error = self.services.save_config(&config).err();
+        self.settings.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
@@ -282,13 +444,11 @@ impl ConsoleApp {
     pub fn apply_shell_pause(&mut self, action: ShellAction) {
         match action {
             ShellAction::HideWindow => self.services.set_paused(true),
-            ShellAction::ShowWindow => self.services.set_paused(false),
-            ShellAction::Quit => {}
+            ShellAction::ShowWindow | ShellAction::MinimizeToTaskbar => {
+                self.services.set_paused(false)
+            }
+            ShellAction::KeepWindow | ShellAction::Quit => {}
         }
-    }
-
-    pub fn settings_focus(&self, cx: &App) -> SettingsFocus {
-        self.settings.read(cx).focus()
     }
 
     /// The close/show/quit side effects for one shell event.
@@ -298,48 +458,88 @@ impl ConsoleApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ShellAction {
+        if matches!(event, ShellEvent::TrayQuit) {
+            self.request_quit(_window, cx);
+            return ShellAction::Quit;
+        }
+        if event == ShellEvent::CloseRequested {
+            self.conceal_password(_window, cx);
+        }
+        // A hidden window must have a working way back, even if Explorer
+        // disappeared between the last health update and this click.
+        let event = if event == ShellEvent::CloseRequested && !self.tray_ready() {
+            ShellEvent::TrayUnavailable
+        } else {
+            event
+        };
         let action = self.shell_action(event);
         self.apply_shell_pause(action);
         match action {
             ShellAction::HideWindow => {
-                cx.hide();
-                native_window_visibility(false);
+                self.hide_request_body(cx);
+                self.tray_error = None;
+                native_window_visibility(_window, false);
+                let mut config = self.services.config_snapshot();
+                if !config.tray_hint_seen {
+                    let show = config.take_tray_hint();
+                    if let Err(reason) = self.services.save_config(&config) {
+                        self.save_error = Some(format!("托盘提示偏好保存失败：{reason}"));
+                    }
+                    if show {
+                        cx.show_system_notification(
+                            notify::Notification {
+                                tag: "tray-guide",
+                                title: "程序已在系统托盘中继续运行".into(),
+                                body: "点击任务栏右下角或上箭头菜单中的程序图标可恢复窗口。".into(),
+                            }
+                            .system(),
+                        );
+                    }
+                }
+                cx.notify();
             }
             ShellAction::ShowWindow => {
                 cx.activate(true);
-                native_window_visibility(true);
+                native_window_visibility(_window, true);
             }
-            ShellAction::Quit => self.request_quit(cx),
+            ShellAction::KeepWindow | ShellAction::MinimizeToTaskbar => {
+                if action == ShellAction::MinimizeToTaskbar {
+                    #[cfg(windows)]
+                    if let Some(hwnd) = crate::instance::native_handle(_window) {
+                        use windows::Win32::UI::WindowsAndMessaging::{
+                            ShowWindow, SW_SHOWMINNOACTIVE,
+                        };
+                        unsafe {
+                            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                        }
+                    }
+                }
+                self.tray_error = Some("系统托盘不可用，已保留任务栏窗口。".into());
+                cx.notify();
+            }
+            ShellAction::Quit => self.request_quit(_window, cx),
         }
         action
     }
 
-    /// Stops this instance's gateway before quitting the app.
-    pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+    fn tray_ready(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.tray.as_ref().is_some_and(crate::tray::Tray::ensure)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shell.quitting() {
             return;
         }
-        let supervisor = Arc::clone(&self.services.supervisor);
-        let status = Arc::clone(&self.services.gateway);
-        cx.spawn(async move |this, cx| {
-            let stopped = cx
-                .background_spawn(async move {
-                    let mut guard = supervisor
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard
-                        .as_mut()
-                        .map(|supervisor| supervisor.stop(StopReason::UserRequested))
-                })
-                .await;
-            if let Some(stopped) = stopped {
-                *status
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = stopped;
-            }
-            this.update(cx, |_, cx| cx.quit()).ok();
-        })
-        .detach();
+        self._overview.update(cx, |page, cx| {
+            page.protect(pages::overview::Operation::Quit, window, cx)
+        });
     }
 
     /// Posts one auth notification when the hidden window needs the operator.
@@ -351,14 +551,67 @@ impl ConsoleApp {
         &mut self,
         auth: &AuthStatus,
         paused: bool,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) -> Option<notify::Notification> {
+        let recovered = self
+            .auth_status
+            .as_ref()
+            .is_some_and(|old| old.state == crate::account::AuthState::LoggingIn)
+            && auth.state == crate::account::AuthState::Valid;
+        if recovered && paused {
+            self.post_notice("auth_restored", "UM 已自动恢复", "登录核验通过", cx);
+        }
+        self.auth_status = Some(auth.clone());
+        self.signed_in = auth.state == crate::account::AuthState::Valid;
+        self.settings
+            .update(cx, |page, cx| page.accept_status(auth, cx));
+        cx.notify();
         let notification = self.notifications.update(auth, paused)?;
-        cx.show_system_notification(notification.system());
+        let kind = match notification.tag {
+            "um-desktop-duo-wait" => "duo",
+            "um-password" => "password",
+            _ => "manual",
+        };
+        if !self
+            .services
+            .config_snapshot()
+            .settings
+            .notifications
+            .allows(kind)
+        {
+            return None;
+        }
+        let mut system = notification.system();
+        if kind != "password" {
+            if let Some(round) = auth.round {
+                system.tag = format!("{}:{round}", notification.tag).into();
+            }
+        }
+        cx.show_system_notification(system);
         Some(notification)
     }
 
-    /// Polls the auth state at a low frequency while the window is hidden.
+    #[cfg(windows)]
+    fn update_tray_status(
+        &mut self,
+        auth: Option<&AuthStatus>,
+        health: Option<&serde_json::Value>,
+        cx: &App,
+    ) {
+        if let Some(tray) = &mut self.tray {
+            tray.update_status(
+                self.services
+                    .port
+                    .load(std::sync::atomic::Ordering::Acquire),
+                self.services.gateway_running(),
+                auth,
+                health,
+                &self.settings.read(cx).capture_tooltip(),
+            );
+        }
+    }
+
+    /// Share one status snapshot between the shell, settings and tray.
     fn start_notifications(&mut self, cx: &mut Context<Self>) {
         let services = Arc::clone(&self.services);
         cx.spawn(async move |this, cx| loop {
@@ -366,37 +619,124 @@ impl ConsoleApp {
             let Some(entity) = this.upgrade() else {
                 break;
             };
-            if !services.paused() {
-                continue;
+
+            entity.update(cx, |app, cx| {
+                app.settings.update(cx, |page, cx| {
+                    page.observe_cleanup(cx);
+                    page.reconcile_capture(cx);
+                })
+            });
+            let owned = Arc::clone(&services);
+            let recovered = cx
+                .background_spawn(async move {
+                    let Ok(mut guard) = owned.supervisor.try_lock() else {
+                        return false;
+                    };
+                    let enabled = !owned.config_snapshot().settings.disable_recovery;
+                    if let Some(status) = guard.as_mut().and_then(|sup| sup.monitor_exit(enabled)) {
+                        let restored =
+                            matches!(status.state, crate::gateway::GatewayState::Running { .. });
+                        *owned.gateway.lock().unwrap_or_else(|e| e.into_inner()) = status;
+                        owned.bump_refresh();
+                        return restored;
+                    }
+                    false
+                })
+                .await;
+            if recovered {
+                entity.update(cx, |app, cx| {
+                    app.post_notice("gateway_restored", "本机网关已恢复", "本实例已重新启动", cx)
+                });
             }
+            let generation = entity.update(cx, |app, _| app.login_generation);
             let token = match services.control_token() {
                 Ok(token) => token,
-                Err(_) => continue,
+                Err(_) => {
+                    #[cfg(windows)]
+                    entity.update(cx, |app, cx| app.update_tray_status(None, None, cx));
+                    continue;
+                }
             };
             let base = services.base_url();
+            let base_at_read = base.clone();
             let auth = HttpAuthAdmin::new();
-            let read = cx
-                .background_spawn(async move { auth.read_status(&base, &token) })
+            let check_failures = services
+                .config_snapshot()
+                .settings
+                .notifications
+                .allows("request_failed");
+            let ledger = services.paths.usage_log.clone();
+            let (read, health, failure) = cx
+                .background_spawn(async move {
+                    use crate::overview::Probe as _;
+                    let auth = auth.read_status(&base, &token);
+                    let health = crate::overview::HttpProbe::new()
+                        .get_json(&format!("{base}/health"))
+                        .ok();
+                    let failure = if check_failures {
+                        crate::tail::read_tail(&ledger, 65536)
+                            .ok()
+                            .and_then(|lines| lines.lines().rev().find_map(notify::failed_request))
+                    } else {
+                        None
+                    };
+                    (auth, health, failure)
+                })
                 .await;
-            let Ok(status) = read else {
-                continue;
-            };
             let _ = entity.update(cx, |app, cx| {
-                app.handle_auth_notification(&status, true, cx);
+                if app.login_generation != generation || services.base_url() != base_at_read {
+                    return;
+                }
+                // A foreground login owns its own form and messages. The tray
+                // still needs current status when that form is hidden.
+                #[cfg(windows)]
+                app.update_tray_status(read.as_ref().ok(), health.as_ref(), cx);
+                if app.login.is_some() {
+                    return;
+                }
+                app.observe_service(health.as_ref(), failure, cx);
+                match read {
+                    Ok(status) => {
+                        app.handle_auth_notification(&status, services.paused(), cx);
+                    }
+                    Err(_) => {
+                        app.auth_status = None;
+                        app.signed_in = false;
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();
     }
 
     #[cfg(windows)]
-    pub fn attach_tray(&mut self, tray: crate::tray::Tray, cx: &mut Context<Self>) {
-        self.tray = Some(tray);
+    pub fn attach_tray(
+        &mut self,
+        tray: Result<crate::tray::Tray, String>,
+        silent: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if silent && tray.is_ok() {
+            self.shell_action(ShellEvent::CloseRequested);
+            self.services.set_paused(true);
+        }
+        match tray {
+            Ok(tray) => self.tray = Some(tray),
+            Err(reason) => {
+                self.tray_error = Some(format!("系统托盘不可用：{reason}"));
+                cx.notify();
+            }
+        }
         self.poll_tray(cx);
     }
 
     #[cfg(windows)]
     fn poll_tray(&mut self, cx: &mut Context<Self>) {
         let weak = cx.entity().downgrade();
+        // HWND_MESSAGE does not receive TaskbarCreated. Probe the icon here,
+        // independently of network reads, including while a login dialog is open.
+        let mut last_check = std::time::Instant::now();
         cx.spawn(async move |_, cx| loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(120))
@@ -407,14 +747,39 @@ impl ConsoleApp {
             let quitting = this.update(cx, |this, _| this.shell.quitting());
             if quitting {
                 this.update(cx, |this, _| {
-                    if let Some(tray) = this.tray.take() {
-                        tray.remove();
-                    }
+                    drop(this.tray.take());
                 });
                 break;
             }
+            if last_check.elapsed() >= Duration::from_secs(5) {
+                last_check = std::time::Instant::now();
+                let fallback = this.update(cx, |app, cx| {
+                    if app.tray.is_none() {
+                        app.tray = crate::tray::install().ok();
+                    }
+                    if app.tray_ready() {
+                        if app.tray_error.take().is_some() {
+                            cx.notify();
+                        }
+                        None
+                    } else if !app.shell.visible() || app.tray_error.is_none() {
+                        app.window_handle
+                    } else {
+                        None
+                    }
+                });
+                if let Some(window) = fallback {
+                    let _ = window.update(cx, |_, window, cx| {
+                        this.update(cx, |app, cx| {
+                            app.handle_shell_event(ShellEvent::TrayUnavailable, window, cx);
+                        });
+                    });
+                }
+            }
             let flag = this.update(cx, |this, _| {
-                this.tray.as_ref().and_then(|tray| tray.pump())
+                this.tray
+                    .as_ref()
+                    .and_then(|tray| tray.pump(this.services.gateway_running()))
             });
             let Some(flag) = flag else {
                 continue;
@@ -425,15 +790,53 @@ impl ConsoleApp {
             let _ = window.update(cx, |_, window, cx| match flag {
                 crate::tray::SHOW => {
                     cx.activate(true);
-                    native_window_visibility(true);
+                    native_window_visibility(window, true);
                     window.activate_window();
                     this.update(cx, |this, _| {
                         this.shell_action(ShellEvent::TrayShow);
                         this.services.set_paused(false);
                     });
                 }
+                crate::tray::COPY | crate::tray::COPY_V1 => {
+                    this.update(cx, |app, cx| {
+                        let mut url = app.services.base_url();
+                        if flag == crate::tray::COPY_V1 {
+                            url.push_str("/v1");
+                        }
+                        if let Err(reason) = crate::clipboard::write_in_app(&url, cx) {
+                            app.handle_shell_event(ShellEvent::TrayShow, window, cx);
+                            app.login_result = Some(format!("复制失败：{reason}"));
+                            cx.notify();
+                        }
+                    });
+                }
+                crate::tray::START
+                | crate::tray::STOP
+                | crate::tray::RESTART
+                | crate::tray::SETTINGS
+                | crate::tray::LOGIN => {
+                    this.update(cx, |app, cx| {
+                        use crate::maintenance::Action;
+                        app.handle_shell_event(ShellEvent::TrayShow, window, cx);
+                        window.activate_window();
+                        match flag {
+                            crate::tray::SETTINGS => app.set_page_inner(Page::Settings, cx),
+                            crate::tray::LOGIN => app.open_recovery(window, cx),
+                            _ => {
+                                app.set_page_inner(Page::Overview, cx);
+                                let action = match flag {
+                                    crate::tray::START => Action::Start,
+                                    crate::tray::STOP => Action::Stop,
+                                    _ => Action::Restart,
+                                };
+                                app._overview
+                                    .update(cx, |page, cx| page.tray_action(action, window, cx));
+                            }
+                        }
+                    });
+                }
                 crate::tray::QUIT => {
-                    this.update(cx, |this, cx| this.request_quit(cx));
+                    this.update(cx, |this, cx| this.request_quit(window, cx));
                 }
                 _ => {}
             });
@@ -445,25 +848,23 @@ impl ConsoleApp {
 /// GPUI's Windows platform `hide()` is a no-op; the native window still has to
 /// be hidden for the tray to own the app while it keeps serving.
 #[cfg(windows)]
-fn native_window_visibility(visible: bool) {
+fn native_window_visibility(window: &Window, visible: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW,
+        IsIconic, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
     };
 
+    let Some(hwnd) = crate::instance::native_handle(window) else {
+        return;
+    };
     unsafe {
-        // The native window title is the app identity, not the custom title
-        // bar's label. Find GPUI's window class instead; the class is unique
-        // to this process and also finds the window while it is hidden.
-        let Ok(hwnd) = FindWindowW(
-            windows::core::w!("Zed::Window"),
-            windows::core::PCWSTR::null(),
-        ) else {
-            return;
+        let mode = if !visible {
+            SW_HIDE
+        } else if IsIconic(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
         };
-        if hwnd.0.is_null() {
-            return;
-        }
-        let _ = ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+        let _ = ShowWindow(hwnd, mode);
         if visible {
             let _ = SetForegroundWindow(hwnd);
         }
@@ -471,18 +872,39 @@ fn native_window_visibility(visible: bool) {
 }
 
 #[cfg(not(windows))]
-fn native_window_visibility(_visible: bool) {}
+fn native_window_visibility(_window: &Window, _visible: bool) {}
 
 impl Render for ConsoleApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let collapsed = self.effective_collapsed(window);
+        let forced = shell::effective_collapsed(false, window.viewport_size().width);
+        if collapsed {
+            self.resizing_rail = false;
+        }
+        let min_width = f32::from(theme::metric(cx, 160., 160.));
+        let min_max_width = f32::from(theme::metric(cx, 180., 180.));
+        let max_cap = f32::from(theme::metric(cx, 256., 256.));
+        let max_width =
+            (f32::from(window.viewport_size().width) - 620.).clamp(min_max_width, max_cap);
+        let rail_width = self.rail_width.clamp(min_width, max_width);
+        let opacity = theme::progress(self.page_changed, 150, window, cx);
+        let rail = theme::progress(self.rail_changed, 180, window, cx);
         let config = self.services.config_snapshot();
         let surface = theme::shell_surface(&config, cx);
         let weak = cx.entity().downgrade();
         let on_toggle = move |_window: &mut Window, cx: &mut App| {
+            if forced {
+                return;
+            }
             if let Some(this) = weak.upgrade() {
                 this.update(cx, |this, cx| this.toggle_sidebar_inner(cx));
             }
+        };
+        let weak = cx.entity().downgrade();
+        let on_close = move |window: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |app, cx| {
+                app.handle_shell_event(ShellEvent::CloseRequested, window, cx);
+            });
         };
         let weak = cx.entity().downgrade();
         let on_select = move |page: Page, _window: &mut Window, cx: &mut App| {
@@ -491,50 +913,189 @@ impl Render for ConsoleApp {
             }
         };
 
-        let weak = cx.entity().downgrade();
-        let on_cycle_refresh = move |_window: &mut Window, cx: &mut App| {
-            if let Some(this) = weak.upgrade() {
-                this.update(cx, |this, cx| this.cycle_auto_refresh(cx));
-            }
-        };
-        let gw_status = self
-            .services
-            .gateway
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-
         v_flex()
             .id("console-root")
+            .on_mouse_down(
+                gpui_kit::MouseButton::Navigate(gpui_kit::NavigationDirection::Back),
+                cx.listener(|app, _, _, cx| {
+                    if app.login.is_none() {
+                        app.return_to_origin(cx);
+                    }
+                }),
+            )
+            .relative()
             .test_support()
             .size_full()
             .min_w_0()
             .min_h_0()
             .bg(surface)
-            .child(shell::render_title_bar(collapsed, surface, on_toggle, cx))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .items_stretch()
-                    .child(Sidebar::new(self.page, collapsed, surface).on_select(on_select))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .bg(surface)
-                            .child(self.pages[self.page.index()].clone()),
-                    ),
+            .when(self.resizing_rail, |root| {
+                root.cursor(gpui_kit::CursorStyle::ResizeLeftRight)
+            })
+            .on_mouse_move(
+                cx.listener(move |app, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                    if !app.resizing_rail {
+                        return;
+                    }
+                    if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
+                        app.resizing_rail = false;
+                        cx.notify();
+                        return;
+                    }
+                    let width = f32::from(event.position.x).clamp(min_width, max_width);
+                    if (app.rail_width - width).abs() >= 1. {
+                        app.rail_width = width;
+                        cx.notify();
+                    }
+                }),
             )
-            .child(shell::render_status_bar(
-                gw_status.state,
-                gw_status.port,
-                config.settings.auto_refresh,
-                self.page,
-                on_cycle_refresh,
+            .on_mouse_up(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|app, _, _, cx| {
+                    if app.resizing_rail {
+                        app.resizing_rail = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(shell::render_title_bar(
+                collapsed,
+                forced,
+                surface,
+                window.is_maximized(),
+                on_toggle,
+                on_close,
                 cx,
             ))
+            .when_some(self.tray_error.as_ref(), |root, message| {
+                root.child(
+                    h_flex()
+                        .id("tray-unavailable")
+                        .test_support()
+                        .aria_label(message.clone())
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(div().text_sm().child(message.clone()))
+                        .child(
+                            gpui_kit::component::button::Button::new("tray-fallback-quit")
+                                .compact()
+                                .label("退出并停止网关")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.request_quit(window, cx)
+                                    }),
+                                ),
+                        ),
+                )
+            })
+            // A modal may block the page but must not cover the native controls
+            // or hide the only explanation when the tray cannot be restored.
+            .child(
+                v_flex()
+                    .relative()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .children(pages::SettingsPage::capture_banner(&self.settings, cx))
+                    .children(self.login_banner(cx))
+                    .when(!self.trail.is_empty(), |root| {
+                        root.child(
+                            h_flex().px_3().child(
+                                gpui_kit::component::button::Button::new("evidence-back")
+                                    .label("返回")
+                                    .on_click(
+                                        cx.listener(|app, _, _, cx| app.return_to_origin(cx)),
+                                    ),
+                            ),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .items_stretch()
+                            .child(
+                                Sidebar::new(self.page, collapsed, surface)
+                                    .transition(rail)
+                                    .expanded_width(rail_width)
+                                    .on_select(on_select)
+                                    .account(self.account_entry(collapsed, cx)),
+                            )
+                            .when(!collapsed, |row| {
+                                row.child(
+                                    div()
+                                        .id("sidebar-resize")
+                                        .test_support()
+                                        .aria_label("调整侧栏宽度")
+                                        .w(gpui_kit::px(5.))
+                                        .ml(gpui_kit::px(-5.))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
+                                        .hover(|s| s.bg(cx.theme().primary.opacity(0.40)))
+                                        .on_mouse_down(
+                                            gpui_kit::MouseButton::Left,
+                                            cx.listener(|app, _, _, cx| {
+                                                app.resizing_rail = true;
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .bg(surface)
+                                    .opacity(opacity)
+                                    .child(
+                                        self.trail.last().map(|v| v.view.clone()).unwrap_or_else(
+                                            || self.pages[self.page.index()].clone(),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .child(self.status_bar(config.settings.auto_refresh, window, cx))
+                    .children(self.status_popup(cx))
+                    .when_some(self.login_result.as_ref(), |root, msg| {
+                        root.child(
+                            h_flex()
+                                .gap_2()
+                                .px_3()
+                                .child(
+                                    div()
+                                        .id("login-result")
+                                        .test_support()
+                                        .aria_label(msg.clone())
+                                        .text_sm()
+                                        .child(msg.clone()),
+                                )
+                                .child(
+                                    components::icon_button(
+                                        "login-result-close",
+                                        gpui_kit::component::IconName::Close,
+                                        "关闭登录提示",
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.login_result = None;
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        )
+                    })
+                    .when(self.account_menu, |root| {
+                        root.child(self.render_account_menu(cx))
+                    })
+                    .when_some(self.login.as_ref(), |root, dialog| {
+                        root.child(dialog.render(window, cx))
+                    }),
+            )
     }
 }

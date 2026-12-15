@@ -1,0 +1,305 @@
+//! Compact actions keep one name for the pointer, keyboard and screen reader.
+use gpui_kit::base::Disableable as _;
+use gpui_kit::component::{
+    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, Icon, IconName, Sizable as _,
+};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    anchored, deferred, div, point, px, AnyElement, App, ClickEvent, IntoElement, ParentElement,
+    RenderOnce, SharedString, Styled, TestSupportExt as _, Window,
+};
+
+#[derive(IntoElement)]
+pub(crate) struct IconButton {
+    id: SharedString,
+    name: SharedString,
+    button: Button,
+}
+
+pub(crate) fn icon_button(
+    id: impl Into<SharedString>,
+    icon: impl Into<Icon>,
+    name: impl Into<SharedString>,
+) -> IconButton {
+    let id = id.into();
+    let name = name.into();
+    let button = Button::new(id.clone())
+        .compact()
+        .ghost()
+        .icon(icon.into())
+        .accessibility_label(name.clone())
+        .tooltip(name.clone());
+    IconButton { id, name, button }
+}
+
+impl gpui_kit::base::Selectable for IconButton {
+    fn selected(mut self, selected: bool) -> Self {
+        self.button = self.button.selected(selected);
+        self
+    }
+    fn is_selected(&self) -> bool {
+        self.button.is_selected()
+    }
+}
+
+impl IconButton {
+    pub(crate) fn disabled(mut self, disabled: bool) -> Self {
+        self.button = self.button.disabled(disabled);
+        self
+    }
+
+    pub(crate) fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.button = self.button.on_click(handler);
+        self
+    }
+}
+
+impl RenderOnce for IconButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = window
+            .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let keyboard = focus.is_focused(window) && window.last_input_was_keyboard();
+        // GPUI's managed tooltip listens to hover only. Keep the keyboard hint
+        // out of layout, including when the trigger lives inside an input.
+        div()
+            .flex_none()
+            .relative()
+            .child(
+                self.button
+                    .track_focus(&focus)
+                    .when(keyboard, |b| b.bg(cx.theme().muted)),
+            )
+            .when(keyboard, |row| {
+                let hint = div()
+                    .id(format!("{}-hint", self.id))
+                    .test_support()
+                    .aria_label(self.name.clone())
+                    .text_xs()
+                    .text_color(cx.theme().popover_foreground)
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .max_w(px(280.))
+                    .child(self.name);
+                row.child(
+                    deferred(
+                        anchored()
+                            .snap_to_window_with_margin(px(6.))
+                            .offset(point(px(0.), window.rem_size() * 2.25))
+                            .child(hint),
+                    )
+                    .with_priority(3),
+                )
+            })
+    }
+}
+
+/// Long explanations never replace visible warnings or failure messages.
+pub(crate) fn info_button(
+    id: &'static str,
+    title: &'static str,
+    explanation: impl Into<SharedString>,
+) -> impl IntoElement {
+    let explanation = explanation.into();
+    gpui_kit::component::popover::Popover::new(format!("{id}-info"))
+        .p_2()
+        .trigger(icon_button(id, IconName::Info, title))
+        .content(move |_, window, _| {
+            div()
+                .id(format!("{id}-text"))
+                .test_support()
+                .aria_label(explanation.clone())
+                .max_w((window.viewport_size().width - px(56.)).min(px(324.)))
+                .text_sm()
+                .whitespace_normal()
+                .child(explanation.clone())
+        })
+}
+
+/// Hand refresh runs with the real read, never with a cosmetic timer.
+pub(crate) fn refresh_button(
+    id: &'static str,
+    target: &'static str,
+    busy: bool,
+    cx: &App,
+) -> IconButton {
+    let name = if busy {
+        format!("正在刷新{target}")
+    } else {
+        format!("刷新{target}")
+    };
+    let mut action = icon_button(id, IconName::RefreshCw, name);
+    if busy {
+        action.button = if crate::app::theme::motion_enabled(cx) {
+            action
+                .button
+                .loading_icon(IconName::RefreshCw)
+                .loading(true)
+        } else {
+            action
+                .button
+                .icon(IconName::LoaderCircle)
+                .label("刷新中")
+                // This is the only progress cue when motion is reduced. Block
+                // repeat activation without fading the status into the canvas.
+                .text_color(cx.theme().foreground)
+                .disabled(true)
+        };
+    }
+    action
+}
+
+pub(crate) fn filter_button(
+    id: &'static str,
+    target: &'static str,
+    count: usize,
+    expanded: bool,
+    cx: &App,
+) -> IconButton {
+    let name = if count == 0 {
+        format!("筛选{target}")
+    } else {
+        format!("筛选{target}，已应用 {count} 项")
+    };
+    let mut action = icon_button(id, gpui_kit::assets::IconName::Funnel, name);
+    action.button = action
+        .button
+        .aria_expanded(expanded)
+        .when(expanded || count > 0, |b| {
+            b.bg(cx.theme().accent)
+                .text_color(cx.theme().accent_foreground)
+        })
+        .when(count > 0, |b| b.label(count.to_string()));
+    action
+}
+
+/// The worker reports completed pages. A repaint is requested only when
+/// progress changes, and the listener ends when the job is released.
+pub(crate) fn export_job<T: 'static>(cx: &mut gpui_kit::Context<T>) -> crate::usage::ExportCancel {
+    let (job, updates) = crate::usage::ExportCancel::with_updates();
+    cx.spawn(async move |this, cx| {
+        while updates.recv().await.is_ok() {
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+    job
+}
+
+pub(crate) fn export_button(
+    id: &'static str,
+    name: impl Into<SharedString>,
+    job: Option<&crate::usage::ExportCancel>,
+    ready: bool,
+    unit: &'static str,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    if let Some(job) = job {
+        let stopping = job.is_cancelled();
+        let count = job.processed();
+        let progress = if count > 0 {
+            format!("已读取 {count} {unit}")
+        } else {
+            "正在导出…".to_string()
+        };
+        return gpui_kit::component::h_flex()
+            .gap_1()
+            .items_center()
+            .flex_wrap()
+            .child(
+                div()
+                    .id(format!("{id}-progress"))
+                    .test_support()
+                    .aria_label(progress.clone())
+                    .text_xs()
+                    .child(progress),
+            )
+            .child(
+                Button::new(id)
+                    .small()
+                    .label(if stopping {
+                        "正在取消…"
+                    } else {
+                        "取消导出"
+                    })
+                    .disabled(stopping)
+                    .on_click(handler),
+            )
+            .into_any_element();
+    }
+    icon_button(id, gpui_kit::assets::IconName::Download, name)
+        .disabled(!ready)
+        .on_click(handler)
+        .into_any_element()
+}
+
+// Only the extra actions missing from GPUI's default subset need to be
+// added from the full, bundled Lucide catalog.
+gpui_kit::assets::icon_assets!(ExtraIcons, [Funnel, Download, ClipboardCopy]);
+pub struct DesktopIcons;
+impl gpui_kit::AssetSource for DesktopIcons {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        match ExtraIcons.load(path)? {
+            Some(icon) => Ok(Some(icon)),
+            None => gpui_kit::assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(ExtraIcons.list(path)?);
+        Ok(paths)
+    }
+}
+
+#[test]
+fn desktop_source_has_toolbar_and_default_component_icons() {
+    use gpui_kit::{assets::IconName, AssetSource as _};
+    for icon in [
+        IconName::ClipboardCopy,
+        IconName::Download,
+        IconName::Funnel,
+        IconName::RefreshCw,
+        IconName::Eye,
+    ] {
+        assert!(DesktopIcons.load(&icon.path()).unwrap().is_some());
+    }
+}
+
+/// Keep the keyboard path and clear operation identical in every search field.
+pub(crate) fn search_input(
+    id: &'static str,
+    title: &'static str,
+    field: &gpui_kit::Entity<gpui_kit::component::input::InputState>,
+    cx: &App,
+) -> gpui_kit::component::input::Input {
+    let input = field.clone();
+    gpui_kit::component::input::Input::new(field)
+        .id(id)
+        .aria_label(title)
+        .small()
+        .prefix(IconName::Search)
+        .when(!field.read(cx).value().is_empty(), |view| {
+            view.suffix(
+                icon_button(format!("{id}-clear"), IconName::Close, "清空搜索").on_click(
+                    move |_, window, cx| {
+                        input.update(cx, |input, cx| {
+                            input.clean(window, cx);
+                            input.focus(window, cx);
+                        });
+                    },
+                ),
+            )
+        })
+}

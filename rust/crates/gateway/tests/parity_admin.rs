@@ -632,3 +632,32 @@ fn the_admin_model_catalog_fresh_read_is_strict_and_never_serves_the_cache() {
     assert_eq!(body["fresh"], json!(true));
     assert_eq!(body["models"].as_array().expect("fresh models").len(), 2);
 }
+
+#[test]
+fn desktop_context_probe_records_one_distinct_usage_row_per_call() {
+    let temp = TempDir::new(unique_temp_prefix());
+    let stub = StubUpstream::start();
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway = start_local_gateway_with(&stub, &temp, |config| {
+        config.desktop_instance = true;
+        config.usage_log = Some(ledger.clone());
+    });
+    let started = admin_post(
+        &gateway,
+        "/admin/model-context/probes",
+        r#"{"models":["fixture-model-a"]}"#,
+    );
+    assert_eq!(started.status, 202);
+    wait_until(Duration::from_secs(10), || {
+        let snapshot = admin_get(&gateway, "/admin/model-context/probes").json();
+        snapshot["running"] == false && snapshot["records"][0]["status"] == "verified"
+    });
+    let rows = wait_jsonl(&ledger, 4, Duration::from_secs(2));
+    assert_eq!(rows.len(), 4);
+    let mut ids = std::collections::HashSet::new();
+    for row in &rows {
+        assert_eq!(row["request_source"], "context_probe");
+        assert_eq!(row["model"], "fixture-model-a");
+        assert!(ids.insert(row["request_id"].as_str().unwrap()));
+    }
+}

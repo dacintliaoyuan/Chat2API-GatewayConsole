@@ -365,6 +365,16 @@ fn opening_shows_four_snippets_and_escape_closes_the_modal(cx: &mut TestAppConte
     let (mut window, _) = open_modal(cx, services(&dir), probe);
 
     assert!(visible(&mut window, "access-modal"));
+    assert!(!visible(&mut window, "access-address-info-text"));
+    click(&mut window, "access-address-info");
+    frame(&mut window);
+    assert!(label(&mut window, "access-address-info-text")
+        .unwrap()
+        .contains("不会读取或修改"));
+    window.update(|w, cx| w.press("escape", cx));
+    frame(&mut window);
+    assert!(!visible(&mut window, "access-address-info-text"));
+    assert!(visible(&mut window, "access-modal"));
     assert_eq!(
         label(&mut window, "access-modal-snippet-0").as_deref(),
         Some("通用 OpenAI 兼容")
@@ -408,6 +418,9 @@ fn copying_a_snippet_shows_the_copied_feedback(cx: &mut TestAppContext) {
     let probe = Arc::new(FakeProbe::new(Ok(success_report())));
     let (mut window, _) = open_modal(cx, services(&dir), probe);
 
+    assert!(label(&mut window, "access-modal-copy-0")
+        .unwrap()
+        .starts_with("复制 "));
     click(&mut window, "access-modal-copy-0");
     window.cx.run_until_parked();
     frame(&mut window);

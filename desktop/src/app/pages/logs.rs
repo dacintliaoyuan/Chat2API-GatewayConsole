@@ -6,13 +6,15 @@
 //! `/admin/um/login-rounds`. The page shows runtime events only and never mixes in
 //! the per-request ledger rows.
 
+mod toolbar;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Local;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{
     h_flex, v_flex, v_virtual_list, ActiveTheme as _, VirtualListScrollHandle,
 };
@@ -68,9 +70,9 @@ impl LogsTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            LogsTab::Live => "实时流",
+            LogsTab::Live => "实时日志",
             LogsTab::History => "历史检索",
-            LogsTab::LoginRounds => "UM 登录轮次",
+            LogsTab::LoginRounds => "UM 登录记录",
         }
     }
 
@@ -109,6 +111,14 @@ impl LogSources {
 }
 
 struct LiveState {
+    keyword: String,
+    input: Option<Entity<InputState>>,
+    selected: std::collections::HashSet<logstream::LineId>,
+    hidden: std::collections::HashSet<logstream::LineId>,
+    level: usize,
+    source: Option<String>,
+    copy: Option<Entity<crate::app::components::copy_button::CopyButton>>,
+    filters_open: bool,
     stream: Option<LogStream>,
     rows: Vec<StreamLine>,
     follow: bool,
@@ -120,22 +130,67 @@ struct LiveState {
     expanded: Option<logstream::LineId>,
 }
 
+const LEVELS: [(&str, &str); 6] = [
+    ("", "全部级别"),
+    ("error", "错误"),
+    ("warn", "警告"),
+    ("info", "信息"),
+    ("debug", "调试"),
+    ("raw", "原始"),
+];
+fn live_source(line: &StreamLine) -> String {
+    serde_json::from_str::<serde_json::Value>(&line.detail)
+        .ok()
+        .and_then(|v| {
+            v.get("source")
+                .or_else(|| v.get("category"))
+                .or_else(|| v.get("event"))
+                .and_then(|s| s.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "本机".into())
+}
+impl LiveState {
+    fn matches(&self, line: &StreamLine) -> bool {
+        let level = LEVELS[self.level].0;
+        (level.is_empty()
+            || line.entry.level.eq_ignore_ascii_case(level)
+            || (level == "warn" && line.entry.level.eq_ignore_ascii_case("warning")))
+            && self.source.as_ref().is_none_or(|s| live_source(line) == *s)
+            && (self.keyword.is_empty()
+                || line.detail.to_lowercase().contains(&self.keyword)
+                || line.entry.text.to_lowercase().contains(&self.keyword))
+    }
+}
+
 struct HistoryState {
+    searched: std::collections::HashSet<String>,
     query: HistoryQuery,
+    applied: Option<HistoryQuery>,
+    filters_open: bool,
     view: Option<HistoryView>,
     loading: bool,
+    manual: bool,
     epoch: u64,
     retry_cursor: Option<String>,
 }
 
 struct RoundsState {
+    target_key: Option<String>,
     query: LoginRoundsQuery,
     view: Option<LoginRoundsView>,
     loading: bool,
+    manual: bool,
     epoch: u64,
 }
 
 pub struct LogsPage {
+    // Page entities survive evidence navigation. Window-owned offsets do not.
+    page_scroll: gpui_kit::ScrollHandle,
+    history_scroll: gpui_kit::ScrollHandle,
+    rounds_scroll: gpui_kit::ScrollHandle,
+    export_status: Option<String>,
+    exporting: Option<crate::usage::ExportCancel>,
     services: Arc<Services>,
     sources: LogSources,
     tab: LogsTab,
@@ -145,7 +200,6 @@ pub struct LogsPage {
     history_keyword_input: Option<Entity<InputState>>,
     rounds_round_input: Option<Entity<InputState>>,
     rounds_q_input: Option<Entity<InputState>>,
-    history_source_open: bool,
     expanded_history: Option<String>,
     expanded_round: Option<String>,
     subscriptions: Vec<Subscription>,
@@ -164,10 +218,23 @@ impl LogsPage {
     ) -> Self {
         let config = services.config_snapshot();
         Self {
+            page_scroll: Default::default(),
+            history_scroll: Default::default(),
+            rounds_scroll: Default::default(),
             services,
             sources,
             tab: LogsTab::Live,
+            export_status: None,
+            exporting: None,
             live: LiveState {
+                keyword: String::new(),
+                input: None,
+                selected: Default::default(),
+                hidden: Default::default(),
+                level: 0,
+                source: None,
+                copy: None,
+                filters_open: false,
                 stream: None,
                 rows: Vec::new(),
                 follow: true,
@@ -179,6 +246,9 @@ impl LogsPage {
                 expanded: None,
             },
             history: HistoryState {
+                searched: Default::default(),
+                filters_open: false,
+                applied: None,
                 query: HistoryQuery {
                     range: HistoryRange::from_log_range(config.settings.log_range),
                     levels: config.settings.log_level,
@@ -189,19 +259,21 @@ impl LogsPage {
                 },
                 view: None,
                 loading: false,
+                manual: false,
                 epoch: 0,
                 retry_cursor: None,
             },
             rounds: RoundsState {
+                target_key: None,
                 query: LoginRoundsQuery::default(),
                 view: None,
                 loading: false,
+                manual: false,
                 epoch: 0,
             },
             history_keyword_input: None,
             rounds_round_input: None,
             rounds_q_input: None,
-            history_source_open: false,
             expanded_history: None,
             expanded_round: None,
             subscriptions: Vec::new(),
@@ -263,7 +335,7 @@ impl LogsPage {
             cx.notify();
             return;
         }
-        self.poll_live();
+        self.poll_live(cx);
         match self.tab {
             LogsTab::Live => {}
             LogsTab::History => {
@@ -284,8 +356,58 @@ impl LogsPage {
         Arc::clone(&self.services)
     }
 
+    /// 清理后丢弃受影响的快照，并让进行中的旧读取失效。
+    pub(crate) fn discard_records(
+        &mut self,
+        category: crate::retention::RetentionCategory,
+        cx: &mut Context<Self>,
+    ) {
+        if category == crate::retention::RetentionCategory::RuntimeLogs {
+            self.history.epoch = self.history.epoch.wrapping_add(1);
+            self.history.applied = None;
+            self.history.view = None;
+            self.history.loading = false;
+            self.history.retry_cursor = None;
+            self.history.query.cursor = None;
+            self.history.searched.clear();
+            self.live.stream = None;
+            self.live.rows.clear();
+            self.live.selected.clear();
+            self.live.hidden.clear();
+            self.live.expanded = None;
+            self.live.new_count = 0;
+            self.live.copy = None;
+        } else {
+            self.rounds.epoch = self.rounds.epoch.wrapping_add(1);
+            self.rounds.view = None;
+            self.rounds.loading = false;
+        }
+        self.refresh_now(cx);
+    }
+
     pub fn tab(&self) -> LogsTab {
         self.tab
+    }
+
+    pub(crate) fn locate(&mut self, target: crate::app::evidence::Target, cx: &mut Context<Self>) {
+        use crate::app::evidence::Target;
+        match target {
+            Target::History(id) => {
+                self.history.query.keyword = id;
+                self.history.query.range = HistoryRange::All;
+                self.history.query.levels = LogLevels::from_flags(true, true, true, true);
+                self.set_tab(LogsTab::History, cx);
+            }
+            Target::Login { round, key } => {
+                self.rounds.target_key = key;
+                self.rounds.query = LoginRoundsQuery {
+                    round: round.to_string(),
+                    q: String::new(),
+                };
+                self.set_tab(LogsTab::LoginRounds, cx);
+            }
+            _ => {}
+        }
     }
 
     pub fn set_tab(&mut self, tab: LogsTab, cx: &mut Context<Self>) {
@@ -294,7 +416,7 @@ impl LogsPage {
         }
         self.tab = tab;
         match tab {
-            LogsTab::Live => self.poll_live(),
+            LogsTab::Live => self.poll_live(cx),
             LogsTab::History => {
                 if self.history.view.is_none() && !self.history.loading {
                     self.load_history(None, false, cx);
@@ -321,8 +443,14 @@ impl LogsPage {
         &self.live.rows
     }
 
-    pub fn live_status(&self) -> &str {
-        &self.live.status
+    pub fn live_status(&self) -> String {
+        self.live_status_text(
+            self.live
+                .rows
+                .iter()
+                .filter(|r| self.live.matches(r))
+                .count(),
+        )
     }
 
     pub fn live_failure(&self) -> Option<&str> {
@@ -345,9 +473,15 @@ impl LogsPage {
     pub fn follow_latest(&mut self, cx: &mut Context<Self>) {
         self.live.follow = true;
         self.live.new_count = 0;
-        self.live
-            .scroll
-            .scroll_to_item(self.live.rows.len().saturating_sub(1), ScrollStrategy::Top);
+        self.live.scroll.scroll_to_item(
+            self.live
+                .rows
+                .iter()
+                .filter(|r| self.live.matches(r))
+                .count()
+                .saturating_sub(1),
+            ScrollStrategy::Top,
+        );
         cx.notify();
     }
 
@@ -380,7 +514,61 @@ impl LogsPage {
     }
 
     pub fn set_history_keyword(&mut self, keyword: String, cx: &mut Context<Self>) {
+        if self.history.query.keyword == keyword {
+            return;
+        }
         self.history.query.keyword = keyword;
+        self.continue_search(cx);
+        if !self.history.loading {
+            if let Some(applied) = &mut self.history.applied {
+                applied.keyword = self.history.query.keyword.clone();
+            }
+        }
+        cx.notify();
+    }
+
+    fn continue_search(&mut self, cx: &mut Context<Self>) {
+        if self.history.loading
+            || self.history.query.keyword.trim().is_empty()
+            || self.tab != LogsTab::History
+        {
+            return;
+        }
+        let Some(view) = self.history.view.as_mut() else {
+            return;
+        };
+        if view.tone == Tone::Bad
+            || filter_history_rows(&view.rows, &self.history.query.keyword).len()
+                >= HISTORY_LIMIT as usize
+        {
+            return;
+        }
+        let Some(cursor) = view.earlier.clone() else {
+            return;
+        };
+        if !self.history.searched.insert(cursor.clone()) {
+            view.tone = Tone::Bad;
+            view.status = "检索未完成，历史游标重复".into();
+            return;
+        }
+        self.load_history(Some(cursor), true, cx);
+    }
+
+    pub(crate) fn apply_import(&mut self, cx: &mut Context<Self>) {
+        let settings = self.services.config_snapshot().settings;
+        self.history.query.range = HistoryRange::from_log_range(settings.log_range);
+        self.history.query.levels = settings.log_level;
+        // Invalidate a pending read even when the new query cannot run yet.
+        self.history.epoch = self.history.epoch.wrapping_add(1);
+        self.history.loading = false;
+        self.history.retry_cursor = None;
+        self.history.query.cursor = None;
+        self.history.searched.clear();
+        self.history.applied = None;
+        self.history.view = None;
+        if self.tab == LogsTab::History {
+            self.load_history(None, false, cx);
+        }
         cx.notify();
     }
 
@@ -406,6 +594,9 @@ impl LogsPage {
     }
 
     pub fn load_earlier_history(&mut self, cx: &mut Context<Self>) {
+        if !self.history_ready() {
+            return;
+        }
         let Some(cursor) = self
             .history
             .view
@@ -446,6 +637,9 @@ impl LogsPage {
         if self.rounds.query == query {
             return;
         }
+        self.rounds.target_key = None;
+        self.expanded_round = None;
+        self.rounds.view = None;
         self.rounds.query = query;
         self.load_rounds(cx);
     }
@@ -454,7 +648,7 @@ impl LogsPage {
         self.load_rounds(cx);
     }
 
-    fn poll_live(&mut self) {
+    fn poll_live(&mut self, cx: &mut Context<Self>) {
         let scroll_y = self.live.scroll.offset().y.as_f32();
         if self.live.follow && scroll_y > self.live.scroll_y + 0.5 {
             self.live.follow = false;
@@ -468,9 +662,13 @@ impl LogsPage {
                     self.live.failure = None;
                     self.live.follow = true;
                     self.live.new_count = 0;
-                    self.live.status = self.live_status_text();
                     self.live.scroll.scroll_to_item(
-                        self.live.rows.len().saturating_sub(1),
+                        self.live
+                            .rows
+                            .iter()
+                            .filter(|r| self.live.matches(r))
+                            .count()
+                            .saturating_sub(1),
                         ScrollStrategy::Top,
                     );
                 }
@@ -498,6 +696,10 @@ impl LogsPage {
                 Err(LogReadError::Missing) => {
                     self.live.stream = None;
                     self.live.rows.clear();
+                    self.live.selected.clear();
+                    self.live.copy = None;
+                    self.live.hidden.clear();
+                    self.live.expanded = None;
                     self.live.failure = None;
                     self.live.new_count = 0;
                     self.live.status = "本机实例日志尚未产生".to_string();
@@ -513,6 +715,18 @@ impl LogsPage {
         let Some(outcome) = outcome else {
             return;
         };
+        let selected = self.live.selected.len();
+        if outcome.reset {
+            self.live.hidden.clear();
+            self.live.selected.clear();
+        }
+        let current: std::collections::HashSet<_> = entries.iter().map(|line| line.id).collect();
+        self.live.hidden.retain(|id| current.contains(id));
+        let entries: Vec<_> = entries
+            .into_iter()
+            .filter(|e| !self.live.hidden.contains(&e.id))
+            .collect();
+        self.live.selected.retain(|id| current.contains(id));
         let plan = plan_log_page(
             &self.live.rows,
             &entries,
@@ -527,7 +741,18 @@ impl LogsPage {
             "",
         );
         self.live.rows = plan.rows;
-        self.live.new_count = plan.new_count;
+        // The list keeps the whole unfiltered tail for the denominator. The
+        // unread notice belongs only to lines that pass the current predicates.
+        self.live.new_count = if !self.live.follow && self.live.filter_count() > 0 {
+            let count = outcome
+                .appended
+                .iter()
+                .filter(|row| self.live.matches(row))
+                .count();
+            self.live.new_count.saturating_add(count as i32)
+        } else {
+            plan.new_count
+        };
         if plan.rebuild {
             self.live.expanded = None;
         }
@@ -536,21 +761,38 @@ impl LogsPage {
             self.live.scroll_y = y;
         }
         if self.live.follow {
-            self.live
-                .scroll
-                .scroll_to_item(self.live.rows.len().saturating_sub(1), ScrollStrategy::Top);
+            self.live.scroll.scroll_to_item(
+                self.live
+                    .rows
+                    .iter()
+                    .filter(|r| self.live.matches(r))
+                    .count()
+                    .saturating_sub(1),
+                ScrollStrategy::Top,
+            );
         }
         self.live.failure = None;
-        self.live.status = self.live_status_text();
+        if selected != self.live.selected.len() {
+            self.update_copy(cx);
+        }
     }
 
-    fn live_status_text(&self) -> String {
-        if self.live.rows.is_empty() {
-            "本机实例日志暂无内容".to_string()
-        } else if self.live.follow {
-            format!("实时流 · {} 条 · 跟随中", self.live.rows.len())
+    fn live_status_text(&self, matched: usize) -> String {
+        if self.live.failure.is_some() || self.live.stream.is_none() {
+            return self.live.status.clone();
+        }
+        let total = self.live.rows.len();
+        let state = if self.live.follow {
+            "跟随中"
         } else {
-            format!("实时流 · {} 条 · 已暂停跟随", self.live.rows.len())
+            "已暂停跟随"
+        };
+        if self.live.filter_count() > 0 {
+            format!("匹配 {matched} / {total} 条 · {state}")
+        } else if total == 0 {
+            format!("暂无日志 · {state}")
+        } else {
+            format!("{total} 条 · {state}")
         }
     }
 
@@ -582,6 +824,13 @@ impl LogsPage {
     }
 
     fn load_history(&mut self, cursor: Option<String>, append: bool, cx: &mut Context<Self>) {
+        // A newer query invalidates older work even if this read cannot start.
+        self.history.epoch = self.history.epoch.wrapping_add(1);
+        self.history.loading = false;
+        if !append {
+            self.history.manual = false;
+            self.history.searched.clear();
+        }
         let token = match self.services.control_token() {
             Ok(token) => token,
             Err(reason) => {
@@ -591,7 +840,6 @@ impl LogsPage {
                 return;
             }
         };
-        self.history.epoch = self.history.epoch.wrapping_add(1);
         let epoch = self.history.epoch;
         self.history.query.cursor = cursor.clone();
         self.history.loading = true;
@@ -652,13 +900,26 @@ impl LogsPage {
             }
         };
         self.history.view = Some(view);
+        self.continue_search(cx);
+        if !self.history.loading
+            && self
+                .history
+                .view
+                .as_ref()
+                .is_some_and(|v| v.tone != Tone::Bad)
+        {
+            self.history.applied = Some(self.history.query.clone());
+        }
         cx.notify();
     }
 
     fn load_rounds(&mut self, cx: &mut Context<Self>) {
+        self.rounds.manual = false;
+        self.rounds.epoch = self.rounds.epoch.wrapping_add(1);
         let token = match self.services.control_token() {
             Ok(token) => token,
             Err(reason) => {
+                self.rounds.loading = false;
                 self.rounds.view = Some(LoginRoundsView::failed(reason));
                 cx.notify();
                 return;
@@ -667,7 +928,6 @@ impl LogsPage {
         let api = Arc::clone(&self.sources.login_rounds);
         let base = self.services.base_url();
         let query = self.rounds.query.clone();
-        self.rounds.epoch = self.rounds.epoch.wrapping_add(1);
         let epoch = self.rounds.epoch;
         self.rounds.loading = true;
         cx.notify();
@@ -681,11 +941,31 @@ impl LogsPage {
         .detach();
     }
 
-    fn finish_rounds(&mut self, epoch: u64, view: LoginRoundsView, cx: &mut Context<Self>) {
+    fn finish_rounds(&mut self, epoch: u64, mut view: LoginRoundsView, cx: &mut Context<Self>) {
         if epoch != self.rounds.epoch {
             return;
         }
         self.rounds.loading = false;
+        if let (Some(key), LoginRoundsView::Loaded(page)) = (&self.rounds.target_key, &mut view) {
+            // 同一轮号可能属于另一轮网关进程。只展示原始证据，清理后不得替换。
+            page.rows.retain(|row| &row.key == key);
+            page.scope.clear();
+            page.table_visible = !page.rows.is_empty();
+            if page.table_visible {
+                self.expanded_round = Some(key.clone());
+                page.status = "已定位对应的 UM 登录轮次".into();
+            } else {
+                self.expanded_round = None;
+                page.status = "未找到对应的 UM 登录轮次".into();
+                page.tone = Tone::Warn;
+                page.empty_text = if page.truncated {
+                    "本页未找到目标记录，查询结果已达上限。"
+                } else {
+                    "原记录可能已清理。更改筛选可查看其他轮次。"
+                }
+                .into();
+            }
+        }
         self.rounds.view = Some(view);
         cx.notify();
     }
@@ -705,11 +985,23 @@ impl LogsPage {
     }
 
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live.input.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("筛选实时日志"));
+            let subscription =
+                cx.subscribe_in(&input, window, |page, input, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        page.live.keyword = input.read(cx).value().trim().to_lowercase();
+                        page.filter_changed(cx);
+                    }
+                });
+            self.live.input = Some(input);
+            self.subscriptions.push(subscription);
+        }
         if self.history_keyword_input.is_none() {
-            let keyword = self.services.config_snapshot().settings.log_keyword;
+            let keyword = self.history.query.keyword.clone();
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("搜索日志文本（客户端过滤）")
+                    .placeholder("搜索所选时段的日志")
                     .default_value(keyword)
             });
             let subscription = cx.subscribe_in(
@@ -730,7 +1022,11 @@ impl LogsPage {
             self.subscriptions.push(subscription);
         }
         if self.rounds_round_input.is_none() {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("轮次（数字）"));
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("轮次（数字）")
+                    .default_value(self.rounds.query.round.clone())
+            });
             let subscription = cx.subscribe_in(
                 &input,
                 window,
@@ -765,6 +1061,7 @@ impl LogsPage {
             .id("logs-tabs")
             .test_support()
             .aria_label("运行日志子标签")
+            .flex_wrap()
             .gap_1()
             .children(LogsTab::ALL.map(|tab| {
                 let selected = self.tab == tab;
@@ -786,22 +1083,158 @@ impl LogsPage {
             }))
     }
 
-    fn render_live(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
-        let tone = if self.live.failure.is_some() {
-            Tone::Bad
-        } else if self.live.rows.is_empty() {
-            Tone::Warn
+    fn filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.live.selected.clear();
+        self.live.copy = None;
+        self.live.expanded = None;
+        self.live.new_count = 0;
+        if self.live.follow {
+            self.follow_latest(cx);
+        }
+        cx.notify();
+    }
+
+    fn history_ready(&self) -> bool {
+        !self.history.loading
+            && self.history.applied.as_ref() == Some(&self.history.query)
+            && self
+                .history
+                .view
+                .as_ref()
+                .is_some_and(|view| view.tone != Tone::Bad)
+    }
+
+    fn can_export(&self) -> bool {
+        match self.tab {
+            LogsTab::Live => self.live.failure.is_none() && self.live.stream.is_some(),
+            LogsTab::History => {
+                self.history_ready()
+                    && self
+                        .history
+                        .view
+                        .as_ref()
+                        .is_some_and(|view| view.tone != Tone::Warn || view.note.is_empty())
+            }
+            LogsTab::LoginRounds => false,
+        }
+    }
+
+    fn export_logs(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = &self.exporting {
+            job.cancel();
+            cx.notify();
+            return;
+        }
+        if !self.can_export() {
+            self.export_status = Some("请等当前日志读取成功后再导出".into());
+            cx.notify();
+            return;
+        }
+        let mut query = self.history.query.clone();
+        query.cursor = None;
+        let live = self.tab == LogsTab::Live;
+        let mut lines: Vec<_> = if live {
+            self.live
+                .rows
+                .iter()
+                .filter(|line| self.live.matches(line))
+                .map(|line| crate::logs::diagnostic_text(&line.detail))
+                .collect()
         } else {
-            Tone::Good
+            Vec::new()
         };
-        let status_color = crate::app::theme::tone_color(tone, &theme);
-        let rows = self.live.rows.clone();
+        let path = crate::config::usage_export_path(
+            &self.services.config_snapshot(),
+            &self.services.paths.instance_dir,
+        )
+        .with_file_name("logs.txt");
+        let client = self.sources.history.clone();
+        let token = self.services.control_token();
+        let base = self.services.base_url();
+        let cancel = crate::app::components::export_job(cx);
+        self.exporting = Some(cancel.clone());
+        self.export_status = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result: Result<String, String> = cx
+                .background_spawn(async move {
+                    if !live {
+                        let token = token?;
+                        let mut cursors = std::collections::HashSet::new();
+                        let mut seen = std::collections::HashSet::new();
+                        loop {
+                            if cancel.is_cancelled() {
+                                return Err(crate::usage::ExportError::Cancelled.to_string());
+                            }
+                            let page = parse_history_payload(
+                                &client.read_history(&base, &token, &query)?,
+                            )?;
+                            if page.tone == Tone::Bad
+                                || (!page.note.is_empty() && page.tone == Tone::Warn)
+                            {
+                                return Err("读取未完成，未导出部分记录".into());
+                            }
+                            for row in filter_history_rows(&page.rows, &query.keyword) {
+                                if seen.insert(row.key) {
+                                    lines.push(format!(
+                                        "{} {} {} {}",
+                                        row.at.map(|v| v.to_string()).unwrap_or_default(),
+                                        crate::logs::diagnostic_text(&row.level),
+                                        crate::logs::diagnostic_text(&row.source),
+                                        crate::logs::diagnostic_text(&row.text)
+                                    ));
+                                }
+                            }
+                            cancel.report(lines.len());
+                            let Some(next) = page.earlier else { break };
+                            if !cursors.insert(next.clone()) {
+                                return Err("历史游标重复，已停止导出".into());
+                            }
+                            query.cursor = Some(next);
+                        }
+                    }
+                    if live {
+                        cancel.report(lines.len());
+                    }
+                    if lines.is_empty() {
+                        return Err("没有可导出的日志".into());
+                    }
+                    let file = crate::usage::write_export_with_cancel(
+                        &path,
+                        lines.join("\n").as_bytes(),
+                        &cancel,
+                    )
+                    .map_err(|err| err.to_string())?;
+                    Ok(format!("已导出 {} 条至 {}", lines.len(), file.display()))
+                })
+                .await;
+            this.update(cx, |page, cx| {
+                page.exporting = None;
+                page.export_status =
+                    Some(result.unwrap_or_else(|e| crate::logs::diagnostic_text(&e)));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn render_live(&mut self, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let rows: Vec<_> = self
+            .live
+            .rows
+            .iter()
+            .filter(|r| self.live.matches(r))
+            .cloned()
+            .collect();
+        let count = rows.len();
+        let layout = log_list::RowLayout::new(stacked, cx);
         let sizes = rows
             .iter()
             .map(|line| {
                 let expanded = self.live.expanded == Some(line.id);
-                size(px(0.), px(log_list::live_row_height(expanded)))
+                size(px(0.), px(layout.height(expanded)))
             })
             .collect::<Vec<_>>();
         let entity = cx.entity();
@@ -814,74 +1247,86 @@ impl LogsPage {
             move |page, range, _window, cx| {
                 let mut elements = Vec::new();
                 for index in range {
-                    let Some(line) = page.live.rows.get(index).cloned() else {
+                    let Some(line) = rows.get(index).cloned() else {
                         continue;
                     };
                     let expanded = page.live.expanded == Some(line.id);
                     let click = cx.listener(move |this, _: &ClickEvent, _window, cx| {
                         this.toggle_live_row(line.id, cx);
                     });
-                    elements.push(log_list::render_live_row(
+                    let id = line.id;
+                    let selected = page.live.selected.contains(&id);
+                    let item = log_list::render_live_row(
+                        layout,
                         &line,
                         now,
                         expanded,
                         mono.clone(),
                         &theme,
                         click,
-                    ));
+                    );
+                    elements.push(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_1()
+                            .when(!page.live.keyword.is_empty(), |e| {
+                                e.bg(theme.warning.opacity(0.12))
+                            })
+                            .child(
+                                Checkbox::new(format!("logs-select-{}", id.offset))
+                                    .checked(selected)
+                                    .accessibility_label("选择日志")
+                                    .on_click(cx.listener(move |page, v: &bool, _, cx| {
+                                        if *v {
+                                            page.live.selected.insert(id);
+                                        } else {
+                                            page.live.selected.remove(&id);
+                                        }
+                                        page.update_copy(cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .when_some(request_id(&line.detail), |r, id| {
+                                r.child(request_link(id, cx))
+                            })
+                            .child(div().flex_1().min_w_0().child(item))
+                            .into_any_element(),
+                    );
                 }
                 elements
             },
         )
         .flex_1()
         .min_h_0()
+        .pr_3()
         .track_scroll(&self.live.scroll);
 
         v_flex()
             .id("page-logs-live")
             .test_support()
-            .aria_label("实时流")
-            .size_full()
+            .aria_label("实时日志")
+            .w_full()
+            .when(!stacked, |d| d.h_full())
             .min_h_0()
             .gap_2()
-            .child(
-                h_flex()
-                    .id("logs-live-status")
-                    .test_support()
-                    .aria_label("实时流状态")
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(status_color)
-                            .child(self.live.status.clone()),
-                    )
-                    .when(self.live.failure.is_some(), |this| {
-                        this.child(control(
-                            "logs-live-retry".to_string(),
-                            "重试读取本机日志".to_string(),
-                            Button::new("logs-live-retry")
-                                .label("重试")
-                                .compact()
-                                .accessibility_label("重试读取本机日志")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.live.stream = None;
-                                    this.refresh_now(cx);
-                                })),
-                        ))
-                    }),
-            )
+            .child(self.live_controls(count, cx))
             .child(
                 div()
                     .id("logs-live-scroll")
                     .test_support()
                     .aria_label("实时日志列表")
+                    .on_scroll(cx.listener(Self::on_live_scroll))
                     .relative()
-                    .flex_1()
+                    .when(!stacked, |d| d.flex_1())
+                    .when(stacked, |d| d.h(px(248.)).flex_shrink_0())
                     .min_h_0()
                     .w_full()
                     .child(list)
+                    .child(crate::app::components::scroll_rail(
+                        "logs-live-rail",
+                        &self.live.scroll,
+                    ))
                     .when(!self.live.follow && self.live.new_count > 0, |this| {
                         this.child(
                             div()
@@ -911,11 +1356,11 @@ impl LogsPage {
             .into_any_element()
     }
 
-    fn render_history(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_history(&mut self, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let view = self.history.view.clone();
         let rows = self.history_rows();
-        let status = if self.history.loading && self.history.view.is_none() {
+        let status = if self.history.loading {
             "正在读取历史日志…".to_string()
         } else {
             view.as_ref()
@@ -937,15 +1382,7 @@ impl LogsPage {
             .as_ref()
             .map(|view| view.tone == Tone::Bad)
             .unwrap_or(false);
-        let levels = self.history.query.levels;
-        let range = self.history.query.range;
-        let source = self.history.query.source.clone();
-        let sources = view
-            .as_ref()
-            .map(|view| view.sources.clone())
-            .unwrap_or_default();
         let earlier = view.as_ref().and_then(|view| view.earlier.clone());
-        let keyword_input = self.history_keyword_input.clone();
         let now = Local::now();
         let mono = theme.mono_font_family.clone();
         let expanded = self.expanded_history.clone();
@@ -957,7 +1394,11 @@ impl LogsPage {
             let click = cx.listener(move |this, _: &ClickEvent, _window, cx| {
                 this.toggle_history_row(key.clone(), cx);
             });
+            if let Some(id) = request_id(&row.detail).or_else(|| request_id(&row.text)) {
+                row_elements.push(request_link(id, cx));
+            }
             row_elements.push(log_list::render_history_row(
+                log_list::RowLayout::new(stacked, cx),
                 row,
                 now,
                 expanded_row,
@@ -971,15 +1412,17 @@ impl LogsPage {
             .id("page-logs-history")
             .test_support()
             .aria_label("历史检索")
-            .size_full()
+            .w_full()
+            .when(!stacked, |d| d.h_full())
             .min_h_0()
             .gap_2()
-            .child(self.render_history_filters(range, levels, &sources, &source, keyword_input, cx))
+            .child(self.render_history_filters(cx))
             .child(
                 h_flex()
                     .id("logs-history-status")
                     .test_support()
-                    .aria_label("历史日志状态")
+                    .aria_label(status.clone())
+                    .flex_wrap()
                     .gap_2()
                     .child(div().text_sm().text_color(status_color).child(status))
                     .when(!note.is_empty(), |this| {
@@ -1003,7 +1446,7 @@ impl LogsPage {
                                 })),
                         ))
                     })
-                    .when(earlier.is_some() && !self.history.loading, |this| {
+                    .when(earlier.is_some() && self.history_ready(), |this| {
                         this.child(control(
                             "logs-history-earlier".to_string(),
                             "加载更早的历史日志".to_string(),
@@ -1018,210 +1461,62 @@ impl LogsPage {
                     }),
             )
             .child(
-                div()
-                    .id("logs-history-scroll")
-                    .test_support()
-                    .aria_label("历史日志列表")
-                    .flex_1()
-                    .min_h_0()
+                gpui_kit::component::v_flex()
+                    .relative()
                     .w_full()
-                    .overflow_y_scroll()
+                    .min_h_0()
+                    .min_w_0()
+                    .when(!stacked, |d| d.flex_1())
+                    .when(stacked, |d| d.h(px(248.)).flex_shrink_0())
                     .child(
-                        v_flex()
+                        div()
+                            .id("logs-history-scroll")
+                            .test_support()
+                            .aria_label("历史日志列表")
+                            .size_full()
+                            .pr_3()
+                            .min_h_0()
                             .w_full()
-                            .min_w_0()
-                            .gap_1()
-                            .when(empty && !self.history.loading, |this| {
-                                this.child(
-                                    div()
-                                        .id("logs-history-empty")
-                                        .test_support()
-                                        .aria_label("历史日志空态")
-                                        .py_12()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child("读取范围内没有符合条件的日志"),
-                                )
-                            })
-                            .when(
-                                view_has_rows && rows.is_empty() && !self.history.loading,
-                                |this| {
-                                    this.child(
-                                        div()
-                                            .id("logs-history-filtered-empty")
-                                            .test_support()
-                                            .aria_label("关键词无匹配")
-                                            .py_12()
-                                            .text_sm()
-                                            .text_color(theme.muted_foreground)
-                                            .child("没有匹配关键词的行"),
+                            .overflow_y_scroll()
+                            .track_scroll(&self.history_scroll)
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .when(empty && !self.history.loading, |this| {
+                                        this.child(
+                                            div()
+                                                .id("logs-history-empty")
+                                                .test_support()
+                                                .aria_label("历史日志空态")
+                                                .py_12()
+                                                .text_sm()
+                                                .text_color(theme.muted_foreground)
+                                                .child("读取范围内没有符合条件的日志"),
+                                        )
+                                    })
+                                    .when(
+                                        view_has_rows && rows.is_empty() && !self.history.loading,
+                                        |this| {
+                                            this.child(
+                                                div()
+                                                    .id("logs-history-filtered-empty")
+                                                    .test_support()
+                                                    .aria_label("关键词无匹配")
+                                                    .py_12()
+                                                    .text_sm()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("没有匹配关键词的行"),
+                                            )
+                                        },
                                     )
-                                },
-                            )
-                            .children(row_elements),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn render_history_filters(
-        &self,
-        range: HistoryRange,
-        levels: LogLevels,
-        sources: &[String],
-        source: &str,
-        keyword_input: Option<Entity<InputState>>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.theme().clone();
-        let source_label = if source.is_empty() {
-            "全部".to_string()
-        } else {
-            source.to_string()
-        };
-        let source_options = std::iter::once(("全部".to_string(), String::new()))
-            .chain(
-                sources
-                    .iter()
-                    .map(|source| (source.clone(), source.clone())),
-            )
-            .collect::<Vec<_>>();
-        let mut option_elements = Vec::new();
-        for (index, (label, value)) in source_options.into_iter().enumerate() {
-            let selected = value == source;
-            let id = if value.is_empty() {
-                "logs-history-source-all".to_string()
-            } else {
-                format!("logs-history-source-{index}")
-            };
-            let button = Button::new(id)
-                .label(label)
-                .compact()
-                .accessibility_label("选择日志来源")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.history_source_open = false;
-                    this.set_history_source(value.clone(), cx);
-                }));
-            option_elements.push(if selected {
-                button.primary()
-            } else {
-                button.ghost()
-            });
-        }
-        let option_elements: Vec<_> = option_elements
-            .into_iter()
-            .enumerate()
-            .map(|(index, button)| {
-                control(
-                    format!("logs-history-source-option-{index}"),
-                    "选择日志来源".to_string(),
-                    button,
-                )
-            })
-            .collect();
-
-        v_flex()
-            .id("logs-history-filters")
-            .test_support()
-            .aria_label("历史检索筛选")
-            .w_full()
-            .min_w_0()
-            .gap_2()
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(HISTORY_RANGES.map(|item| {
-                        let selected = range == item;
-                        let button = Button::new(format!("logs-history-range-{}", item.key()))
-                            .label(item.label())
-                            .compact()
-                            .accessibility_label(format!("时间范围 {}", item.label()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_history_range(item, cx);
-                            }));
-                        let button = if selected {
-                            button.primary()
-                        } else {
-                            button.ghost()
-                        };
-                        control(
-                            format!("logs-history-range-{}", item.key()),
-                            format!("时间范围 {}", item.label()),
-                            button,
-                        )
-                    })),
-            )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .children(HISTORY_LEVELS.map(|(key, label)| {
-                        control(
-                            format!("logs-history-level-{key}"),
-                            format!("{label}级别"),
-                            Checkbox::new(format!("logs-history-level-{key}"))
-                                .label(label)
-                                .checked(levels.matches(key))
-                                .accessibility_label(format!("{label}级别"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_history_level(key, cx);
-                                })),
-                        )
-                    })),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(control(
-                        "logs-history-source".to_string(),
-                        "来源筛选".to_string(),
-                        Button::new("logs-history-source")
-                            .label(format!("来源：{source_label}"))
-                            .compact()
-                            .accessibility_label("来源筛选")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.history_source_open = !this.history_source_open;
-                                cx.notify();
-                            })),
-                    ))
-                    .when(self.history_source_open, |this| {
-                        this.child(
-                            h_flex()
-                                .id("logs-history-source-menu")
-                                .test_support()
-                                .aria_label("日志来源选项")
-                                .flex_wrap()
-                                .gap_1()
-                                .p_1()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(theme.border)
-                                .bg(theme.popover)
-                                .children(option_elements),
-                        )
-                    })
-                    .when_some(keyword_input, |this, input| {
-                        this.child(control(
-                            "logs-history-keyword".to_string(),
-                            "搜索历史日志".to_string(),
-                            Input::new(&input)
-                                .id("logs-history-keyword")
-                                .aria_label("搜索历史日志")
-                                .w(px(240.))
-                                .cleanable(true),
-                        ))
-                    })
-                    .child(control(
-                        "logs-history-refresh".to_string(),
-                        "刷新历史日志".to_string(),
-                        Button::new("logs-history-refresh")
-                            .label("刷新")
-                            .compact()
-                            .accessibility_label("刷新历史日志")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_history(cx);
-                            })),
+                                    .children(row_elements),
+                            ),
+                    )
+                    .child(crate::app::components::scroll_rail(
+                        "logs-history-scroll-rail",
+                        &self.history_scroll,
                     )),
             )
             .into_any_element()
@@ -1236,7 +1531,7 @@ impl LogsPage {
         cx.notify();
     }
 
-    fn render_rounds(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_rounds(&mut self, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let view = self.rounds.view.clone();
         let (status, tone, scope, empty_text) = match &view {
@@ -1298,47 +1593,39 @@ impl LogsPage {
         v_flex()
             .id("page-logs-rounds")
             .test_support()
-            .aria_label("UM 登录轮次")
-            .size_full()
+            .aria_label("UM 登录记录")
+            .aria_description(format!("当前轮次筛选：{}", self.rounds.query.round))
+            .w_full()
+            .when(!stacked, |d| d.h_full())
             .min_h_0()
             .gap_2()
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .items_center()
                     .when_some(round_input, |this, input| {
-                        this.child(control(
-                            "logs-rounds-number".to_string(),
-                            "按轮次筛选".to_string(),
-                            Input::new(&input)
-                                .id("logs-rounds-number")
-                                .aria_label("按轮次筛选")
-                                .w(px(110.))
-                                .cleanable(true),
-                        ))
+                        this.child(
+                            crate::app::components::search_input(
+                                "logs-rounds-number",
+                                "按轮次筛选",
+                                &input,
+                                cx,
+                            )
+                            .w(px(148.)),
+                        )
                     })
                     .when_some(q_input, |this, input| {
-                        this.child(control(
-                            "logs-rounds-q".to_string(),
-                            "按原因或结果筛选登录轮次".to_string(),
-                            Input::new(&input)
-                                .id("logs-rounds-q")
-                                .aria_label("按原因或结果筛选登录轮次")
-                                .w(px(240.))
-                                .cleanable(true),
-                        ))
+                        this.child(
+                            crate::app::components::search_input(
+                                "logs-rounds-q",
+                                "按原因或结果筛选登录轮次",
+                                &input,
+                                cx,
+                            )
+                            .w(px(240.)),
+                        )
                     })
-                    .child(control(
-                        "logs-rounds-refresh".to_string(),
-                        "刷新登录轮次".to_string(),
-                        Button::new("logs-rounds-refresh")
-                            .label("刷新")
-                            .compact()
-                            .accessibility_label("刷新登录轮次")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.retry_rounds(cx);
-                            })),
-                    ))
                     .when(failed && !self.rounds.loading, |this| {
                         this.child(control(
                             "logs-rounds-retry".to_string(),
@@ -1370,45 +1657,60 @@ impl LogsPage {
                     }),
             )
             .child(
-                div()
-                    .id("logs-rounds-scroll")
-                    .test_support()
-                    .aria_label("登录轮次列表")
-                    .flex_1()
-                    .min_h_0()
+                gpui_kit::component::v_flex()
+                    .relative()
                     .w_full()
-                    .overflow_y_scroll()
+                    .min_h_0()
+                    .min_w_0()
+                    .when(!stacked, |d| d.flex_1())
+                    .when(stacked, |d| d.h(px(248.)).flex_shrink_0())
                     .child(
-                        v_flex()
+                        div()
+                            .id("logs-rounds-scroll")
+                            .test_support()
+                            .aria_label("登录轮次列表")
+                            .size_full()
+                            .pr_3()
+                            .min_h_0()
                             .w_full()
-                            .min_w_0()
-                            .gap_1()
-                            .when(view.is_none() && !self.rounds.loading, |this| {
-                                this.child(
-                                    div()
-                                        .id("logs-rounds-empty")
-                                        .test_support()
-                                        .aria_label("登录轮次空态")
-                                        .py_12()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child("尚未读取登录轮次"),
-                                )
-                            })
-                            .when(!empty_text.is_empty(), |this| {
-                                this.child(
-                                    div()
-                                        .id("logs-rounds-empty")
-                                        .test_support()
-                                        .aria_label("登录轮次空态")
-                                        .py_12()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child(empty_text.clone()),
-                                )
-                            })
-                            .children(row_elements),
-                    ),
+                            .overflow_y_scroll()
+                            .track_scroll(&self.rounds_scroll)
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .when(view.is_none() && !self.rounds.loading, |this| {
+                                        this.child(
+                                            div()
+                                                .id("logs-rounds-empty")
+                                                .test_support()
+                                                .aria_label("登录轮次空态")
+                                                .py_12()
+                                                .text_sm()
+                                                .text_color(theme.muted_foreground)
+                                                .child("尚未读取登录轮次"),
+                                        )
+                                    })
+                                    .when(!empty_text.is_empty(), |this| {
+                                        this.child(
+                                            div()
+                                                .id("logs-rounds-empty")
+                                                .test_support()
+                                                .aria_label("登录轮次空态")
+                                                .py_12()
+                                                .text_sm()
+                                                .text_color(theme.muted_foreground)
+                                                .child(empty_text.clone()),
+                                        )
+                                    })
+                                    .children(row_elements),
+                            ),
+                    )
+                    .child(crate::app::components::scroll_rail(
+                        "logs-rounds-scroll-rail",
+                        &self.rounds_scroll,
+                    )),
             )
             .into_any_element()
     }
@@ -1455,35 +1757,87 @@ fn merge_history(previous: Option<&HistoryView>, page: HistoryView) -> HistoryVi
 impl Render for LogsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(window, cx);
+        let stacked = window.viewport_size().width < crate::app::theme::metric(cx, 840., 840.)
+            || window.viewport_size().height < crate::app::theme::metric(cx, 620., 620.);
         let content: AnyElement = match self.tab {
-            LogsTab::Live => self.render_live(cx),
-            LogsTab::History => self.render_history(cx),
-            LogsTab::LoginRounds => self.render_rounds(cx),
+            LogsTab::Live => self.render_live(stacked, cx),
+            LogsTab::History => self.render_history(stacked, cx),
+            LogsTab::LoginRounds => self.render_rounds(stacked, cx),
         };
 
+        let body = v_flex()
+            .id("page-logs-scroll")
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .when(stacked, |root| {
+                root.pr_3()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.page_scroll)
+            })
+            .child(div().px_5().pt_4().pb_2().flex_shrink_0().child(
+                PageHeader::new("page-logs-header", "运行日志").actions(self.header_actions(cx)),
+            ))
+            .when_some(self.export_status.clone(), |root, msg| {
+                root.child(div().px_6().text_sm().child(msg))
+            })
+            .child(
+                div()
+                    .px_5()
+                    .pb_3()
+                    .flex_shrink_0()
+                    .child(self.render_tabs(cx)),
+            )
+            .child(
+                div()
+                    .when(!stacked, |d| d.flex_1().min_h_0())
+                    .when(stacked, |d| d.flex_shrink_0())
+                    .w_full()
+                    .px_5()
+                    .pb_4()
+                    .child(content),
+            );
         v_flex()
             .id("page-logs")
             .test_support()
             .aria_label("运行日志")
+            .relative()
             .size_full()
-            .min_w_0()
             .min_h_0()
-            .on_scroll(cx.listener(Self::on_live_scroll))
-            .child(
-                div().px_6().pt_6().pb_2().child(
-                    PageHeader::new("page-logs-header", "运行日志")
-                        .description("实时流、历史检索与本机 UM 登录轮次；只呈现运行事件。"),
-                ),
-            )
-            .child(div().px_6().pb_3().child(self.render_tabs(cx)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .px_6()
-                    .pb_4()
-                    .child(content),
-            )
+            .min_w_0()
+            .child(body)
+            .when(stacked, |outer| {
+                outer.child(crate::app::components::scroll_rail(
+                    "logs-page-rail",
+                    &self.page_scroll,
+                ))
+            })
     }
+}
+
+fn request_id(text: &str) -> Option<String> {
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(text) {
+        return json
+            .get("request_id")?
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+    }
+    let mut words = text.split_whitespace();
+    words.find(|w| *w == "request_summary")?;
+    words
+        .next()
+        .filter(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+        .map(str::to_owned)
+}
+fn request_link(id: String, cx: &mut Context<LogsPage>) -> AnyElement {
+    crate::app::components::icon_button(
+        format!("log-request-{id}"),
+        gpui_kit::component::IconName::ArrowRight,
+        "查看请求",
+    )
+    .on_click(
+        cx.listener(move |_, _, _, cx| cx.emit(crate::app::evidence::Target::Request(id.clone()))),
+    )
+    .into_any_element()
 }

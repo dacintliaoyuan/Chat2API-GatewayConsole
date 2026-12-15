@@ -113,6 +113,10 @@ fn gateway_args_pin_the_instance_cli_contract() {
             paths.profile_dir.to_string_lossy().into_owned(),
             "--auth-state-file".to_string(),
             paths.auth_state.to_string_lossy().into_owned(),
+            "--capture-dir".to_string(),
+            paths.capture_dir.to_string_lossy().into_owned(),
+            "--capture-retention-hours".to_string(),
+            "24".to_string(),
         ]
     );
     assert!(
@@ -1501,6 +1505,9 @@ fn http_gateway_requires_the_gateway_health_contract() {
     server.join().expect("health server");
 }
 
+#[path = "gateway/loopback.rs"]
+mod loopback;
+
 /// Real binary verification for #124. Run with
 /// `UM_DESKTOP_REAL_GATEWAY=<path> cargo test --test gateway -- --ignored --nocapture`.
 #[test]
@@ -1520,7 +1527,7 @@ fn a_real_gateway_starts_stops_switches_and_attaches_on_7999() {
         paths.clone(),
         Ok(GatewayProgram::plain(bin)),
         Arc::clone(&http) as Arc<dyn GatewayHttp>,
-        Box::new(SystemLauncher),
+        Box::new(loopback::Launcher::new()),
         Box::new(ThreadSleeper),
     );
 
@@ -1630,7 +1637,8 @@ fn a_real_gateway_is_attached_without_a_second_child() {
     let _token = ensure_control_token(&paths.control_token).expect("control token");
     let mut envs = gateway_env(&paths, None);
     envs.push((OsString::from("CHAT2API_NO_BROWSER"), OsString::from("1")));
-    let mut child = SystemLauncher
+    let launcher = loopback::Launcher::new();
+    let mut child = launcher
         .spawn(
             &GatewayProgram::plain(bin),
             &gateway_args(7999, &paths),
@@ -1652,7 +1660,7 @@ fn a_real_gateway_is_attached_without_a_second_child() {
         paths.clone(),
         Ok(GatewayProgram::plain("unused-gateway.exe")),
         Arc::new(HttpGateway::new()) as Arc<dyn GatewayHttp>,
-        Box::new(SystemLauncher),
+        Box::new(loopback::Launcher::new()),
         Box::new(ThreadSleeper),
     );
     let attached = supervisor.start_or_attach();
@@ -1811,4 +1819,32 @@ fn a_start_failure_redacts_the_saved_credentials_from_stderr_and_log() {
     let log = std::fs::read_to_string(&status.supervision_log).expect("supervision log");
     assert!(!log.contains("super-secret"), "{log}");
     assert!(!log.contains("someone@um.edu.mo"), "{log}");
+}
+
+#[path = "gateway/maintenance.rs"]
+mod maintenance;
+
+#[test]
+fn configured_capacity_reaches_the_child_and_only_unexpected_exit_recovers(){
+    let dir=TempDir::new("limits-spawn");
+    let world=FakeWorld::new();
+    let mut supervisor=world.supervisor(&dir,7997);
+    let limits=um_gateway::config::DesktopLimits{concurrency:3,queue:8,first:15,silence:25,total:120};
+    supervisor.set_limits(limits);
+    supervisor.start_or_attach();
+    let record=world.launcher.record(0);
+    let args=record.args.windows(2).find(|p|p[0]=="--desktop-limits").unwrap();
+    let sent:um_gateway::config::DesktopLimits=serde_json::from_str(&args[1]).unwrap();
+    assert_eq!(sent,limits);
+    world.launcher.process(0).lock().unwrap().exit=Some(ProcessExit{code:Some(31)});
+    world.http.healthy.lock().unwrap().insert(7997,false);
+    assert!(matches!(supervisor.monitor_exit(true).unwrap().state,GatewayState::Running{..}));
+    assert_eq!(world.launcher.spawn_count(),2);
+    supervisor.stop(StopReason::UserRequested);
+    assert!(supervisor.monitor_exit(true).is_none());
+    assert_eq!(world.launcher.spawn_count(),2);
+    supervisor.start_or_attach();
+    world.launcher.process(2).lock().unwrap().exit=Some(ProcessExit{code:Some(31)});
+    assert_eq!(supervisor.monitor_exit(false).unwrap().state,GatewayState::Stopped);
+    assert_eq!(world.launcher.spawn_count(),3);
 }

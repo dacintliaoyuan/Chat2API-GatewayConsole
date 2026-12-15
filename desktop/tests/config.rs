@@ -32,6 +32,8 @@ fn assert_default_settings(settings: &Settings) {
 
 fn non_default_settings() -> Settings {
     Settings {
+        compact:true,
+        zoom:um_desktop::config::Zoom::new(125).unwrap(),
         auto_refresh: AutoRefresh::Fifteen,
         usage_range: TimeRange::Month,
         request_range: TimeRange::Week,
@@ -44,6 +46,8 @@ fn non_default_settings() -> Settings {
         reduced_motion: MotionPreference::Reduced,
         reduce_transparency: true,
         accent: AccentMode::System,
+        notifications: Default::default(),
+        gateway_limits:Default::default(),disable_recovery:false,
         launch_at_login: true,
         export_dir: Some(PathBuf::from("D:/exports")),
         request_chart_collapsed: Some(true),

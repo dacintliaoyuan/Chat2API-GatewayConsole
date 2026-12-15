@@ -362,7 +362,7 @@ fn failed_and_manual_takeover_login_rounds_are_counted_with_the_latest_reason() 
     assert!(row.detail.contains("process_exit"), "{:?}", row.detail);
     assert_eq!(row.evidence, None);
     assert!(
-        row.evidence_note.contains("设置页"),
+        row.evidence_note.contains("运行日志") && row.evidence_note.contains("UM 登录轮次"),
         "{:?}",
         row.evidence_note
     );
@@ -622,7 +622,7 @@ fn catalog_refresh_failure_and_probe_failures_are_counted() {
     );
     assert_eq!(row.evidence, None);
     assert!(
-        row.evidence_note.contains("设置页"),
+        row.evidence_note.contains("模型目录") && row.evidence_note.contains("上下文探测"),
         "{:?}",
         row.evidence_note
     );
@@ -704,4 +704,25 @@ fn never_read_service_and_catalog_test_show_unavailable_without_faking_zero() {
     );
     assert_eq!(catalog.evidence, None);
     assert!(issues.status.contains("读取不完整"), "{:?}", issues.status);
+}
+
+#[test]
+fn pending_model_sources_are_not_counted_as_failures_or_zero_issues() {
+    let tmp = clean_ledger("recent-issues-pending");
+    let ledger = tmp.path().join("usage.jsonl");
+    let now = time("2026-11-23T19:00:00+08:00");
+    let service = running_service();
+    let catalog = clean_catalog();
+    let probe = clean_probe();
+    for (c, p) in [(None, None), (Some(&catalog), None), (None, Some(&probe))] {
+        let issues = read_with(&ledger, now, Some(&service), c, p);
+        assert!(issues.status.contains("尚未读取"), "{}", issues.status);
+        assert!(!issues.status.contains("失败") && !issues.status.contains("0 项"));
+        assert_eq!(issues.tone, Tone::Neutral);
+        assert_eq!(issues.rows.len(), 1);
+        assert_eq!(issues.rows[0].count, "不可用");
+    }
+    let ready = read_with(&ledger, now, Some(&service), Some(&catalog), Some(&probe));
+    assert_eq!(ready.status, "近期无问题");
+    assert_eq!(ready.tone, Tone::Good);
 }

@@ -55,17 +55,20 @@ pub(crate) fn handle_embeddings_with_dispatch(
     } else {
         None
     };
+    if let Some(model) = &model {
+        dispatch.track_usage(model, false, "embeddings", "daily", started_at);
+    }
     let mut usage = None;
     let result = match body {
         Ok(body) => {
-            let deadline = Instant::now() + state.config.request_total;
+            let deadline = dispatch.deadline(started_at);
             handle_embeddings_inner(state, body.unwrap_or_default(), &mut stats, &mut usage, deadline, &request.request_id, dispatch)
         }
         Err(error) => ChatResult::Response(error.response()),
     };
     let final_failure = result.final_failure_status();
     if let Some(model) = model {
-        state.ledger.record(UsageRecord {
+        dispatch.record_usage(UsageRecord {
             model: &model,
             stream: false,
             started_at,
@@ -156,6 +159,7 @@ fn handle_embeddings_inner(
         if status != 200 {
             match reauth::handle_non_success(
                 state,
+                dispatch,
                 &mut retry_state,
                 &mut last,
                 response,

@@ -173,7 +173,8 @@ pub(crate) fn handle_messages_with_dispatch(
         .unwrap_or_default()
         .to_string();
     let started_at = Instant::now();
-    let deadline = started_at + state.config.request_total;
+    let deadline = dispatch.deadline(started_at);
+    dispatch.track_usage(&model, client_stream, "messages", "daily", started_at);
     let context = MessagesContext {
         state,
         dispatch,
@@ -225,7 +226,7 @@ fn record_usage_with_first_token(
     output_estimate: u64,
     first_token_ms: Option<u64>,
 ) {
-    context.state.ledger.record(UsageRecord {
+    context.dispatch.record_usage(UsageRecord {
         model: context.model,
         stream: context.client_stream,
         started_at: context.started_at,
@@ -327,6 +328,7 @@ fn forward_json_inner(context: &MessagesContext<'_, '_>, stats: &mut AttemptStat
         if status != 200 {
             match reauth::handle_non_success(
                 context.state,
+                context.dispatch,
                 &mut retry_state,
                 &mut last,
                 response,
@@ -459,6 +461,7 @@ fn forward_stream_inner(
         if status != 200 {
             match reauth::handle_non_success(
                 context.state,
+                context.dispatch,
                 &mut retry_state,
                 &mut last,
                 response,
@@ -536,7 +539,7 @@ fn forward_stream_inner(
                 MessagesStreamStatus::UpstreamReadError
                     | MessagesStreamStatus::UpstreamEofWithoutEvent
             ) {
-                write_stream_error(stream, &outcome, context.http_request_id);
+                write_stream_error(stream, &outcome, context.http_request_id, context);
             }
             record_stream_usage(context, &outcome);
         } else if !outcome.committed && !outcome.status.is_success() {
@@ -560,7 +563,7 @@ fn record_stream_usage(context: &MessagesContext<'_, '_>, outcome: &MessagesStre
             .record_business_success(context.http_request_id, "messages_stream", Some(200));
     } else if outcome.status != MessagesStreamStatus::ClientDisconnected {
         let class = match outcome.status {
-            MessagesStreamStatus::UpstreamFirstByteTimeout => {
+            MessagesStreamStatus::RequestDeadline | MessagesStreamStatus::UpstreamFirstByteTimeout => {
                 crate::upstream_fault::FaultClass::Timeout
             }
             MessagesStreamStatus::UpstreamReadError => {
@@ -682,6 +685,7 @@ enum MessagesStreamStatus {
     Ok,
     ClientDisconnected,
     UpstreamFirstByteTimeout,
+    RequestDeadline,
     UpstreamReadError,
     UpstreamEofWithoutEvent,
     UpstreamStreamError,
@@ -692,6 +696,7 @@ impl MessagesStreamStatus {
         match self {
             Self::Ok => "ok",
             Self::ClientDisconnected => "client_disconnected",
+            Self::RequestDeadline => "request_deadline_exceeded",
             Self::UpstreamFirstByteTimeout => "upstream_first_byte_timeout",
             Self::UpstreamReadError => "upstream_read_error",
             Self::UpstreamEofWithoutEvent => "upstream_eof_without_event",
@@ -728,11 +733,14 @@ fn consume_stream(
     let watcher = ClientWatcher::start(stream);
     let reader = StreamReader::start(body);
     let mut state = MessagesSseState::new();
-    let first_data_deadline =
-        (Instant::now() + context.state.config.first_byte_timeout).min(context.deadline);
+    let first_data_deadline=context.dispatch.first_deadline(context.deadline);
     loop {
         if watcher.as_ref().is_some_and(ClientWatcher::disconnected) {
             state.status = MessagesStreamStatus::ClientDisconnected;
+            break;
+        }
+        if context.state.config.desktop_limits.is_some() && Instant::now()>=context.deadline {
+            state.status=MessagesStreamStatus::RequestDeadline;
             break;
         }
         if !state.committed && Instant::now() >= first_data_deadline {
@@ -880,8 +888,10 @@ fn process_event(
 
     if state.committed {
         if write_chunk(stream, &wire).is_err() {
+            context.dispatch.capture_write_failed();
             return EventAction::Stop(MessagesStreamStatus::ClientDisconnected);
         }
+        context.dispatch.capture_stream_event(&wire);
         if substantive {
             state.output.observe(context.started_at);
         }
@@ -944,8 +954,10 @@ fn flush_prelude(
     }
     let staged = std::mem::take(&mut state.staged);
     if write_chunk(stream, &staged).is_err() {
+        context.dispatch.capture_write_failed();
         return false;
     }
+    context.dispatch.capture_stream_event(&staged);
     if std::mem::take(&mut state.staged_has_output) {
         state.output.observe(context.started_at);
     }
@@ -973,12 +985,16 @@ fn commit_headers(
         headers.push(("Access-Control-Allow-Origin".to_string(), origin.clone()));
     }
     headers.push(("Connection".to_string(), "close".to_string()));
-    write_response_head(stream, 200, &headers).is_ok()
+    if write_response_head(stream, 200, &headers).is_err() {
+        context.dispatch.capture_write_failed();
+        return false;
+    }
+    true
 }
 
 fn stream_error_response(outcome: &MessagesStreamOutcome) -> Response {
     let error = match outcome.status {
-        MessagesStreamStatus::UpstreamFirstByteTimeout => GatewayError::upstream_timeout(),
+        MessagesStreamStatus::RequestDeadline | MessagesStreamStatus::UpstreamFirstByteTimeout => GatewayError::upstream_timeout(),
         _ => GatewayError::new(
             502,
             "Upstream compatibility stream failed before any event",
@@ -990,7 +1006,12 @@ fn stream_error_response(outcome: &MessagesStreamOutcome) -> Response {
         .anthropic_response()
 }
 
-fn write_stream_error(stream: &mut TcpStream, outcome: &MessagesStreamOutcome, request_id: &str) {
+fn write_stream_error(
+    stream: &mut TcpStream,
+    outcome: &MessagesStreamOutcome,
+    request_id: &str,
+    context: &MessagesContext<'_, '_>,
+) {
     let (code, message, reason) = match outcome.status {
         MessagesStreamStatus::UpstreamReadError => {
             let name = outcome.exception.unwrap_or("ConnectionError");
@@ -1031,7 +1052,9 @@ fn write_stream_error(stream: &mut TcpStream, outcome: &MessagesStreamOutcome, r
         event.extend_from_slice(&raw);
     }
     event.extend_from_slice(b"\n\n");
-    let _ = write_chunk(stream, &event);
+    if write_chunk(stream, &event).is_err() {
+        context.dispatch.capture_write_failed();
+    }
 }
 
 fn passthrough_response(status: u16, upstream: &UpstreamResponse, raw: Vec<u8>) -> Response {

@@ -25,9 +25,7 @@ use um_desktop::app::pages::Page;
 use um_desktop::app::services::Services;
 use um_desktop::app::{ConsoleApp, RequestPreset};
 use um_desktop::config::{DesktopConfig, RequestResult, TimeRange};
-use um_desktop::gateway::{
-    ControlToken, GatewayState, GatewayStatus, InstancePaths, Ownership,
-};
+use um_desktop::gateway::{ControlToken, GatewayState, GatewayStatus, InstancePaths, Ownership};
 use um_desktop::overview::Probe;
 use um_desktop::recent_issues::LoginRoundsReader;
 
@@ -88,7 +86,10 @@ fn services(dir: &TempDir, credentials: LoadOutcome) -> Arc<Services> {
     Arc::new(Services::new(
         paths,
         None,
-        DesktopConfig::default(),
+        DesktopConfig {
+            intro_dismissed: true,
+            ..Default::default()
+        },
         credentials,
         Arc::new(Mutex::new(status)),
         Arc::new(Mutex::new(None)),
@@ -238,9 +239,18 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
     read(cx, &page);
     render(&mut window);
 
-    assert_eq!(label(&mut window, "overview-status-gateway-value").as_deref(), Some("运行中"));
-    assert_eq!(label(&mut window, "overview-status-auth-value").as_deref(), Some("已登录"));
-    assert_eq!(label(&mut window, "overview-status-upstream-value").as_deref(), Some("可达"));
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("运行中")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("已登录")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-upstream-value").as_deref(),
+        Some("可达")
+    );
     assert_eq!(
         label(&mut window, "overview-address-base").as_deref(),
         Some("http://127.0.0.1:7999")
@@ -250,16 +260,21 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
         Some("http://127.0.0.1:7999/v1")
     );
 
-    let (mut window, page) = open_page(
-        cx,
-        services.clone(),
-        sources(Err("连接被拒绝".into())),
-    );
+    let (mut window, page) = open_page(cx, services.clone(), sources(Err("连接被拒绝".into())));
     read(cx, &page);
     render(&mut window);
-    assert_eq!(label(&mut window, "overview-status-gateway-value").as_deref(), Some("不可用"));
-    assert_eq!(label(&mut window, "overview-status-auth-value").as_deref(), Some("尚未登录"));
-    assert_eq!(label(&mut window, "overview-status-upstream-value").as_deref(), Some("未知"));
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("不可用")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("尚未登录")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-upstream-value").as_deref(),
+        Some("未知")
+    );
     assert!(
         label(&mut window, "overview-status-gateway-detail")
             .unwrap_or_default()
@@ -276,15 +291,192 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
     let (mut window, page) = open_page(cx, services, sources(Ok(missing)));
     read(cx, &page);
     render(&mut window);
-    assert_eq!(label(&mut window, "overview-status-auth-value").as_deref(), Some("尚未登录"));
-    assert_eq!(label(&mut window, "overview-login-dot").as_deref(), Some("尚未登录"));
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("尚未登录")
+    );
+    assert_eq!(
+        label(&mut window, "overview-login-dot").as_deref(),
+        Some("尚未登录")
+    );
     assert!(visible(&mut window, "overview-configure-account"));
 }
 
 #[gpui_kit::test]
-fn the_maintenance_menu_confirms_destructive_actions_and_opens_records(
+fn overview_toolbar_keeps_direct_actions_and_moves_secondary_ones_in_and_out(
     cx: &mut TestAppContext,
 ) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-more");
+    let (mut w, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(json!({"state":"valid"}), json!({}), json!({})))),
+    );
+    render(&mut w);
+    let handle = w.update(|win, _| {
+        assert!(win.try_find("overview-more").is_none());
+        assert!(win.find("overview-maintenance-toggle-button").visible());
+        assert!(win.find("overview-access-config-button").visible());
+        assert_eq!(
+            win.find("copy-service-diagnostic-button").disabled(),
+            Some(true)
+        );
+        win.window_handle()
+    });
+    read(cx, &page);
+    render(&mut w);
+    w.cx.simulate_window_resize(handle, size(px(484.), px(430.)));
+    render(&mut w);
+    w.update(|win, _| {
+        for id in [
+            "overview-address-base-copy-button",
+            "overview-address-v1-copy-button",
+            "copy-service-diagnostic-button",
+            "overview-refresh-button",
+            "overview-more",
+        ] {
+            let b = win.find(id).bounds();
+            assert!(
+                b.right() <= px(484.) && b.bottom() <= px(210.),
+                "{id} {b:?}"
+            );
+        }
+        assert_eq!(win.find("overview-more").label(), Some("更多操作"));
+        assert_eq!(
+            win.find("overview-refresh-button").label(),
+            Some("刷新总览")
+        );
+        assert!(win.try_find("overview-maintenance-toggle-button").is_none());
+        assert!(win.try_find("overview-access-config-button").is_none());
+    });
+    click(&mut w, "overview-more");
+    render(&mut w);
+    assert!(visible(&mut w, "overview-access-config-button"));
+    click(&mut w, "overview-maintenance-toggle-button");
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert!(visible(&mut w, "overview-maintenance-menu"));
+    press(&mut w, "escape");
+    w.cx.run_until_parked();
+    render(&mut w);
+    click(&mut w, "overview-more");
+    render(&mut w);
+    click(&mut w, "overview-access-config-button");
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert!(visible(&mut w, "access-modal"));
+    click(&mut w, "access-modal-close-button");
+    w.cx.run_until_parked();
+    w.cx.simulate_window_resize(handle, size(px(1200.), px(900.)));
+    render(&mut w);
+    w.update(|win, _| {
+        assert!(win.try_find("overview-more").is_none());
+        assert!(win.find("overview-access-config-button").visible());
+        assert!(win.find("overview-maintenance-toggle-button").visible());
+    });
+}
+
+#[gpui_kit::test]
+fn keyboard_hints_reach_the_more_menu_and_enter_opens_it(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-more-keys");
+    let (mut w, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(json!({"state":"valid"}), json!({}), json!({})))),
+    );
+    read(cx, &page);
+    let handle = w.update(|win, _| win.window_handle());
+    w.cx.simulate_window_resize(handle, size(px(540.), px(650.)));
+    w.update(|win, cx| {
+        win.activate_window();
+        win.render_frame(cx);
+        win.render_frame(cx);
+    });
+    for id in [
+        "overview-address-base-copy-button-hint",
+        "overview-address-v1-copy-button-hint",
+        "copy-service-diagnostic-button-hint",
+        "overview-refresh-button-hint",
+        "overview-more-hint",
+    ] {
+        press(&mut w, "tab");
+        w.cx.run_until_parked();
+        render(&mut w);
+        assert!(
+            w.update(|win, _| win.try_find(id).is_some()),
+            "焦点缺少 {id}"
+        );
+    }
+    press(&mut w, "enter");
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert!(visible(&mut w, "overview-access-config-button"));
+    press(&mut w, "escape");
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert!(w.update(|win, _| win.try_find("overview-access-config-button").is_none()));
+}
+
+#[gpui_kit::test]
+fn overview_short_address_copies_the_complete_endpoint_and_diagnostics_follow_refresh(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-copy");
+    let (mut w, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(json!({"state":"valid"}), json!({}), json!({})))),
+    );
+    read(cx, &page);
+    render(&mut w);
+    w.update(|win, cx| {
+        let v1 = win.find("overview-address-v1");
+        assert_eq!(v1.label(), Some("http://127.0.0.1:7999/v1"));
+        assert!(v1.bounds().size.width < win.find("overview-address-base").bounds().size.width);
+        assert!(cx.is_test());
+        win.click("overview-address-v1-copy-button", cx);
+    });
+    render(&mut w);
+    assert_eq!(
+        w.update(|_, cx| cx.read_from_clipboard().and_then(|v| v.text()))
+            .as_deref(),
+        Some("http://127.0.0.1:7999/v1")
+    );
+    assert_eq!(
+        label(&mut w, "overview-address-v1-copy").as_deref(),
+        Some("已复制")
+    );
+    click(&mut w, "copy-service-diagnostic-button");
+    render(&mut w);
+    let diagnostic = w
+        .update(|_, cx| cx.read_from_clipboard().and_then(|v| v.text()))
+        .unwrap();
+    assert!(diagnostic.contains("服务状态") && diagnostic.contains("UM 登录 已登录"));
+    assert_eq!(
+        label(&mut w, "copy-service-diagnostic").as_deref(),
+        Some("已复制")
+    );
+    w.update(|win, cx| {
+        win.click("overview-refresh-button", cx);
+        win.render_frame(cx);
+        assert_eq!(
+            win.find("overview-refresh-button").label(),
+            Some("正在刷新总览")
+        );
+    });
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert_eq!(
+        label(&mut w, "overview-refresh-button").as_deref(),
+        Some("刷新总览")
+    );
+}
+
+#[gpui_kit::test]
+fn the_maintenance_menu_confirms_destructive_actions_and_opens_records(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-maintenance");
     let services = services(&dir, LoadOutcome::Missing);
@@ -324,10 +516,9 @@ fn the_maintenance_menu_confirms_destructive_actions_and_opens_records(
     window.cx.run_until_parked();
     render(&mut window);
     assert!(
-        window
-            .update(|window, _| window
-                .try_find("overview-maintenance-records-panel")
-                .is_some()),
+        window.update(|window, _| window
+            .try_find("overview-maintenance-records-panel")
+            .is_some()),
         "维护记录面板必须能打开"
     );
 }
@@ -365,17 +556,11 @@ fn address_chips_follow_the_current_gateway_port(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn gateway_restart_needs_a_second_click_and_cancels_after_three_seconds(
-    cx: &mut TestAppContext,
-) {
+fn gateway_restart_needs_a_second_click_and_cancels_after_three_seconds(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-restart");
     let services = services(&dir, LoadOutcome::Missing);
-    let (mut window, page) = open_page(
-        cx,
-        services,
-        sources(Err("连接被拒绝".into())),
-    );
+    let (mut window, page) = open_page(cx, services, sources(Err("连接被拒绝".into())));
     read(cx, &page);
     render(&mut window);
 
@@ -400,8 +585,7 @@ fn gateway_restart_needs_a_second_click_and_cancels_after_three_seconds(
     window.cx.run_until_parked();
     render(&mut window);
     assert!(
-        window
-            .update(|window, _| window.try_find("overview-restart-confirm-button").is_none()),
+        window.update(|window, _| window.try_find("overview-restart-confirm-button").is_none()),
         "三秒后确认态必须自动取消"
     );
     assert!(visible(&mut window, "overview-restart-gateway"));
@@ -411,8 +595,7 @@ fn gateway_restart_needs_a_second_click_and_cancels_after_three_seconds(
     click(&mut window, "overview-restart-cancel-button");
     render(&mut window);
     assert!(
-        window
-            .update(|window, _| window.try_find("overview-restart-confirm-button").is_none()),
+        window.update(|window, _| window.try_find("overview-restart-confirm-button").is_none()),
         "取消后恢复原按钮"
     );
 
@@ -454,19 +637,97 @@ fn the_pulse_strip_never_invents_a_zero_for_missing_readings(cx: &mut TestAppCon
     read(cx, &page);
     render(&mut window);
 
-    assert_eq!(label(&mut window, "overview-pulse-inflight").as_deref(), Some("未知"));
-    assert_eq!(label(&mut window, "overview-pulse-first-token").as_deref(), Some("暂无"));
-    assert_eq!(label(&mut window, "overview-pulse-speed").as_deref(), Some("暂无"));
+    assert_eq!(
+        label(&mut window, "overview-pulse-inflight").as_deref(),
+        Some("未知")
+    );
+    assert_eq!(
+        label(&mut window, "overview-pulse-first-token").as_deref(),
+        Some("暂无")
+    );
+    assert_eq!(
+        label(&mut window, "overview-pulse-speed").as_deref(),
+        Some("暂无")
+    );
     assert_eq!(
         label(&mut window, "overview-pulse-recovery").as_deref(),
         Some("等待自动重登")
     );
-    assert!(
-        label(&mut window, "overview-pulse-watch")
-            .unwrap_or_default()
-            .contains("3 轮")
+    assert!(label(&mut window, "overview-pulse-watch")
+        .unwrap_or_default()
+        .contains("3 轮"));
+    assert_eq!(
+        label(&mut window, "overview-pulse-queue").as_deref(),
+        Some("暂无")
     );
-    assert_eq!(label(&mut window, "overview-pulse-queue").as_deref(), Some("暂无"));
+}
+
+#[gpui_kit::test]
+fn pinned_usage_keeps_the_exact_count_and_compares_a_different_hour(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-precise-reading");
+    let mut row = ledger_row(
+        &beijing(noon_ms()),
+        "ok",
+        "fixture-model",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+    row["input_tokens"] = json!(13_828);
+    row["total_tokens"] = json!(13_830);
+    write_ledger(&dir, &[row]);
+    let (mut window, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+    let peak = "overview-chart-line-point-12";
+    window.update(|w, cx| w.hover(peak, cx));
+    render(&mut window);
+    let value = label(&mut window, "overview-chart-readout").unwrap();
+    assert!(value.contains("13,830"), "{value}");
+    click(&mut window, peak);
+    render(&mut window);
+    let pinned = label(&mut window, "overview-chart-pinned").unwrap();
+    assert!(pinned.contains("13,830"));
+    let position = |window: &mut VisualTestContext| {
+        window.update(|w, _| w.find("overview-chart-pinned").bounds().origin)
+    };
+    let fixed = position(&mut window);
+    window.update(|w, _| {
+        assert!(
+            w.try_find("overview-chart-readout").is_none(),
+            "固定值只显示一次"
+        );
+    });
+    window.update(|w, cx| w.hover("overview-chart-line-point-13", cx));
+    render(&mut window);
+    assert_eq!(position(&mut window), fixed, "悬停其他时段不能挪动固定读数");
+    let compare = label(&mut window, "overview-chart-readout").unwrap();
+    assert!(
+        compare.contains("13:00") && compare.contains("Token 0"),
+        "{compare}"
+    );
+    assert_eq!(
+        label(&mut window, "overview-chart-pinned"),
+        Some(pinned.clone())
+    );
+    window.update(|w, cx| w.hover("overview-chart-line-point-11", cx));
+    render(&mut window);
+    assert!(label(&mut window, "overview-chart-readout")
+        .unwrap()
+        .contains("11:00"));
+    click(&mut window, "overview-chart-mode-bar-button");
+    render(&mut window);
+    window.update(|w, cx| w.hover("overview-chart-bucket-13", cx));
+    render(&mut window);
+    assert_eq!(label(&mut window, "overview-chart-readout"), Some(compare));
+    assert_eq!(label(&mut window, "overview-chart-pinned"), Some(pinned));
 }
 
 #[gpui_kit::test]
@@ -493,29 +754,45 @@ fn the_usage_chart_switches_metric_and_mode_and_pins_a_bucket(cx: &mut TestAppCo
     read(cx, &page);
     render(&mut window);
 
+    assert!(visible(&mut window, "overview-chart-line-point-0"));
+    window.update(|w, _| {
+        let chart = w.find("overview-chart").bounds();
+        let first = w.find("overview-chart-line-point-0").bounds();
+        let last = w.find("overview-chart-line-point-23").bounds();
+        assert!((first.center().x - chart.left()).abs() <= px(1.));
+        assert!((last.center().x - chart.right()).abs() <= px(1.));
+        for (tick, label) in [(0, "00:00"), (23, "23:00")] {
+            let id = format!("overview-chart-tick-{tick}");
+            let node = w.find(id);
+            assert_eq!(node.label(), Some(label));
+            let rect = node.bounds();
+            assert!(rect.size.width >= px(39.), "{label} 的刻度空间过小");
+            assert!(rect.left() >= chart.left() - px(1.) && rect.right() <= chart.right() + px(1.));
+        }
+    });
+    click(&mut window, "overview-chart-mode-bar-button");
+    render(&mut window);
     assert!(visible(&mut window, "overview-chart-bucket-0"));
-    assert!(
-        label(&mut window, "overview-chart-readout")
-            .unwrap_or_default()
-            .contains("Token")
-    );
+    assert!(label(&mut window, "overview-chart-readout")
+        .unwrap_or_default()
+        .contains("Token"));
 
     click(&mut window, "overview-chart-metric-requests-button");
     render(&mut window);
-    assert!(
-        label(&mut window, "overview-chart-readout")
-            .unwrap_or_default()
-            .contains("请求")
-    );
+    assert!(label(&mut window, "overview-chart-readout")
+        .unwrap_or_default()
+        .contains("请求"));
 
+    assert_eq!(
+        label(&mut window, "overview-chart-scale").as_deref(),
+        Some("请求，刻度 0、1")
+    );
     click(&mut window, "overview-chart-bucket-0");
     render(&mut window);
     assert!(visible(&mut window, "overview-chart-pinned"));
-    assert!(
-        label(&mut window, "overview-chart-pinned")
-            .unwrap_or_default()
-            .starts_with("已固定")
-    );
+    assert!(label(&mut window, "overview-chart-pinned")
+        .unwrap_or_default()
+        .starts_with("已固定"));
 
     click(&mut window, "overview-chart-mode-line-button");
     render(&mut window);
@@ -544,6 +821,7 @@ fn the_recent_issue_evidence_opens_requests_with_the_preset(cx: &mut TestAppCont
         )],
     );
     let services = services(&dir, LoadOutcome::Missing);
+    services.set_port(0);
     let (mut window, app) = open_console(cx, services);
     window.cx.run_until_parked();
     window.update(|_, cx| app.update(cx, |app, cx| app.refresh_overview_at(noon_ms(), cx)));
@@ -562,6 +840,19 @@ fn the_recent_issue_evidence_opens_requests_with_the_preset(cx: &mut TestAppCont
             range: TimeRange::Today,
         })
     );
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(visible(&mut window, "requests-drawer"));
+    click(&mut window, "request-related-logs");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(window.update(|_, cx| app.read(cx).page()), Page::Logs);
+    window.update(|w, cx| w.press("alt-left", cx));
+    render(&mut window);
+    assert!(visible(&mut window, "requests-drawer"));
+    click(&mut window, "evidence-back");
+    render(&mut window);
+    assert_eq!(window.update(|_, cx| app.read(cx).page()), Page::Overview);
 }
 
 #[gpui_kit::test]
@@ -595,6 +886,7 @@ fn the_upstream_fault_rows_open_requests_with_the_failed_preset(cx: &mut TestApp
         .to_string(),
     )
     .expect("write fault record");
+    services.set_port(0);
     let (mut window, app) = open_console(cx, services);
     window.cx.run_until_parked();
     window.update(|_, cx| app.update(cx, |app, cx| app.refresh_overview_at(noon_ms(), cx)));
@@ -611,6 +903,7 @@ fn the_upstream_fault_rows_open_requests_with_the_failed_preset(cx: &mut TestApp
 
     assert!(visible(&mut window, "overview-fault-active-diagnose"));
     assert!(visible(&mut window, "overview-fault-diagnose-0"));
+    let original = window.update(|w, _| w.find("overview-fault-diagnose-0").bounds().top());
     click(&mut window, "overview-fault-diagnose-0");
     render(&mut window);
 
@@ -621,6 +914,13 @@ fn the_upstream_fault_rows_open_requests_with_the_failed_preset(cx: &mut TestApp
             result: RequestResult::Failed,
             range: TimeRange::Today,
         })
+    );
+    window.update(|w, cx| w.press("alt-left", cx));
+    render(&mut window);
+    assert_eq!(window.update(|_, cx| app.read(cx).page()), Page::Overview);
+    assert_eq!(
+        window.update(|w, _| w.find("overview-fault-diagnose-0").bounds().top()),
+        original
     );
 }
 
@@ -649,7 +949,538 @@ fn the_first_read_shows_skeletons_instead_of_a_full_page_spinner(cx: &mut TestAp
 
     read(cx, &page);
     render(&mut window);
-    assert!(
-        window.update(|window, _| window.try_find("overview-status-gateway-skeleton").is_none())
+    assert!(window.update(|window, _| window
+        .try_find("overview-status-gateway-skeleton")
+        .is_none()));
+}
+
+#[gpui_kit::test]
+fn usage_metrics_stack_without_success_in_a_narrow_window(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-metric-pairs");
+    let (mut window, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
     );
+    read(cx, &page);
+    render(&mut window);
+    let handle = window.update(|w, _| {
+        assert_eq!(
+            w.find("usage-requests").bounds().top(),
+            w.find("usage-output").bounds().top()
+        );
+        w.window_handle()
+    });
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(436.), px(1900.)));
+    render(&mut window);
+    window.update(|w, _| {
+        let requests = w.find("usage-requests").bounds();
+        assert!(w.try_find("usage-success").is_none());
+        let input = w.find("usage-input").bounds();
+        let output = w.find("usage-output").bounds();
+        assert!(input.top() >= requests.bottom());
+        assert!(output.top() >= input.bottom());
+    });
+}
+
+#[gpui_kit::test]
+fn zoomed_trend_readout_precedes_the_ring_and_five_model_rows_fit(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("zoomed-legend");
+    let rows: Vec<_> = (1..=5)
+        .map(|i| {
+            ledger_row(
+                &beijing(noon_ms()),
+                "ok",
+                &format!("model-{i}"),
+                &format!("{i:032x}"),
+            )
+        })
+        .collect();
+    write_ledger(&dir, &rows);
+    let (mut window, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+    );
+    let handle = window.update(|w, cx| {
+        let mut config = DesktopConfig::default();
+        config.settings.zoom = um_desktop::config::Zoom::new(150).unwrap();
+        config.settings.compact = true;
+        um_desktop::app::theme::apply_metrics(&config, w, cx);
+        w.window_handle()
+    });
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(456.), px(2600.)));
+    read(cx, &page);
+    render(&mut window);
+    window.update(|w, _| {
+        let plot = w.find("overview-chart").bounds();
+        let label = w.find("overview-chart-readout").bounds();
+        let first = w.find("usage-share-0").bounds();
+        assert!(
+            label.top() >= plot.bottom() && label.bottom() < first.top(),
+            "窄窗读数应紧随趋势图，不能隔着模型图例：{plot:?} {label:?} {first:?}"
+        );
+        let legend = w.find("usage-models").bounds();
+        let last = w.find("usage-share-4").bounds();
+        assert!(
+            last.bottom() <= legend.bottom() + px(1.),
+            "第五个模型被截断：{last:?} {legend:?}"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn usage_scope_tracks_yesterday_and_excludes_cancelled(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("usage-scope");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let now = noon_ms();
+    write_ledger(
+        &dir,
+        &[
+            ledger_row(&beijing(now), "ok", "today", &format!("{:032x}", 1)),
+            ledger_row(
+                &beijing(now),
+                "upstream_unavailable",
+                "today",
+                &format!("{:032x}", 2),
+            ),
+            ledger_row(&beijing(now), "cancelled", "today", &format!("{:032x}", 3)),
+            ledger_row(
+                &beijing(now - 86400000),
+                "ok",
+                "older",
+                &format!("{:032x}", 4),
+            ),
+        ],
+    );
+    let (mut window, page) = open_page(
+        cx,
+        svc.clone(),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+    window.update(|w, _| assert!(w.try_find("usage-success").is_none()));
+    assert_eq!(label(&mut window, "usage-requests").as_deref(), Some("3"));
+    let detail = label(&mut window, "usage-performance").unwrap();
+    assert!(detail.contains("平均首字") && !detail.contains("结果未知"));
+    click(&mut window, "usage-range-yesterday");
+    window.cx.run_until_parked();
+    render(&mut window);
+    window.update(|w, _| assert!(w.try_find("usage-success").is_none()));
+    assert_eq!(label(&mut window, "usage-requests").as_deref(), Some("1"));
+    assert!(label(&mut window, "usage-share-0")
+        .unwrap()
+        .contains("older"));
+    assert_eq!(
+        svc.config_snapshot().settings.usage_range.key(),
+        "yesterday"
+    );
+    write_ledger(
+        &dir,
+        &[ledger_row(
+            &beijing(now),
+            "unknown",
+            "today",
+            &format!("{:032x}", 5),
+        )],
+    );
+    click(&mut window, "usage-range-today");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(label(&mut window, "usage-performance")
+        .unwrap()
+        .contains("结果未知 1 条"));
+}
+
+#[gpui_kit::test]
+fn test_usage_filters_summary_and_model_legend(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("model-share");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let mut rows = Vec::new();
+    for (i, source) in ["daily", "speed_test", "context_probe", "unknown"]
+        .iter()
+        .enumerate()
+    {
+        let mut row = ledger_row(&beijing(noon_ms()), "ok", source, &format!("{i:032x}"));
+        if i < 3 {
+            row["request_source"] = json!(source);
+        }
+        rows.push(row);
+    }
+    write_ledger(&dir, &rows);
+    let (mut w, page) = open_page(
+        cx,
+        svc.clone(),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut w);
+    for (button, count) in [
+        ("usage-source-test", "2"),
+        ("usage-source-daily", "1"),
+        ("usage-source-all", "4"),
+    ] {
+        click(&mut w, button);
+        w.cx.run_until_parked();
+        render(&mut w);
+        assert_eq!(label(&mut w, "usage-requests").as_deref(), Some(count));
+        assert!(window_missing(&mut w, count));
+    }
+    fn window_missing(w: &mut VisualTestContext, count: &str) -> bool {
+        w.update(|window, _| window.try_find(format!("usage-share-{count}")).is_none())
+    }
+}
+
+#[gpui_kit::test]
+fn activity_uses_current_gateway_not_daily_averages(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("gateway-activity");
+    let services = services(&dir, LoadOutcome::Missing);
+    let mut h = health(
+        json!({"state":"valid"}),
+        json!({"state":"idle"}),
+        json!({"rounds":3}),
+    );
+    h["activity"] = json!({"in_flight":4,"queued":2,"first_token_ms":123,"output_per_second":45.7});
+    let (mut w, page) = open_page(cx, services, sources(Ok(h)));
+    read(cx, &page);
+    render(&mut w);
+    for (id, value) in [
+        ("overview-pulse-inflight", "4"),
+        ("overview-pulse-queue", "2"),
+        ("overview-pulse-first-token", "123 ms"),
+        ("overview-pulse-speed", "45.7 Token/秒"),
+    ] {
+        assert_eq!(label(&mut w, id).as_deref(), Some(value));
+    }
+    assert_eq!(
+        label(&mut w, "overview-pulse-card").as_deref(),
+        Some("实时状态")
+    );
+    click(&mut w, "overview-pulse-help");
+    assert!(label(&mut w, "overview-pulse-help-text")
+        .unwrap()
+        .contains("首字等待"));
+    w.update(|w, _| assert!(w.try_find("overview-pulse-watch").is_none()));
+}
+
+#[gpui_kit::test]
+fn log_link_uses_exact_request_and_returns_to_live_tab(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-to-request");
+    let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let svc = services(&dir, LoadOutcome::Missing);
+    svc.set_port(0);
+    write_ledger(
+        &dir,
+        &[ledger_row(&beijing(noon_ms()), "ok", "fixture-model", id)],
+    );
+    std::fs::write(
+        &svc.paths.service_log,
+        format!(
+            "{}\n",
+            json!({"request_id":id,"event":"request_summary","final":"ok"})
+        ),
+    )
+    .unwrap();
+    let (mut win, app) = open_console(cx, svc);
+    win.cx.run_until_parked();
+    render(&mut win);
+    click(&mut win, "nav-logs");
+    render(&mut win);
+    click(&mut win, "log-request-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    win.cx.run_until_parked();
+    render(&mut win);
+    assert!(visible(&mut win, "requests-drawer"));
+    click(&mut win, "evidence-back");
+    render(&mut win);
+    assert_eq!(win.update(|_, cx| app.read(cx).page()), Page::Logs);
+    assert!(visible(&mut win, "page-logs-live"));
+}
+
+#[gpui_kit::test]
+fn removed_request_never_opens_an_unrelated_drawer(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("missing-request");
+    let svc = services(&dir, LoadOutcome::Missing);
+    svc.set_port(0);
+    write_ledger(
+        &dir,
+        &[ledger_row(
+            &beijing(noon_ms()),
+            "ok",
+            "other",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        )],
+    );
+    std::fs::write(
+        &svc.paths.service_log,
+        "{\"event\":\"no_id\"}\n{\"request_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n",
+    )
+    .unwrap();
+    let (mut win, app) = open_console(cx, svc);
+    win.cx.run_until_parked();
+    render(&mut win);
+    click(&mut win, "nav-logs");
+    render(&mut win);
+    win.update(|w, _| assert!(w.try_find("log-request-").is_none()));
+    click(&mut win, "log-request-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    win.cx.run_until_parked();
+    render(&mut win);
+    assert!(label(&mut win, "requests-notice")
+        .unwrap()
+        .contains("未找到"));
+    win.update(|w, _| assert!(w.try_find("requests-drawer").is_none()));
+    click(&mut win, "evidence-back");
+    render(&mut win);
+    assert_eq!(win.update(|_, cx| app.read(cx).page()), Page::Logs);
+}
+
+#[gpui_kit::test]
+fn recent_issues_use_the_models_page_read_result(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-model-issues");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.set_port(0);
+    services.gateway.lock().unwrap().state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    let (mut window, _app) = open_console(cx, services);
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    // 隔离实例没有管理令牌，模型页会给出实际的读取错误。
+    let status = label(&mut window, "overview-issues-status").unwrap();
+    assert!(status.contains("上下文探测读取失败"), "{status}");
+    assert!(!status.contains("目录/测试读取失败") && !status.contains("尚未读取"));
+}
+
+#[gpui_kit::test]
+fn unpin_button_stays_stable_on_hover_and_clears_via_toggle_button_or_escape(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-unpin");
+    write_ledger(
+        &dir,
+        &[ledger_row(
+            &beijing(noon_ms()),
+            "ok",
+            "gpt-test",
+            &format!("{:032x}", 1),
+        )],
+    );
+    let (mut window, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+
+    let peak = "overview-chart-line-point-12";
+    click(&mut window, peak);
+    render(&mut window);
+    let pinned_pos = window.update(|w, _| w.find("overview-chart-pinned").bounds().origin);
+    let unpin_pos = window.update(|w, _| w.find("usage-unpin").bounds().origin);
+
+    window.update(|w, cx| w.hover("overview-chart-line-point-13", cx));
+    render(&mut window);
+    window.update(|w, _| {
+        assert_eq!(
+            w.find("overview-chart-pinned").bounds().origin,
+            pinned_pos,
+            "悬停对比时固定读数不应位移"
+        );
+        assert_eq!(
+            w.find("usage-unpin").bounds().origin,
+            unpin_pos,
+            "悬停对比时取消固定按钮不应跳动"
+        );
+    });
+
+    // 再次点击同一时段取消固定
+    click(&mut window, peak);
+    render(&mut window);
+    window.update(|w, _| {
+        assert!(w.try_find("overview-chart-pinned").is_none());
+        assert!(w.try_find("usage-unpin").is_none());
+    });
+
+    // 再次固定并通过按钮取消
+    click(&mut window, peak);
+    render(&mut window);
+    assert!(visible(&mut window, "usage-unpin"));
+    click(&mut window, "usage-unpin");
+    render(&mut window);
+    window.update(|w, _| {
+        assert!(w.try_find("overview-chart-pinned").is_none());
+        assert!(w.try_find("usage-unpin").is_none());
+    });
+
+    // 再次固定，将焦点移到柱状/折线切换按钮后按 Esc 仍能取消固定
+    click(&mut window, peak);
+    render(&mut window);
+    click(&mut window, "overview-chart-mode-bar-button");
+    render(&mut window);
+    assert!(visible(&mut window, "overview-chart-pinned"));
+    window.simulate_keystrokes("escape");
+    render(&mut window);
+    window.update(|w, _| {
+        assert!(
+            w.try_find("overview-chart-pinned").is_none(),
+            "焦点移出图表后按 Esc 也应取消固定"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn line_chart_keeps_grid_and_blocks_pinning_missing_samples(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-missing-samples");
+    let mut missing = ledger_row(
+        &beijing(noon_ms()),
+        "unknown",
+        "gpt-test",
+        &format!("{:032x}", 1),
+    );
+    missing["input_tokens"] = Value::Null;
+    missing["output_tokens"] = Value::Null;
+    missing["total_tokens"] = Value::Null;
+    missing["usage_source"] = json!("missing");
+    write_ledger(&dir, &[missing]);
+    let (mut window, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+
+    assert!(
+        visible(&mut window, "overview-chart-line-grid"),
+        "即使存在缺失样本，折线图也应保留完整背景网格线"
+    );
+    let missing_interval = "overview-chart-interval-12";
+    window.update(|w, cx| w.hover(missing_interval, cx));
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "overview-chart-readout").as_deref(),
+        Some("12:00 · 暂无数据")
+    );
+    click(&mut window, missing_interval);
+    render(&mut window);
+    window.update(|w, _| {
+        assert!(
+            w.try_find("overview-chart-pinned").is_none(),
+            "缺失样本不应被固定"
+        );
+    });
+    // 切换指标到请求数（该桶有 1 条请求），再切回 Token（该桶无 Token 样本）时不应残留隐藏固定态
+    click(&mut window, "overview-chart-metric-requests-button");
+    render(&mut window);
+    click(&mut window, missing_interval);
+    render(&mut window);
+    assert!(visible(&mut window, "overview-chart-pinned"));
+    click(&mut window, "overview-chart-metric-tokens-button");
+    render(&mut window);
+    window.update(|w, _| {
+        assert!(w.try_find("overview-chart-pinned").is_none());
+        assert!(w.try_find("usage-unpin").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn model_share_hides_merged_note_when_tail_models_are_hidden_and_restores_all(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-model-merge");
+    let mut rows = Vec::new();
+    let mut seq = 1u64;
+    for model_idx in 1..=10 {
+        // 保持排序稳定：模型 1 请求最多，模型 9/10 请求最少
+        let count = 11 - model_idx;
+        for _ in 0..count {
+            rows.push(ledger_row(
+                &beijing(noon_ms()),
+                "ok",
+                &format!("model-{model_idx:02}"),
+                &format!("{seq:032x}"),
+            ));
+            seq += 1;
+        }
+    }
+    write_ledger(&dir, &rows);
+    let (mut window, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+    assert!(visible(&mut window, "usage-models-merged-note"));
+    window.update(|w, _| assert!(w.try_find("usage-restore-models").is_none()));
+
+    window.update(|w, cx| {
+        w.scroll(
+            "usage-models",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-240.))),
+            cx,
+        );
+    });
+    render(&mut window);
+    click(&mut window, "usage-share-8");
+    render(&mut window);
+    click(&mut window, "usage-share-9");
+    render(&mut window);
+    window.update(|w, _| {
+        assert!(
+            w.try_find("usage-models-merged-note").is_none(),
+            "其余模型全部隐藏后不应继续提示灰色合并扇区"
+        );
+    });
+    assert!(visible(&mut window, "usage-restore-models"));
+
+    click(&mut window, "usage-restore-models");
+    render(&mut window);
+    assert!(visible(&mut window, "usage-models-merged-note"));
+    window.update(|w, _| assert!(w.try_find("usage-restore-models").is_none()));
 }

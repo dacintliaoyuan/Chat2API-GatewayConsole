@@ -237,6 +237,7 @@ impl AccessModal {
                         snippet.body.clone(),
                         cx,
                     )
+                    .named(format!("复制 {} 配置", snippet.title))
                 })
             })
             .collect();
@@ -291,7 +292,26 @@ impl AccessModal {
         let modal = cx.entity();
         window.open_dialog(cx, move |dialog, _, _| {
             dialog
-                .title("客户端接入配置")
+                .title(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .child("客户端接入配置")
+                        .child(
+                            div()
+                                .id("access-modal-close")
+                                .test_support()
+                                .aria_label("关闭")
+                                .child(
+                                    super::icon_button(
+                                        "access-modal-close-button",
+                                        gpui_kit::component::IconName::Close,
+                                        "关闭接入配置",
+                                    )
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                                ),
+                        ),
+                )
                 .width(px(680.))
                 .close_button(false)
                 .child(modal.clone())
@@ -425,7 +445,14 @@ impl Render for AccessModal {
                             .justify_between()
                             .gap_2()
                             .child(div().text_sm().font_semibold().child(snippet.title))
-                            .child(div().text_xs().text_color(muted).child(snippet.language)),
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        div().text_xs().text_color(muted).child(snippet.language),
+                                    )
+                                    .children(copy),
+                            ),
                     )
                     .child(
                         div()
@@ -435,10 +462,7 @@ impl Render for AccessModal {
                             .font_family(mono.clone())
                             .text_xs()
                             .child(snippet.body.clone()),
-                    )
-                    .when_some(copy, |this, copy| {
-                        this.child(h_flex().justify_end().child(copy))
-                    }),
+                    ),
             );
         }
 
@@ -448,32 +472,25 @@ impl Render for AccessModal {
             .aria_label("客户端接入配置")
             .w_full()
             .min_w_0()
-            .gap_4()
-            .child(div().text_sm().text_color(muted).child(
-                "以下片段按当前网关地址生成，只读复制；不会读取或修改任何外部客户端配置文件。",
-            ))
+            .gap_2()
             .child(
-                div()
-                    .id("access-modal-address")
-                    .test_support()
-                    .aria_label(base.clone())
-                    .font_family(mono.clone())
-                    .text_sm()
-                    .child(base),
-            )
-            .child(
-                div()
-                    .id("access-modal-snippets-scroll")
-                    .max_h(px(380.))
-                    .overflow_y_scroll()
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
                     .child(
-                        v_flex()
-                            .id("access-modal-snippets")
+                        div()
+                            .id("access-modal-address")
                             .test_support()
-                            .aria_label("配置片段")
-                            .gap_3()
-                            .children(snippet_rows),
-                    ),
+                            .aria_label(base.clone())
+                            .font_family(mono.clone())
+                            .text_sm()
+                            .child(base),
+                    )
+                    .child(super::info_button(
+                        "access-address-info",
+                        "接入配置说明",
+                        "片段按当前网关地址生成。复制不会读取或修改其他客户端的配置文件。",
+                    )),
             )
             .child(
                 h_flex()
@@ -493,30 +510,32 @@ impl Render for AccessModal {
                                     .on_click(cx.listener(|this, _, _, cx| this.run_probe(cx))),
                             ),
                     )
+                    .when(!matches!(self.probe_state, ProbeState::Idle), |row| {
+                        row.child(
+                            div()
+                                .id("access-modal-probe-status")
+                                .test_support()
+                                .aria_label(probe_text.clone())
+                                .text_sm()
+                                .text_color(probe_tone)
+                                .child(probe_text),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("access-modal-snippets-scroll")
+                    .when(self.inline, |snippets| {
+                        snippets.max_h(px(380.)).overflow_y_scroll()
+                    })
                     .child(
-                        div()
-                            .id("access-modal-probe-status")
+                        v_flex()
+                            .id("access-modal-snippets")
                             .test_support()
-                            .aria_label(probe_text.clone())
-                            .text_sm()
-                            .text_color(probe_tone)
-                            .child(probe_text),
+                            .aria_label("配置片段")
+                            .gap_3()
+                            .children(snippet_rows),
                     ),
             )
-            .when(!self.inline, |this| {
-                this.child(
-                    h_flex().justify_end().child(
-                        div()
-                            .id("access-modal-close")
-                            .test_support()
-                            .aria_label("关闭")
-                            .child(
-                                Button::new("access-modal-close-button")
-                                    .label("关闭")
-                                    .on_click(|_, window, cx| window.close_dialog(cx)),
-                            ),
-                    ),
-                )
-            })
     }
 }

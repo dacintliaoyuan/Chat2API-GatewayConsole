@@ -310,6 +310,10 @@ pub struct Event {
     /// Time from request start to the first streamed byte, as written by the
     /// desktop gateway. Old rows and non-stream requests leave it absent.
     pub first_token_ms: Option<i64>,
+    pub stream: Option<bool>,
+    pub request_source:Option<String>,
+    pub desktop_retained: Option<String>,
+    pub desktop_trace: Vec<(i64, String)>,
     pub status: Option<Value>,
     pub cache_tokens: Option<i64>,
     pub reasoning_tokens: Option<i64>,
@@ -400,6 +404,17 @@ fn event_from_record(record: &Map<String, Value>) -> Event {
         duration_ms,
         duration_state,
         first_token_ms: first_int(record, &["first_token_ms"]),
+        stream: record.get("stream").and_then(Value::as_bool),
+        request_source:record.get("request_source").and_then(Value::as_str).map(str::to_owned),
+        desktop_retained: record
+            .get("desktop_retained")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        desktop_trace: record.get("desktop_trace")
+            .and_then(Value::as_array)
+            .into_iter().flatten()
+            .filter_map(|item| Some((item["at"].as_i64()?, item["event"].as_str()?.to_owned())))
+            .collect(),
         status: record.get("status").cloned(),
         cache_tokens: first_int(record, &["cached_input_tokens", "cache_tokens"]),
         reasoning_tokens: first_int(record, &["reasoning_tokens"]),
@@ -1063,6 +1078,8 @@ fn cache_hit_rate_reading(events: &[&Event]) -> Reading {
 /// One summary block over every request matching the current filters, not just
 /// the visible page.
 fn requests_summary(filtered: &[&Event]) -> Value {
+    let durations:Vec<_>=filtered.iter().filter_map(|e|e.duration_ms.filter(|ms|*ms>0)).collect();
+    let average=(!durations.is_empty()).then(||(durations.iter().map(|v|*v as f64).sum::<f64>()/durations.len() as f64).round() as i64);
     let input = sum_readings(
         &filtered
             .iter()
@@ -1088,7 +1105,9 @@ fn requests_summary(filtered: &[&Event]) -> Value {
             "failed": failed.to_json(),
             "counts": counts,
         },
-        "cache": {"hitRate": cache_hit_rate_reading(filtered).to_json()},
+        "averageDurationMs":average,"durationSamples":durations.len(),
+        "cache": {"hitRate": cache_hit_rate_reading(filtered).to_json(),
+            "read":sum_readings(&filtered.iter().map(|e| cache_reading(e)).collect::<Vec<_>>()).to_json()},
         "speed": speed_payload(filtered, "所选时间没有请求"),
         "firstTokenMs": first_token_reading(filtered).to_json(),
     })
@@ -1333,7 +1352,8 @@ fn reading_from_json(value: &Value) -> Reading {
 }
 
 pub fn um_today(ledger: &Path, now_ms: f64) -> Value {
-    let read = read_ledger(ledger);
+    let mut read = read_ledger(ledger);
+    read.events.retain(Event::visible_in_usage);
     let (status, note) = ledger_status(&read);
     let day = window_day_keys(1, now_ms).first().cloned().unwrap_or_default();
     let start = day_start_ms(&day).unwrap_or(now_ms);
@@ -1543,13 +1563,58 @@ fn empty_trend(
 /// console. Today and the rolling 24h window use Beijing hours, the other
 /// periods use calendar days. `all` starts at the earliest dated event so the
 /// bucket count stays proportional to the ledger instead of reaching 1970.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum RequestSource {
+    #[default]
+    All,
+    Daily,
+    Test,
+}
+
+impl RequestSource {
+    pub const CHOICES:[(Self,&'static str,&'static str);3]=[
+        (Self::All,"all","全部用量"),(Self::Daily,"daily","日常调用"),(Self::Test,"test","测试用量")
+    ];
+    fn read_usage(self,path:&Path)->LedgerRead {
+        let mut read=self.read(path);
+        read.events.retain(Event::visible_in_usage);
+        read
+    }
+    fn read_requests(self,path:&Path)->LedgerRead {
+        let mut read=self.read(path);
+        read.events.retain(Event::visible_in_requests);
+        read
+    }
+    fn read(self,path:&Path)->LedgerRead {
+        let mut read=read_ledger(path);
+        read.events.retain(|e|match self{
+            Self::All=>true,
+            Self::Daily=>e.request_source.as_deref()==Some("daily"),
+            Self::Test=>matches!(e.request_source.as_deref(),Some("speed_test"|"context_probe")),
+        });
+        read
+    }
+}
+
+impl Event {
+    fn visible_in_usage(&self)->bool {
+        self.desktop_retained.as_deref()!=Some("requests")
+    }
+    fn visible_in_requests(&self)->bool {
+        self.desktop_retained.as_deref()!=Some("usage")
+    }
+}
+
 pub fn desktop_trend(ledger: &Path, range: &str, now_ms: f64) -> Result<Value, UmQueryError> {
+    scoped_trend(ledger,range,now_ms,RequestSource::All)
+}
+pub fn scoped_trend(ledger:&Path,range:&str,now_ms:f64,source:RequestSource)->Result<Value,UmQueryError>{
     if !matches!(range, "today" | "24h" | "7d" | "30d" | "all") || !now_ms.is_finite() {
         return Err(UmQueryError(
             "invalid desktop usage range or time".to_string(),
         ));
     }
-    let read = read_ledger(ledger);
+    let read = source.read_usage(ledger);
     let (status, note) = ledger_status(&read);
     let hourly = range == "today" || range == "24h";
     let step = if hourly { 3_600_000.0 } else { 86_400_000.0 };
@@ -1628,7 +1693,8 @@ pub fn um_trend(ledger: &Path, range: &str, now_ms: f64) -> Result<Value, UmQuer
             UM_TREND_RANGES.join(", ")
         )));
     }
-    let read = read_ledger(ledger);
+    let mut read = read_ledger(ledger);
+    read.events.retain(Event::visible_in_usage);
     let (status, note) = ledger_status(&read);
     let days = window_day_keys(
         match range {
@@ -1992,6 +2058,9 @@ fn request_row(event: &Event, key: String, retries: &[&Event]) -> Value {
         "output": output_reading.to_json(),
         "cacheRead": cache_reading.to_json(),
         "reasoning": reasoning_reading.to_json(),
+        "stream":event.stream,
+        "requestSource":event.request_source,
+        "timeline":event.desktop_trace,
         "durationMs": duration_reading.to_json(),
         "firstTokenMs": first_token_reading.to_json(),
         "speed": speed_reading.to_json(),
@@ -2105,7 +2174,7 @@ pub fn um_requests(
     limit: i64,
     now_ms: f64,
 ) -> Result<Value, UmQueryError> {
-    read_request_page(ledger, window, model, result, search, cursor, limit, now_ms, false)
+    read_request_page(ledger, window, model, result, search, cursor, limit, now_ms, false, RequestSource::All)
 }
 
 /// Desktop summary and charts cover the filtered window across all pages.
@@ -2119,7 +2188,13 @@ pub fn desktop_requests(
     limit: i64,
     now_ms: f64,
 ) -> Result<Value, UmQueryError> {
-    read_request_page(ledger, window, model, result, search, cursor, limit, now_ms, true)
+    read_request_page(ledger, window, model, result, search, cursor, limit, now_ms, true, RequestSource::All)
+}
+
+pub fn scoped_requests(
+    ledger:&Path,window:&str,model:Option<&str>,result:&str,search:&str,cursor:Option<&str>,limit:i64,now_ms:f64,source:RequestSource,
+)->Result<Value,UmQueryError>{
+    read_request_page(ledger,window,model,result,search,cursor,limit,now_ms,true,source)
 }
 
 fn read_request_page(
@@ -2132,6 +2207,7 @@ fn read_request_page(
     limit: i64,
     now_ms: f64,
     desktop_analytics: bool,
+    source: RequestSource,
 ) -> Result<Value, UmQueryError> {
     if !UM_WINDOWS.contains(&window) {
         return Err(UmQueryError(format!(
@@ -2139,7 +2215,8 @@ fn read_request_page(
             UM_WINDOWS.join(", ")
         )));
     }
-    if result != "all" && !UM_RESULTS.contains(&result) {
+    let retried = desktop_analytics && result == "retried";
+    if !retried && result != "all" && !UM_RESULTS.contains(&result) {
         return Err(UmQueryError(format!(
             "invalid result {result:?}: expected all or one of {}",
             UM_RESULTS.join(", ")
@@ -2148,7 +2225,16 @@ fn read_request_page(
     let search: String = search.chars().take(UM_MAX_SEARCH_CHARS).collect();
     let limit = limit.clamp(1, UM_MAX_PAGE);
     let cursor_at_key = cursor.map(decode_cursor).transpose()?;
-    let read = read_ledger(ledger);
+    let mut read = source.read_requests(ledger);
+    if desktop_analytics {
+        // 与 token_reading 一致，none 行的 0 是占位值。桌面汇总、图表和单条
+        // 请求共用这份读视图。保留耗时和请求数，有输出读数才参与速度计算。
+        for event in &mut read.events {
+            if event.usage_source.as_deref() == Some("none") {
+                event.output_tokens = None;
+            }
+        }
+    }
     let (status, note) = ledger_status(&read);
     let (start, end, label) = window_bounds(window, now_ms)?;
     let scope = if window == "all" {
@@ -2230,7 +2316,7 @@ fn read_request_page(
         if model.is_some_and(|model| event.model != model) {
             continue;
         }
-        if result != "all" && row_result != result {
+        if !retried && result != "all" && row_result != result {
             continue;
         }
         let event_request_id = valid_request_id(event.request_id.as_deref());
@@ -2239,6 +2325,11 @@ fn read_request_page(
             .and_then(|id| retry_map.get(id))
             .cloned()
             .unwrap_or_default();
+        if retried && attached.is_empty()
+            && !event.desktop_trace.iter().any(|(_, stage)| stage == "retry")
+        {
+            continue;
+        }
         if !search.is_empty() {
             let haystack = format!(
                 "{} {} {} {}",

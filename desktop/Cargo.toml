@@ -17,17 +17,23 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+async-channel = "2.5"
+um-gateway = { path = "../rust/crates/gateway" }
+tempfile = "3"
 chrono = "0.4"
 getrandom = "0.2"
 gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 um-console = { path = "../rust/crates/console" }
 ureq = { version = "2.12", features = ["json"] }
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",

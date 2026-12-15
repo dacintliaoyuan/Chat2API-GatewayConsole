@@ -507,8 +507,9 @@ pub enum StatusAction {
 
 /// Apply the retry matrix and the #63 re-authentication trigger to one non-200
 /// upstream response.
-pub fn handle_non_success(
+pub(crate) fn handle_non_success(
     state: &AppState,
+    dispatch: &crate::server::ModelDispatch<'_>,
     retry_state: &mut RetryState,
     last: &mut LastAttempt,
     mut response: UpstreamResponse,
@@ -557,6 +558,7 @@ pub fn handle_non_success(
                 // 旧请求的拒绝晚于凭据轮换时，下一次发送重新读取当前凭据。
                 return StatusAction::Retry;
             }
+            dispatch.mark("reauth");
             return match state
                 .reauth
                 .trigger(ReauthTrigger::BusinessRequest, budget, deadline)

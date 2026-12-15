@@ -9,10 +9,10 @@ use crate::config::{
 };
 use crate::overview::Tone;
 
-/// Expanded rail width, kept in step with the old Slint shell (#148).
-pub const SIDEBAR_EXPANDED_WIDTH: f32 = 196.;
-/// Icon-only rail width, kept in step with the old Slint shell (#148).
-pub const SIDEBAR_ICON_WIDTH: f32 = 84.;
+/// Expanded rail width.
+pub const SIDEBAR_EXPANDED_WIDTH: f32 = 180.;
+/// Icon-only rail width.
+pub const SIDEBAR_ICON_WIDTH: f32 = 56.;
 /// Below this width the rail always uses icons only.
 pub const SIDEBAR_COLLAPSE_WIDTH: f32 = 800.;
 
@@ -64,6 +64,26 @@ pub fn nav_selected_surface(theme: &Theme) -> Hsla {
 /// Indicator bar color on the left of the active sidebar item.
 pub fn nav_indicator_color(theme: &Theme) -> Hsla {
     theme.primary
+}
+
+/// Eight-slot model share palette anchored on the active theme's five chart
+/// slots, with three light/dark-adapted extensions kept in this single module.
+pub fn chart_palette(theme: &Theme) -> [Hsla; 8] {
+    let extra = if theme.is_dark() {
+        [hex(0xa799ee), hex(0x2dd4bf), hex(0xe58a62)]
+    } else {
+        [hex(0x7d6bd1), hex(0x0f8a85), hex(0xc26840)]
+    };
+    [
+        theme.chart_1,
+        theme.chart_2,
+        theme.chart_3,
+        theme.chart_4,
+        theme.chart_5,
+        extra[0],
+        extra[1],
+        extra[2],
+    ]
 }
 
 /// The saved appearance choices the shell consumes.
@@ -140,6 +160,8 @@ pub fn shell_surface(config: &DesktopConfig, cx: &App) -> Hsla {
 pub fn apply_palette(cx: &mut App) {
     let dark = Theme::global(cx).is_dark();
     Theme::update(cx, |theme| {
+        // Use GPUI's single edge for focus. The outer halo is clipped in scrolled cards.
+        theme.focus_ring = false;
         if dark {
             // Deep charcoal canvas + subtly lifted slate cards (Argus dark).
             theme.background = hex(0x1c1d20);
@@ -148,7 +170,7 @@ pub fn apply_palette(cx: &mut App) {
             theme.muted_foreground = hex(0x9aa1ad);
             theme.border = hex_rgba(0xffffff, 0.085);
             theme.input = hex_rgba(0xffffff, 0.14);
-            theme.ring = hex_rgba(0x4da3ff, 0.45);
+            theme.ring = hex(0xa9afb9);
 
             // Cards & elevated controls
             theme.secondary = hex(0x25262b);
@@ -229,7 +251,7 @@ pub fn apply_palette(cx: &mut App) {
             theme.muted_foreground = hex(0x5f6672);
             theme.border = hex_rgba(0x0f172a, 0.08);
             theme.input = hex_rgba(0x0f172a, 0.14);
-            theme.ring = hex_rgba(0x005fb8, 0.35);
+            theme.ring = hex(0x606872);
 
             // Cards & elevated controls — brighter than the canvas!
             theme.secondary = hex(0xfcfdfe);
@@ -401,6 +423,7 @@ pub fn apply_appearance(config: &DesktopConfig, window: &mut Window, cx: &mut Ap
     if config.settings.accent == AccentMode::System {
         apply_accent_mode(config.settings.accent, Some(window), cx);
     }
+    apply_metrics(config, window, cx);
     window.set_background_appearance(window_background(config.settings.reduce_transparency));
 }
 
@@ -412,4 +435,72 @@ pub fn auto_refresh_seconds(config: &DesktopConfig) -> u64 {
 /// Whether the saved motion choice allows functional transitions.
 pub fn allows_motion(config: &DesktopConfig, system_allows: bool) -> bool {
     config.settings.reduced_motion.allows(system_allows)
+}
+
+#[derive(Clone, Copy)]
+struct Metrics {
+    base: gpui_kit::Pixels,
+    compact: bool,
+    scale: f32,
+    motion: MotionPreference,
+}
+impl gpui_kit::Global for Metrics {}
+pub fn apply_metrics(cfg: &DesktopConfig, window: &mut Window, cx: &mut App) {
+    let base = cx
+        .try_global::<Metrics>()
+        .map(|m| m.base)
+        .unwrap_or_else(|| Theme::global(cx).font_size);
+    let scale = cfg.settings.zoom.percent() as f32 / 100.;
+    cx.set_global(Metrics {
+        base,
+        compact: cfg.settings.compact,
+        scale,
+        motion: cfg.settings.reduced_motion,
+    });
+    Theme::update(cx, |theme| theme.font_size = base * scale);
+    window.set_rem_size(base * scale);
+    window.refresh();
+}
+pub fn metric(cx: &App, standard: f32, compact: f32) -> gpui_kit::Pixels {
+    let Some(m) = cx.try_global::<Metrics>() else {
+        return gpui_kit::px(standard);
+    };
+    gpui_kit::px(if m.compact { compact } else { standard }) * m.scale
+}
+
+pub(crate) fn motion_enabled(cx: &App) -> bool {
+    !cx.reduce_motion()
+        && !cx
+            .try_global::<Metrics>()
+            .is_some_and(|v| v.motion == MotionPreference::Reduced)
+}
+
+/// Functional transitions run only while a change is in progress.
+pub fn progress(start: Option<std::time::Instant>, ms: u64, window: &mut Window, cx: &App) -> f32 {
+    let Some(start) = start else { return 1. };
+    if !motion_enabled(cx) {
+        return 1.;
+    }
+    let t = (start.elapsed().as_secs_f32() * 1000. / ms as f32).min(1.);
+    if t < 1. {
+        window.request_animation_frame();
+    }
+    1. - (1. - t).powi(3)
+}
+
+pub fn highlight(
+    id: gpui_kit::SharedString,
+    value: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let state = window.use_keyed_state(id, cx, |_, _| {
+        (value.to_owned(), None::<std::time::Instant>)
+    });
+    if state.read(cx).0 != value {
+        state.update(cx, |last, _| {
+            *last = (value.to_owned(), Some(std::time::Instant::now()))
+        });
+    }
+    progress(state.read(cx).1, 250, window, cx) < 1.
 }

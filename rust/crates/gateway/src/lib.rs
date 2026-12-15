@@ -11,6 +11,7 @@
 pub mod admin;
 pub mod auth_state;
 pub mod body;
+pub mod capture;
 pub mod chat;
 pub mod config;
 pub mod embeddings;
@@ -26,6 +27,7 @@ pub mod messages;
 pub mod nonstream;
 pub mod readonly;
 pub mod reauth;
+pub mod retention_lock;
 pub mod responses;
 pub mod retry;
 pub mod server;

@@ -6,6 +6,8 @@
 //! selection; the page then polls the gateway snapshot until the batch is no longer
 //! running. The history starts collapsed.
 
+mod speed;
+
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -13,7 +15,8 @@ use std::time::Duration;
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::list::{List, ListState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, IconName};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{v_flex, ActiveTheme as _};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -21,11 +24,13 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
-use crate::app::components::model_table::{table_header, ModelTableDelegate, ModelTableEntry};
+use crate::app::components::model_table::{
+    table_header, Column, ModelTableDelegate, ModelTableEntry,
+};
 use crate::app::components::page_header::PageHeader;
+use crate::app::components::picker::picker;
 use crate::app::components::probe_panel::ProbePanel;
-use crate::app::components::section_card::SectionCard;
-use crate::app::components::status_dot::StatusDot;
+use crate::app::components::refresh_button;
 use crate::app::services::Services;
 use crate::clipboard;
 use crate::models::{
@@ -53,6 +58,10 @@ impl ModelSources {
 }
 
 pub struct ModelsPage {
+    page_scroll: gpui_kit::ScrollHandle,
+    columns_scroll: gpui_kit::ScrollHandle,
+    speed: speed::Speed,
+    now: fn() -> i64,
     services: Arc<Services>,
     sources: ModelSources,
     catalog: Option<CatalogView>,
@@ -60,10 +69,14 @@ pub struct ModelsPage {
     selection: Vec<String>,
     probe_batch: Option<Vec<String>>,
     catalog_loading: bool,
+    manual_catalog_refresh: bool,
     probe_loading: bool,
     copied_model: Option<String>,
+    copy_error: Option<String>,
     copied_reset: Option<Task<()>>,
     history_expanded: bool,
+    sort: Option<Column>,
+    descending: bool,
     started: bool,
     list_state: Option<Entity<ListState<ModelTableDelegate>>>,
 }
@@ -78,7 +91,15 @@ impl ModelsPage {
         services: Arc<Services>,
         sources: ModelSources,
     ) -> Self {
+        Self::with_clock(services, sources, || chrono::Utc::now().timestamp_millis())
+    }
+
+    pub fn with_clock(services: Arc<Services>, sources: ModelSources, now: fn() -> i64) -> Self {
         Self {
+            page_scroll: Default::default(),
+            columns_scroll: Default::default(),
+            speed: speed::Speed::load(&services.paths.instance_dir.join("model-speed.jsonl")),
+            now,
             services,
             sources,
             catalog: None,
@@ -86,10 +107,14 @@ impl ModelsPage {
             selection: Vec::new(),
             probe_batch: None,
             catalog_loading: false,
+            manual_catalog_refresh: false,
             probe_loading: false,
             copied_model: None,
+            copy_error: None,
             copied_reset: None,
             history_expanded: false,
+            sort: None,
+            descending: false,
             started: false,
             list_state: None,
         }
@@ -114,6 +139,31 @@ impl ModelsPage {
 
     pub fn services(&self) -> Arc<Services> {
         Arc::clone(&self.services)
+    }
+
+    pub(crate) fn recent_issues(&self) -> crate::recent_issues::ModelIssues {
+        if !self.services.gateway_running() {
+            // 网关停机时没有发起模型读取，避免把同一次停机再计为刷新失败。
+            return crate::recent_issues::ModelIssues::new(None, None);
+        }
+        crate::recent_issues::ModelIssues::new(self.catalog.as_ref(), self.probe.as_ref())
+    }
+
+    pub(crate) fn testing(&self) -> bool {
+        self.speed.running || self.probe.as_ref().is_some_and(|p| p.running)
+    }
+
+    pub(crate) fn reload_test_history(&mut self, cx: &mut Context<Self>) {
+        if self.testing() {
+            return;
+        }
+        let standard = self.speed.standard;
+        self.speed =
+            speed::Speed::load(&self.services.paths.instance_dir.join("model-speed.jsonl"));
+        self.speed.standard = standard;
+        self.sync_table(cx);
+        self.read_probe_snapshot(cx);
+        cx.notify();
     }
 
     fn spawn_refresh_loop(&mut self, cx: &mut Context<Self>) {
@@ -154,7 +204,14 @@ impl ModelsPage {
     }
 
     fn read_catalog(&mut self, cx: &mut Context<Self>) {
+        // Manual refresh and the timer use the same full read. Share an in-flight
+        // request so a slower preceding result cannot overwrite a newer snapshot.
+        if self.catalog_loading {
+            cx.notify();
+            return;
+        }
         if !self.services.gateway_running() {
+            self.manual_catalog_refresh = false;
             self.catalog_loading = false;
             self.catalog = Some(catalog_failure(
                 "本机网关未运行，暂不读取模型目录".to_string(),
@@ -167,6 +224,7 @@ impl ModelsPage {
         let token = match self.services.control_token() {
             Ok(token) => token,
             Err(reason) => {
+                self.manual_catalog_refresh = false;
                 self.catalog_loading = false;
                 self.catalog = Some(catalog_failure(reason, self.catalog.as_ref()));
                 self.sync_table(cx);
@@ -178,6 +236,7 @@ impl ModelsPage {
         let base = self.services.base_url();
         let previous = self.catalog.clone();
         self.catalog_loading = true;
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let view = cx
                 .background_spawn(async move {
@@ -187,6 +246,7 @@ impl ModelsPage {
             this.update(cx, |this, cx| {
                 this.catalog = Some(view);
                 this.catalog_loading = false;
+                this.manual_catalog_refresh = false;
                 this.prune_selection();
                 this.sync_table(cx);
                 cx.notify();
@@ -247,6 +307,10 @@ impl ModelsPage {
     }
 
     fn start_probe(&mut self, cx: &mut Context<Self>) {
+        if self.speed.running || self.probe.as_ref().is_some_and(|p| p.running) {
+            return;
+        }
+        self.speed.status.clear();
         if self.selection.is_empty() {
             self.set_probe_status("请先勾选要探测的模型".to_string(), Tone::Warn);
             cx.notify();
@@ -345,6 +409,13 @@ impl ModelsPage {
                             .unwrap_or_else(|reason| probe_failure(reason, this.probe.as_ref())),
                             Err(reason) => probe_failure(reason, this.probe.as_ref()),
                         };
+                        if batch.len() > 1
+                            && !next.running
+                            && !next.stop_requested
+                            && next.tone != Tone::Bad
+                        {
+                            this.batch_finished(cx);
+                        }
                         this.probe = Some(next);
                         this.probe_loading = false;
                         this.prune_selection();
@@ -368,6 +439,12 @@ impl ModelsPage {
     }
 
     fn stop_probe(&mut self, cx: &mut Context<Self>) {
+        if self.speed.running {
+            self.speed.stopping = true;
+            self.speed.status = "已请求停止，当前请求结束后停止测速".into();
+            cx.notify();
+            return;
+        }
         if !self.services.gateway_running() {
             self.set_probe_status("本机网关未运行，无法停止上下文探测".to_string(), Tone::Bad);
             cx.notify();
@@ -434,12 +511,37 @@ impl ModelsPage {
         self.read_probe_snapshot(cx);
     }
 
+    pub(crate) fn show_history(&mut self, cx: &mut Context<Self>) {
+        self.history_expanded = true;
+        cx.notify();
+    }
+    fn batch_finished(&self, cx: &mut Context<Self>) {
+        if self
+            .services
+            .config_snapshot()
+            .settings
+            .notifications
+            .allows("batch")
+        {
+            cx.show_system_notification(
+                crate::app::notify::Notification {
+                    tag: "batch",
+                    title: "模型批量测试已完成".into(),
+                    body: "点击查看模型测试历史".into(),
+                }
+                .system(),
+            );
+        }
+    }
     fn toggle_history(&mut self, cx: &mut Context<Self>) {
         self.history_expanded = !self.history_expanded;
         cx.notify();
     }
 
     fn toggle_model(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.testing() {
+            return;
+        }
         let rows = self.probe_rows();
         toggle_probe_model(&mut self.selection, &rows, id);
         self.sync_table(cx);
@@ -459,9 +561,15 @@ impl ModelsPage {
         cx.notify();
     }
 
-    fn copy_model_id(&mut self, id: &str, cx: &mut Context<Self>) {
-        match clipboard::write_in_app(id, cx) {
+    fn model_copy_finished(
+        &mut self,
+        id: &str,
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
             Ok(()) => {
+                self.copy_error = None;
                 self.copied_model = Some(id.to_string());
                 let copied = id.to_string();
                 self.copied_reset = Some(cx.spawn(async move |this, cx| {
@@ -477,18 +585,15 @@ impl ModelsPage {
                     })
                     .ok();
                 }));
-                self.sync_table(cx);
-                cx.notify();
             }
             Err(error) => {
-                if let Some(catalog) = &mut self.catalog {
-                    catalog.status = format!("复制模型 ID 失败：{error}");
-                    catalog.tone = Tone::Bad;
-                }
-                self.sync_table(cx);
-                cx.notify();
+                self.copied_model = None;
+                self.copied_reset = None;
+                self.copy_error = Some(format!("复制模型 ID 失败：{error}"));
             }
         }
+        self.sync_table(cx);
+        cx.notify();
     }
 
     fn prune_selection(&mut self) {
@@ -518,9 +623,10 @@ impl ModelsPage {
             .unwrap_or_default();
         if let Some(probe) = &self.probe {
             for row in &probe.rows {
-                match rows.iter_mut().find(|known| known.model_id == row.model_id) {
-                    Some(known) => *known = row.clone(),
-                    None => rows.push(row.clone()),
+                // A probe record can outlive its model. Only rows that the
+                // catalog actually renders are eligible for the next batch.
+                if let Some(known) = rows.iter_mut().find(|known| known.model_id == row.model_id) {
+                    *known = row.clone();
                 }
             }
         }
@@ -566,52 +672,37 @@ impl ModelsPage {
             .unwrap_or_default();
         let mut entries = Vec::new();
         if let Some(catalog) = &self.catalog {
-            let availability = availability_label(catalog);
-            let availability_tone = availability_tone(catalog);
             for model in &catalog.models {
                 let probe = probe_by_id.get(model.id.as_str());
+                let last = self
+                    .speed
+                    .samples
+                    .iter()
+                    .rev()
+                    .find(|sample| sample.model == model.id);
                 entries.push(ModelTableEntry {
+                    first: last.and_then(|s| s.first()),
+                    rate: last.and_then(|s| s.rate()),
                     id: model.id.clone(),
                     name: model.name.clone(),
                     context: model.context.clone(),
-                    context_note: if model.context == "未知" {
-                        "未测".to_string()
-                    } else {
-                        "下界 · 目录声明".to_string()
-                    },
-                    availability: availability.clone(),
-                    availability_tone,
-                    probe_state: probe
-                        .map(|probe| probe.state.clone())
-                        .unwrap_or_else(|| "未测".to_string()),
                     probe_summary: probe
-                        .map(|probe| probe.summary.clone())
-                        .unwrap_or_else(|| "尚未执行上下文探测".to_string()),
-                    probe_tone: probe.map(|probe| probe.tone).unwrap_or(Tone::Neutral),
+                        .map(|row| {
+                            if let Some(value) = row.summary.strip_prefix('≥') {
+                                format!("≥ {value}")
+                            } else {
+                                row.state.clone()
+                            }
+                        })
+                        .unwrap_or_else(|| "未测".into()),
                     selected: self.selection.iter().any(|id| id == &model.id),
+                    testing: self.testing(),
                     copied: self.copied_model.as_deref() == Some(model.id.as_str()),
                 });
             }
         }
-        if let Some(probe) = &self.probe {
-            for row in &probe.rows {
-                if entries.iter().any(|entry| entry.id == row.model_id) {
-                    continue;
-                }
-                entries.push(ModelTableEntry {
-                    id: row.model_id.clone(),
-                    name: row.name.clone(),
-                    context: "未知".to_string(),
-                    context_note: "未测".to_string(),
-                    availability: "未知".to_string(),
-                    availability_tone: Tone::Neutral,
-                    probe_state: row.state.clone(),
-                    probe_summary: row.summary.clone(),
-                    probe_tone: row.tone,
-                    selected: self.selection.iter().any(|id| id == &row.model_id),
-                    copied: self.copied_model.as_deref() == Some(row.model_id.as_str()),
-                });
-            }
+        if let Some(column) = self.sort {
+            column.sort(&mut entries, self.descending);
         }
         entries
     }
@@ -648,7 +739,8 @@ impl ModelsPage {
         let on_copy: Rc<dyn Fn(&str, &mut Window, &mut gpui_kit::App)> =
             Rc::new(move |id, _window, cx| {
                 if let Some(page) = weak.upgrade() {
-                    page.update(cx, |page, cx| page.copy_model_id(id, cx));
+                    let result = clipboard::write_in_app(id, cx);
+                    page.update(cx, |page, cx| page.model_copy_finished(id, result, cx));
                 }
             });
         let delegate =
@@ -671,30 +763,6 @@ impl ModelsPage {
                 cx.notify();
             }
         });
-    }
-}
-
-fn availability_label(catalog: &CatalogView) -> String {
-    if catalog.stale {
-        "目录已过期".to_string()
-    } else if catalog.tone == Tone::Bad {
-        "读取失败".to_string()
-    } else if catalog.empty {
-        "无模型".to_string()
-    } else {
-        "可用".to_string()
-    }
-}
-
-fn availability_tone(catalog: &CatalogView) -> Tone {
-    if catalog.stale {
-        Tone::Warn
-    } else if catalog.tone == Tone::Bad {
-        Tone::Bad
-    } else if catalog.empty {
-        Tone::Neutral
-    } else {
-        Tone::Good
     }
 }
 
@@ -733,14 +801,30 @@ impl Render for ModelsPage {
             .as_ref()
             .map(|catalog| catalog.tone)
             .unwrap_or(Tone::Neutral);
-        let catalog_loading = self.catalog_loading;
-        let muted = cx.theme().muted_foreground;
+        // Clipboard failures are local to the copy action. Keep the last
+        // catalog result intact for both the table and the overview.
+        let danger = cx.theme().danger;
+        let warning = |id: &'static str, reason: String| {
+            div()
+                .id(id)
+                .test_support()
+                .aria_label(reason.clone())
+                .w_full()
+                .text_sm()
+                .text_color(danger)
+                .whitespace_normal()
+                .child(reason)
+        };
+        let model_count = self.catalog.as_ref().map_or(0, |c| c.models.len());
 
         let probe_status = self
             .probe
             .as_ref()
+            .filter(|p| {
+                p.running || p.stop_requested || p.tone != Tone::Neutral || !p.history.is_empty()
+            })
             .map(|probe| probe.status.clone())
-            .unwrap_or_else(|| "尚未执行上下文探测".to_string());
+            .unwrap_or_default();
         let probe_tone = self
             .probe
             .as_ref()
@@ -771,13 +855,75 @@ impl Render for ModelsPage {
             .as_ref()
             .map(|probe| probe.history.clone())
             .unwrap_or_default();
+        let mut history: Vec<_> = self
+            .speed
+            .samples
+            .iter()
+            .rev()
+            .map(|s| s.history())
+            .collect();
+        history.extend(probe_history);
+        let speed = &self.speed;
+        let showing_speed = speed.running
+            || (!probe_running && probe_tone != Tone::Bad && !speed.status.is_empty());
+        let mut status = if showing_speed {
+            speed.status.clone()
+        } else {
+            probe_status
+        };
+        if let Some(error) = &speed.error {
+            if !status.is_empty() {
+                status.push_str(" · ");
+            }
+            status.push_str(error);
+        }
+        let mode = if speed.running {
+            use gpui_kit::component::{Disableable as _, Sizable as _};
+            Button::new("models-speed-mode-menu")
+                .small()
+                .compact()
+                .disabled(true)
+                .label(if speed.standard {
+                    "标准测速 · 3 次"
+                } else {
+                    "快速测速 · 1 次"
+                })
+                .dropdown_caret(true)
+                .into_any_element()
+        } else {
+            picker(
+                "models-speed-mode",
+                "测速模式",
+                speed.standard,
+                [
+                    (false, "快速测速 · 1 次".to_owned(), "quick".to_owned()),
+                    (true, "标准测速 · 3 次".to_owned(), "standard".to_owned()),
+                ],
+                cx.listener(|page, standard, _, cx| {
+                    if !page.speed.running {
+                        page.speed.standard = *standard;
+                        cx.notify();
+                    }
+                }),
+            )
+            .into_any_element()
+        };
+        let weak = cx.entity().downgrade();
+        let on_speed = move |_window: &mut Window, cx: &mut gpui_kit::App| {
+            if let Some(page) = weak.upgrade() {
+                page.update(cx, |page, cx| page.start_speed(cx));
+            }
+        };
         let selection_count = self.selection.len();
         let history_expanded = self.history_expanded;
 
         let weak = cx.entity().downgrade();
         let refresh = move |_window: &mut Window, cx: &mut gpui_kit::App| {
             if let Some(page) = weak.upgrade() {
-                page.update(cx, |page, cx| page.refresh_now(cx));
+                page.update(cx, |page, cx| {
+                    page.manual_catalog_refresh = true;
+                    page.read_catalog(cx);
+                });
             }
         };
         let weak = cx.entity().downgrade();
@@ -817,6 +963,51 @@ impl Render for ModelsPage {
             }
         };
 
+        let weak = cx.entity().downgrade();
+        let header = table_header(cx, self.sort, self.descending, move |column, cx| {
+            if let Some(page) = weak.upgrade() {
+                page.update(cx, |page, cx| {
+                    page.descending = page.sort == Some(column) && !page.descending;
+                    page.sort = Some(column);
+                    page.sync_table(cx);
+                    cx.notify();
+                });
+            }
+        });
+        // A vertical wheel must move the list or page, never the model ID column.
+        // Keep the scrollbar outside the moving content so it stays reachable.
+        let catalog_table = div()
+            .id("models-catalog-status")
+            .test_support()
+            .aria_label(catalog_status.clone())
+            .relative()
+            .w_full()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id("models-table-wrap")
+                    .w_full()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.columns_scroll)
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w(crate::app::theme::metric(cx, 790., 790.))
+                            .child(header)
+                            .child(
+                                div()
+                                    .id("models-table")
+                                    .test_support()
+                                    .w_full()
+                                    .h(px(320.))
+                                    .child(
+                                        List::new(&list_state).scrollbar_visible(true).size_full(),
+                                    ),
+                            ),
+                    ),
+            )
+            .horizontal_scrollbar(&self.columns_scroll);
         v_flex()
             .id("page-models")
             .test_support()
@@ -825,111 +1016,192 @@ impl Render for ModelsPage {
             .min_w_0()
             .min_h_0()
             .child(
-                div().px_6().pt_6().pb_2().child(
-                    PageHeader::new("page-models-header", "模型目录").description(
-                        "UM 模型目录、实测上下文下界与显式批量能力探测；刷新目录不会自动探测。",
+                div().px_4().pt_3().pb_1().child(
+                    PageHeader::new("page-models-header", "模型目录").actions(
+                        refresh_button(
+                            "models-refresh",
+                            "模型目录",
+                            self.manual_catalog_refresh,
+                            cx,
+                        )
+                        .on_click(move |_, window, cx| refresh(window, cx)),
                     ),
                 ),
             )
             .child(
-                div()
-                    .id("page-models-scroll")
-                    .test_support()
-                    .flex_1()
-                    .min_h_0()
+                gpui_kit::component::v_flex()
+                    .relative()
                     .w_full()
-                    .overflow_y_scroll()
-                    .p_6()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex_1()
                     .child(
-                        SectionCard::new("models-catalog-card", "模型目录")
-                            .description(
-                                "刷新只读 UM 目录；「可用状态」表示最近一次目录读取的结果。",
-                            )
+                        div()
+                            .id("page-models-scroll")
+                            .test_support()
+                            .size_full()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .restrict_scroll_to_axis()
+                            .track_scroll(&self.page_scroll)
+                            .px_4()
+                            .py_2()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
                             .child(
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .child(
-                                        h_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                StatusDot::new("models-catalog-dot", catalog_tone.into())
-                                                    .label(if catalog_loading {
-                                                        "读取中"
-                                                    } else {
-                                                        "目录状态"
-                                                    }),
+                                ProbePanel::new(
+                                    mode,
+                                    model_count,
+                                    status,
+                                    if showing_speed {
+                                        Tone::Neutral
+                                    } else {
+                                        probe_tone
+                                    },
+                                    if showing_speed {
+                                        speed.progress.clone()
+                                    } else {
+                                        probe_progress
+                                    },
+                                    if showing_speed {
+                                        String::new()
+                                    } else {
+                                        probe_budget
+                                    },
+                                    speed.running || probe_running,
+                                    if speed.running {
+                                        speed.stopping
+                                    } else {
+                                        probe_stop_requested
+                                    },
+                                    selection_count,
+                                    history,
+                                    history_expanded,
+                                )
+                                .on_start(on_start)
+                                .on_stop(on_stop)
+                                .on_select_all(on_select_all)
+                                .on_clear_selection(on_clear_selection)
+                                .on_toggle_history(on_toggle_history)
+                                .on_retry(on_retry)
+                                .on_speed(on_speed),
+                            )
+                            .when(history_expanded, |list| {
+                                list.children(
+                                    self.speed.samples.iter().rev().enumerate().filter_map(
+                                        |(i, sample)| {
+                                            if sample.result == "成功" {
+                                                return None;
+                                            }
+                                            let id = sample.request_id.clone()?;
+                                            Some(
+                                                Button::new(format!("speed-evidence-{i}"))
+                                                    .compact()
+                                                    .label(format!(
+                                                        "{} · {} · 查看请求 {}",
+                                                        sample.model, sample.result, id
+                                                    ))
+                                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                                        cx.emit(
+                                                            crate::app::evidence::Target::Request(
+                                                                id.clone(),
+                                                            ),
+                                                        )
+                                                    })),
                                             )
-                                            .child(
-                                                div()
-                                                    .id("models-catalog-status")
-                                                    .test_support()
-                                                    .aria_label(catalog_status.clone())
-                                                    .text_sm()
-                                                    .truncate()
-                                                    .child(catalog_status),
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new("models-refresh")
-                                            .compact()
-                                            .icon(IconName::RefreshCw)
-                                            .label("刷新模型目录")
-                                            .on_click(move |_, window, cx| refresh(window, cx)),
+                                        },
                                     ),
+                                )
+                            })
+                            .when(
+                                catalog_tone == Tone::Bad || catalog_tone == Tone::Warn,
+                                |list| {
+                                    list.child(warning("models-catalog-warning", catalog_status))
+                                },
                             )
-                            .child(table_header(cx))
-                            .child(
-                                div()
-                                    .id("models-table")
-                                    .test_support()
-                                    .w_full()
-                                    .h(px(240.))
-                                    .min_h_0()
-                                    .child(
-                                        List::new(&list_state)
-                                            .scrollbar_visible(true)
-                                            .size_full(),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("models-table-footnote")
-                                    .text_xs()
-                                    .text_color(muted.clone())
-                                    .child(
-                                        "上下文下界来自目录声明；实测下界以「最近探测」中的 ≥ 值为准，二者都不代表精确最大容量。",
-                                    ),
-                            ),
+                            .when_some(self.copy_error.clone(), |list, reason| {
+                                list.child(warning("models-copy-error", reason))
+                            })
+                            .child(catalog_table),
                     )
-                    .child(
-                        ProbePanel::new(
-                            probe_status,
-                            probe_tone,
-                            probe_progress,
-                            probe_budget,
-                            probe_running,
-                            probe_stop_requested,
-                            selection_count,
-                            probe_history,
-                            history_expanded,
-                        )
-                        .on_start(on_start)
-                        .on_stop(on_stop)
-                        .on_select_all(on_select_all)
-                        .on_clear_selection(on_clear_selection)
-                        .on_toggle_history(on_toggle_history)
-                        .on_retry(on_retry),
-                    ),
+                    .child(crate::app::components::scroll_rail(
+                        "page-models-scroll-rail",
+                        &self.page_scroll,
+                    )),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account::LoadOutcome;
+    use crate::config::DesktopConfig;
+    use crate::gateway::{GatewayState, GatewayStatus, InstancePaths};
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{size, TestAppContext, VisualTestContext};
+    use std::sync::Mutex;
+
+    #[gpui_kit::test]
+    fn retrying_a_model_copy_clears_only_the_clipboard_error(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = InstancePaths::under(dir.path());
+        let status = GatewayStatus {
+            state: GatewayState::Stopped,
+            port: 7999,
+            base_url: paths.base_url(7999),
+            supervision_log: paths.supervision_log.clone(),
+        };
+        let services = Arc::new(Services::new(
+            paths,
+            None,
+            DesktopConfig::default(),
+            LoadOutcome::Missing,
+            Arc::new(Mutex::new(status)),
+            Arc::new(Mutex::new(None)),
+        ));
+        let page = cx.new(|cx| {
+            let mut page = ModelsPage::new(cx, services);
+            let catalog = crate::models::parse_catalog(&serde_json::json!({
+                "models": [{"id":"atlas"}]
+            }))
+            .unwrap();
+            page.catalog = Some(catalog_failure("目录暂时不可用".into(), Some(&catalog)));
+            page
+        });
+        let handle = cx.open_window(size(px(1060.), px(900.)), |window, cx| {
+            Root::new(page.clone(), window, cx)
+        });
+        let mut window = VisualTestContext::from_window(handle.into(), cx);
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            let catalog = w.find("models-catalog-warning").label().unwrap().to_owned();
+            assert!(catalog.contains("目录暂时不可用"));
+            page.update(cx, |page, cx| {
+                page.model_copy_finished("atlas", Err("剪贴板被占用".into()), cx);
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("models-catalog-warning").label(),
+                Some(catalog.as_str())
+            );
+            assert_eq!(
+                w.find("models-copy-error").label(),
+                Some("复制模型 ID 失败：剪贴板被占用")
+            );
+            assert!(cx.is_test());
+            w.click("model-copy-atlas", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find("model-copy-atlas").label(), Some("已复制模型 ID"));
+            assert!(w.try_find("models-copy-error").is_none());
+            assert_eq!(
+                w.find("models-catalog-warning").label(),
+                Some(catalog.as_str())
+            );
+        });
     }
 }

@@ -1,20 +1,32 @@
 # CI 排障
 
-## GitHub 红叉
+## 先核对版本
 
-1. 从报错页记下提交 SHA 和分支。运行 `gh run list --workflow check.yml --commit $sha --branch $branch`，核对 run 的 `headSha`。PR 检查用 `gh pr checks $pr`。修复分支、PR 和主线的 run 分别取证。
-2. 运行 `gh run view $run --json headSha,status,conclusion,jobs` 定位失败的 job 和步骤。已结束的 run 用 `gh run view $run --job $job --log-failed`。同一 run 还有 job 在跑时，用 `gh api "repos/{owner}/{repo}/actions/jobs/$job/logs"` 读取已结束 job 的日志。
-3. 按下面的环境复现首条具体错误。提交修复后核对新 SHA 的检查，用 `gh run watch $run --exit-status` 等待结果。
+从仓库根运行下列命令。`$pr` 是 PR 编号，`$run` 是要检查的运行编号。
+
+```powershell
+$pull = gh pr view $pr --json headRefName,headRefOid,baseRefName | ConvertFrom-Json
+gh pr checks $pr
+gh run list --workflow check.yml --branch $pull.headRefName --commit $pull.headRefOid
+gh run view $run --json event,headBranch,headSha,attempt,status,conclusion,jobs,url
+```
+
+[check.yml](../../.github/workflows/check.yml) 监听 `push` 和 `pull_request`。同仓库分支向开放的 PR 推送时，两次运行各有下表的五项检查。按事件、分支和 `headSha` 区分同名任务。PR 运行中实际检出的临时合并提交可能与源分支 SHA 不同，桌面报告会记录实际检出的版本。
 
 ## 本地复现
 
-| 要核对的内容 | 环境与入口 |
+| 任务 | 环境与入口 |
 |---|---|
-| 快速检查和前端契约 | 仓库根 `bash scripts/check.sh`。`--quick` 还跑分享部署测试和云端浏览器门禁，需要能执行 Linux Bash 和 Chrome |
-| 全量 Python 与 Slint | 对照 [CI 依赖和命令](../../.github/workflows/check.yml)。单独跑桌面用 `bash scripts/check-desktop.sh --no-fail-fast` |
-| Rust 工作区 | Linux 下 `xvfb-run -a bash scripts/check-rust.sh`，虚拟显示供登录流程的测试夹具使用 |
-| Windows 运行时和真实 Edge | 使用 [Windows jobs 的命令](../../.github/workflows/check.yml)，Edge 走隔离配置与回环夹具 |
+| `check` | Linux 下运行 `bash scripts/check.sh --full`，包含快速检查、前端契约、Python 全量和 GPUI。云端控制台、Chromium 和本机生产页直达检查按工作流另跑。单跑桌面用 `bash scripts/check-desktop.sh --no-fail-fast`。 |
+| `rust` | Linux 下运行 `xvfb-run -a bash scripts/check-rust.sh`。虚拟显示供登录流程的测试夹具使用。 |
+| `windows-runtime` | Windows 下用 PowerShell 7 依次运行 `tests/gateway-runtime.Tests.ps1`、`tests/console-runtime.Tests.ps1` 和 `tests/local-release.Tests.ps1`。 |
+| `edge-regression` | Windows 下运行 `bash scripts/check-rust.sh --edge`，使用已安装的 Edge、独立配置和回环夹具。 |
+| `windows-desktop` | Windows 下按[桌面验收入口](../../desktop/README.md#实机验收)顺序运行 `Full` 和 `Gateway`，分别核对 GPUI 与真实网关。交互桌面的通知区和标题栏另做[原生验收](desktop-preview.md#原生窗口与托盘)。 |
 
-## 合入 `main`
+桌面任务的 GitHub Step Summary 列出每个测试程序的退出码、结果完整性和逐项状态。用完整的「套件名 + 用例名」定位缺项，并按故事编号核对[验收矩阵](../../desktop/acceptance/178-matrix.json)。Windows 专有用例和独立网关组见[平台清单](../../desktop/acceptance/platform-cases.json)。`Full` 中默认忽略的真实网关用例必须在 `Gateway` 中单独通过。
 
-通过 PR 合入。检查 PR 当前提交上的 `check`、`rust`、`windows-runtime` 和 `edge-regression` 全部通过，再提交合并。合入后查主线新 SHA 的 run，记录链接和结论。
+## 失败处理与合入
+
+1. 定位首个失败步骤。运行结束后用 `gh run view $run --job $job --log-failed`。若其他任务还在跑，用 `gh api "repos/{owner}/{repo}/actions/jobs/$job/logs"` 读取已结束任务的日志。
+2. 复现并修复后，按新 SHA 重新核对。用 `gh run watch $run --exit-status` 等待完成。若重跑同一 SHA，保留首轮失败原因和新的尝试编号。
+3. 合入前重新读取 PR 当前头提交。核对该版本的 PR 与分支运行，确认预期任务均已成功。合入后用 `gh pr view $pr --json state,mergeCommit` 取得合并 SHA，再用 `gh run list --workflow check.yml --branch main --commit $mergeSha` 核对主线 `push` 的五项检查，分别记录链接和结果。

@@ -150,8 +150,19 @@ pub(crate) fn handle_chat_with_dispatch(
         .unwrap_or_default()
         .to_string();
     let client_stream = body.get("stream").is_some_and(truthy);
+    let source = if state.config.desktop_instance
+        && client_stream
+        && request.headers.get("X-Model-Test") == Some("speed")
+    {
+        if let Err(error) = crate::server::control_allowed(state, request) {
+            return ChatResult::Response(error.response());
+        }
+        "speed_test"
+    } else {
+        "daily"
+    };
     let started_at = Instant::now();
-    let deadline = started_at + state.config.request_total;
+    let deadline = dispatch.deadline(started_at);
     let mut upstream_body = body.clone();
     if client_stream {
         upstream_body
@@ -164,7 +175,9 @@ pub(crate) fn handle_chat_with_dispatch(
         .get("Origin")
         .filter(|origin| state.config.allowed_origins.contains(*origin))
         .map(str::to_string);
+    dispatch.track_usage(&model, client_stream, "chat", source, started_at);
     let context = ChatContext {
+        source,
         state,
         dispatch,
         model: &model,
@@ -186,6 +199,7 @@ pub(crate) fn handle_chat_with_dispatch(
 }
 
 struct ChatContext<'a, 'dispatch> {
+    source: &'static str,
     state: &'a AppState,
     dispatch: &'a crate::server::ModelDispatch<'dispatch>,
     model: &'a str,
@@ -198,6 +212,12 @@ struct ChatContext<'a, 'dispatch> {
     attribution: &'a str,
     upstream_body: Map<String, Value>,
     origin: Option<String>,
+}
+
+impl ChatContext<'_, '_> {
+    fn record(&self, record: UsageRecord<'_>) {
+        self.dispatch.record_sourced_usage(record, self.source);
+    }
 }
 
 fn post_chat_attempt(
@@ -370,6 +390,7 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
         if status != 200 {
             match reauth::handle_non_success(
                 context.state,
+                context.dispatch,
                 &mut retry_state,
                 &mut last,
                 response,
@@ -431,7 +452,7 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
             .and_then(Value::as_str)
             .map(estimate_tokens)
             .unwrap_or(0);
-        context.state.ledger.record(UsageRecord {
+        context.record(UsageRecord {
             model: context.model,
             stream: false,
             started_at: context.started_at,
@@ -485,7 +506,7 @@ fn record_desktop_failure(context: &ChatContext<'_, '_>, stream: bool, result: &
     let Some(status) = result.final_failure_status() else {
         return;
     };
-    context.state.ledger.record(UsageRecord {
+    context.record(UsageRecord {
         model: context.model,
         stream,
         started_at: context.started_at,
@@ -579,6 +600,7 @@ fn forward_stream_inner(
         if response.status != 200 {
             match reauth::handle_non_success(
                 context.state,
+                context.dispatch,
                 &mut retry_state,
                 &mut last,
                 response,
@@ -636,7 +658,7 @@ fn forward_stream_inner(
             ) {
                 context.state.proxy.observe_business_failure(None);
                 if outcome.reasoning_chars > 0 {
-                    context.state.ledger.record(UsageRecord {
+                    context.record(UsageRecord {
                         model: context.model,
                         stream: true,
                         started_at: context.started_at,
@@ -663,7 +685,13 @@ fn forward_stream_inner(
         }
         if outcome.committed {
             if !outcome.status.is_success() {
-                write_stream_error(stream, outcome.status, &outcome, context.http_request_id);
+                write_stream_error(
+                    stream,
+                    outcome.status,
+                    &outcome,
+                    context.http_request_id,
+                    context,
+                );
             }
         } else if !outcome.status.is_success() {
             record_stream_usage(context, &outcome);
@@ -793,12 +821,7 @@ fn consume_stream(
     let watcher = ClientWatcher::start(stream);
     let reader = StreamReader::start(body);
     let mut state = SseState::new();
-    let first_byte_deadline = Instant::now()
-        + context
-            .state
-            .config
-            .first_byte_timeout
-            .min(context.deadline - Instant::now());
+    let first_byte_deadline = context.dispatch.first_deadline(context.deadline);
     loop {
         if watcher.as_ref().is_some_and(ClientWatcher::disconnected) {
             state.status = StreamStatus::ClientDisconnected;
@@ -971,8 +994,12 @@ fn process_event(
         if !state.saw_finish_reason {
             return EventAction::Stop(StreamStatus::UpstreamMissingFinishReason);
         }
-        if state.committed && write_chunk(stream, &raw).is_err() {
-            return EventAction::Stop(StreamStatus::ClientDisconnected);
+        if state.committed {
+            if write_chunk(stream, &raw).is_err() {
+                context.dispatch.capture_write_failed();
+                return EventAction::Stop(StreamStatus::ClientDisconnected);
+            }
+            context.dispatch.capture_stream_event(&raw);
         }
         return EventAction::Stop(StreamStatus::Ok);
     }
@@ -981,8 +1008,10 @@ fn process_event(
             return EventAction::Stop(StreamStatus::ClientDisconnected);
         }
         if write_chunk(stream, &raw).is_err() {
+            context.dispatch.capture_write_failed();
             return EventAction::Stop(StreamStatus::ClientDisconnected);
         }
+        context.dispatch.capture_stream_event(&raw);
         if has_output {
             state.output.observe(context.started_at);
         }
@@ -990,8 +1019,10 @@ fn process_event(
     }
     if state.committed {
         if write_chunk(stream, &raw).is_err() {
+            context.dispatch.capture_write_failed();
             return EventAction::Stop(StreamStatus::ClientDisconnected);
         }
+        context.dispatch.capture_stream_event(&raw);
     } else {
         state.staged.extend_from_slice(&raw);
         if state.staged.len() > PRELUDE_MAX_BYTES {
@@ -1016,12 +1047,15 @@ fn commit(stream: &mut TcpStream, context: &ChatContext<'_, '_>, state: &mut Sse
         headers.push(("Access-Control-Allow-Origin".to_string(), origin.clone()));
     }
     if write_response_head(stream, 200, &headers).is_err() {
+        context.dispatch.capture_write_failed();
         return false;
     }
     let staged = std::mem::take(&mut state.staged);
     if write_chunk(stream, &staged).is_err() {
+        context.dispatch.capture_write_failed();
         return false;
     }
+    context.dispatch.capture_stream_event(&staged);
     true
 }
 
@@ -1054,7 +1088,7 @@ fn record_stream_usage(context: &ChatContext<'_, '_>, outcome: &StreamOutcome) {
     } else {
         output_chars / 4
     };
-    context.state.ledger.record(UsageRecord {
+    context.record(UsageRecord {
         model: context.model,
         stream: true,
         started_at: context.started_at,
@@ -1090,6 +1124,7 @@ fn write_stream_error(
     status: StreamStatus,
     outcome: &StreamOutcome,
     request_id: &str,
+    context: &ChatContext<'_, '_>,
 ) {
     let payload = json!({"error": GatewayError::new(502, status.message(), status.reason())
         .with_detail(stream_error_detail(outcome, request_id))
@@ -1099,7 +1134,9 @@ fn write_stream_error(
     event.extend_from_slice(b"data: ");
     event.extend_from_slice(&raw);
     event.extend_from_slice(b"\n\n");
-    let _ = write_chunk(stream, &event);
+    if write_chunk(stream, &event).is_err() {
+        context.dispatch.capture_write_failed();
+    }
 }
 
 fn stream_error_detail(outcome: &StreamOutcome, request_id: &str) -> Value {
@@ -1173,7 +1210,7 @@ fn json_type_name(value: &Value) -> &'static str {
     }
 }
 
-fn random_request_id() -> String {
+pub(crate) fn random_request_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut hasher = Sha256::new();
     let nanos = SystemTime::now()

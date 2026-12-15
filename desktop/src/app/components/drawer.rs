@@ -6,22 +6,23 @@
 use std::rc::Rc;
 
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::h_flex;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::v_flex;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::IconName;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, relative, AnyElement, App, ClickEvent, IntoElement, ParentElement, RenderOnce,
-    SharedString, Styled, Window,
+    ScrollHandle, SharedString, Styled, Window,
 };
 
 #[derive(IntoElement)]
 pub struct Drawer {
+    scroll: ScrollHandle,
+    opened: Option<std::time::Instant>,
+    exit: Option<std::time::Instant>,
     id: SharedString,
     title: SharedString,
     on_close: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
@@ -29,8 +30,20 @@ pub struct Drawer {
 }
 
 impl Drawer {
-    pub fn new(id: impl Into<SharedString>, title: impl Into<SharedString>) -> Self {
+    pub fn opened(mut self, at: std::time::Instant, exit: Option<std::time::Instant>) -> Self {
+        self.opened = Some(at);
+        self.exit = exit;
+        self
+    }
+    pub fn new(
+        id: impl Into<SharedString>,
+        title: impl Into<SharedString>,
+        scroll: &ScrollHandle,
+    ) -> Self {
         Self {
+            scroll: scroll.clone(),
+            opened: None,
+            exit: None,
             id: id.into(),
             title: title.into(),
             on_close: Rc::new(|_, _, _| {}),
@@ -55,6 +68,11 @@ impl ParentElement for Drawer {
 
 impl RenderOnce for Drawer {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = if self.exit.is_some() {
+            1. - crate::app::theme::progress(self.exit, 200, _window, cx)
+        } else {
+            crate::app::theme::progress(self.opened, 200, _window, cx)
+        };
         let on_overlay_close = self.on_close.clone();
         let on_button_close = self.on_close.clone();
         let close_id = format!("{}-close", self.id);
@@ -71,15 +89,20 @@ impl RenderOnce for Drawer {
                     .test_support()
                     .absolute()
                     .inset_0()
-                    .bg(gpui_kit::black().opacity(0.28))
-                    .on_click(move |event, window, cx| on_overlay_close(event, window, cx)),
+                    .bg(gpui_kit::black().opacity(0.28 * t))
+                    .when(self.exit.is_none(), |s| {
+                        s.on_click(move |event, window, cx| on_overlay_close(event, window, cx))
+                    }),
             )
             .child(
                 v_flex()
                     .relative()
-                    .occlude()
+                    .opacity(t)
+                    .when(self.exit.is_none(), |s| s.occlude())
                     .h_full()
-                    .w(px(430.))
+                    // Keep the close button anchored at the right edge while
+                    // the leading edge of the drawer slides into view.
+                    .w(px(382. + 48. * t))
                     .max_w(relative(0.92))
                     .bg(cx.theme().tokens.background)
                     .border_l_1()
@@ -95,14 +118,9 @@ impl RenderOnce for Drawer {
                             .border_color(cx.theme().border)
                             .child(div().font_semibold().child(self.title))
                             .child(
-                                Button::new(close_id)
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Close)
-                                    .accessibility_label("关闭详情")
-                                    .on_click(move |event, window, cx| {
-                                        on_button_close(event, window, cx)
-                                    }),
+                                super::icon_button(close_id, IconName::Close, "关闭详情").on_click(
+                                    move |event, window, cx| on_button_close(event, window, cx),
+                                ),
                             ),
                     )
                     .child(
@@ -110,9 +128,16 @@ impl RenderOnce for Drawer {
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .overflow_y_scrollbar()
-                            .p_4()
-                            .children(self.children),
+                            .relative()
+                            .child(
+                                div()
+                                    .id(format!("{}-scroll", self.id))
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll)
+                                    .child(div().p_4().children(self.children)),
+                            )
+                            .vertical_scrollbar(&self.scroll),
                     ),
             )
     }

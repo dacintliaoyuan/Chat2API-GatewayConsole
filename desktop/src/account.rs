@@ -37,6 +37,112 @@ impl fmt::Debug for Credentials {
     }
 }
 
+/// 已通过回环网关预检的一次凭据同步轮次。
+#[derive(Clone, PartialEq, Eq)]
+pub struct LoginCredentialLease {
+    pub round: u64,
+    pub remember: bool,
+    pub sync_token: String,
+}
+
+impl fmt::Debug for LoginCredentialLease {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LoginCredentialLease")
+            .field("round", &self.round)
+            .field("remember", &self.remember)
+            .field("sync_token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// 回环网关已经接受的后续登录凭据选择。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginCredentialCommit {
+    pub round: u64,
+    pub remember: bool,
+}
+
+/// 普通登录成功后，账号密码持久化与运行态同步的可区分结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginCredentialSync {
+    pub round: u64,
+    pub remember: bool,
+}
+
+/// 普通登录成功后的凭据同步失败原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginCredentialSyncError {
+    /// 回环请求失败，无法确认运行态结果。
+    Gateway(String),
+    /// 预检发现本轮尚未核验成功，磁盘和运行态均未改变。
+    RoundNotVerified(String),
+    /// 预检发现不是调用方声明的轮次，磁盘和运行态均未改变。
+    StaleRound(String),
+    /// 本轮核验后、提交前出现了新轮次；磁盘已恢复原快照。
+    RoundChanged { detail: String, disk_restored: bool },
+    /// 本机凭据落盘失败；网关运行态已尝试清空旧记忆。
+    PersistenceFailed { detail: String, runtime: String },
+    /// 网关提交结果无法确认；磁盘已恢复原快照，运行态需要按详情处理。
+    CommitUnknown { detail: String, disk_restored: bool },
+}
+
+impl fmt::Display for LoginCredentialSyncError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Gateway(detail) => formatter.write_str(detail),
+            Self::RoundNotVerified(detail) => formatter.write_str(detail),
+            Self::StaleRound(detail) => formatter.write_str(detail),
+            Self::RoundChanged {
+                detail,
+                disk_restored,
+            } => write!(
+                formatter,
+                "{detail}（本机凭据{}）",
+                if *disk_restored {
+                    "已恢复"
+                } else {
+                    "恢复失败"
+                }
+            ),
+            Self::PersistenceFailed { detail, runtime } => {
+                write!(formatter, "{detail}（运行态：{runtime}）")
+            }
+            Self::CommitUnknown {
+                detail,
+                disk_restored,
+            } => write!(
+                formatter,
+                "{detail}（本机凭据{}）",
+                if *disk_restored {
+                    "已恢复"
+                } else {
+                    "恢复失败"
+                }
+            ),
+        }
+    }
+}
+
+/// 普通登录凭据同步使用的回环客户端 seam。
+pub trait LoginCredentialAdmin: Send + Sync {
+    fn prepare_login_credentials(
+        &self,
+        base_url: &str,
+        token: &ControlToken,
+        round: u64,
+        remember: bool,
+    ) -> Result<LoginCredentialLease, LoginCredentialSyncError>;
+
+    fn commit_login_credentials(
+        &self,
+        base_url: &str,
+        token: &ControlToken,
+        lease: &LoginCredentialLease,
+        credentials: Option<&Credentials>,
+    ) -> Result<LoginCredentialCommit, LoginCredentialSyncError>;
+}
+
 /// The result of reading the credentials file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadOutcome {
@@ -118,19 +224,22 @@ pub fn save_to(path: &Path, credentials: &Credentials) -> Result<(), String> {
     if validated.password.is_empty() {
         return Err("密码不能为空".to_string());
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| "凭据路径没有父目录".to_string())?;
-    std::fs::create_dir_all(parent).map_err(|error| format!("创建凭据目录失败：{error}"))?;
     let text = serde_json::to_string_pretty(&serde_json::json!({
         "version": CREDENTIALS_VERSION,
         "account": validated.account,
         "password": validated.password,
     }))
     .map_err(|error| format!("序列化凭据失败：{error}"))?;
+    write_private_bytes(path, format!("{text}\n").as_bytes())
+}
+
+fn write_private_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "凭据路径没有父目录".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|error| format!("创建凭据目录失败：{error}"))?;
     let temp = parent.join(format!(".credentials.json.{}.tmp", std::process::id()));
-    std::fs::write(&temp, format!("{text}\n"))
-        .map_err(|error| format!("写入临时凭据失败：{error}"))?;
+    std::fs::write(&temp, bytes).map_err(|error| format!("写入临时凭据失败：{error}"))?;
     if let Err(error) = crate::config::harden_private_file(&temp) {
         let _ = std::fs::remove_file(&temp);
         return Err(error);
@@ -148,6 +257,143 @@ pub fn clear(path: &Path) -> Result<bool, String> {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(format!("清除凭据失败：{error}")),
+    }
+}
+
+struct CredentialSnapshot(Option<Vec<u8>>);
+
+impl CredentialSnapshot {
+    fn read(path: &Path) -> Result<Self, String> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Self(Some(bytes))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self(None)),
+            Err(error) => Err(format!("读取原凭据快照失败：{error}")),
+        }
+    }
+
+    fn restore(&self, path: &Path) -> Result<(), String> {
+        match &self.0 {
+            Some(bytes) => write_private_bytes(path, bytes),
+            None => clear(path).map(|_| ()),
+        }
+    }
+}
+
+trait CredentialStore {
+    fn snapshot(&self, path: &Path) -> Result<CredentialSnapshot, String>;
+    fn write(&self, path: &Path, credentials: Option<&Credentials>) -> Result<(), String>;
+    fn restore(&self, path: &Path, snapshot: &CredentialSnapshot) -> Result<(), String>;
+}
+
+struct FilesystemCredentialStore;
+
+impl CredentialStore for FilesystemCredentialStore {
+    fn snapshot(&self, path: &Path) -> Result<CredentialSnapshot, String> {
+        CredentialSnapshot::read(path)
+    }
+
+    fn write(&self, path: &Path, credentials: Option<&Credentials>) -> Result<(), String> {
+        match credentials {
+            Some(credentials) => save_to(path, credentials),
+            None => clear(path).map(|_| ()),
+        }
+    }
+
+    fn restore(&self, path: &Path, snapshot: &CredentialSnapshot) -> Result<(), String> {
+        snapshot.restore(path)
+    }
+}
+
+/// 普通登录核验成功后，先预检精确轮次，再更新本机文件与网关运行态记忆。
+///
+/// `credentials=Some` 表示记住该账号密码；`None` 表示取消记住并清空运行态
+/// 旧记忆。函数不会启动、取消或等待登录轮次，也不会替换当前 token。
+pub fn sync_verified_login_credentials(
+    auth_admin: &dyn LoginCredentialAdmin,
+    base_url: &str,
+    token: &ControlToken,
+    verified_round: u64,
+    credentials_path: &Path,
+    credentials: Option<&Credentials>,
+) -> Result<LoginCredentialSync, LoginCredentialSyncError> {
+    sync_verified_login_credentials_with_store(
+        auth_admin,
+        base_url,
+        token,
+        verified_round,
+        credentials_path,
+        credentials,
+        &FilesystemCredentialStore,
+    )
+}
+
+fn sync_verified_login_credentials_with_store(
+    auth_admin: &dyn LoginCredentialAdmin,
+    base_url: &str,
+    token: &ControlToken,
+    verified_round: u64,
+    credentials_path: &Path,
+    credentials: Option<&Credentials>,
+    store: &dyn CredentialStore,
+) -> Result<LoginCredentialSync, LoginCredentialSyncError> {
+    let snapshot = store.snapshot(credentials_path).map_err(|detail| {
+        LoginCredentialSyncError::PersistenceFailed {
+            detail,
+            runtime: "未提交；网关运行态未改变".to_string(),
+        }
+    })?;
+    let lease = auth_admin
+        .prepare_login_credentials(base_url, token, verified_round, credentials.is_some())
+        .map_err(|error| match error {
+            LoginCredentialSyncError::RoundNotVerified(detail) => {
+                LoginCredentialSyncError::RoundNotVerified(detail)
+            }
+            LoginCredentialSyncError::StaleRound(detail) => {
+                LoginCredentialSyncError::StaleRound(detail)
+            }
+            LoginCredentialSyncError::Gateway(detail) => LoginCredentialSyncError::CommitUnknown {
+                detail,
+                disk_restored: true,
+            },
+            other => other,
+        })?;
+    let persisted = store.write(credentials_path, credentials);
+    if let Err(detail) = persisted {
+        let runtime = match auth_admin.commit_login_credentials(base_url, token, &lease, None) {
+            Ok(_) => "已清空旧运行态凭据".to_string(),
+            Err(LoginCredentialSyncError::StaleRound(reason)) => {
+                format!("轮次已变化，未清空：{reason}")
+            }
+            Err(error) => format!("清空失败：{error}"),
+        };
+        return Err(LoginCredentialSyncError::PersistenceFailed { detail, runtime });
+    }
+    match auth_admin.commit_login_credentials(base_url, token, &lease, credentials) {
+        Ok(committed) => Ok(LoginCredentialSync {
+            round: committed.round,
+            remember: committed.remember,
+        }),
+        Err(LoginCredentialSyncError::RoundChanged { detail, .. }) => {
+            let disk_restored = store.restore(credentials_path, &snapshot).is_ok();
+            Err(LoginCredentialSyncError::RoundChanged {
+                detail,
+                disk_restored,
+            })
+        }
+        Err(LoginCredentialSyncError::RoundNotVerified(detail)) => {
+            let disk_restored = store.restore(credentials_path, &snapshot).is_ok();
+            Err(LoginCredentialSyncError::RoundChanged {
+                detail,
+                disk_restored,
+            })
+        }
+        Err(error) => {
+            let disk_restored = store.restore(credentials_path, &snapshot).is_ok();
+            Err(LoginCredentialSyncError::CommitUnknown {
+                detail: error.to_string(),
+                disk_restored,
+            })
+        }
     }
 }
 
@@ -294,6 +540,7 @@ impl AuthState {
 /// `error` may carry the same reason behind `manual_takeover_required:`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthStatus {
+    pub round: Option<u64>,
     pub state: AuthState,
     pub label: String,
     pub error: Option<String>,
@@ -339,6 +586,7 @@ impl AuthStatus {
             .and_then(Value::as_str)
             .map(str::to_string);
         Ok(Self {
+            round: body["recovery"]["round"].as_u64().filter(|v| *v > 0),
             state: AuthState::from_gateway(state),
             label,
             error,
@@ -348,7 +596,28 @@ impl AuthStatus {
         })
     }
 
+    pub(crate) fn credentials_rejected(&self) -> bool {
+        self.state != AuthState::Valid
+            && (self.error.as_deref() == Some("upstream_credential_rejected")
+                || matches!(
+                    self.manual_reason.as_deref(),
+                    Some(
+                        "upstream_credential_rejected"
+                            | "umpass_credentials_rejected"
+                            | "umpass_password_rejected"
+                    )
+                ))
+    }
+
+    pub(crate) fn needs_credential_update(&self) -> bool {
+        self.credentials_rejected()
+            || self.manual_reason.as_deref() == Some("umpass_account_mismatch")
+    }
+
     pub fn manual_reason_label(&self) -> Option<String> {
+        if self.credentials_rejected() {
+            return Some("UM 拒绝了账号或密码，请检查后重试".into());
+        }
         self.manual_reason.as_deref().map(manual_reason_label)
     }
 }
@@ -377,6 +646,27 @@ pub fn manual_reason_label(reason: &str) -> String {
         "openwebui_click_swallowed" => "Open WebUI 登录按钮点击后页面未响应".to_string(),
         "timeout" => "登录窗口已超时".to_string(),
         other => format!("需要人工处理：{other}"),
+    }
+}
+
+/// Explains a browser-launch error code shared by login prompts and log rows.
+///
+/// Returns `(short_label, detail_hint)` when `code` is a known browser failure.
+pub fn browser_launch_failure_reason(code: &str) -> Option<(&'static str, &'static str)> {
+    match code {
+        "browser_launch_failed" => Some((
+            "登录浏览器启动失败",
+            "无法连接登录浏览器。请检查浏览器能否正常启动，再重试登录。",
+        )),
+        "edge_missing" => Some((
+            "未找到 Microsoft Edge",
+            "未找到 Microsoft Edge，请检查安装位置后重试登录。",
+        )),
+        "browser_config_error" => Some((
+            "无法打开指定的浏览器",
+            "无法打开指定的浏览器，请检查浏览器路径配置后重试登录。",
+        )),
+        _ => None,
     }
 }
 
@@ -776,6 +1066,48 @@ impl HttpAuthAdmin {
         parse_response(&url, response)
     }
 
+    pub fn submit(
+        &self,
+        base: &str,
+        token: &ControlToken,
+        pair: Option<&Credentials>,
+    ) -> Result<AuthStatus, String> {
+        let url = format!("{base}/admin/auth/login");
+        let body = match pair {
+            Some(c) => {
+                serde_json::json!({"visible":false,"account":c.account,"password":c.password})
+            }
+            None => serde_json::json!({"visible":true}),
+        };
+        let response = self
+            .agent
+            .post(&url)
+            .set("X-Admin-Control", token.expose())
+            .send_json(body)
+            .map_err(|e| admin_error(&url, e))?;
+        parse_response(&url, response)
+    }
+
+    pub fn cancel(&self, base: &str, token: &ControlToken) -> Result<(), String> {
+        let url = format!("{base}/admin/auth/cancel");
+        self.agent
+            .post(&url)
+            .set("X-Admin-Control", token.expose())
+            .send_json(serde_json::json!({}))
+            .map(|_| ())
+            .map_err(|e| admin_error(&url, e))
+    }
+
+    pub fn cancel_round(&self, base: &str, token: &ControlToken, round: u64) -> Result<(), String> {
+        let url = format!("{base}/admin/auth/cancel");
+        self.agent
+            .post(&url)
+            .set("X-Admin-Control", token.expose())
+            .send_json(serde_json::json!({"round": round}))
+            .map(|_| ())
+            .map_err(|e| admin_error(&url, e))
+    }
+
     fn start(&self, base_url: &str, token: &ControlToken) -> Result<AuthStatus, String> {
         let url = format!("{}/admin/auth/login", base_url.trim_end_matches('/'));
         let response = self
@@ -826,6 +1158,167 @@ impl AuthAdmin for HttpAuthAdmin {
     }
 }
 
+impl LoginCredentialAdmin for HttpAuthAdmin {
+    fn prepare_login_credentials(
+        &self,
+        base_url: &str,
+        token: &ControlToken,
+        round: u64,
+        remember: bool,
+    ) -> Result<LoginCredentialLease, LoginCredentialSyncError> {
+        let status = self
+            .read(base_url, token)
+            .map_err(LoginCredentialSyncError::Gateway)?;
+        if status.state != AuthState::Valid {
+            return Err(LoginCredentialSyncError::RoundNotVerified(
+                "当前登录轮次尚未核验成功".to_string(),
+            ));
+        }
+        if status.round != Some(round) {
+            return Err(LoginCredentialSyncError::StaleRound(
+                "登录轮次已变化，未写入本机凭据".to_string(),
+            ));
+        }
+        let url = format!(
+            "{}/admin/auth/login-credentials/prepare",
+            base_url.trim_end_matches('/')
+        );
+        let response = self
+            .agent
+            .post(&url)
+            .set("X-Admin-Control", token.expose())
+            .send_json(serde_json::json!({
+                "round": round,
+                "remember": remember,
+            }))
+            .map_err(|error| credential_admin_error(&url, error))?;
+        let body: Value = response.into_json().map_err(|error| {
+            LoginCredentialSyncError::Gateway(format!("{url}: 预检结果不是有效 JSON：{error}"))
+        })?;
+        let response_round = body.get("round").and_then(Value::as_u64);
+        let response_remember = body.get("remember").and_then(Value::as_bool);
+        let sync_token = body
+            .get("sync_token")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        if body.get("prepared") != Some(&Value::Bool(true))
+            || response_round != Some(round)
+            || response_remember != Some(remember)
+        {
+            return Err(LoginCredentialSyncError::Gateway(format!(
+                "{url}: 预检结果与请求不一致"
+            )));
+        }
+        let Some(sync_token) = sync_token else {
+            return Err(LoginCredentialSyncError::Gateway(format!(
+                "{url}: 预检结果缺少 sync_token"
+            )));
+        };
+        Ok(LoginCredentialLease {
+            round,
+            remember,
+            sync_token,
+        })
+    }
+
+    fn commit_login_credentials(
+        &self,
+        base_url: &str,
+        token: &ControlToken,
+        lease: &LoginCredentialLease,
+        credentials: Option<&Credentials>,
+    ) -> Result<LoginCredentialCommit, LoginCredentialSyncError> {
+        let url = format!(
+            "{}/admin/auth/login-credentials",
+            base_url.trim_end_matches('/')
+        );
+        let remember = credentials.is_some();
+        let body = match credentials {
+            Some(credentials) => serde_json::json!({
+                "sync_token": lease.sync_token,
+                "round": lease.round,
+                "remember": remember,
+                "account": credentials.account,
+                "password": credentials.password,
+            }),
+            None => serde_json::json!({
+                "sync_token": lease.sync_token,
+                "round": lease.round,
+                "remember": false,
+            }),
+        };
+        let response = self
+            .agent
+            .post(&url)
+            .set("X-Admin-Control", token.expose())
+            .send_json(body)
+            .map_err(|error| credential_admin_error(&url, error))?;
+        let body: Value = response.into_json().map_err(|error| {
+            LoginCredentialSyncError::Gateway(format!("{url}: 提交结果不是有效 JSON：{error}"))
+        })?;
+        let round = body.get("round").and_then(Value::as_u64);
+        let remembered = body.get("remember").and_then(Value::as_bool);
+        if body.get("updated") != Some(&Value::Bool(true))
+            || round != Some(lease.round)
+            || remembered != Some(remember)
+        {
+            return Err(LoginCredentialSyncError::Gateway(format!(
+                "{url}: 提交结果与请求不一致"
+            )));
+        }
+        Ok(LoginCredentialCommit {
+            round: lease.round,
+            remember,
+        })
+    }
+}
+
+fn credential_admin_error(url: &str, error: ureq::Error) -> LoginCredentialSyncError {
+    match error {
+        ureq::Error::Status(code, response) => {
+            let reason = response
+                .into_json::<Value>()
+                .ok()
+                .and_then(|body| {
+                    body.get("error")
+                        .and_then(|error| {
+                            error
+                                .as_object()
+                                .and_then(|error| error.get("code"))
+                                .and_then(Value::as_str)
+                                .or_else(|| error.as_str())
+                        })
+                        .map(str::to_string)
+                })
+                .filter(|reason| safe_reason(reason));
+            match (code, reason.as_deref()) {
+                (409, Some("login_round_stale")) => {
+                    return LoginCredentialSyncError::StaleRound(
+                        "登录轮次已变化，未更新运行态凭据".to_string(),
+                    )
+                }
+                (409, Some("login_round_not_verified")) => {
+                    return LoginCredentialSyncError::RoundNotVerified(
+                        "当前登录轮次尚未核验成功".to_string(),
+                    )
+                }
+                _ => {}
+            }
+            LoginCredentialSyncError::Gateway(match reason {
+                Some(reason) => format!("{url}: 本机网关返回 HTTP {code}（{reason}）"),
+                None => format!("{url}: 本机网关返回 HTTP {code}"),
+            })
+        }
+        ureq::Error::Transport(error) => match error.kind() {
+            ureq::ErrorKind::ConnectionFailed => {
+                LoginCredentialSyncError::Gateway(format!("{url}: 无法连接本机网关（连接被拒绝）"))
+            }
+            _ => LoginCredentialSyncError::Gateway(format!("{url}: 无法连接本机网关")),
+        },
+    }
+}
+
 /// Maps a transport/HTTP failure without relaying the response body.
 ///
 /// Only the gateway's short error code is kept, so a response that echoes a
@@ -838,7 +1331,11 @@ fn admin_error(url: &str, error: ureq::Error) -> String {
                 .ok()
                 .and_then(|body| {
                     body.get("error")
-                        .and_then(Value::as_str)
+                        .and_then(|error| {
+                            error
+                                .as_str()
+                                .or_else(|| error.get("code").and_then(Value::as_str))
+                        })
                         .map(str::to_string)
                 })
                 .filter(|detail| safe_reason(detail));
@@ -1075,5 +1572,130 @@ pub fn tray_tooltip(auth: Option<&AuthRead>, paused: bool) -> String {
         format!("本机控制台 · {state} · 日志已暂停")
     } else {
         format!("本机控制台 · {state}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct FixtureAdmin {
+        remembered: Mutex<Option<Credentials>>,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl LoginCredentialAdmin for FixtureAdmin {
+        fn prepare_login_credentials(
+            &self,
+            _: &str,
+            _: &ControlToken,
+            round: u64,
+            remember: bool,
+        ) -> Result<LoginCredentialLease, LoginCredentialSyncError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("prepare:{round}:{remember}"));
+            Ok(LoginCredentialLease {
+                round,
+                remember,
+                sync_token: "fixture-sync".to_string(),
+            })
+        }
+
+        fn commit_login_credentials(
+            &self,
+            _: &str,
+            _: &ControlToken,
+            lease: &LoginCredentialLease,
+            credentials: Option<&Credentials>,
+        ) -> Result<LoginCredentialCommit, LoginCredentialSyncError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("commit:{}", credentials.is_some()));
+            *self.remembered.lock().unwrap() = credentials.cloned();
+            Ok(LoginCredentialCommit {
+                round: lease.round,
+                remember: credentials.is_some(),
+            })
+        }
+    }
+
+    struct FailingStore {
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl CredentialStore for FailingStore {
+        fn snapshot(&self, _: &Path) -> Result<CredentialSnapshot, String> {
+            self.events.lock().unwrap().push("snapshot".to_string());
+            Ok(CredentialSnapshot(None))
+        }
+
+        fn write(&self, _: &Path, _: Option<&Credentials>) -> Result<(), String> {
+            self.events.lock().unwrap().push("write".to_string());
+            Err("fixture persistence failure".to_string())
+        }
+
+        fn restore(&self, _: &Path, _: &CredentialSnapshot) -> Result<(), String> {
+            self.events.lock().unwrap().push("restore".to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn persistence_failure_prechecks_the_round_then_clears_runtime_memory() {
+        let token = ControlToken::parse(&"cd".repeat(32)).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let admin = FixtureAdmin {
+            remembered: Mutex::new(Some(Credentials {
+                account: "fixture-old-account".to_string(),
+                password: "fixture-old-password".to_string(),
+            })),
+            events: Arc::clone(&events),
+        };
+        let store = FailingStore {
+            events: Arc::clone(&events),
+        };
+        let error = sync_verified_login_credentials_with_store(
+            &admin,
+            "http://127.0.0.1:7999",
+            &token,
+            7,
+            Path::new("fixture-credentials.json"),
+            Some(&Credentials {
+                account: "fixture-new-account".to_string(),
+                password: "fixture-new-password".to_string(),
+            }),
+            &store,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            LoginCredentialSyncError::PersistenceFailed { .. }
+        ));
+        assert!(admin.remembered.lock().unwrap().is_none());
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "snapshot".to_string(),
+                "prepare:7:true".to_string(),
+                "write".to_string(),
+                "commit:false".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn login_credential_lease_debug_redacts_the_sync_token() {
+        let lease = LoginCredentialLease {
+            round: 7,
+            remember: true,
+            sync_token: "fixture-private-sync-token".to_string(),
+        };
+        let debug = format!("{lease:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains("fixture-private-sync-token"), "{debug}");
     }
 }

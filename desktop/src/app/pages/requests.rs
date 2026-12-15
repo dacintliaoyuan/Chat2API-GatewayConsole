@@ -7,21 +7,23 @@
 //! query against the same snapshot. The page only renders that state and starts the
 //! reads on the background executor.
 
+mod capture;
+mod filters;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use gpui_kit::base::{Selectable as _, StyledExt as _};
-use gpui_kit::component::button::{Button, DropdownButton};
+use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::chart::AreaChart;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::v_flex;
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
+use gpui_kit::component::{ActiveTheme as _, IconName};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -31,8 +33,8 @@ use gpui_kit::{
 };
 
 use crate::app::components::{
-    copy_button::CopyButton, drawer::Drawer, kpi_card::KpiCard, page_header::PageHeader,
-    section_card::SectionCard,
+    copy_button::CopyButton, drawer::Drawer, export_button, icon_button, kpi_card::KpiCard,
+    page_header::PageHeader, refresh_button, section_card::SectionCard,
 };
 use crate::app::services::Services;
 use crate::app::theme;
@@ -40,9 +42,10 @@ use crate::app::RequestPreset;
 use crate::config::RequestResult;
 use crate::overview::Tone;
 use crate::usage::{
-    export_request_rows, export_requests_csv, read_request_logs, request_detail, Coverage,
-    MetricCard, ModelSpeed, Range, RequestChart, RequestDetailRead, RequestFilters, RequestLogs,
-    RequestNav, RequestPage, RequestRead, RequestReadOutcome, RequestRow, RequestSummary,
+    export_request_rows_with_cancel, export_requests_csv_with_cancel, read_request_logs,
+    request_detail, Coverage, MetricCard, ModelSpeed, Range, RequestChart, RequestDetailRead,
+    RequestFilters, RequestLogs, RequestNav, RequestPage, RequestRead, RequestReadOutcome,
+    RequestRow, RequestSummary,
 };
 use gpui_kit::base::Disableable as _;
 
@@ -64,18 +67,52 @@ pub enum QueryState {
 }
 
 struct DetailState {
-    read: RequestDetailRead,
+    scroll: ScrollHandle,
+    opened: std::time::Instant,
+    read: Arc<RequestDetailRead>,
     logs: Option<RequestLogs>,
+    captured: capture::Detail,
     copy: Option<Entity<CopyButton>>,
+    diagnostic: Entity<CopyButton>,
 }
 
 struct RequestsTableDelegate {
+    order: Option<(usize, bool)>,
     rows: Vec<RequestRow>,
+}
+
+impl RequestsTableDelegate {
+    fn sort(&mut self) {
+        let Some((col, descending)) = self.order else {
+            return;
+        };
+        self.rows.sort_by(|left, right| {
+            let (a, b) = if descending {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            match col {
+                0 => a.at_ms.cmp(&b.at_ms),
+                1 => a.model.cmp(&b.model),
+                2 => a.result.cmp(&b.result),
+                3 => a.first_ms.cmp(&b.first_ms),
+                4 => a.duration_ms.cmp(&b.duration_ms),
+                5 => a
+                    .speed_raw
+                    .partial_cmp(&b.speed_raw)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                6 => a.tokens_raw.cmp(&b.tokens_raw),
+                _ => a.request_id.cmp(&b.request_id),
+            }
+            .then_with(|| a.key.cmp(&b.key))
+        });
+    }
 }
 
 impl TableDelegate for RequestsTableDelegate {
     fn columns_count(&self, _: &App) -> usize {
-        5
+        8
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -88,6 +125,9 @@ impl TableDelegate for RequestsTableDelegate {
             1 => Column::new("model", "模型").width(px(180.)),
             2 => Column::new("result", "结果").width(px(92.)),
             3 => Column::new("first_token", "首字耗时").width(px(112.)),
+            4 => Column::new("duration", "耗时").width(px(100.)),
+            5 => Column::new("rate", "速度").width(px(86.)),
+            6 => Column::new("tokens", "Token").width(px(106.)),
             _ => Column::new("request_id", "请求 ID").width(px(300.)),
         };
         column.resizable(false).movable(false)
@@ -112,6 +152,17 @@ impl TableDelegate for RequestsTableDelegate {
             let column = self.column(col_ix, cx);
             header = header.child(
                 div()
+                    .id(format!("requests-sort-{col_ix}"))
+                    .test_support()
+                    .aria_label(column.name.clone())
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |table, _, _, cx| {
+                        let d = table.delegate_mut();
+                        d.order = Some((col_ix, d.order == Some((col_ix, false))));
+                        d.sort();
+                        table.clear_selection(cx);
+                        cx.notify();
+                    }))
                     .w(column.width)
                     .flex_shrink_0()
                     .px_2()
@@ -145,6 +196,7 @@ impl TableDelegate for RequestsTableDelegate {
             0 => div()
                 .id(format!("requests-cell-{row_ix}-{col_ix}"))
                 .test_support()
+                .aria_label(row.at.clone())
                 .w_full()
                 .overflow_hidden()
                 .text_ellipsis()
@@ -232,6 +284,14 @@ impl TableDelegate for RequestsTableDelegate {
                 }
                 cell
             }
+            4..=6 => div()
+                .id(format!("requests-cell-{row_ix}-{col_ix}"))
+                .test_support()
+                .w_full()
+                .text_right()
+                .text_xs()
+                .font_family(mono)
+                .child(row.measure(col_ix)),
             _ => div()
                 .id(format!("requests-cell-{row_ix}-{col_ix}"))
                 .test_support()
@@ -254,24 +314,27 @@ impl TableDelegate for RequestsTableDelegate {
             1 => row.model.clone().into(),
             2 => row.result.clone().into(),
             3 => row.first_token.clone().into(),
+            4..=6 => row.measure(col_ix).into(),
             _ => row.request_id.clone().unwrap_or_else(|| "—".into()).into(),
         })
     }
 }
 
-const RANGES: [(Range, &str, &str); 5] = [
+const RANGES: [(Range, &str, &str); 6] = [
     (Range::Today, "今天", "today"),
-    (Range::Day, "24 小时", "24h"),
-    (Range::Week, "7 天", "7d"),
-    (Range::Month, "30 天", "30d"),
+    (Range::Yesterday, "昨天", "yesterday"),
+    (Range::Day, "最近 24 小时", "24h"),
+    (Range::Week, "近 7 天", "7d"),
+    (Range::Month, "近 30 天", "30d"),
     (Range::All, "全部", "all"),
 ];
 
-const RESULTS: [(RequestResult, &str, &str); 7] = [
+const RESULTS: [(RequestResult, &str, &str); 8] = [
     (RequestResult::All, "全部", "all"),
     (RequestResult::Success, "成功", "success"),
     (RequestResult::Failed, "失败", "failed"),
     (RequestResult::Truncated, "截断", "truncated"),
+    (RequestResult::Retried, "有重试", "retried"),
     (
         RequestResult::ClientDisconnected,
         "客户端断开",
@@ -286,13 +349,19 @@ pub struct RequestsPage {
     sources: RequestSources,
     filters: RequestFilters,
     now: i64,
+    fixed_clock: bool,
     preset: Option<RequestPreset>,
     query: QueryState,
+    manual_refresh: bool,
+    filters_open: bool,
+    search_open: bool,
     view: RequestPage,
     detail: Option<DetailState>,
+    leaving: Option<(std::time::Instant, DetailState)>,
     chart_open: bool,
     notice: Option<String>,
-    exporting: bool,
+    locate: Option<String>,
+    exporting: Option<crate::usage::ExportCancel>,
     failure: Option<String>,
     table: Option<Entity<TableState<RequestsTableDelegate>>>,
     table_subscription: Option<Subscription>,
@@ -323,6 +392,7 @@ impl RequestsPage {
     ) -> Self {
         let config = services.config_snapshot();
         let filters = RequestFilters {
+            source: Default::default(),
             range: Range::from_index(config.settings.request_range.index()),
             model: String::new(),
             result: config.settings.request_result.index(),
@@ -333,13 +403,19 @@ impl RequestsPage {
             sources,
             filters,
             now: Utc::now().timestamp_millis(),
+            fixed_clock: false,
             preset: None,
             query: QueryState::Idle,
+            manual_refresh: false,
+            filters_open: false,
+            search_open: false,
             view: empty_page(),
             detail: None,
-            chart_open: true,
+            leaving: None,
+            chart_open: !config.settings.request_chart_collapsed.unwrap_or(false),
             notice: None,
-            exporting: false,
+            locate: None,
+            exporting: None,
             failure: None,
             table: None,
             table_subscription: None,
@@ -393,20 +469,39 @@ impl RequestsPage {
             if paused {
                 continue;
             }
-            this.update(cx, |this, cx| this.refresh_at(this.now, cx));
+            this.update(cx, |this, cx| {
+                if this.detail.is_none() {
+                    this.refresh_clock(cx);
+                }
+            });
         }));
     }
 
     /// Reads the displayed page again. The overview failure signal calls this
     /// before navigating; tests use it to drive one read at a time.
     pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
-        self.refresh_at(Utc::now().timestamp_millis(), cx);
+        self.fixed_clock = false;
+        self.refresh_clock(cx);
+    }
+
+    fn refresh_clock(&mut self, cx: &mut Context<Self>) {
+        let now = if self.fixed_clock {
+            self.now
+        } else {
+            Utc::now().timestamp_millis()
+        };
+        self.refresh_snapshot(now, cx);
     }
 
     /// Reads the displayed page at an explicit instant. The page clock is fixed
     /// at this instant for later filter changes, so a test can pin it to a
     /// Beijing noon and a filter change never crosses midnight on its own.
     pub fn refresh_at(&mut self, now: i64, cx: &mut Context<Self>) {
+        self.fixed_clock = true;
+        self.refresh_snapshot(now, cx);
+    }
+
+    fn refresh_snapshot(&mut self, now: i64, cx: &mut Context<Self>) {
         self.now = now;
         let read = match &self.query {
             QueryState::Failed => self.sources.nav.retry(),
@@ -425,6 +520,28 @@ impl RequestsPage {
         }
     }
 
+    pub(crate) fn locate(
+        &mut self,
+        id: Option<String>,
+        preset: Option<RequestPreset>,
+        now: i64,
+        cx: &mut Context<Self>,
+    ) {
+        self.filters.source = Default::default();
+        self.filters.range = preset
+            .map(|p| Range::from_index(p.range.index()))
+            .unwrap_or(Range::All);
+        self.filters.result = preset.map(|p| p.result.index()).unwrap_or(0);
+        self.filters.model.clear();
+        self.filters.keyword = id.clone().unwrap_or_default();
+        self.keyword_input = None;
+        self.keyword_subscription = None;
+        self.locate = Some(id.unwrap_or_default());
+        self.preset = preset;
+        self.now = now;
+        self.query_now(now, cx);
+    }
+
     pub fn apply_preset(&mut self, preset: RequestPreset, cx: &mut Context<Self>) {
         self.preset = Some(preset);
         self.filters.range = Range::from_index(preset.range.index());
@@ -440,6 +557,14 @@ impl RequestsPage {
         Arc::clone(&self.services)
     }
 
+    pub(crate) fn sync_source(&mut self, cx: &mut Context<Self>) {
+        let next = self.services.request_source();
+        if next != self.filters.source {
+            self.filters.source = next;
+            self.query_now(self.now, cx);
+        }
+    }
+
     pub fn filters(&self) -> &RequestFilters {
         &self.filters
     }
@@ -449,7 +574,20 @@ impl RequestsPage {
     }
 
     pub fn kpi_cards(&self) -> Vec<MetricCard> {
-        self.view.summary.cards()
+        self.view.summary.diagnostics()
+    }
+
+    pub(crate) fn apply_import(&mut self, filters: bool, cx: &mut Context<Self>) {
+        let settings = self.services.config_snapshot().settings;
+        self.chart_open = !settings.request_chart_collapsed.unwrap_or(false);
+        if filters {
+            self.filters.range = Range::from_index(settings.request_range.index());
+            self.filters.result = settings.request_result.index();
+            self.preset = None;
+            self.locate = None;
+            self.query_now(self.now, cx);
+        }
+        cx.notify();
     }
 
     pub fn chart_open(&self) -> bool {
@@ -458,6 +596,11 @@ impl RequestsPage {
 
     pub fn toggle_chart(&mut self, cx: &mut Context<Self>) {
         self.chart_open = !self.chart_open;
+        let mut config = self.services.config_snapshot();
+        config.settings.request_chart_collapsed = Some(!self.chart_open);
+        if let Err(error) = self.services.save_config(&config) {
+            self.notice = Some(format!("图表已切换，本次选择未保存。{error}"));
+        }
         cx.notify();
     }
 
@@ -478,36 +621,37 @@ impl RequestsPage {
     /// The read and the write run off the UI thread; the status line reports the
     /// real count or the reason the export was refused.
     pub fn export_csv(&mut self, cx: &mut Context<Self>) {
-        if self.exporting {
+        if let Some(job) = &self.exporting {
+            job.cancel();
+            cx.notify();
             return;
         }
         let Some((filters, now)) = self.sources.nav.export_snapshot() else {
-            self.notice = Some("尚未加载请求列表，无法导出".to_string());
+            self.notice = Some("请等待当前筛选查询成功后再导出".to_string());
             cx.notify();
             return;
         };
-        self.exporting = true;
-        self.notice = Some("正在导出当前筛选…".to_string());
+        let cancel = crate::app::components::export_job(cx);
+        self.exporting = Some(cancel.clone());
+        self.notice = None;
         let ledger = self.sources.ledger.clone();
-        let path = self
-            .services
-            .paths
-            .instance_dir
-            .join("exports")
-            .join("requests.csv");
+        let path = crate::config::usage_export_path(
+            &self.services.config_snapshot(),
+            &self.services.paths.instance_dir,
+        )
+        .with_file_name("requests.csv");
         cx.spawn(async move |this, cx| {
-            let (rows, failure) = cx
-                .background_spawn(async move { export_request_rows(&ledger, &filters, now) })
+            let outcome = cx
+                .background_spawn(async move {
+                    let rows = export_request_rows_with_cancel(&ledger, &filters, now, &cancel)?;
+                    export_requests_csv_with_cancel(&rows, &path, &cancel)
+                })
                 .await;
-            let outcome = match failure {
-                Some(reason) => Err(reason),
-                None => export_requests_csv(&rows, &path),
-            };
             this.update(cx, |this, cx| {
-                this.exporting = false;
+                this.exporting = None;
                 this.notice = Some(match outcome {
                     Ok(message) => message,
-                    Err(reason) => reason,
+                    Err(reason) => reason.to_string(),
                 });
                 cx.notify();
             })
@@ -556,11 +700,26 @@ impl RequestsPage {
         };
         let request_id = read.row.request_id.clone();
         let copy = request_id.as_ref().map(|request_id| {
-            cx.new(|cx| CopyButton::new("requests-detail-copy", request_id.clone(), cx))
+            cx.new(|cx| {
+                CopyButton::new("requests-detail-copy", request_id.clone(), cx).named("复制请求 ID")
+            })
         });
+        let read = Arc::new(read);
+        self.leaving = None;
         self.detail = Some(DetailState {
-            read,
+            scroll: ScrollHandle::new(),
+            opened: std::time::Instant::now(),
+            read: Arc::clone(&read),
             logs: None,
+            captured: Default::default(),
+            diagnostic: cx.new(|cx| {
+                CopyButton::new(
+                    "copy-request-diagnostic",
+                    diagnostic_report(&read.row, None),
+                    cx,
+                )
+                .diagnostic("复制诊断信息")
+            }),
             copy,
         });
         let log = self.sources.history_log.clone();
@@ -572,7 +731,7 @@ impl RequestsPage {
                     async move { read_request_logs(&log, log_request_id.as_deref(), now) },
                 )
                 .await;
-            this.update(cx, |this, cx| this.apply_detail_logs(logs, cx))
+            this.update(cx, |this, cx| this.apply_detail_logs(&read, logs, cx))
                 .ok();
         })
         .detach();
@@ -581,7 +740,29 @@ impl RequestsPage {
 
     pub fn close_detail(&mut self, cx: &mut Context<Self>) {
         self.sources.nav.close_detail();
-        self.detail = None;
+        self.hide_capture(cx);
+        self.leaving = self
+            .detail
+            .take()
+            .map(|detail| (std::time::Instant::now(), detail));
+        if self.leaving.is_some() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                let _ = this.update(cx, |page, cx| {
+                    if page
+                        .leaving
+                        .as_ref()
+                        .is_some_and(|(start, _)| start.elapsed().as_millis() >= 200)
+                    {
+                        page.leaving = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         if let Some(table) = &self.table {
             table.update(cx, |table, cx| table.clear_selection(cx));
         }
@@ -595,8 +776,11 @@ impl RequestsPage {
     }
 
     fn start_read(&mut self, read: RequestRead, cx: &mut Context<Self>) {
+        self.manual_refresh = false;
         self.query = QueryState::Loading;
-        self.notice = None;
+        if self.exporting.is_none() {
+            self.notice = None;
+        }
         self.failure = None;
         let ledger = self.sources.ledger.clone();
         let read_for_load = read.clone();
@@ -615,6 +799,7 @@ impl RequestsPage {
         let Some(outcome) = self.sources.nav.finish(read, page) else {
             return;
         };
+        self.manual_refresh = false;
         self.query = QueryState::Idle;
         match outcome {
             RequestReadOutcome::Replaced { reset_scroll } => {
@@ -628,6 +813,25 @@ impl RequestsPage {
                 }
                 if self.sources.nav.selected_request().is_none() {
                     self.detail = None;
+                }
+                if let Some(target) = self.locate.take() {
+                    let rows = self.sources.nav.rows();
+                    let key = if target.is_empty() {
+                        if rows.len() == 1 {
+                            Some(rows[0].key.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        rows.iter()
+                            .find(|row| row.request_id.as_deref() == Some(&target))
+                            .map(|r| r.key.clone())
+                    };
+                    if let Some(key) = key {
+                        self.open_detail(&key, cx);
+                    } else if !target.is_empty() {
+                        self.notice = Some("未找到对应请求，记录可能已清理".into());
+                    }
                 }
             }
             RequestReadOutcome::Appended { .. } => {
@@ -647,15 +851,23 @@ impl RequestsPage {
         cx.notify();
     }
 
-    fn apply_detail_logs(&mut self, logs: RequestLogs, cx: &mut Context<Self>) {
+    fn apply_detail_logs(
+        &mut self,
+        read: &RequestDetailRead,
+        logs: RequestLogs,
+        cx: &mut Context<Self>,
+    ) {
         let Some(detail) = self.detail.as_mut() else {
             return;
         };
-        if !self.sources.nav.accepts_detail(&detail.read) {
+        if !self.sources.nav.accepts_detail(read) {
             // The drawer closed or moved to another request after this read
             // started; the old request's events are dropped.
             return;
         }
+        detail.diagnostic.update(cx, |button, cx| {
+            button.set_text(diagnostic_report(&read.row, Some(&logs)), cx)
+        });
         detail.logs = Some(logs);
         cx.notify();
     }
@@ -667,7 +879,10 @@ impl RequestsPage {
         let rows = self.sources.nav.rows().to_vec();
         if let Some(table) = &self.table {
             table.update(cx, |table, _| {
-                table.delegate_mut().rows = rows;
+                if table.delegate().order.is_some() || table.delegate().rows != rows {
+                    table.delegate_mut().rows = rows;
+                    table.delegate_mut().sort();
+                }
             });
         }
     }
@@ -676,7 +891,11 @@ impl RequestsPage {
         if self.keyword_input.is_some() {
             return;
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索请求 ID、模型或错误"));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索请求 ID、模型或错误")
+                .default_value(self.filters.keyword.clone())
+        });
         let subscription =
             cx.subscribe_in(&input, window, |this, input, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -691,6 +910,7 @@ impl RequestsPage {
     fn ensure_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.table.is_none() {
             let delegate = RequestsTableDelegate {
+                order: None,
                 rows: self.sources.nav.rows().to_vec(),
             };
             let table = cx.new(|cx| {
@@ -702,12 +922,12 @@ impl RequestsPage {
                     .col_resizable(false)
             });
             let subscription =
-                cx.subscribe_in(&table, window, |this, _, event: &TableEvent, _, cx| {
+                cx.subscribe_in(&table, window, |this, table, event: &TableEvent, _, cx| {
                     if let TableEvent::SelectRow(row_ix) = event {
-                        if let Some(key) = this
-                            .sources
-                            .nav
-                            .rows()
+                        if let Some(key) = table
+                            .read(cx)
+                            .delegate()
+                            .rows
                             .get(*row_ix)
                             .map(|row| row.key.clone())
                         {
@@ -721,203 +941,75 @@ impl RequestsPage {
         let rows = self.sources.nav.rows().to_vec();
         if let Some(table) = &self.table {
             table.update(cx, |table, _| {
-                table.delegate_mut().rows = rows;
+                if table.delegate().order.is_some() || table.delegate().rows != rows {
+                    table.delegate_mut().rows = rows;
+                    table.delegate_mut().sort();
+                }
             });
         }
     }
 
-    fn range_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let weak = cx.entity().downgrade();
-        RANGES
-            .into_iter()
-            .map(|(range, label, key)| {
-                let weak = weak.clone();
-                Button::new(format!("requests-range-{key}"))
-                    .small()
-                    .label(label)
-                    .selected(self.filters.range == range)
-                    .on_click(move |_, _, cx| {
-                        if let Some(this) = weak.upgrade() {
-                            this.update(cx, |this, cx| this.set_range(range, cx));
-                        }
-                    })
-                    .into_any_element()
-            })
-            .collect()
+    fn refresh_action(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        refresh_button(id, "请求列表", self.manual_refresh, cx)
+            .disabled(self.query == QueryState::Loading && !self.manual_refresh)
+            .on_click(cx.listener(|page, _, _, cx| {
+                page.refresh_clock(cx);
+                page.manual_refresh = page.query == QueryState::Loading;
+            }))
     }
 
-    fn result_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let weak = cx.entity().downgrade();
-        RESULTS
-            .into_iter()
-            .map(|(result, label, key)| {
-                let weak = weak.clone();
-                Button::new(format!("requests-result-{key}"))
-                    .small()
-                    .label(label)
-                    .selected(self.filters.result == result.index())
-                    .on_click(move |_, _, cx| {
-                        if let Some(this) = weak.upgrade() {
-                            this.update(cx, |this, cx| this.set_result(result, cx));
-                        }
-                    })
-                    .into_any_element()
-            })
-            .collect()
-    }
-
-    fn model_dropdown(&self, cx: &mut Context<Self>) -> AnyElement {
-        let weak = cx.entity().downgrade();
-        let models = self.view.models.clone();
-        let label = if self.filters.model.is_empty() {
-            "全部模型".to_string()
-        } else {
-            self.filters.model.clone()
-        };
-        DropdownButton::new("requests-model")
-            .button(Button::new("requests-model-button").small().label(label))
-            .dropdown_menu(move |mut menu, _, _| {
-                let weak_all = weak.clone();
-                menu = menu.item(PopupMenuItem::new("全部模型").on_click(move |_, _, cx| {
-                    if let Some(this) = weak_all.upgrade() {
-                        this.update(cx, |this, cx| this.set_model_filter(None, cx));
-                    }
-                }));
-                for model in models.iter() {
-                    let weak = weak.clone();
-                    let filter = model.clone();
-                    menu =
-                        menu.item(PopupMenuItem::new(model.clone()).on_click(move |_, _, cx| {
-                            if let Some(this) = weak.upgrade() {
-                                this.update(cx, |this, cx| {
-                                    this.set_model_filter(Some(&filter), cx)
-                                });
-                            }
-                        }));
-                }
-                menu
-            })
-            .into_any_element()
-    }
-
-    fn filters_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let range_buttons = self.range_buttons(cx);
-        let result_buttons = self.result_buttons(cx);
-        let model = self.model_dropdown(cx);
-        let keyword = self.keyword_input.clone();
-        SectionCard::new("requests-filters", "筛选")
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("时间范围"),
-                    )
-                    .children(range_buttons),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("结果"),
-                    )
-                    .children(result_buttons),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("模型"),
-                    )
-                    .child(model)
-                    .when_some(keyword, |this, input| {
-                        this.child(
-                            Input::new(&input)
-                                .id("requests-keyword")
-                                .small()
-                                .w(px(240.))
-                                .aria_label("关键词"),
-                        )
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn kpi_row(&self) -> AnyElement {
-        let cards = self.view.summary.cards();
-        h_flex()
+    fn kpi_row(&self, narrow: bool) -> AnyElement {
+        let cards = self.view.summary.diagnostics();
+        div()
             .id("requests-kpis")
             .test_support()
-            .gap_3()
-            .flex_wrap()
-            .items_stretch()
+            .grid()
+            .grid_cols(if narrow { 6 } else { 5 })
+            .gap_1()
             .w_full()
             .children(cards.into_iter().enumerate().map(|(index, card)| {
-                let key = ["token", "requests", "cache", "speed", "first-token"][index.min(4)];
-                KpiCard::new(format!("requests-kpi-{key}"), card)
+                let key = ["requests", "failed", "duration", "first-token", "speed"][index.min(4)];
+                div()
+                    .min_w_0()
+                    .when(narrow, |cell| cell.col_span(if index < 3 { 2 } else { 3 }))
+                    .child(KpiCard::new(format!("requests-kpi-{key}"), card))
             }))
             .into_any_element()
     }
 
-    fn analysis_card(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn analysis_card(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let chart_open = self.chart_open;
         let state_label = if chart_open { "已展开" } else { "已收起" };
-        let toggle_label = if chart_open { "收起" } else { "展开" };
-        let weak = cx.entity().downgrade();
-        let toggle = Button::new("requests-chart-toggle")
-            .small()
-            .label(toggle_label)
-            .on_click(move |_, _, cx| {
-                if let Some(this) = weak.upgrade() {
-                    this.update(cx, |this, cx| this.toggle_chart(cx));
-                }
-            });
-        let header_controls = h_flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .id("requests-chart-state")
-                    .test_support()
-                    .aria_label(state_label)
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(state_label),
-            )
+        let toggle = icon_button(
+            "requests-chart-toggle",
+            if chart_open {
+                IconName::ChevronUp
+            } else {
+                IconName::ChevronDown
+            },
+            if chart_open {
+                "收起请求分析"
+            } else {
+                "展开请求分析"
+            },
+        )
+        .on_click(cx.listener(|page, _, _, cx| page.toggle_chart(cx)));
+        let header_controls = div()
+            .id("requests-chart-state")
+            .test_support()
+            .aria_label(state_label)
             .child(toggle);
-        let mut card = SectionCard::new("requests-analysis", "分析（所选范围）")
-            .header_right(header_controls);
+        let mut card =
+            SectionCard::new("requests-analysis", "请求分析").header_right(header_controls);
         if chart_open {
-            card = card.child(self.chart_body(cx)).child(self.model_speeds(cx));
-        } else {
-            card = card.child(
-                div()
-                    .id("requests-chart-body")
-                    .test_support()
-                    .aria_label("已收起")
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("趋势图已收起，点击右侧「展开」查看。"),
-            );
+            card = card
+                .child(self.chart_body(narrow, cx))
+                .child(self.model_speeds(narrow, cx));
         }
         card.into_any_element()
     }
 
-    fn chart_body(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn chart_body(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let chart = self.view.chart.clone();
         let series_color = cx.theme().chart_2;
         let mut body = v_flex()
@@ -937,7 +1029,10 @@ impl RequestsPage {
                             .text_xs()
                             .font_medium()
                             .text_color(cx.theme().foreground)
-                            .child("Token 趋势"),
+                            .id("requests-trend-title")
+                            .test_support()
+                            .aria_label("请求趋势")
+                            .child("请求趋势 · 所选范围"),
                     ),
             );
         if chart.points.is_empty() {
@@ -956,10 +1051,22 @@ impl RequestsPage {
                     .child("所选范围没有趋势数据。"),
             );
         } else {
+            // Count ticks must be integers. A spline can dip below zero beside a lone request.
+            let peak = chart
+                .points
+                .iter()
+                .filter_map(|point| point.request_count)
+                .max()
+                .unwrap_or_default()
+                .max(1) as u64;
+            let intervals = peak.min(4);
+            let step = peak.div_ceil(intervals);
+            let upper = step * intervals;
             body = body.child(
                 div()
                     .id("requests-chart-chart")
                     .test_support()
+                    .aria_label(format!("请求数，0 到 {upper}，每格 {step} 次"))
                     .h(px(176.))
                     .w_full()
                     .rounded_md()
@@ -970,23 +1077,28 @@ impl RequestsPage {
                     .child(
                         AreaChart::new(chart.points)
                             .id("requests-chart-bars")
-                            .accessibility_label("所选范围 Token 趋势")
+                            .accessibility_label("所选范围请求趋势")
                             .x(|point: &crate::usage::RequestPoint| {
                                 SharedString::from(point.label.clone())
                             })
                             .y(|point: &crate::usage::RequestPoint| {
-                                point.token_count.unwrap_or(0) as f64
+                                point.request_count.unwrap_or(0) as f64
                             })
-                            .name("Token")
+                            .name("请求数")
                             .stroke(series_color)
                             .fill(linear_gradient(
                                 0.,
                                 linear_color_stop(series_color.opacity(0.32), 0.),
                                 linear_color_stop(series_color.opacity(0.02), 1.),
                             ))
-                            .natural()
+                            .linear()
+                            .y_domain(0., upper as f64)
+                            .y_padding(0., 0.)
+                            .y_tick_count(intervals as usize + 1)
+                            .y_tick_format(|value| format!("{value:.0}"))
                             .grid(true)
                             .y_axis(true)
+                            .x_tick_count(if narrow { 3 } else { 6 })
                             .appear(false),
                     ),
             );
@@ -994,7 +1106,7 @@ impl RequestsPage {
         body.into_any_element()
     }
 
-    fn model_speeds(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn model_speeds(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let speeds = self.view.model_speeds.clone();
         let mut section = v_flex()
             .id("requests-model-speeds")
@@ -1015,6 +1127,37 @@ impl RequestsPage {
                     .text_color(cx.theme().muted_foreground)
                     .child("所选范围没有按模型的速度数据。"),
             );
+        } else if narrow {
+            for (index, speed) in speeds.into_iter().enumerate() {
+                let totals = format!("请求 {} · 输出 {} Token", speed.requests, speed.output);
+                let rate = format!(
+                    "整次平均 {} Token/s · 首字耗时 {}",
+                    speed.speed, speed.first_token
+                );
+                section = section.child(
+                    v_flex()
+                        .id(format!("requests-model-speed-{index}"))
+                        .test_support()
+                        .w_full()
+                        .min_w_0()
+                        .py_2()
+                        .gap_1()
+                        .border_t_1()
+                        .border_color(cx.theme().table_row_border)
+                        .child(div().text_sm().font_medium().truncate().child(speed.model))
+                        .child(
+                            v_flex()
+                                .id(format!("requests-model-readings-{index}"))
+                                .test_support()
+                                .aria_label(format!("{totals} · {rate}"))
+                                .w_full()
+                                .text_xs()
+                                .font_family(mono.clone())
+                                .child(totals)
+                                .child(rate),
+                        ),
+                );
+            }
         } else {
             section = section.child(
                 h_flex()
@@ -1042,7 +1185,14 @@ impl RequestsPage {
                         .text_sm()
                         .border_t_1()
                         .border_color(cx.theme().table_row_border)
-                        .child(div().flex_1().font_medium().child(speed.model))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_medium()
+                                .child(speed.model),
+                        )
                         .child(
                             div()
                                 .w(px(64.))
@@ -1123,7 +1273,9 @@ impl RequestsPage {
                     .aria_label(state_label)
                     .text_xs()
                     .text_color(state_color)
-                    .child(state_label),
+                    .when(self.query != QueryState::Idle, |line| {
+                        line.child(state_label)
+                    }),
             )
             .when(self.query == QueryState::Failed, |this| this.child(retry));
         let mut card = SectionCard::new("requests-table-card", "请求列表")
@@ -1182,14 +1334,7 @@ impl RequestsPage {
                     this.update(cx, |this, cx| this.expand_range(cx));
                 }
             });
-        let refresh = Button::new("requests-empty-refresh")
-            .small()
-            .label("刷新")
-            .on_click(move |_, _, cx| {
-                if let Some(this) = weak.upgrade() {
-                    this.update(cx, |this, cx| this.refresh_now(cx));
-                }
-            });
+        let refresh = self.refresh_action("requests-empty-refresh", cx);
         let message = if self.view.message.is_empty() {
             "所选范围没有请求记录。".to_string()
         } else {
@@ -1283,15 +1428,34 @@ impl RequestsPage {
             .into_any_element()
     }
 
-    fn drawer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let detail = self.detail.as_ref()?;
+    fn drawer(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (detail, id, exit) = if let Some(detail) = &self.detail {
+            (detail, "requests-drawer", None)
+        } else {
+            let (start, detail) = self.leaving.as_ref()?;
+            if crate::app::theme::progress(Some(*start), 200, window, cx) >= 1. {
+                return None;
+            }
+            (detail, "requests-drawer-leaving", Some(*start))
+        };
         let row = &detail.read.row;
         let detail_view = request_detail(row, detail.logs.as_ref());
         let mut children: Vec<AnyElement> = Vec::new();
+        children.push(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .flex_wrap()
+                .gap_1()
+                .child(div().font_semibold().child(row.result.clone()))
+                .child(detail.diagnostic.clone())
+                .into_any_element(),
+        );
         let request_id = row.request_id.clone().unwrap_or_else(|| "—".to_string());
         let mut id_row = h_flex()
             .id("requests-drawer-request-id")
             .test_support()
+            .flex_wrap()
             .gap_2()
             .items_center()
             .child(
@@ -1309,10 +1473,22 @@ impl RequestsPage {
         if let Some(copy) = &detail.copy {
             id_row = id_row.child(copy.clone());
         }
+        if let Some(id) = row.request_id.clone().filter(|v| !v.is_empty()) {
+            children.push(
+                Button::new("request-related-logs")
+                    .compact()
+                    .label("关联日志")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(crate::app::evidence::Target::History(id.clone()))
+                    }))
+                    .into_any_element(),
+            );
+        }
         children.push(id_row.into_any_element());
         children.push(
             div()
                 .id("requests-drawer-metrics")
+                .aria_label(detail_view.body.clone())
                 .test_support()
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_sm()
@@ -1349,10 +1525,16 @@ impl RequestsPage {
                         .child("正在读取关联运行日志…"),
                 ),
         };
+        if exit.is_none() {
+            if let Some(body) = self.capture_section(detail, cx) {
+                children.push(body);
+            }
+        }
         children.push(logs.into_any_element());
         let weak = cx.entity().downgrade();
         Some(
-            Drawer::new("requests-drawer", "请求详情")
+            Drawer::new(id, "请求详情", &detail.scroll)
+                .opened(detail.opened, exit)
                 .on_close(move |_, _, cx| {
                     if let Some(this) = weak.upgrade() {
                         this.update(cx, |this, cx| this.close_detail(cx));
@@ -1362,6 +1544,30 @@ impl RequestsPage {
                 .into_any_element(),
         )
     }
+}
+
+fn diagnostic_report(row: &RequestRow, logs: Option<&RequestLogs>) -> String {
+    let clean = crate::logs::diagnostic_text;
+    let mut report = format!(
+        "桌面版 {}\n模型 {}\n请求 ID {}\n结果 {}\nHTTP {}\n错误 {}\n重试 {}",
+        env!("CARGO_PKG_VERSION"),
+        clean(&row.model),
+        clean(row.request_id.as_deref().unwrap_or("未知")),
+        clean(&row.result),
+        row.http_status.as_deref().unwrap_or("未知"),
+        clean(row.error_code.as_deref().unwrap_or("无记录")),
+        row.retries
+            .as_ref()
+            .map(|v| v.len().to_string())
+            .unwrap_or_else(|| "未知".into())
+    );
+    if let Some(logs) = logs {
+        for line in &logs.lines {
+            report.push('\n');
+            report.push_str(&clean(line));
+        }
+    }
+    report
 }
 
 fn empty_page() -> RequestPage {
@@ -1382,96 +1588,87 @@ impl Render for RequestsPage {
         self.ensure_keyword_input(window, cx);
         self.ensure_table(window, cx);
 
-        let weak = cx.entity().downgrade();
-        let refresh = {
-            let weak = weak.clone();
-            Button::new("requests-refresh")
-                .small()
-                .label("刷新")
-                .on_click(move |_, _, cx| {
-                    if let Some(this) = weak.upgrade() {
-                        this.update(cx, |this, cx| this.refresh_now(cx));
-                    }
-                })
-        };
-        let export = {
-            let weak = weak.clone();
-            Button::new("requests-export")
-                .small()
-                .label(if self.exporting {
-                    "正在导出…"
-                } else {
-                    "导出 CSV"
-                })
-                .disabled(self.exporting)
-                .on_click(move |_, _, cx| {
-                    if let Some(this) = weak.upgrade() {
-                        this.update(cx, |this, cx| this.export_csv(cx));
-                    }
-                })
-        };
+        let refresh = self.refresh_action("requests-refresh", cx);
+        let export = export_button(
+            "requests-export",
+            "导出全部筛选结果为 CSV",
+            self.exporting.as_ref(),
+            self.sources.nav.export_snapshot().is_some(),
+            "条",
+            cx.listener(|page, _, _, cx| page.export_csv(cx)),
+        );
+        let actions = h_flex()
+            .gap_1()
+            .flex_wrap()
+            .child(self.filter_actions(cx))
+            .child(export)
+            .child(refresh);
         let filters = self.filters_card(cx);
-        let kpis = self.kpi_row();
-        let analysis = self.analysis_card(cx);
+        let narrow = window.viewport_size().width < crate::app::theme::metric(cx, 840., 840.);
+        let kpis = self.kpi_row(narrow);
+        let analysis = self.analysis_card(narrow, cx);
         let table = self.table_card(cx);
         let notice = self.notice.clone();
 
-        let mut root = v_flex()
-            .id("page-requests")
-            .test_support()
-            .aria_label("请求诊断")
-            .relative()
-            .size_full()
-            .min_w_0()
-            .min_h_0()
-            .child(
-                div().px_5().pt_4().pb_2().child(
-                    PageHeader::new("page-requests-header", "请求诊断")
-                        .actions(h_flex().gap_2().child(refresh).child(export)),
-                ),
-            )
-            .child(
-                div()
-                    .id("page-requests-scroll")
-                    .test_support()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll_handle)
-                    .px_5()
-                    .pb_5()
-                    .pt_2()
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_3()
-                            .child(filters)
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .gap_2()
-                                    .child(
-                                        div().text_sm().font_semibold().child("指标（所选范围）"),
-                                    )
-                                    .child(kpis),
-                            )
-                            .child(analysis)
-                            .child(table)
-                            .when_some(notice, |this, notice| {
-                                this.child(
-                                    div()
-                                        .id("requests-notice")
-                                        .test_support()
-                                        .aria_label(notice.clone())
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(notice),
-                                )
-                            }),
+        let body = v_flex()
+            .w_full()
+            .gap_3()
+            .when_some(notice, |this, notice| {
+                this.child(
+                    div()
+                        .id("requests-notice")
+                        .test_support()
+                        .aria_label(notice.clone())
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(notice),
+                )
+            })
+            .child(filters)
+            .child(SectionCard::new("requests-summary", "所选范围").child(kpis))
+            .child(analysis)
+            .child(table);
+        let mut root =
+            v_flex()
+                .id("page-requests")
+                .test_support()
+                .aria_label("请求诊断")
+                .relative()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .child(
+                    div().px_5().pt_4().pb_2().child(
+                        PageHeader::new("page-requests-header", "请求诊断").actions(actions),
                     ),
-            );
-        if let Some(drawer) = self.drawer(cx) {
+                )
+                .child(
+                    gpui_kit::component::v_flex()
+                        .relative()
+                        .w_full()
+                        .min_h_0()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .id("page-requests-scroll")
+                                .test_support()
+                                .size_full()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll_handle)
+                                .px_5()
+                                .pb_5()
+                                .pt_2()
+                                .child(body),
+                        )
+                        .child(crate::app::components::scroll_rail(
+                            "page-requests-scroll-rail",
+                            &self.scroll_handle,
+                        )),
+                );
+        if let Some(drawer) = self.drawer(window, cx) {
             root = root.child(drawer);
         }
         root

@@ -11,7 +11,7 @@
 //! output and the supervision log only records events and paths.
 //!
 //! Port changes first drain admitted model requests through the desktop-only
-//! control route. A normal exit still uses immediate shutdown.
+//! control route. Explicit maintenance shares this admission mechanism.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -26,7 +26,7 @@ pub const GOVERNED_PORTS: [u16; 4] = [8000, 8001, 8002, 8003];
 pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(20);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub const GATEWAY_BIN_ENV: &str = "UM_DESKTOP_GATEWAY_BIN";
@@ -49,6 +49,7 @@ pub struct InstancePaths {
     pub login_history: PathBuf,
     pub usage_log: PathBuf,
     pub service_log: PathBuf,
+    pub capture_dir: PathBuf,
     pub upstream_faults: PathBuf,
     pub stderr_log: PathBuf,
     pub supervision_log: PathBuf,
@@ -67,6 +68,7 @@ impl InstancePaths {
             login_history: instance_dir.join("login-history.jsonl"),
             usage_log: instance_dir.join("usage.jsonl"),
             service_log: instance_dir.join("gateway.log"),
+            capture_dir: instance_dir.join("capture"),
             upstream_faults: instance_dir.join("upstream-faults.json"),
             stderr_log: instance_dir.join("gateway-stderr.log"),
             supervision_log: logs_dir.join("desktop.log"),
@@ -343,6 +345,14 @@ fn executable(path: &Path) -> Result<(), ExecutableProblem> {
 /// The existing gateway CLI. The gateway has no `--login-history-file` flag, so the
 /// login history path travels through `CHAT2API_LOGIN_HISTORY_FILE`.
 pub fn gateway_args(port: u16, paths: &InstancePaths) -> Vec<OsString> {
+    gateway_args_with_capture_retention(port, paths, 24)
+}
+
+pub fn gateway_args_with_capture_retention(
+    port: u16,
+    paths: &InstancePaths,
+    capture_retention_hours: u32,
+) -> Vec<OsString> {
     let mut args = Vec::new();
     for value in [
         "--mode",
@@ -369,6 +379,10 @@ pub fn gateway_args(port: u16, paths: &InstancePaths) -> Vec<OsString> {
         args.push(OsString::from(flag));
         args.push(path.clone().into_os_string());
     }
+    args.push(OsString::from("--capture-dir"));
+    args.push(paths.capture_dir.clone().into_os_string());
+    args.push(OsString::from("--capture-retention-hours"));
+    args.push(OsString::from(capture_retention_hours.to_string()));
     args
 }
 
@@ -595,6 +609,8 @@ impl ProcessLauncher for SystemLauncher {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("创建网关 stderr 目录失败：{error}"))?;
         }
+        // 清理错误日志关闭读取句柄并原子替换时，不得在中途重建它。
+        let _stderr_guard = um_gateway::retention_lock::RetentionLock::acquire(stderr_log)?;
         let stderr = std::fs::File::create(stderr_log).map_err(|error| {
             format!(
                 "创建网关 stderr 日志失败（{}）：{error}",
@@ -603,6 +619,7 @@ impl ProcessLauncher for SystemLauncher {
         })?;
         let mut command = Command::new(&program.program);
         command.args(&program.prefix_args).args(args);
+        command.env_remove(crate::account::ACCOUNT_ENV).env_remove(crate::account::PASSWORD_ENV).env_remove("CHAT2API_UPSTREAM_TOKEN");
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -819,6 +836,8 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Owns the single app-instance gateway child.
 pub struct GatewaySupervisor {
+    limits: um_gateway::config::DesktopLimits,
+    capture_retention_hours: u32,
     port: u16,
     paths: InstancePaths,
     program: Result<GatewayProgram, BinaryError>,
@@ -847,11 +866,38 @@ impl GatewaySupervisor {
             http,
             launcher,
             sleeper,
+            limits:Default::default(),
+            capture_retention_hours: 24,
             token: None,
             credentials: None,
             child: None,
             state: GatewayState::Stopped,
         }
+    }
+
+    pub fn set_limits(&mut self,limits:um_gateway::config::DesktopLimits){self.limits=limits;}
+
+    /// #197 supplies `DesktopConfig.retention.content_capture_hours`.
+    pub fn set_capture_retention_hours(&mut self, hours: u32) {
+        self.capture_retention_hours = hours;
+    }
+
+    /// Only a confirmed exit of our managed child permits one recovery attempt.
+    pub fn monitor_exit(&mut self,enabled:bool)->Option<GatewayStatus>{
+        if !matches!(self.state,GatewayState::Running{ownership:Ownership::Managed}) {return None;}
+        let exit=match self.child.as_mut()?.try_wait(){
+            Ok(Some(exit))=>exit,
+            Ok(None)=>return None,
+            Err(e)=>{
+                self.append_log("wait_failed",serde_json::json!({"reason":e}));
+                return None;
+            }
+        };
+        self.child=None;
+        self.append_log("unexpected_exit",serde_json::json!({"exit":exit.describe(),"auto_recovery":enabled}));
+        self.state=GatewayState::Stopped;
+        if !enabled {return Some(self.status());}
+        Some(self.start_or_attach())
     }
 
     /// The credentials handed to the next spawned child.
@@ -952,7 +998,13 @@ impl GatewaySupervisor {
             }
         };
         self.token = Some(token);
-        let args = gateway_args(self.port, &self.paths);
+        let mut args = gateway_args_with_capture_retention(
+            self.port,
+            &self.paths,
+            self.capture_retention_hours,
+        );
+        args.push("--desktop-limits".into());
+        args.push(serde_json::to_string(&self.limits).expect("numeric limits").into());
         let envs = gateway_env(&self.paths, self.credentials.as_ref());
         let child = match self
             .launcher
@@ -1553,15 +1605,22 @@ impl GatewaySupervisor {
         if let Some(parent) = self.paths.supervision_log.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.paths.supervision_log)
-            .and_then(|mut file| file.write_all(text.as_bytes()));
+        let _ = um_gateway::retention_lock::RetentionLock::acquire(&self.paths.supervision_log)
+            .and_then(|_lock| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.paths.supervision_log)
+                    .map_err(|error| format!("{error}"))
+                    .and_then(|mut file| {
+                        file.write_all(text.as_bytes())
+                            .map_err(|error| format!("{error}"))
+                    })
+            });
     }
 }
 
-fn desktop_port_reserved(port: u16) -> bool {
+pub(crate) fn desktop_port_reserved(port: u16) -> bool {
     matches!(
         port,
         0 | 5173 | 5901 | 8000..=8009 | 8090..=8119 | 8300..=8399 | 18096
@@ -1588,3 +1647,8 @@ pub fn quit_app(supervisor: &mut GatewaySupervisor, quit: &mut dyn FnMut()) -> G
     quit();
     status
 }
+
+mod protection;
+pub(crate) use protection::Drain;
+
+pub(crate) mod change;

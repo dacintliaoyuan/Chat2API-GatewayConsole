@@ -1,7 +1,4 @@
-//! Clipboard text writes for the desktop shell.
-//!
-//! The shell owns the clipboard write; Slint only sends the URL it wants copied
-//! and renders the result the shell reports back.
+//! GPUI 复制入口。Windows 正式窗口报告原生写入错误，测试窗口只写内存。
 
 /// UTF-16 with the trailing NUL that `CF_UNICODETEXT` requires.
 pub fn utf16_with_nul(text: &str) -> Vec<u16> {
@@ -10,8 +7,8 @@ pub fn utf16_with_nul(text: &str) -> Vec<u16> {
     wide
 }
 
-#[cfg(windows)]
-pub fn write_text(text: &str) -> Result<(), String> {
+#[cfg(all(windows, not(test)))]
+fn write_text(text: &str) -> Result<(), String> {
     use windows::Win32::System::DataExchange::CloseClipboard;
 
     let wide = utf16_with_nul(text);
@@ -26,7 +23,7 @@ pub fn write_text(text: &str) -> Result<(), String> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 fn open_clipboard() -> Result<(), String> {
     use windows::Win32::System::DataExchange::OpenClipboard;
 
@@ -44,7 +41,7 @@ fn open_clipboard() -> Result<(), String> {
     Err("剪贴板被占用".to_string())
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 unsafe fn write_open_clipboard(wide: &[u16], bytes: usize) -> Result<(), String> {
     use windows::Win32::Foundation::{GlobalFree, HANDLE};
     use windows::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
@@ -72,32 +69,50 @@ unsafe fn write_open_clipboard(wide: &[u16], bytes: usize) -> Result<(), String>
     }
 }
 
-#[cfg(not(windows))]
-pub fn write_text(_text: &str) -> Result<(), String> {
-    Err("剪贴板只在 Windows 上可用".to_string())
+// 即使窗口路由回归，单元测试的写入也只会被计数，无法触及系统剪贴板。
+#[cfg(test)]
+thread_local! {
+    static NATIVE_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Writes text to the clipboard from a GPUI app context.
-///
-/// Windows keeps the explicit Win32 path so clipboard contention surfaces as a
-/// real error; non-Windows hosts (such as Linux CI running `#[gpui_kit::test]`)
-/// use GPUI's native platform/test clipboard instead of failing unconditionally.
+#[cfg(test)]
+fn write_text(_text: &str) -> Result<(), String> {
+    NATIVE_WRITES.set(NATIVE_WRITES.get() + 1);
+    Err("窗口测试调用了原生剪贴板".to_string())
+}
+
+/// 使用当前 GPUI 上下文选择应用或测试平台的剪贴板。
 pub fn write_in_app(text: &str, cx: &mut gpui_kit::App) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let _ = cx;
-        write_text(text)
+    // GPUI's test platform owns an in-memory clipboard. A window test should
+    // never replace the Windows user's clipboard, even when built on Windows.
+    #[cfg(any(windows, test))]
+    if !cx.is_test() {
+        return write_text(text);
     }
-    #[cfg(not(windows))]
-    {
-        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.to_string()));
-        Ok(())
-    }
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.to_string()));
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::utf16_with_nul;
+
+    #[gpui_kit::test]
+    fn window_copy_keeps_the_full_url_in_memory_without_native_writes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        const URL: &str = "http://127.0.0.1:7999/v1";
+        cx.update(|app| {
+            super::write_in_app(URL, app).unwrap();
+            assert_eq!(super::NATIVE_WRITES.get(), 0);
+            assert_eq!(
+                app.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(URL)
+            );
+        });
+    }
 
     #[test]
     fn clipboard_text_is_utf16_with_a_terminator() {

@@ -6,6 +6,8 @@
 //! config files live under a temp directory.
 
 mod common;
+#[path="common/retention_panel.rs"]
+mod retention_panel;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -193,6 +195,7 @@ impl ConnectivityProbe for FakeConnectivity {
 
 fn auth_status(reason: &str, phase: Option<&str>) -> AuthStatus {
     AuthStatus {
+        round: None,
         state: if reason == "duo_prompt_waiting" {
             AuthState::LoggingIn
         } else {
@@ -208,6 +211,7 @@ fn auth_status(reason: &str, phase: Option<&str>) -> AuthStatus {
 
 fn plain_status() -> AuthStatus {
     AuthStatus {
+        round: None,
         state: AuthState::NeedsLogin,
         label: "需要登录".to_string(),
         error: None,
@@ -289,13 +293,23 @@ fn open_page(
     services: Arc<Services>,
     sources: SettingsSources,
 ) -> (VisualTestContext, Entity<SettingsPage>) {
+    open_sized_page(cx, services, sources, 1060., 720.)
+}
+
+fn open_sized_page(
+    cx: &mut TestAppContext,
+    services: Arc<Services>,
+    sources: SettingsSources,
+    width: f32,
+    height: f32,
+) -> (VisualTestContext, Entity<SettingsPage>) {
     let mut page = None;
     let build = |window: &mut Window, cx: &mut Context<Root>| {
         let entity = cx.new(|cx| SettingsPage::new_with_sources(cx, services.clone(), sources));
         page = Some(entity.clone());
         Root::new(entity, window, cx)
     };
-    let window = cx.open_window(size(px(1060.), px(2400.)), build);
+    let window = cx.open_window(size(px(width), px(height)), build);
     let handle: AnyWindowHandle = window.into();
     let window = VisualTestContext::from_window(handle, cx);
     let page = page.expect("the window ran its page builder");
@@ -483,10 +497,11 @@ fn every_switch_progress_and_result_has_visible_copy() {
 }
 
 #[gpui_kit::test]
-fn account_form_saves_updates_and_clears_with_confirmation(cx: &mut TestAppContext) {
+fn saved_account_clears_with_confirmation(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(true));
     let dir = TempDir::new("settings-account-save");
+    write_credentials(&dir, ACCOUNT, PASSWORD);
     let config_path = dir.path().join("desktop.json");
     let services = services(
         &dir,
@@ -515,19 +530,7 @@ fn account_form_saves_updates_and_clears_with_confirmation(cx: &mut TestAppConte
         ),
     );
     render(&mut window);
-
-    assert_eq!(
-        window
-            .cx
-            .update(|cx| page.read(cx).account_form().password_input_type()),
-        um_desktop::account::PasswordInput::Masked
-    );
-    click(&mut window, "settings-account-input");
-    window.update(|window, cx| window.input(ACCOUNT, cx));
-    click(&mut window, "settings-password-input");
-    window.update(|window, cx| window.input(PASSWORD, cx));
-    click(&mut window, "settings-account-save");
-    window.cx.run_until_parked();
+    click(&mut window, "settings-nav-login");
     render(&mut window);
 
     let credentials_path = account::credentials_path(dir.path());
@@ -537,13 +540,6 @@ fn account_form_saves_updates_and_clears_with_confirmation(cx: &mut TestAppConte
             account: ACCOUNT.to_string(),
             password: PASSWORD.to_string(),
         })
-    );
-    assert_eq!(
-        window
-            .cx
-            .update(|cx| page.read(cx).account_form().password().to_string()),
-        "",
-        "保存后密码栏必须清空"
     );
     assert!(
         window.cx.update(|cx| page.read(cx).saved().clone())
@@ -581,7 +577,7 @@ fn account_form_saves_updates_and_clears_with_confirmation(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-fn a_corrupt_credentials_file_is_explained_and_can_be_reentered(cx: &mut TestAppContext) {
+fn a_corrupt_credentials_file_is_explained_without_overwriting_it(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(true));
     let dir = TempDir::new("settings-account-corrupt");
@@ -613,93 +609,18 @@ fn a_corrupt_credentials_file_is_explained_and_can_be_reentered(cx: &mut TestApp
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-login");
+    render(&mut window);
 
     let unavailable = label(&mut window, "settings-credential-unavailable").unwrap_or_default();
     assert!(unavailable.contains("凭据不可用"), "{unavailable}");
     assert!(unavailable.contains("JSON"), "{unavailable}");
 
-    click(&mut window, "settings-account-input");
-    window.update(|window, cx| window.input(ACCOUNT, cx));
-    click(&mut window, "settings-password-input");
-    window.update(|window, cx| window.input(PASSWORD, cx));
-    click(&mut window, "settings-account-save");
-    window.cx.run_until_parked();
-    render(&mut window);
-
-    assert_eq!(
-        account::load_from(&credentials_path),
-        LoadOutcome::Loaded(Credentials {
-            account: ACCOUNT.to_string(),
-            password: PASSWORD.to_string(),
-        })
-    );
-    assert!(
-        window.update(|window, _| window.try_find("settings-credential-unavailable").is_none()),
-        "重新录入后不再显示凭据不可用"
-    );
-    assert_eq!(
+    assert!(window.update(|window, _| window.try_find("settings-account-input").is_none()));
+    assert!(matches!(
         window.cx.update(|cx| page.read(cx).saved().clone()),
-        LoadOutcome::Loaded(Credentials {
-            account: ACCOUNT.to_string(),
-            password: PASSWORD.to_string(),
-        })
-    );
-}
-
-#[gpui_kit::test]
-fn an_account_conflict_pauses_autofill_and_never_submits(cx: &mut TestAppContext) {
-    cx.update(gpui_kit::init);
-    cx.update(|cx| cx.set_reduce_motion(true));
-    let dir = TempDir::new("settings-account-conflict");
-    write_credentials(&dir, ACCOUNT, PASSWORD);
-    let credentials_path = account::credentials_path(dir.path());
-    let services = services(
-        &dir,
-        None,
-        DesktopConfig::default(),
-        LoadOutcome::Loaded(Credentials {
-            account: ACCOUNT.to_string(),
-            password: PASSWORD.to_string(),
-        }),
-    );
-    let (mut window, page) = open_page(
-        cx,
-        services,
-        sources(
-            Arc::new(FakeAuth::new(
-                Err("fixture: 认证状态不参与本测试".into()),
-                Err("fixture: 核验不参与本测试".into()),
-            )),
-            Arc::new(FakeAccess {
-                payload: Err("fixture: 接入信息不参与本测试".into()),
-            }),
-            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
-            Arc::new(FakePortProbe {
-                occupied: HashSet::new(),
-            }),
-            Arc::new(FakeLoginLaunch::new(false)),
-        ),
-    );
-    render(&mut window);
-
-    click(&mut window, "settings-account-input");
-    window.update(|window, cx| window.press("ctrl-a", cx));
-    window.update(|window, cx| window.input("other@um.edu.mo", cx));
-    render(&mut window);
-
-    assert!(window.cx.update(|cx| page.read(cx).account_conflict()));
-    assert!(
-        window.update(|window, _| window.try_find("settings-account-conflict").is_some()),
-        "账号不一致必须提示确认"
-    );
-    assert_eq!(
-        account::load_from(&credentials_path),
-        LoadOutcome::Loaded(Credentials {
-            account: ACCOUNT.to_string(),
-            password: PASSWORD.to_string(),
-        }),
-        "账号冲突时不能自动提交"
-    );
+        LoadOutcome::Unusable(_)
+    ));
 }
 
 #[gpui_kit::test]
@@ -735,6 +656,8 @@ fn duo_wait_is_calm_and_has_no_manual_takeover(cx: &mut TestAppContext) {
             Arc::new(FakeLoginLaunch::new(false)),
         ),
     );
+    render(&mut window);
+    click(&mut window, "settings-nav-login");
     render(&mut window);
 
     assert_eq!(
@@ -774,7 +697,7 @@ fn manual_takeover_opens_the_visible_window(cx: &mut TestAppContext) {
         Ok(auth_status("umpass_prefill_missing", None)),
         Ok(valid_report()),
     ));
-    let (mut window, page) = open_page(
+    let (mut window, _page) = open_page(
         cx,
         services,
         sources(
@@ -790,6 +713,8 @@ fn manual_takeover_opens_the_visible_window(cx: &mut TestAppContext) {
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-login");
+    render(&mut window);
 
     assert!(visible(&mut window, "settings-account-manual"));
     click(&mut window, "settings-account-manual");
@@ -799,12 +724,7 @@ fn manual_takeover_opens_the_visible_window(cx: &mut TestAppContext) {
     assert!(label(&mut window, "settings-account-message")
         .unwrap_or_default()
         .contains("已打开可见登录窗口"));
-    assert_eq!(
-        window
-            .cx
-            .update(|cx| page.read(cx).account_form().password().to_string()),
-        ""
-    );
+    assert!(window.update(|window, _| window.try_find("settings-password-input").is_none()));
 }
 
 #[gpui_kit::test]
@@ -824,7 +744,7 @@ fn on_demand_login_verifies_before_opening_the_visible_window(cx: &mut TestAppCo
         }),
     );
     let auth = Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report())));
-    let (mut window, page) = open_page(
+    let (mut window, _page) = open_page(
         cx,
         services,
         sources(
@@ -840,6 +760,8 @@ fn on_demand_login_verifies_before_opening_the_visible_window(cx: &mut TestAppCo
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-login");
+    render(&mut window);
 
     assert!(visible(&mut window, "settings-account-on-demand"));
     assert!(window.update(|window, _| window.try_find("settings-account-manual").is_none()));
@@ -851,12 +773,7 @@ fn on_demand_login_verifies_before_opening_the_visible_window(cx: &mut TestAppCo
     assert!(label(&mut window, "settings-account-message")
         .unwrap_or_default()
         .contains("核验通过"));
-    assert_eq!(
-        window
-            .cx
-            .update(|cx| page.read(cx).account_form().password().to_string()),
-        ""
-    );
+    assert!(window.update(|window, _| window.try_find("settings-password-input").is_none()));
 }
 
 #[gpui_kit::test]
@@ -884,6 +801,8 @@ fn the_model_api_address_has_a_visible_copy_button(cx: &mut TestAppContext) {
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-gateway");
+    render(&mut window);
 
     assert_eq!(
         label(&mut window, "settings-gateway-address").as_deref(),
@@ -891,13 +810,52 @@ fn the_model_api_address_has_a_visible_copy_button(cx: &mut TestAppContext) {
     );
     assert_eq!(
         label(&mut window, "settings-gateway-copy").as_deref(),
-        Some("复制")
+        Some("复制模型 API 地址")
     );
     click(&mut window, "settings-gateway-copy");
     render(&mut window);
     assert_eq!(
-        label(&mut window, "settings-gateway-copy-status").as_deref(),
-        Some("地址已复制")
+        label(&mut window, "settings-gateway-copy").as_deref(),
+        Some("已复制")
+    );
+    assert_eq!(
+        window.update(|_, cx| cx.read_from_clipboard().and_then(|v| v.text())),
+        label(&mut window, "settings-gateway-address")
+    );
+    window
+        .cx
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(1600));
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "settings-gateway-copy").as_deref(),
+        Some("复制模型 API 地址")
+    );
+}
+
+#[gpui_kit::test]
+fn a_running_gateway_with_unknown_access_never_copies_a_guessed_address(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("settings-unavailable");
+    let svc = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    svc.gateway.lock().unwrap().state = GatewayState::Running {
+        ownership: um_desktop::gateway::Ownership::Managed,
+    };
+    let (mut w, _) = open_page(cx, svc, isolated_sources());
+    render(&mut w);
+    click(&mut w, "settings-nav-gateway");
+    render(&mut w);
+    assert!(label(&mut w, "settings-access-status")
+        .unwrap()
+        .contains("读取接入信息失败"));
+    assert_eq!(
+        label(&mut w, "settings-gateway-address").as_deref(),
+        Some("地址不可用")
+    );
+    assert_eq!(
+        w.update(|win, _| win.find("settings-gateway-copy-button").disabled()),
+        Some(true)
     );
 }
 
@@ -926,6 +884,8 @@ fn an_invalid_port_is_explained_before_the_switch(cx: &mut TestAppContext) {
             Arc::new(FakeLoginLaunch::new(false)),
         ),
     );
+    render(&mut window);
+    click(&mut window, "settings-nav-gateway");
     render(&mut window);
 
     click(&mut window, "settings-port-input");
@@ -981,6 +941,8 @@ fn switching_a_port_updates_the_address_and_keeps_a_conflict_on_the_old_port(
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-gateway");
+    render(&mut window);
 
     click(&mut window, "settings-port-input");
     window.update(|window, cx| window.press("ctrl-a", cx));
@@ -1022,6 +984,8 @@ fn switching_a_port_updates_the_address_and_keeps_a_conflict_on_the_old_port(
             Arc::new(FakeLoginLaunch::new(false)),
         ),
     );
+    render(&mut window);
+    click(&mut window, "settings-nav-gateway");
     render(&mut window);
     let another = free_port();
     click(&mut window, "settings-port-input");
@@ -1066,6 +1030,8 @@ fn an_occupied_port_is_rejected_before_the_switch_starts(cx: &mut TestAppContext
             Arc::new(FakeLoginLaunch::new(false)),
         ),
     );
+    render(&mut window);
+    click(&mut window, "settings-nav-gateway");
     render(&mut window);
 
     click(&mut window, "settings-port-input");
@@ -1116,6 +1082,8 @@ fn the_access_config_entry_reuses_the_client_access_modal(cx: &mut TestAppContex
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-gateway");
+    render(&mut window);
 
     click(&mut window, "settings-access-config");
     render(&mut window);
@@ -1142,12 +1110,7 @@ fn the_inline_access_modal_follows_a_switched_port(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let dir = TempDir::new("settings-access-port");
     let free = free_port();
-    let services = services(
-        &dir,
-        None,
-        DesktopConfig::default(),
-        LoadOutcome::Missing,
-    );
+    let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
     let (mut window, _page) = open_page(
         cx,
         services.clone(),
@@ -1169,6 +1132,8 @@ fn the_inline_access_modal_follows_a_switched_port(cx: &mut TestAppContext) {
             Arc::new(FakeLoginLaunch::new(false)),
         ),
     );
+    render(&mut window);
+    click(&mut window, "settings-nav-gateway");
     render(&mut window);
 
     click(&mut window, "settings-access-config");
@@ -1219,6 +1184,8 @@ fn the_port_audit_dialog_is_opened_on_demand(cx: &mut TestAppContext) {
             Arc::new(FakeLoginLaunch::new(false)),
         ),
     );
+    render(&mut window);
+    click(&mut window, "settings-nav-gateway");
     render(&mut window);
 
     assert!(
@@ -1333,6 +1300,8 @@ fn appearance_controls_apply_immediately_and_persist(cx: &mut TestAppContext) {
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-appearance");
+    render(&mut window);
 
     click(&mut window, "settings-theme-dark-button");
     render(&mut window);
@@ -1341,6 +1310,8 @@ fn appearance_controls_apply_immediately_and_persist(cx: &mut TestAppContext) {
     click(&mut window, "settings-accent-system-button");
     click(&mut window, "settings-reduce-transparency");
     click(&mut window, "settings-sidebar-icons-button");
+    click(&mut window, "settings-nav-general");
+    render(&mut window);
     click(&mut window, "settings-auto-refresh-15-button");
     window.cx.run_until_parked();
     render(&mut window);
@@ -1368,7 +1339,7 @@ fn exporting_usage_writes_the_default_csv(cx: &mut TestAppContext) {
         format!(
             "{}\n",
             json!({
-                "time": chrono::Utc::now().to_rfc3339(),
+                "time": "2026-12-10T12:00:00+08:00",
                 "service": "chat2api",
                 "model": "fixture-model",
                 "stream": true,
@@ -1418,7 +1389,52 @@ fn exporting_usage_writes_the_default_csv(cx: &mut TestAppContext) {
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-data");
+    render(&mut window);
 
+    assert_eq!(
+        label(&mut window, "settings-export-menu").as_deref(),
+        Some("选择要导出的数据")
+    );
+    window.update(|w, _| {
+        let path = w.find("settings-export-path").bounds();
+        let menu = w.find("settings-export-menu").bounds();
+        assert!(
+            path.center().y >= menu.top() && path.center().y <= menu.bottom(),
+            "查看目录应和导出菜单同一行"
+        );
+    });
+    assert!(window.update(|w, _| w.try_find("settings-export-usage").is_none()));
+    click(&mut window, "settings-export-menu");
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "inventory-export").as_deref(),
+        Some("导出本实例全部脱敏记录为 JSON")
+    );
+    press(&mut window, "escape");
+    assert!(!dir.path().join("instance/exports/usage.csv").exists());
+    assert!(!dir.path().join("instance/exports/records.json").exists());
+    click(&mut window, "settings-export-menu");
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "settings-export-usage").as_deref(),
+        Some("导出全部用量为 CSV")
+    );
+    window.update(|w, cx| {
+        w.click("settings-export-usage", cx);
+        w.render_frame(cx);
+        assert!(w.find("settings-export-usage-progress").visible());
+        assert_eq!(w.find("settings-export-usage").label(), Some("取消导出"));
+        w.click("settings-export-usage", cx);
+    });
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(label(&mut window, "settings-export-status")
+        .unwrap()
+        .contains("已取消"));
+    assert!(!dir.path().join("instance/exports/usage.csv").exists());
+    click(&mut window, "settings-export-menu");
+    render(&mut window);
     click(&mut window, "settings-export-usage");
     window.cx.run_until_parked();
     render(&mut window);
@@ -1449,7 +1465,7 @@ fn the_export_dir_input_persists_and_the_export_button_uses_it(cx: &mut TestAppC
         format!(
             "{}\n",
             json!({
-                "time": chrono::Utc::now().to_rfc3339(),
+                "time": "2026-12-10T12:00:00+08:00",
                 "service": "chat2api",
                 "model": "fixture-model",
                 "stream": true,
@@ -1504,6 +1520,8 @@ fn the_export_dir_input_persists_and_the_export_button_uses_it(cx: &mut TestAppC
         ),
     );
     render(&mut window);
+    click(&mut window, "settings-nav-data");
+    render(&mut window);
 
     let custom = dir.path().join("custom-exports");
     click(&mut window, "settings-export-dir-input");
@@ -1525,6 +1543,8 @@ fn the_export_dir_input_persists_and_the_export_button_uses_it(cx: &mut TestAppC
         .unwrap_or_default()
         .contains("导出目录已设为"));
 
+    click(&mut window, "settings-export-menu");
+    render(&mut window);
     click(&mut window, "settings-export-usage");
     window.cx.run_until_parked();
     render(&mut window);
@@ -1567,6 +1587,8 @@ fn an_unusable_export_dir_keeps_the_old_setting_and_shows_the_reason(cx: &mut Te
             Arc::new(FakeLoginLaunch::new(false)),
         ),
     );
+    render(&mut window);
+    click(&mut window, "settings-nav-data");
     render(&mut window);
 
     let unusable = blocked.join("child");
@@ -1611,6 +1633,7 @@ fn notification_targets_only_manual_takeover_or_duo_wait() {
     let manual = auth_status("umpass_prefill_missing", None);
     let duo = auth_status("duo_prompt_waiting", Some("awaiting_duo"));
     let valid = AuthStatus {
+        round: None,
         state: AuthState::Valid,
         label: "认证有效".to_string(),
         error: None,
@@ -1619,6 +1642,7 @@ fn notification_targets_only_manual_takeover_or_duo_wait() {
         detail: None,
     };
     let logging_in = AuthStatus {
+        round: None,
         state: AuthState::LoggingIn,
         label: "登录中".to_string(),
         error: None,
@@ -1659,6 +1683,7 @@ fn the_console_posts_a_system_notification_once_per_state(cx: &mut TestAppContex
     cx.update(|cx| cx.set_app_identity("Chat2API.UmDesktop", "Chat2API 本机控制台"));
     let dir = TempDir::new("settings-notify");
     let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    services.set_port(0);
     let mut app = None;
     let build = |window: &mut Window, cx: &mut Context<Root>| {
         let entity = cx.new(|cx| um_desktop::app::ConsoleApp::new(window, cx, services.clone()));
@@ -1690,4 +1715,449 @@ fn the_console_posts_a_system_notification_once_per_state(cx: &mut TestAppContex
 fn a_switch_to_the_same_port_is_unchanged() {
     let outcome = PortSwitch::Unchanged { port: 7999 };
     assert_eq!(switch_message(&outcome).0, "端口未变化（仍为 7999）");
+}
+
+fn isolated_sources() -> SettingsSources {
+    sources(
+        Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report()))),
+        Arc::new(FakeAccess {
+            payload: Err("离线".into()),
+        }),
+        Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+        Arc::new(FakePortProbe {
+            occupied: HashSet::new(),
+        }),
+        Arc::new(FakeLoginLaunch::new(false)),
+    )
+}
+
+#[gpui_kit::test]
+fn data_inventory_refresh_has_a_target_and_sanitized_export_can_be_cancelled(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-inventory");
+    let svc = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    svc.paths.ensure_dirs().expect("隔离数据目录");
+    std::fs::write(&svc.paths.usage_log,format!("{}\n",json!({"time":"2026-12-10T12:00:00+08:00","input_tokens":1,"request_id":"sample","request_body":"not-in-export"}))).unwrap();
+    let output = svc.paths.instance_dir.join("exports/records.json");
+    let (mut w, _) = open_sized_page(cx, svc, isolated_sources(), 1060., 1650.);
+    render(&mut w);
+    click(&mut w, "settings-nav-data");
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert_eq!(
+        label(&mut w, "inventory-refresh").as_deref(),
+        Some("刷新数据占用")
+    );
+    w.update(|win, cx| {
+        win.click("inventory-refresh", cx);
+        win.render_frame(cx);
+        assert_eq!(
+            win.find("inventory-refresh").label(),
+            Some("正在刷新数据占用")
+        );
+        win.click("settings-export-menu", cx);
+        win.render_frame(cx);
+        assert_eq!(win.find("inventory-export").disabled(), Some(true));
+        assert_ne!(win.find("settings-export-usage").disabled(), Some(true));
+        win.press("escape", cx);
+    });
+    w.cx.run_until_parked();
+    render(&mut w);
+    click(&mut w, "settings-export-menu");
+    render(&mut w);
+    assert_eq!(
+        label(&mut w, "inventory-export").as_deref(),
+        Some("导出本实例全部脱敏记录为 JSON")
+    );
+    w.update(|win, cx| {
+        win.click("inventory-export", cx);
+        win.render_frame(cx);
+        assert!(win.find("inventory-export-progress").visible());
+        win.click("inventory-export", cx);
+    });
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert!(label(&mut w, "retention-feedback")
+        .unwrap()
+        .contains("已取消"));
+    assert!(!output.exists());
+    click(&mut w, "settings-export-menu");
+    render(&mut w);
+    click(&mut w, "inventory-export");
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert!(label(&mut w, "retention-feedback")
+        .unwrap()
+        .contains("已导出 1 条"));
+    assert!(!std::fs::read_to_string(output)
+        .unwrap()
+        .contains("not-in-export"));
+}
+
+#[gpui_kit::test]
+fn settings_wide_categories_show_only_selected_rows_and_version(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-wide");
+    let (mut window, _) = open_page(
+        cx,
+        services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing),
+        isolated_sources(),
+    );
+    render(&mut window);
+    assert!(visible(&mut window, "settings-launch-at-login"));
+    assert!(visible(&mut window, "settings-tray-guide"));
+    assert!(window.update(|window, _| window.try_find("settings-port-input").is_none()));
+    for (category, title, row) in [
+        ("settings-nav-general", "常规", "settings-auto-refresh"),
+        ("settings-nav-appearance", "外观", "settings-theme"),
+        ("settings-nav-gateway", "本机网关", "settings-port-audit"),
+        ("settings-nav-login", "登录与恢复", "settings-account-card"),
+        (
+            "settings-nav-notifications",
+            "通知",
+            "settings-notification-policy",
+        ),
+        (
+            "settings-nav-data",
+            "数据与隐私",
+            "settings-export-dir-input",
+        ),
+        ("settings-nav-advanced", "高级", "settings-data-config-path"),
+        ("settings-nav-about", "关于", "settings-version"),
+    ] {
+        assert_eq!(label(&mut window, category).as_deref(), Some(title));
+        click(&mut window, category);
+        render(&mut window);
+        assert!(visible(&mut window, row), "{title}");
+        if category == "settings-nav-login" {
+            assert_eq!(
+                label(&mut window, "settings-account-saved-value").as_deref(),
+                Some("本机未保存账号")
+            );
+        }
+        assert!(visible(&mut window, "settings-nav-general"));
+    }
+    assert_eq!(
+        label(&mut window, "settings-version").as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+}
+
+fn press(window: &mut VisualTestContext, key: &str) {
+    window.update(|window, cx| window.press(key, cx));
+    render(window);
+}
+
+#[gpui_kit::test]
+fn narrow_settings_show_category_destinations_and_wrap_the_full_config_path(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("settings-long-path");
+    let path = dir
+        .path()
+        .join("isolated-folder-with-many-segments".repeat(4))
+        .join("desktop.json");
+    let (mut window, _) = open_sized_page(
+        cx,
+        services(
+            &dir,
+            Some(path.clone()),
+            DesktopConfig::default(),
+            LoadOutcome::Missing,
+        ),
+        isolated_sources(),
+        540.,
+        680.,
+    );
+    render(&mut window);
+    window.update(|w, _| {
+        let nav = w.find("settings-nav-advanced").bounds();
+        let row = w.find("settings-nav-advanced-content").bounds();
+        assert!(row.size.width > nav.size.width * 0.8);
+    });
+    click(&mut window, "settings-nav-advanced");
+    render(&mut window);
+    window.update(|w, _| {
+        let area = w.find("settings-data-paths-row").bounds();
+        let config = w.find("settings-data-config-path");
+        assert_eq!(config.label(), Some(path.to_string_lossy().as_ref()));
+        assert!(config.bounds().left() >= area.left());
+        assert!(config.bounds().right() <= area.right());
+        assert!(config.bounds().size.height > px(28.));
+    });
+}
+
+#[gpui_kit::test]
+fn settings_narrow_keyboard_and_back_preserve_gateway_draft(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-narrow");
+    let (mut window, _) = open_sized_page(
+        cx,
+        services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing),
+        isolated_sources(),
+        540.,
+        420.,
+    );
+    render(&mut window);
+    assert!(visible(&mut window, "settings-nav-about"));
+    assert!(window.update(|window, _| window.try_find("settings-launch-at-login").is_none()));
+    for key in ["tab", "tab", "tab", "enter"] {
+        press(&mut window, key);
+    }
+    assert!(visible(&mut window, "settings-back"));
+    assert!(window.update(|window, _| window.try_find("settings-nav-general").is_none()));
+    click(&mut window, "settings-port-input");
+    press(&mut window, "ctrl-a");
+    window.update(|window, cx| window.input("0", cx));
+    click(&mut window, "settings-back");
+    render(&mut window);
+    assert!(visible(&mut window, "settings-nav-gateway"));
+    press(&mut window, "enter");
+    click(&mut window, "settings-port-switch");
+    render(&mut window);
+    assert!(label(&mut window, "settings-port-status")
+        .unwrap()
+        .contains("1-65535"));
+    press(&mut window, "escape");
+    assert!(visible(&mut window, "settings-nav-gateway"));
+}
+
+#[gpui_kit::test]
+fn notification_preferences_persist_without_changing_other_categories(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("notification-preferences");
+    let file = dir.path().join("desktop.json");
+    let svc = services(
+        &dir,
+        Some(file.clone()),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut w, _) = open_page(cx, svc, isolated_sources());
+    render(&mut w);
+    click(&mut w, "settings-nav-notifications");
+    render(&mut w);
+    click(&mut w, "notify-duo");
+    render(&mut w);
+    let data: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(data["notifications"]["duo"], false);
+    assert_eq!(data["notifications"]["enabled"], true);
+    assert_eq!(data["notifications"]["manual"], true);
+    assert_eq!(data["notifications"]["request_failed"], false);
+}
+
+#[gpui_kit::test]
+fn activated_login_notification_uses_original_round(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_app_identity("Chat2API.UmDesktop", "Chat2API 本机控制台"));
+    let dir = TempDir::new("notification-round");
+    let services = services(
+        &dir,
+        None,
+        DesktopConfig {
+            intro_dismissed: true,
+            ..Default::default()
+        },
+        LoadOutcome::Missing,
+    );
+    services.set_port(0);
+    let mut app = None;
+    let window = cx.open_window(
+        size(px(1060.), px(720.)),
+        |window: &mut Window, cx: &mut Context<Root>| {
+            let view = cx.new(|cx| um_desktop::app::ConsoleApp::new(window, cx, services.clone()));
+            app = Some(view.clone());
+            Root::new(view, window, cx)
+        },
+    );
+    let app = app.unwrap();
+    let mut w = VisualTestContext::from_window(window.into(), cx);
+    let mut status = auth_status("duo_prompt_waiting", Some("awaiting_duo"));
+    for round in [17, 18] {
+        status.round = Some(round);
+        app.update(cx, |app, cx| {
+            app.handle_auth_notification(&status, true, cx);
+        });
+    }
+    let notices = w.cx.shown_system_notifications();
+    assert_eq!(notices.len(), 2);
+    let tag = notices
+        .iter()
+        .find(|n| n.tag.ends_with(":17"))
+        .unwrap()
+        .tag
+        .clone();
+    w.cx.simulate_system_notification_response(gpui_kit::SystemNotificationResponse {
+        tag,
+        action_id: None,
+    });
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert_eq!(
+        w.update(|_, cx| app.read(cx).page()),
+        um_desktop::app::pages::Page::Logs
+    );
+    assert!(visible(&mut w, "page-logs-rounds"));
+    w.update(|w, _| {
+        assert_eq!(
+            w.find("page-logs-rounds").description(),
+            Some("当前轮次筛选：17")
+        )
+    });
+}
+
+#[gpui_kit::test]
+fn gateway_limits_validate_before_saving_and_restore_defaults(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("instance-limits");
+    let file = dir.path().join("desktop.json");
+    let svc = services(
+        &dir,
+        Some(file.clone()),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut w, _) = open_sized_page(cx, svc, isolated_sources(), 1060., 1500.);
+    render(&mut w);
+    click(&mut w, "settings-nav-gateway");
+    render(&mut w);
+    assert!(w.update(|w, _| w.try_find("limits-first").is_none()));
+    click(&mut w, "limits-toggle");
+    render(&mut w);
+    for (id, value) in [
+        ("limits-concurrency", "3"),
+        ("limits-queue", "6"),
+        ("limits-first", "11"),
+        ("limits-silence", "30"),
+        ("limits-total", "0"),
+    ] {
+        click(&mut w, id);
+        press(&mut w, "ctrl-a");
+        w.update(|w, cx| w.input(value, cx));
+    }
+    click(&mut w, "limits-save");
+    render(&mut w);
+    assert!(!file.exists());
+    assert!(label(&mut w, "limits-feedback").unwrap().contains("总超时"));
+    click(&mut w, "limits-total");
+    press(&mut w, "ctrl-a");
+    w.update(|w, cx| w.input("60", cx));
+    click(&mut w, "limits-save");
+    render(&mut w);
+    let json: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(json["gateway_limits"]["concurrency"], 3);
+    assert_eq!(json["gateway_limits"]["queue"], 6);
+    assert_eq!(json["gateway_limits"]["first"], 11);
+    assert_eq!(json["gateway_limits"]["silence"], 30);
+    assert_eq!(json["gateway_limits"]["total"], 60);
+    click(&mut w, "limits-default");
+    render(&mut w);
+    click(&mut w, "limits-save");
+    render(&mut w);
+    let json: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(json["gateway_limits"]["total"], 540);
+}
+
+#[path = "common/migration_panel.rs"]
+mod migration_panel;
+
+#[gpui_kit::test]
+fn damaged_settings_remain_visible_and_protected_when_preferences_change(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("damaged-settings");
+    let path = dir.path().join("desktop.json");
+    let invalid = "{\"model_api_port\":7999,";
+    std::fs::write(&path, invalid).unwrap();
+    let svc = services(
+        &dir,
+        Some(path.clone()),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut window, _) = open_page(cx, svc, isolated_sources());
+    render(&mut window);
+    let initial = window.update(|w, _| {
+        w.try_find("settings-config-warning")
+            .and_then(|node| node.label().map(str::to_string))
+    });
+    click(&mut window, "settings-nav-appearance");
+    render(&mut window);
+    click(&mut window, "settings-theme-dark-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+    assert!(initial.unwrap_or_default().contains("原文件"));
+    assert!(label(&mut window, "settings-preference-status")
+        .unwrap()
+        .contains("未覆盖"));
+}
+
+#[gpui_kit::test]
+fn temporary_capture_is_opt_in_and_not_part_of_saved_settings(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("capture-preferences");
+    let file = dir.path().join("desktop.json");
+    let svc = services(
+        &dir,
+        Some(file.clone()),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    write_control_token(&dir);
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = um_gateway::GatewayServer::start(um_gateway::GatewayConfig {
+        candidate: true,
+        desktop_instance: true,
+        role: um_gateway::Role::Local,
+        upstream_base_url: format!("http://{}", upstream.local_addr().unwrap()),
+        control_token_file: Some(svc.paths.control_token.clone()),
+        capture_dir: Some(svc.paths.instance_dir.join("capture")),
+        ..Default::default()
+    })
+    .unwrap();
+    svc.set_port(gateway.addr().port());
+    svc.gateway.lock().unwrap().state = GatewayState::Running {
+        ownership: um_desktop::gateway::Ownership::Managed,
+    };
+    let (mut w, _) = open_sized_page(cx, svc.clone(), isolated_sources(), 1060., 1500.);
+    render(&mut w);
+    click(&mut w, "settings-nav-data");
+    render(&mut w);
+    assert!(label(&mut w, "capture-state").unwrap().contains("未开启"));
+    click(&mut w, "capture-toggle");
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert!(label(&mut w, "capture-state").unwrap().contains("15 分钟"));
+    assert!(!file.exists());
+    click(&mut w, "capture-toggle");
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert!(label(&mut w, "capture-state").unwrap().contains("未开启"));
+    click(&mut w, "capture-5");
+    render(&mut w);
+    click(&mut w, "capture-toggle");
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert!(label(&mut w, "capture-state").unwrap().contains("5 分钟"));
+    let fresh = services(
+        &dir,
+        Some(file),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut second, _) = open_sized_page(cx, fresh, isolated_sources(), 1060., 1500.);
+    render(&mut second);
+    click(&mut second, "settings-nav-data");
+    render(&mut second);
+    assert!(label(&mut second, "capture-state")
+        .unwrap()
+        .contains("未开启"));
 }

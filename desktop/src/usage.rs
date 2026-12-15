@@ -1,19 +1,96 @@
 //! Slint view models over the instance ledger and service log.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use chrono::{FixedOffset, TimeZone};
 use serde_json::Value;
-use um_console::local_um::{desktop_requests, desktop_trend};
+pub use um_console::local_um::RequestSource;
+use um_console::local_um::{scoped_requests, scoped_trend};
 
 use crate::logs::{parse_log_line, sanitize_text};
 use crate::logstream::{DEFAULT_MAX_LINES, DEFAULT_TAIL_BYTES};
 use crate::tail::read_tail;
 
+#[derive(Clone, Debug, Default)]
+pub struct ExportCancel {
+    cancelled: Arc<AtomicBool>,
+    processed: Arc<AtomicUsize>,
+    notify: Option<async_channel::Sender<()>>,
+}
+
+impl ExportCancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn with_updates() -> (Self, async_channel::Receiver<()>) {
+        let (notify, updates) = async_channel::bounded(1);
+        (
+            Self {
+                notify: Some(notify),
+                ..Self::default()
+            },
+            updates,
+        )
+    }
+
+    pub fn processed(&self) -> usize {
+        self.processed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn report(&self, count: usize) {
+        self.processed.store(count, Ordering::Release);
+        if let Some(channel) = &self.notify {
+            // A pending repaint will see the latest count. Once the page is
+            // gone, its export must never block waiting for a UI receiver.
+            let _ = channel.try_send(());
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportError {
+    Cancelled,
+    Empty(String),
+    Read(String),
+    Write(String),
+}
+
+impl ExportError {
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+}
+
+impl fmt::Display for ExportError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => formatter.write_str("导出已取消，未创建或覆盖任何文件"),
+            Self::Empty(reason) | Self::Read(reason) | Self::Write(reason) => {
+                formatter.write_str(reason)
+            }
+        }
+    }
+}
+
+impl std::error::Error for ExportError {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Range {
     Today,
+    Yesterday,
     Day,
     Week,
     Month,
@@ -27,13 +104,14 @@ impl Range {
             2 => Self::Week,
             3 => Self::Month,
             4 => Self::All,
+            5 => Self::Yesterday,
             _ => Self::Today,
         }
     }
 
     fn key(self) -> &'static str {
         match self {
-            Self::Today => "today",
+            Self::Today | Self::Yesterday => "today",
             Self::Day => "24h",
             Self::Week => "7d",
             Self::Month => "30d",
@@ -41,10 +119,20 @@ impl Range {
         }
     }
 
+    // 北京时间没有夏令时，复用自然日查询及其小时桶。
+    fn query_time(self, now: i64) -> f64 {
+        if self == Self::Yesterday {
+            now.saturating_sub(86_400_000) as f64
+        } else {
+            now as f64
+        }
+    }
+
     /// The visible range name used in the export copy.
     pub fn label(self) -> &'static str {
         match self {
             Self::Today => "今天",
+            Self::Yesterday => "昨天",
             Self::Day => "24 小时",
             Self::Week => "7 天",
             Self::Month => "30 天",
@@ -82,8 +170,27 @@ pub struct UsageView {
     pub scanned: u64,
 }
 
+impl RequestRow {
+    pub fn measure(&self, col: usize) -> String {
+        match col {
+            4 => self.duration_ms.map(|v| format!("{v} ms")),
+            5 => self.speed_raw.map(|v| format!("{:.1}", v as f64 / 10.)),
+            _ => self.tokens_raw.map(exact_grouped),
+        }
+        .unwrap_or_else(|| "—".into())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestRow {
+    pub source: String,
+    pub timeline: Vec<(i64, String)>,
+    pub stream: Option<bool>,
+    pub at_ms: Option<i64>,
+    pub first_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub speed_raw: Option<i64>,
+    pub tokens_raw: Option<i64>,
     pub key: String,
     pub request_id: Option<String>,
     pub at: String,
@@ -134,6 +241,11 @@ pub struct ReadingView {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RequestSummary {
+    pub unknown_count: u64,
+    pub cached: String,
+    pub shares: Vec<(String, u64)>,
+    pub average_ms: Option<i64>,
+    pub duration_samples: u64,
     pub token_total: String,
     pub token_input: String,
     pub token_output: String,
@@ -154,6 +266,11 @@ pub struct RequestSummary {
 impl Default for RequestSummary {
     fn default() -> Self {
         Self {
+            unknown_count: 0,
+            cached: "未报告".into(),
+            shares: Vec::new(),
+            average_ms: None,
+            duration_samples: 0,
             token_total: "—".into(),
             token_input: "—".into(),
             token_output: "—".into(),
@@ -179,6 +296,39 @@ pub struct MetricCard {
 }
 
 impl RequestSummary {
+    pub fn diagnostics(&self) -> Vec<MetricCard> {
+        let cards = self.cards();
+        let mut requests = cards[1].clone();
+        requests.label = "请求总数".into();
+        requests.detail_tone = 0;
+        requests.detail = self
+            .request_total_exact
+            .map(|n| format!("所选范围 · 共 {}", exact_grouped(n)))
+            .unwrap_or_else(|| "所选范围".into());
+        let failed = MetricCard {
+            label: "失败请求".into(),
+            value: self.request_failed.clone(),
+            detail: cards[1].detail.clone(),
+            detail_tone: cards[1].detail_tone,
+        };
+        let duration = MetricCard {
+            label: "平均耗时".into(),
+            value: self
+                .average_ms
+                .map(|n| format!("{n} ms"))
+                .unwrap_or_else(|| "—".into()),
+            detail: format!("{} 条有效耗时", self.duration_samples),
+            detail_tone: 0,
+        };
+        vec![
+            requests,
+            failed,
+            duration,
+            cards[4].clone(),
+            cards[3].clone(),
+        ]
+    }
+
     /// The five metric cards the request page shows. Missing values keep the
     /// summary's `—` instead of being folded into zero.
     pub fn cards(&self) -> Vec<MetricCard> {
@@ -300,6 +450,7 @@ pub struct RequestPage {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestFilters {
+    pub source: RequestSource,
     pub range: Range,
     pub model: String,
     pub result: i32,
@@ -330,7 +481,7 @@ impl RequestRead {
             now,
             cursor,
         } = &self.snapshot;
-        read_requests(
+        read_scoped_requests(
             ledger,
             filters.range,
             (!filters.model.is_empty()).then_some(filters.model.as_str()),
@@ -338,6 +489,7 @@ impl RequestRead {
             &filters.keyword,
             cursor.as_deref(),
             *now,
+            filters.source,
         )
     }
 }
@@ -446,7 +598,7 @@ impl RequestNav {
     pub fn refresh(&mut self, now: i64) -> Option<RequestRead> {
         let displayed = self.idle_page()?;
         let beijing_day = |ms: i64| ms.saturating_add(28_800_000).div_euclid(86_400_000);
-        let anchors = if displayed.filters.range == Range::Today
+        let anchors = if matches!(displayed.filters.range, Range::Today | Range::Yesterday)
             && beijing_day(displayed.now) != beijing_day(now)
         {
             Vec::new()
@@ -473,13 +625,15 @@ impl RequestNav {
         Some(self.start(pending.read.snapshot.clone(), pending.change.clone()))
     }
 
-    /// The filters and clock of the displayed page; `None` before the first page.
-    /// The page copies this snapshot before an export so the background read uses
-    /// the same filter the user sees, not whatever arrives later.
+    /// The old result may still be on screen while a change or retry is pending.
+    pub fn applied_filters(&self) -> Option<&RequestFilters> {
+        self.displayed.as_ref().map(|page| &page.filters)
+    }
+
+    /// Only the last accepted, idle snapshot can start a new export.
     pub fn export_snapshot(&self) -> Option<(RequestFilters, i64)> {
-        self.displayed
-            .as_ref()
-            .map(|displayed| (displayed.filters.clone(), displayed.now))
+        self.idle_page()
+            .map(|page| (page.filters.clone(), page.now))
     }
 
     /// Reads every page of the displayed filter, oldest cursor last, for the CSV
@@ -488,7 +642,10 @@ impl RequestNav {
     pub fn export_rows(&self, ledger: &Path) -> (Vec<RequestRow>, Option<String>) {
         match self.export_snapshot() {
             Some((filters, now)) => export_request_rows(ledger, &filters, now),
-            None => (Vec::new(), Some("尚未加载请求列表，无法导出".to_string())),
+            None => (
+                Vec::new(),
+                Some("请等待当前筛选查询成功后再导出".to_string()),
+            ),
         }
     }
 
@@ -679,7 +836,7 @@ fn grouped(value: i64) -> String {
 
 /// Thousands separators without 亿/万 scaling, for the exact total in a KPI
 /// detail line.
-fn exact_grouped(value: i64) -> String {
+pub(crate) fn exact_grouped(value: i64) -> String {
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.chars().enumerate() {
@@ -725,11 +882,10 @@ fn percent_display(reading: &Value) -> String {
 }
 
 fn first_token_display(reading: &Value) -> String {
-    let value = display(reading);
-    if value == "—" {
-        value
-    } else {
-        format!("{value} ms")
+    // Individual events carry integers, averages may include tenths of a millisecond.
+    match float_amount(reading).filter(|value| *value >= 0.) {
+        Some(value) => format!("{}{value} ms", reading_prefix(reading)),
+        None => "—".to_string(),
     }
 }
 
@@ -844,7 +1000,10 @@ fn coverage(value: &Value, empty: bool, empty_message: &str) -> (Coverage, Strin
 }
 
 pub fn read_usage(ledger: &Path, range: Range, now_ms: i64) -> UsageView {
-    let value = match desktop_trend(ledger, range.key(), now_ms as f64) {
+    scoped_usage(ledger, range, now_ms, RequestSource::All)
+}
+pub fn scoped_usage(ledger: &Path, range: Range, now_ms: i64, source: RequestSource) -> UsageView {
+    let value = match scoped_trend(ledger, range.key(), range.query_time(now_ms), source) {
         Ok(value) => value,
         Err(error) => {
             return UsageView {
@@ -895,13 +1054,40 @@ pub fn export_usage_csv(
     now_ms: i64,
     path: &Path,
 ) -> Result<String, String> {
+    export_usage_csv_with_cancel(ledger, range, now_ms, path, &ExportCancel::default())
+        .map_err(|error| error.to_string())
+}
+
+pub fn export_usage_csv_with_cancel(
+    ledger: &Path,
+    range: Range,
+    now_ms: i64,
+    path: &Path,
+    cancel: &ExportCancel,
+) -> Result<String, ExportError> {
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
     let view = read_usage(ledger, range, now_ms);
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
     if view.coverage == Coverage::Unavailable {
-        return Err(view.message);
+        return Err(ExportError::Read(view.message));
     }
     if view.coverage == Coverage::Empty || view.scanned == 0 || view.buckets.is_empty() {
-        return Err(format!("{}没有可导出的用量", range.label()));
+        return Err(ExportError::Empty(format!(
+            "{}没有可导出的用量",
+            range.label()
+        )));
     }
+    if view.coverage == Coverage::Partial {
+        return Err(ExportError::Read(format!(
+            "用量记录不完整，未导出：{}",
+            crate::logs::diagnostic_text(&view.message)
+        )));
+    }
+    cancel.report(view.buckets.len());
     let mut csv = String::from("时间,Token,请求数\n");
     for bucket in &view.buckets {
         csv.push_str(&format!(
@@ -915,14 +1101,7 @@ pub fn export_usage_csv(
                 .map_or_else(String::new, |value| value.to_string()),
         ));
     }
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("无法创建导出目录 {}：{error}", parent.display()))?;
-    }
-    std::fs::write(path, csv).map_err(|error| format!("无法写入 {}：{error}", path.display()))?;
+    let path = write_export_with_cancel(path, csv.as_bytes(), cancel)?;
     Ok(format!(
         "已导出{}的 {} 个时段到 {}",
         range.label(),
@@ -931,24 +1110,34 @@ pub fn export_usage_csv(
     ))
 }
 
-/// The page cap for an export. Each page holds at most 60 rows, so the export
-/// refuses rather than silently writing a truncated file.
-pub const EXPORT_PAGE_LIMIT: usize = 100;
-
-/// Reads every page of one filter snapshot for the request CSV export. A failed
-/// read returns its reason instead of a partial list; reaching the page cap is also
-/// refused with a reason so the file never claims to be complete.
+/// Export a fixed query snapshot. Reject broken cursor chains.
 pub fn export_request_rows(
     ledger: &Path,
     filters: &RequestFilters,
     now: i64,
 ) -> (Vec<RequestRow>, Option<String>) {
+    match export_request_rows_with_cancel(ledger, filters, now, &ExportCancel::default()) {
+        Ok(rows) => (rows, None),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    }
+}
+
+pub fn export_request_rows_with_cancel(
+    ledger: &Path,
+    filters: &RequestFilters,
+    now: i64,
+    cancel: &ExportCancel,
+) -> Result<Vec<RequestRow>, ExportError> {
     let model = (!filters.model.is_empty()).then_some(filters.model.as_str());
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
     let mut cursor: Option<String> = None;
-    for _ in 0..EXPORT_PAGE_LIMIT {
-        let page = read_requests(
+    let mut cursors = HashSet::new();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(ExportError::Cancelled);
+        }
+        let page = read_scoped_requests(
             ledger,
             filters.range,
             model,
@@ -956,9 +1145,16 @@ pub fn export_request_rows(
             &filters.keyword,
             cursor.as_deref(),
             now,
+            filters.source,
         );
-        if page.coverage == Coverage::Unavailable {
-            return (Vec::new(), Some(page.message));
+        if cancel.is_cancelled() {
+            return Err(ExportError::Cancelled);
+        }
+        if matches!(page.coverage, Coverage::Unavailable | Coverage::Partial) {
+            return Err(ExportError::Read(format!(
+                "导出未完成：{}",
+                crate::logs::diagnostic_text(&page.message)
+            )));
         }
         let before = rows.len();
         for row in page.rows {
@@ -966,44 +1162,122 @@ pub fn export_request_rows(
                 rows.push(row);
             }
         }
+        cancel.report(rows.len());
         match page.earlier {
-            Some(next) if rows.len() > before => cursor = Some(next),
-            _ => return (rows, None),
+            Some(next) if rows.len() > before && cursors.insert(next.clone()) => {
+                cursor = Some(next)
+            }
+            Some(_) => return Err(ExportError::Read("导出未完成：分页游标未前进".into())),
+            None => return Ok(rows),
         }
     }
-    (
-        Vec::new(),
-        Some(format!(
-            "当前筛选超过 {EXPORT_PAGE_LIMIT} 页导出上限，请缩小时间范围或筛选条件后再导出"
-        )),
-    )
+}
+
+/// Writes through a private file in the destination directory, then publishes it
+/// without replacing an existing export or an unrelated user file. The final path
+/// never contains a partial write.
+pub fn write_export(path: &Path, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+    write_export_with_cancel(path, bytes, &ExportCancel::default())
+        .map_err(|error| error.to_string())
+}
+
+pub fn write_export_with_cancel(
+    path: &Path,
+    bytes: &[u8],
+    cancel: &ExportCancel,
+) -> Result<std::path::PathBuf, ExportError> {
+    use std::io::Write;
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)
+        .map_err(|e| ExportError::Write(format!("创建导出目录失败：{e}")))?;
+    let mut staged = tempfile::Builder::new()
+        .prefix(".um-export-")
+        .tempfile_in(dir)
+        .map_err(|e| ExportError::Write(format!("创建导出临时文件失败：{e}")))?;
+    for chunk in bytes.chunks(64 * 1024) {
+        if cancel.is_cancelled() {
+            return Err(ExportError::Cancelled);
+        }
+        staged
+            .write_all(chunk)
+            .map_err(|e| ExportError::Write(format!("写入导出临时文件失败：{e}")))?;
+    }
+    staged
+        .flush()
+        .map_err(|e| ExportError::Write(format!("刷新导出临时文件失败：{e}")))?;
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
+    for n in 0..10000 {
+        let candidate = if n == 0 {
+            path.to_owned()
+        } else {
+            dir.join(format!(
+                "{}-{n}.{}",
+                path.file_stem().unwrap_or_default().to_string_lossy(),
+                path.extension().unwrap_or_default().to_string_lossy()
+            ))
+        };
+        if cancel.is_cancelled() {
+            return Err(ExportError::Cancelled);
+        }
+        match staged.persist_noclobber(&candidate) {
+            Ok(_) => return Ok(candidate),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                staged = error.file;
+            }
+            Err(error) => {
+                return Err(ExportError::Write(format!(
+                    "提交导出文件失败：{}",
+                    error.error
+                )))
+            }
+        }
+    }
+    Err(ExportError::Write("导出文件重名过多，请更改目录".into()))
 }
 
 /// Writes the displayed request rows as CSV to the given path. An empty list is
 /// refused instead of writing a header-only file.
 pub fn export_requests_csv(rows: &[RequestRow], path: &Path) -> Result<String, String> {
+    export_requests_csv_with_cancel(rows, path, &ExportCancel::default())
+        .map_err(|error| error.to_string())
+}
+
+pub fn export_requests_csv_with_cancel(
+    rows: &[RequestRow],
+    path: &Path,
+    cancel: &ExportCancel,
+) -> Result<String, ExportError> {
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
     if rows.is_empty() {
-        return Err("没有可导出的请求".to_string());
+        return Err(ExportError::Empty("没有可导出的请求".to_string()));
     }
     let mut csv = String::from("时间,模型,结果,首字耗时,请求 ID\n");
     for row in rows {
+        if cancel.is_cancelled() {
+            return Err(ExportError::Cancelled);
+        }
         csv.push_str(&format!(
             "{},{},{},{},{}\n",
             csv_field(&row.at),
-            csv_field(&row.model),
+            csv_field(&crate::logs::diagnostic_text(&row.model)),
             csv_field(&row.result),
             csv_field(&row.first_token),
-            csv_field(row.request_id.as_deref().unwrap_or("")),
+            csv_field(&crate::logs::diagnostic_text(
+                row.request_id.as_deref().unwrap_or("")
+            )),
         ));
     }
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("无法创建导出目录 {}：{error}", parent.display()))?;
-    }
-    std::fs::write(path, csv).map_err(|error| format!("无法写入 {}：{error}", path.display()))?;
+    let path = write_export_with_cancel(path, csv.as_bytes(), cancel)?;
     Ok(format!(
         "已导出当前筛选 {} 条请求到 {}",
         rows.len(),
@@ -1012,6 +1286,9 @@ pub fn export_requests_csv(rows: &[RequestRow], path: &Path) -> Result<String, S
 }
 
 fn csv_field(text: &str) -> String {
+    if text.trim_start().starts_with(['=', '+', '-', '@']) {
+        return format!("\"'{}\"", text.replace('"', "\"\""));
+    }
     if text.chars().any(|ch| matches!(ch, ',' | '"' | '\n' | '\r')) {
         format!("\"{}\"", text.replace('"', "\"\""))
     } else {
@@ -1044,17 +1321,30 @@ pub fn read_requests(
     cursor: Option<&str>,
     now_ms: i64,
 ) -> RequestPage {
-    let result = match result_index {
-        1 => "success",
-        2 => "failed",
-        3 => "truncated",
-        4 => "client_disconnected",
-        5 => "cancelled",
-        6 => "unknown",
-        _ => "all",
-    };
+    read_scoped_requests(
+        ledger,
+        range,
+        model,
+        result_index,
+        search,
+        cursor,
+        now_ms,
+        RequestSource::All,
+    )
+}
+pub fn read_scoped_requests(
+    ledger: &Path,
+    range: Range,
+    model: Option<&str>,
+    result_index: i32,
+    search: &str,
+    cursor: Option<&str>,
+    now_ms: i64,
+    source: RequestSource,
+) -> RequestPage {
+    let result = crate::config::RequestResult::from_index(result_index).key();
     let model = model.filter(|model| !model.is_empty());
-    let value = match desktop_requests(
+    let value = match scoped_requests(
         ledger,
         range.key(),
         model,
@@ -1062,7 +1352,8 @@ pub fn read_requests(
         search,
         cursor,
         60,
-        now_ms as f64,
+        range.query_time(now_ms),
+        source,
     ) {
         Ok(value) => value,
         Err(error) => {
@@ -1113,7 +1404,7 @@ pub fn read_requests(
         earlier: page["earlier"].as_str().map(str::to_owned),
         coverage,
         message,
-        summary: request_summary(&value["summary"]),
+        summary: request_summary(&value["summary"], &value["modelSpeeds"]),
         model_speeds: value["modelSpeeds"]
             .as_array()
             .map(Vec::as_slice)
@@ -1126,8 +1417,35 @@ pub fn read_requests(
     }
 }
 
-fn request_summary(value: &Value) -> RequestSummary {
+fn request_summary(value: &Value, models: &Value) -> RequestSummary {
+    let count = |name: &str| {
+        value["requests"]["counts"][name]
+            .as_u64()
+            .unwrap_or_default()
+    };
+    let mut shares: Vec<_> = models
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            Some((
+                m["model"].as_str()?.to_owned(),
+                m["requests"]["value"].as_u64()?,
+            ))
+        })
+        .collect();
+    shares.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let cache = &value["cache"]["read"];
     RequestSummary {
+        shares,
+        unknown_count: count("unknown"),
+        cached: if amount(cache).is_some() {
+            amount_display(cache)
+        } else {
+            "未报告".into()
+        },
+        average_ms: value["averageDurationMs"].as_i64(),
+        duration_samples: value["durationSamples"].as_u64().unwrap_or(0),
         token_total: amount_display(&value["tokens"]["total"]),
         token_input: amount_display(&value["tokens"]["input"]),
         token_output: amount_display(&value["tokens"]["output"]),
@@ -1220,6 +1538,31 @@ fn request_row(row: &Value) -> RequestRow {
         None
     };
     RequestRow {
+        source: match row["requestSource"].as_str() {
+            Some("daily") => "日常调用",
+            Some("speed_test") => "模型测速",
+            Some("context_probe") => "上下文探测",
+            _ => "来源未知",
+        }
+        .into(),
+        timeline: row["timeline"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|step| Some((step[0].as_i64()?, step[1].as_str()?.to_owned())))
+            .collect(),
+        stream: row["stream"].as_bool(),
+        at_ms: row["at"].as_i64(),
+        first_ms: row["firstTokenMs"]["value"]
+            .as_f64()
+            .map(|v| v.round() as i64),
+        duration_ms: amount(&row["durationMs"]),
+        speed_raw: row["speed"]["value"]
+            .as_f64()
+            .map(|v| (v * 10.).round() as i64),
+        tokens_raw: amount(&row["input"])
+            .zip(amount(&row["output"]))
+            .and_then(|(a, b)| a.checked_add(b)),
         key: text(&row["key"], ""),
         request_id: row["requestId"].as_str().map(str::to_string),
         at: format_at(row["at"].as_i64()),
@@ -1336,7 +1679,7 @@ pub fn request_detail(row: &RequestRow, logs: Option<&RequestLogs>) -> RequestDe
     } else {
         format!("  结果说明  {result_detail}\n")
     };
-    let body = format!(
+    let mut body = format!(
         "结果\n  时间  {}\n  结果  {}\n  模型  {}\n  {}\n{}{}\n\n{}\n错误\n{}\n\n{}\n耗时\n  {}\n  {}\n  {}\n  {}\n\n{}\nToken\n  {}\n  {}\n  {}\n  {}",
         row.at,
         row.result,
@@ -1357,6 +1700,35 @@ pub fn request_detail(row: &RequestRow, logs: Option<&RequestLogs>) -> RequestDe
         reading_line("缓存读取", &row.cache_read, " Token", "（已含在输入中）"),
         reading_line("思考 Token", &row.reasoning, "", "（已计入输出）"),
     );
+    body.push_str(&format!("\n请求来源  {}", row.source));
+    let delivery = match row.stream {
+        Some(true) => "流式",
+        Some(false) => "非流式",
+        None => "未知",
+    };
+    body.push_str(&format!("\n\n请求方式  {delivery}\n请求时间线"));
+    let mut events = row.timeline.clone();
+    events.sort_by_key(|e| e.0);
+    if events.is_empty() {
+        body.push_str("\n  账本没有阶段记录");
+    }
+    for (at, stage) in events {
+        let name = match stage.as_str() {
+            "received" => "收到请求",
+            "sent" => "发往上游",
+            "first_token" => "收到首个 Token",
+            "retry" => "重试",
+            "queued" => "排队等待",
+            "reauth" => "重新登录",
+            "finished" => "请求结束",
+            _ => continue,
+        };
+        body.push_str(&format!(
+            "\n  {}.{:03}  {name}",
+            format_at(Some(at)),
+            at.rem_euclid(1000)
+        ));
+    }
     let (log_label, log_note, log_text) = match logs {
         Some(logs) => (
             format!("原始日志（{} 条）", logs.lines.len()),

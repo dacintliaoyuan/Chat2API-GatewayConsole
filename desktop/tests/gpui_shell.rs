@@ -1,5 +1,9 @@
 //! Window-level tests for the GPUI Kit console base (#169).
 
+#[path = "common/account_dialog.rs"]
+mod account_dialog;
+#[path = "common/import_live.rs"]
+mod import_live;
 mod common;
 
 use std::sync::{Arc, Mutex};
@@ -17,7 +21,7 @@ use um_desktop::account::LoadOutcome;
 use um_desktop::app::pages::Page;
 use um_desktop::app::services::Services;
 use um_desktop::app::theme::{self, shell_background, window_background};
-use um_desktop::app::{ConsoleApp, SettingsFocus};
+use um_desktop::app::ConsoleApp;
 use um_desktop::config::{DesktopConfig, Settings, ThemeMode};
 use um_desktop::gateway::{GatewayState, GatewayStatus, InstancePaths};
 use um_desktop::shell::{ShellAction, ShellEvent};
@@ -30,14 +34,20 @@ fn services(dir: &TempDir, credentials: LoadOutcome) -> Arc<Services> {
         base_url: paths.base_url(7999),
         supervision_log: paths.supervision_log.clone(),
     };
-    Arc::new(Services::new(
+    let services = Arc::new(Services::new(
         paths,
-        None,
-        DesktopConfig::default(),
+        Some(dir.path().join("desktop.json")),
+        DesktopConfig {
+            intro_dismissed: true,
+            ..DesktopConfig::default()
+        },
         credentials,
         Arc::new(Mutex::new(status)),
         Arc::new(Mutex::new(None)),
-    ))
+    ));
+    // 不向任何运行中的网关探测。
+    services.set_port(0);
+    services
 }
 
 fn open_window(
@@ -104,6 +114,7 @@ fn the_six_page_sidebar_navigates_every_page(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn collapsing_the_sidebar_keeps_icons_and_navigation(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
     let dir = TempDir::new("gpui-sidebar");
     let services = services(&dir, LoadOutcome::Missing);
     let (mut window, app, _) = open_window(cx, services, size(px(1060.), px(720.)));
@@ -111,18 +122,25 @@ fn collapsing_the_sidebar_keeps_icons_and_navigation(cx: &mut TestAppContext) {
         window.render_frame(cx);
         let expanded = window.find("console-sidebar");
         assert!(
-            expanded.bounds().size.width >= px(195.) && expanded.bounds().size.width <= px(197.),
-            "展开侧栏保持 196px，实际 {:?}",
+            expanded.bounds().size.width >= px(179.) && expanded.bounds().size.width <= px(181.),
+            "展开侧栏保持 180px，实际 {:?}",
             expanded.bounds().size.width
         );
         window.click("sidebar-toggle", cx);
         assert!(app.read(cx).sidebar_collapsed());
         let collapsed = window.find("console-sidebar");
         assert!(
-            collapsed.bounds().size.width >= px(83.) && collapsed.bounds().size.width <= px(85.),
-            "仅图标侧栏保持 84px，实际 {:?}",
+            collapsed.bounds().size.width >= px(55.) && collapsed.bounds().size.width <= px(57.),
+            "仅图标侧栏保持 56px，实际 {:?}",
             collapsed.bounds().size.width
         );
+        let account = window.find("sidebar-account");
+        assert!(account.visible());
+        assert_eq!(account.label(), Some("登录 UM 账号"));
+        assert!(account.bounds().top() >= window.find("nav-help").bounds().bottom());
+        window.click("sidebar-account", cx);
+        assert!(window.find("login-dialog").visible());
+        window.click("login-close", cx);
         window.click("nav-logs", cx);
         assert_eq!(app.read(cx).page(), Page::Logs);
         assert!(window.find("page-logs").visible());
@@ -148,8 +166,8 @@ fn the_narrow_window_uses_the_icon_rail_and_keeps_the_page_reachable(cx: &mut Te
         window.render_frame(cx);
         let sidebar = window.find("console-sidebar");
         assert!(
-            sidebar.bounds().size.width >= px(83.) && sidebar.bounds().size.width <= px(85.),
-            "540×420 窄窗自动收起为 84px，实际 {:?}",
+            sidebar.bounds().size.width >= px(55.) && sidebar.bounds().size.width <= px(57.),
+            "540×420 窄窗自动收起为 56px，实际 {:?}",
             sidebar.bounds().size.width
         );
         assert!(!app.read(cx).sidebar_collapsed(), "偏好仍为展开");
@@ -211,10 +229,12 @@ fn theme_modes_switch_between_dark_light_and_system(cx: &mut TestAppContext) {
 
     cx.update(|cx| theme::apply_theme_mode(ThemeMode::Dark, None, cx));
     assert!(cx.update(|cx| Theme::global(cx).is_dark()));
+    assert!(!cx.update(|cx| Theme::global(cx).focus_ring));
     window.update(|window, cx| window.render_frame(cx));
 
     cx.update(|cx| theme::apply_theme_mode(ThemeMode::Light, None, cx));
     assert!(!cx.update(|cx| Theme::global(cx).is_dark()));
+    assert!(!cx.update(|cx| Theme::global(cx).focus_ring));
     window.update(|window, cx| window.render_frame(cx));
 
     cx.update(|cx| theme::apply_theme_mode(ThemeMode::System, None, cx));
@@ -265,13 +285,20 @@ fn closing_hides_to_the_tray_and_tray_events_map_to_actions(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-fn a_first_open_shows_not_logged_in_without_opening_a_login(cx: &mut TestAppContext) {
+fn account_dialog_first_open_skip_and_both_entries(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("gpui-first-open");
     let services = services(&dir, LoadOutcome::Missing);
-    let (mut window, app, _) = open_window(cx, services, size(px(1060.), px(720.)));
+    let mut config = services.config_snapshot();
+    config.intro_dismissed = false;
+    services.store_config(&config);
+    let (mut window, app, _) = open_window(cx, services.clone(), size(px(1060.), px(720.)));
     window.update(|window, cx| {
         window.render_frame(cx);
+        assert!(window.find("login-dialog").visible());
+        window.click("login-skip", cx);
+        assert!(services.config_snapshot().intro_dismissed);
+        assert!(window.try_find("login-dialog").is_none());
         let login = window.find("overview-login-dot");
         assert!(login.visible());
         assert_eq!(login.label(), Some("尚未登录"));
@@ -284,8 +311,542 @@ fn a_first_open_shows_not_logged_in_without_opening_a_login(cx: &mut TestAppCont
     });
     window.cx.run_until_parked();
     window.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("login-dialog").visible());
+        assert!(window.try_find("login-skip").is_none());
+        window.click("login-close", cx);
+        window.click("nav-settings", cx);
+        assert!(window.try_find("settings-account-input").is_none());
+        assert!(window.try_find("settings-password-input").is_none());
+        window.click("sidebar-account", cx);
+        assert!(window.find("login-dialog").visible());
+        window.click("login-close", cx);
         assert_eq!(app.read(cx).page(), Page::Settings);
-        assert_eq!(app.read(cx).settings_focus(cx), SettingsFocus::Account);
-        assert!(window.find("settings-account-card").visible());
+    });
+}
+
+#[gpui_kit::test]
+fn account_dialog_keyboard_validation_and_privacy(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("gpui-login-keyboard");
+    let (mut window, _, _) = open_window(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        size(px(540.), px(420.)),
+    );
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        assert!(w
+            .find("login-storage")
+            .label()
+            .unwrap()
+            .contains("本机明文"));
+        w.click("login-submit", cx);
+        assert_eq!(
+            w.find("login-account-error").label(),
+            Some("请输入 UM 账号")
+        );
+        w.click("login-account", cx);
+        w.input("student", cx);
+        w.press("tab", cx);
+        w.press("enter", cx);
+    });
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("login-password-error").label(),
+            Some("请输入 UM 密码")
+        );
+        w.input("fixture-secret", cx);
+        w.click("login-toggle", cx);
+        assert_eq!(w.find("login-password").label(), Some("UM 密码，已显示"));
+        w.click("login-toggle", cx);
+        assert_eq!(w.find("login-password").label(), Some("UM 密码，已隐藏"));
+        w.click("login-remember", cx);
+        assert!(w
+            .find("login-storage")
+            .label()
+            .unwrap()
+            .contains("不保存密码"));
+        w.click("login-submit", cx);
+        assert!(w.find("login-error").label().unwrap().contains("网关"));
+        assert!(!um_desktop::account::credentials_path(dir.path()).exists());
+    });
+}
+
+#[gpui_kit::test]
+fn shell_preferences_and_refresh_survive_reopening(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("shell-preferences");
+    let size = size(px(1060.), px(720.));
+    let (mut window, app, _) = open_window(cx, services(&dir, LoadOutcome::Missing), size);
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-toggle", cx);
+        assert_eq!(
+            window.find("console-status-bar").bounds().size.height,
+            px(28.)
+        );
+        assert_eq!(window.find("status-port").label(), Some("7999"));
+        window.click("status-gateway", cx);
+        assert!(window.find("gateway-details").visible());
+        window.click("gateway-details-close", cx);
+        window.click("status-bar-refresh-toggle", cx);
+        window.click("status-refresh-30", cx);
+        assert_eq!(
+            window.find("status-bar-refresh-toggle").label(),
+            Some("每 30 秒刷新")
+        );
+        app.update(cx, |app, cx| app.refresh_overview_at(1_735_704_000_000, cx));
+    });
+    window.cx.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("status-last-refresh").label(),
+            Some("最近刷新 12:00:00")
+        );
+        window.click("nav-settings", cx);
+        window.click("settings-nav-about", cx);
+        window.render_frame(cx);
+        assert!(window.find("settings-version").visible());
+    });
+    let reopened = services(&dir, LoadOutcome::Missing);
+    let um_desktop::config::LoadOutcome::Loaded(config) =
+        um_desktop::config::load_from(&dir.path().join("desktop.json"))
+    else {
+        panic!("外观偏好未保存")
+    };
+    reopened.store_config(&config);
+    let (mut window, _, _) = open_window(cx, reopened, size);
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("console-sidebar").bounds().size.width, px(56.));
+        assert_eq!(
+            window.find("status-bar-refresh-toggle").label(),
+            Some("每 30 秒刷新")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn keyboard_zoom_changes_logical_size_and_restores_default(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("app-zoom");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let (mut w, _, _) = open_window(cx, svc.clone(), size(px(1060.), px(720.)));
+    w.update(|window, cx| {
+        window.render_frame(cx);
+        let normal = window.rem_size();
+        window.press("ctrl-=", cx);
+        window.render_frame(cx);
+        assert!(window.rem_size() > normal);
+        window.press("ctrl-0", cx);
+        window.render_frame(cx);
+        assert_eq!(window.rem_size(), normal);
+    });
+}
+
+#[gpui_kit::test]
+fn recovery_banner_follows_the_round_and_preserves_navigation(cx: &mut TestAppContext) {
+    use um_desktop::account::AuthStatus;
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("notice");
+    let (mut w, app, _) = open_window(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        size(px(1060.), px(720.)),
+    );
+    w.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("nav-help", cx);
+        let mut s = AuthStatus::parse(
+            &serde_json::json!({"state":"logging_in","login":{"phase":"awaiting_duo"}}),
+        )
+        .unwrap();
+        app.update(cx, |app, cx| {
+            assert!(app.handle_auth_notification(&s, true, cx).is_none())
+        });
+        window.render_frame(cx);
+        assert!(window.find("login-banner").label().unwrap().contains("Duo"));
+        assert!(window.try_find("login-banner-continue").is_none());
+        s.manual_reason = Some("duo_prompt_waiting".into());
+        app.update(cx, |app, cx| {
+            assert!(app.handle_auth_notification(&s, true, cx).is_some())
+        });
+        window.render_frame(cx);
+        assert!(window
+            .find("login-banner")
+            .label()
+            .unwrap()
+            .contains("手机"));
+        let ok = AuthStatus::parse(&serde_json::json!({"state":"valid"})).unwrap();
+        app.update(cx, |app, cx| {
+            app.handle_auth_notification(&ok, false, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("login-banner").is_none());
+        assert_eq!(app.read(cx).page(), Page::Help);
+    });
+}
+
+#[gpui_kit::test]
+fn changing_account_opens_an_empty_isolated_form_and_cancel_keeps_a(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("switch-form");
+    um_desktop::account::save_to(
+        &um_desktop::account::credentials_path(dir.path()),
+        &um_desktop::account::Credentials {
+            account: "alpha".into(),
+            password: "fixture".into(),
+        },
+    )
+    .unwrap();
+    let svc = services(
+        &dir,
+        LoadOutcome::Loaded(um_desktop::account::Credentials {
+            account: "alpha".into(),
+            password: "fixture".into(),
+        }),
+    );
+    let (mut w, app, _) = open_window(cx, svc.clone(), size(px(1060.), px(720.)));
+    let valid =
+        um_desktop::account::AuthStatus::parse(&serde_json::json!({"state":"valid"})).unwrap();
+    app.update(cx, |app, cx| {
+        app.handle_auth_notification(&valid, false, cx);
+    });
+    w.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        w.click("account-change", cx);
+        assert_eq!(w.find("login-dialog").label(), Some("更换 UM 账号"));
+        w.click("login-submit", cx);
+        assert!(w.find("login-account-error").visible());
+        w.click("login-close", cx);
+        assert_eq!(w.find("sidebar-account").label(), Some("alpha，已登录"));
+        w.click("sidebar-account", cx);
+        w.click("account-change", cx);
+        w.render_frame(cx);
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("login-dialog").is_none());
+        assert_eq!(w.find("sidebar-account").label(), Some("alpha，已登录"));
+    });
+}
+
+#[gpui_kit::test]
+fn enlarged_narrow_overview_scrolls_past_the_toolbar_even_with_an_alert(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("large-overview-toolbar");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let mut cfg = svc.config_snapshot();
+    cfg.settings.auto_refresh = um_desktop::config::AutoRefresh::Off;
+    cfg.settings.zoom = um_desktop::config::Zoom::new(150).unwrap();
+    cfg.settings.compact = true;
+    svc.store_config(&cfg);
+    let (mut w, app, handle) = open_window(cx, svc, size(px(540.), px(420.)));
+    w.cx.simulate_window_scale_factor_change(handle, 1.5);
+    let auth = um_desktop::account::AuthStatus::parse(
+        &serde_json::json!({"state":"failed","error":"upstream_credential_rejected"}),
+    )
+    .unwrap();
+    app.update(cx, |app, cx| app.handle_auth_notification(&auth, false, cx));
+    w.update(|window, cx| {
+        window.render_frame(cx);
+        let scroll = window.find("page-overview-scroll").bounds();
+        let header = window.find("page-overview-header").bounds();
+        assert!(
+            scroll.size.height >= px(200.),
+            "可滚动区域仅有 {:?}",
+            scroll.size.height
+        );
+        assert!(header.top() >= scroll.top());
+        assert!(header.right() <= scroll.right());
+        assert!(window.find("overview-refresh").bounds().right() <= scroll.right());
+        let refresh = window.find("status-bar-refresh-toggle");
+        assert_eq!(refresh.label(), Some("自动刷新已关闭"));
+        let stamp = window.find("status-last-refresh").bounds();
+        assert!(stamp.left() >= window.find("status-port").bounds().right());
+        assert!(refresh.bounds().right() <= window.find("console-status-bar").bounds().right());
+        assert_eq!(
+            window.find("status-refresh-caption").label(),
+            Some("自动刷新已关闭")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn enlarged_account_entry_keeps_its_name_and_status_in_the_sidebar(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("large-account-entry");
+    let account = "fixture-account-with-a-very-long-name@example.invalid";
+    let saved = um_desktop::account::Credentials {
+        account: account.into(),
+        password: "fixture".into(),
+    };
+    um_desktop::account::save_to(&um_desktop::account::credentials_path(dir.path()), &saved)
+        .unwrap();
+    let svc = services(&dir, LoadOutcome::Loaded(saved));
+    let mut cfg = svc.config_snapshot();
+    cfg.settings.zoom = um_desktop::config::Zoom::new(150).unwrap();
+    svc.store_config(&cfg);
+    let (mut w, app, _) = open_window(cx, svc, size(px(1060.), px(720.)));
+    let valid =
+        um_desktop::account::AuthStatus::parse(&serde_json::json!({"state":"valid"})).unwrap();
+    app.update(cx, |app, cx| {
+        app.handle_auth_notification(&valid, false, cx);
+    });
+    w.update(|window, cx| {
+        window.render_frame(cx);
+        let area = window.find("console-sidebar").bounds();
+        let name = window.find("sidebar-account-name");
+        assert_eq!(name.label(), Some(account));
+        assert!(name.bounds().right() <= area.right());
+        let status = window.find("sidebar-account-status");
+        assert_eq!(status.label(), Some("已登录"));
+        assert!(status.bounds().bottom() <= area.bottom());
+        assert!(status.bounds().top() >= name.bounds().bottom());
+        window.click("sidebar-account", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("account-menu-name").label(), Some(account));
+        assert!(
+            window.find("account-menu-name").bounds().right()
+                <= window.find("account-menu").bounds().right()
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn capture_startup_failure_never_claims_recording_is_off(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("startup-capture");
+    let svc = services(&dir, LoadOutcome::Missing);
+    svc.gateway.lock().unwrap().state = GatewayState::Running {
+        ownership: um_desktop::gateway::Ownership::Attached,
+    };
+    svc.capture_startup.mark_unknown("回环不可用".into());
+    let (mut window, _, _) = open_window(cx, svc, size(px(1060.), px(720.)));
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("capture-banner").label().unwrap().contains("未确认"));
+        w.click("nav-help", cx);
+        w.render_frame(cx);
+        assert!(w.find("capture-banner-stop").visible());
+    });
+}
+
+#[gpui_kit::test]
+fn capture_banner_stops_the_same_session_from_another_page(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("shell-capture");
+    let svc = services(&dir, LoadOutcome::Missing);
+    svc.paths.ensure_dirs().unwrap();
+    um_desktop::gateway::ensure_control_token(&svc.paths.control_token).unwrap();
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = um_gateway::GatewayServer::start(um_gateway::GatewayConfig {
+        candidate: true,
+        desktop_instance: true,
+        role: um_gateway::Role::Local,
+        upstream_base_url: format!("http://{}", upstream.local_addr().unwrap()),
+        control_token_file: Some(svc.paths.control_token.clone()),
+        capture_dir: Some(svc.paths.instance_dir.join("capture")),
+        ..Default::default()
+    })
+    .unwrap();
+    // 关闭测试监听以便无关的目录读取立即返回，避免等待空服务器。
+    drop(upstream);
+    svc.set_port(gateway.addr().port());
+    svc.gateway.lock().unwrap().state = GatewayState::Running {
+        ownership: um_desktop::gateway::Ownership::Managed,
+    };
+    let client =
+        um_desktop::capture::CaptureClient::new(svc.base_url(), svc.control_token().unwrap());
+    let (mut window, _, _) = open_window(cx, svc, size(px(1060.), px(880.)));
+    for id in [
+        "nav-settings",
+        "settings-nav-data",
+        "capture-toggle",
+        "nav-help",
+    ] {
+        window.cx.run_until_parked();
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.click(id, cx);
+        });
+    }
+    window.cx.run_until_parked();
+    assert!(client.state().unwrap().active);
+    assert!(client.status().unwrap().active);
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w
+            .find("capture-banner")
+            .label()
+            .unwrap()
+            .contains("15 分钟"));
+        w.click("capture-banner-stop", cx);
+    });
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("capture-banner").is_none());
+    });
+    assert!(!client.state().unwrap().active);
+    assert!(!client.status().unwrap().active);
+}
+
+#[gpui_kit::test]
+fn losing_the_tray_never_leaves_a_hidden_console(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("no-tray");
+    let services = services(&dir, LoadOutcome::Missing);
+    let (mut window, app, _) = open_window(cx, services.clone(), size(px(540.), px(420.)));
+    assert!(!window.simulate_close());
+    window.update(|window, cx| {
+        let root = app.read(cx);
+        assert!(
+            root.shell_state().visible(),
+            "托盘不可用时，关闭按钮不能隐藏窗口"
+        );
+        assert!(!root.shell_state().quitting());
+        assert!(!services.paused());
+        assert!(!services.config_snapshot().tray_hint_seen);
+        window.render_frame(cx);
+        assert!(window
+            .find("tray-unavailable")
+            .label()
+            .unwrap()
+            .contains("托盘"));
+        #[cfg(windows)]
+        assert_eq!(window.find("close").label(), Some("关闭到系统托盘"));
+    });
+}
+
+#[cfg(windows)]
+#[gpui_kit::test]
+fn a_client_area_close_click_applies_the_same_tray_and_password_guards(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("client-close");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let (mut win, app, _) = open_window(cx, svc.clone(), size(px(540.), px(420.)));
+    win.update(|w, cx| {
+        w.activate_window();
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        w.click("login-toggle", cx);
+        assert_eq!(w.find("login-password").label(), Some("UM 密码，已显示"));
+        assert!(w.try_find("tray-unavailable").is_none());
+        w.click("close", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("login-password").label(), Some("UM 密码，已隐藏"));
+        assert!(w.find("tray-unavailable").visible());
+        assert!(app.read(cx).shell_state().visible());
+        assert!(!svc.paused() && !svc.config_snapshot().tray_hint_seen);
+    });
+}
+
+#[gpui_kit::test]
+fn login_never_covers_window_buttons_or_the_tray_failure_notice(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("login-tray");
+    let (mut w, _, _) = open_window(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        size(px(540.), px(420.)),
+    );
+    w.update(|win, cx| {
+        win.activate_window();
+        win.render_frame(cx);
+        win.click("sidebar-account", cx);
+        win.render_frame(cx);
+        win.click("login-toggle", cx);
+        assert_eq!(win.find("login-password").label(), Some("UM 密码，已显示"));
+    });
+    assert!(!w.simulate_close());
+    w.update(|win, cx| {
+        win.render_frame(cx);
+        let controls = win.find("shell-title-bar").bounds();
+        let overlay = win.find("login-layer").bounds();
+        let notice = win.find("tray-fallback-quit").bounds();
+        assert!(
+            overlay.top() >= controls.bottom() && overlay.top() >= notice.bottom(),
+            "{overlay:?} {controls:?} {notice:?}"
+        );
+        assert_eq!(win.find("login-password").label(), Some("UM 密码，已隐藏"));
+        assert!(win.find("login-submit").visible());
+    });
+}
+
+#[gpui_kit::test]
+fn password_eye_is_inline_and_hides_on_blur_submit_and_resume(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("password-eye");
+    let (mut window, _, _) = open_window(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        size(px(540.), px(420.)),
+    );
+    window.update(|w, cx| {
+        w.activate_window();
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        w.click("login-account", cx);
+        w.input("sample", cx);
+        w.click("login-password", cx);
+        w.input("demo-input", cx);
+        w.press("tab", cx);
+    });
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.last_input_was_keyboard());
+        assert!(
+            w.try_find("login-toggle-hint").is_some(),
+            "Tab 应聚焦密码框右侧的眼睛"
+        );
+        assert_eq!(w.find("login-toggle-hint").label(), Some("显示密码"));
+        w.press("space", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("login-toggle-hint").label(), Some("隐藏密码"));
+        w.press("space", cx);
+        let field = w.find("login-password").bounds();
+        let eye = w.find("login-toggle").bounds();
+        assert!(
+            field.contains(&eye.center()),
+            "密码切换按钮应位于输入框内部"
+        );
+        w.click("login-toggle", cx);
+        assert_eq!(w.find("login-password").label(), Some("UM 密码，已显示"));
+    });
+    window.deactivate_window();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("login-password").label(), Some("UM 密码，已隐藏"));
+        w.activate_window();
+        w.click("login-toggle", cx);
+        w.click("login-close", cx);
+        w.click("sidebar-account", cx);
+        assert_eq!(w.find("login-password").label(), Some("UM 密码，已隐藏"));
+        w.click("login-toggle", cx);
+        w.click("login-submit", cx);
+        assert_eq!(w.find("login-password").label(), Some("UM 密码，已隐藏"));
+        assert!(
+            w.find("login-error").label().unwrap().contains("网关"),
+            "关闭后继续同一次登录，已填字段应通过非空校验"
+        );
+        w.click("login-password", cx);
+        w.press("escape", cx);
+        assert!(w.try_find("login-dialog").is_none());
+        w.click("sidebar-account", cx);
+        w.click("login-submit", cx);
+        assert!(
+            w.try_find("login-account-error").is_some(),
+            "取消后不应复用输入"
+        );
     });
 }
