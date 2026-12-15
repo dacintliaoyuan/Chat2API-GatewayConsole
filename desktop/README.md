@@ -16,24 +16,29 @@ CARGO_INCREMENTAL=0 cargo test -j 2 --manifest-path Cargo.toml --lib --tests
 
 ## 外观
 
-- 自定义标题栏由 `gpui_component::TitleBar` 提供，拖动、最小化、最大化、关闭走 Windows 原生窗口控制。
+- Windows 标题栏把拖动区与窗口按钮分开。原生关闭和普通点击 × 都会先遮住密码、检查托盘入口。
 - 启动时请求 Mica（`WindowBackgroundAppearance::MicaBackdrop`）；Windows 11 旧版本或失败时由 GPUI 自动保持纯色。设置「降低透明」后切到 `Opaque`。
 - 主题默认跟随系统浅/深色；`app/theme.rs` 的 `window_background(reduced)` 是纯函数，测试直接断言 Mica/Opaque。
 - 侧栏展开时宽 180px，收起时宽 56px。窗口窄于 800px 时自动收起，放宽后恢复手动选择。
-- 关闭主窗口会收起到托盘。恢复时使用当前 GPUI 窗口自己的原生句柄。托盘退出前若有请求正在生成，默认等待完成，可以取消或明确选择中断。等待超时后恢复接收请求。
+- 点击 × 后，在任务栏时钟附近或上箭头展开的隐藏图标中找程序图标。左键恢复原窗口，右键打开菜单。网关或登录异常时图标右下角带有琥珀色角标。
+- 若托盘不可用，关闭时保留窗口。已收起后图标丢失，应用会尝试恢复图标。无法恢复时原窗口会最小化到任务栏，网关继续运行。
+- 要完全退出，请在托盘菜单选择「退出并停止网关」。有在途请求时默认等待完成，也可取消或明确中断。等待超时后恢复接收请求。
 
 ## 账号和数据
 
+- 点击密码框右侧的眼睛可查看或隐藏密码。切换窗口、提交、关闭弹窗或收起应用都会重新遮挡。主动取消会清空本轮输入。「记住账号和密码」会在本机明文保存。
 - 从侧栏底部打开 UM 账号菜单。更换账号时先隔离核验，退出登录只清除当前实例的登录信息，保留用量与历史记录。
 - 在「设置 → 数据与隐私」管理日志保留和临时正文。正文默认关闭，开启后全局显示剩余时间。停止记录后，已保存的内容可在请求详情中单独确认删除。
 - 在「设置 → 高级」导出或预览普通设置。仅在确认后应用差异，导出的文件不含登录资料和临时正文。
 
 ## 实机验收
 
-[本轮验收记录](../docs/acceptance/178-windows.md)列出 41 条故事的自动化入口、原生窗口实测和未覆盖项。在仓库根运行 `pwsh -NoProfile -File scripts/check-desktop-178-acceptance.ps1 -Mode Full` 可核对完整桌面测试与验收矩阵。实际 Edge 和独立网关进程另行验证。
+[图标与托盘验收](../docs/acceptance/desktop-icons-tray-windows.md)记录六页工具栏、登录和后台驻留的 20 项复核结果。
+
+[#178 验收记录](../docs/acceptance/178-windows.md)列出 41 条故事的自动化入口、原生窗口实测和未覆盖项。在仓库根运行 `pwsh -NoProfile -File scripts/check-desktop-178-acceptance.ps1 -Mode Full` 可核对完整桌面测试与验收矩阵。实际 Edge 和独立网关进程另行验证。
 
 [上轮 Windows 验收](../docs/acceptance/168-windows.md)保留 2026-12-11 的冷启动、托盘驻留及实时日志延迟测量结果。该记录对应当时版本。
 
 ## 图标
 
-图标来自 GPUI Kit 内置的 Lucide 资产（ISC），许可证随 `gpui-kit-assets` crate 提供；本地不再保存 SVG 副本。
+工具栏图标来自 GPUI Kit 内置的 Lucide 资产（ISC），许可证随 `gpui-kit-assets` crate 提供。窗口和托盘共用应用图标资源。
