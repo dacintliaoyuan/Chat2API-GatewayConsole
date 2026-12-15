@@ -98,6 +98,71 @@ fn failed_row(at: &str, model: &str, request_id: &str) -> Value {
 }
 
 #[test]
+fn known_retry_cost_agrees_across_overview_diagnostics_and_model_series() {
+    let tmp = common::TempDir::new("usage-retry-totals");
+    let ledger = tmp.path().join("usage.jsonl");
+    write_rows(
+        &ledger,
+        &[
+            row(
+                "2026-11-20T10:00:00+08:00",
+                "upstream_transient_retried",
+                5,
+                0,
+            ),
+            row("2026-11-20T10:00:05+08:00", "ok", 100, 20),
+        ],
+    );
+    let now = time("2026-11-20T19:00:00+08:00");
+    let overview = read_usage(&ledger, Range::Today, now);
+    let page = read_requests(&ledger, Range::Today, None, 0, "", None, now);
+    let hour = &page.chart.points[10];
+    assert_eq!(overview.token_total, "125");
+    assert_eq!(overview.request_total, "1");
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].tokens_raw, Some(125));
+    assert_eq!(page.summary.token_total, "125");
+    assert_eq!(page.summary.request_total, "1");
+    assert_eq!(page.summary.duration_samples, 1);
+    assert_eq!(hour.token_count, Some(125));
+    assert_eq!(hour.request_count, Some(1));
+    assert_eq!(hour.models.len(), 1);
+    assert_eq!(hour.models[0].tokens, Some(125));
+    assert_eq!(hour.models[0].requests, Some(1));
+}
+
+#[test]
+fn a_retry_before_the_hour_boundary_keeps_its_cost_but_adds_no_request() {
+    let tmp = common::TempDir::new("usage-retry-hours");
+    let ledger = tmp.path().join("usage.jsonl");
+    write_rows(
+        &ledger,
+        &[
+            row("2026-11-20T10:00:01+08:00", "ok", 100, 20),
+            row(
+                "2026-11-20T09:59:59+08:00",
+                "upstream_transient_retried",
+                5,
+                0,
+            ),
+        ],
+    );
+    let now = time("2026-11-20T19:00:00+08:00");
+    let overview = read_usage(&ledger, Range::Today, now);
+    let page = read_requests(&ledger, Range::Today, None, 0, "", None, now);
+    for (hour, tokens, requests) in [(9, 5, 0), (10, 120, 1)] {
+        let point = &page.chart.points[hour];
+        assert_eq!(overview.buckets[hour].token_count, Some(tokens));
+        assert_eq!(point.token_count, Some(tokens));
+        assert_eq!(point.request_count, Some(requests));
+        assert_eq!(point.models[0].tokens, Some(tokens));
+        assert_eq!(point.models[0].requests, Some(requests));
+    }
+    assert_eq!(page.chart.points[9].speed_count, None);
+    assert_eq!(page.summary.token_total_exact, Some(125));
+}
+
+#[test]
 fn one_real_ledger_supplies_calendar_buckets_and_logical_request_counts() {
     let tmp = common::TempDir::new("usage");
     let ledger = tmp.path().join("usage.jsonl");
@@ -516,6 +581,13 @@ fn diagnostics_search_page_and_link_only_matches_for_this_request() {
     );
     assert_eq!(next.rows.len(), 1);
     assert!(next.earlier.is_none());
+    // These 61 rows reuse an ID. The single physical retry still cost only 2 tokens.
+    for page in [&first, &next] {
+        assert_eq!(page.summary.request_total_exact, Some(61));
+        assert_eq!(page.summary.token_total_exact, Some(612));
+        assert_eq!(page.chart.points[0].token_count, Some(602));
+        assert_eq!(page.chart.points[1].token_count, Some(10));
+    }
     let request = &next.rows[0];
     assert_eq!(request.at, "11-20 00:00:00");
     assert_eq!(request.request_id.as_deref(), Some(REQUEST));
