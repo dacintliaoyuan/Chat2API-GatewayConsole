@@ -2,7 +2,7 @@
 //! restrained status value and compact detail line.
 
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
+use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -81,6 +81,7 @@ impl RenderOnce for StatusCard {
         let badge_bg = theme::heat_tint(tone, cx.theme());
         let value = self.value.clone();
         let detail = self.detail.clone();
+        let summary = status_summary(&detail);
 
         v_flex()
             .id(id.clone())
@@ -93,7 +94,7 @@ impl RenderOnce for StatusCard {
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().secondary)
-            .p(crate::app::theme::metric(cx, 16., 10.))
+            .p(crate::app::theme::metric(cx, 12., 8.))
             .child(
                 h_flex()
                     .w_full()
@@ -155,9 +156,36 @@ impl RenderOnce for StatusCard {
                         .min_w_0()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(detail),
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .tooltip(move |w, cx| Tooltip::new(detail.clone()).build(w, cx))
+                        .child(summary),
                 )
             })
             .when_some(self.actions, |this, actions| this.child(actions))
+    }
+}
+
+fn status_summary(detail: &str) -> String {
+    if detail.contains("未找到网关二进制") {
+        "未找到网关程序，请检查安装目录".into()
+    } else if detail.contains("10061") || detail.contains("连接被拒绝") {
+        "网关连接被拒绝，请检查服务状态".into()
+    } else {
+        detail.lines().next().unwrap_or_default().to_owned()
+    }
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::status_summary;
+
+    #[test]
+    fn installation_error_takes_priority() {
+        assert_eq!(status_summary("10061 · 未找到网关二进制"), "未找到网关程序，请检查安装目录");
+        assert_eq!(status_summary("连接被拒绝"), "网关连接被拒绝，请检查服务状态");
+        assert_eq!(status_summary("等待登录\n诊断信息"), "等待登录");
+        assert_eq!(status_summary(""), "");
     }
 }

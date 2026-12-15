@@ -103,6 +103,30 @@ fn line_samples(values: &[Option<i64>]) -> Vec<f64> {
     result
 }
 
+fn observed_runs(values: &[Option<i64>]) -> Vec<(usize, usize)> {
+    let mut result = Vec::new();
+    let mut start = None;
+    for (i, sample) in values.iter().enumerate() {
+        if sample.is_some() {
+            start.get_or_insert(i);
+        } else if let Some(first) = start.take() {
+            result.push((first, i));
+        }
+    }
+    if let Some(first) = start {
+        result.push((first, values.len()));
+    }
+    result
+}
+
+#[test]
+fn missing_samples_and_reported_zero_are_distinct() {
+    assert_eq!(observed_runs(&[None, Some(0), Some(3), None, Some(2)]), vec![(1, 3), (4, 5)]);
+    assert!(observed_runs(&[None, None]).is_empty());
+    assert!(observed_runs(&[]).is_empty());
+    assert_eq!(observed_runs(&[Some(0)]), vec![(0, 1)]);
+}
+
 pub fn bar_height(value: Option<i64>, max: i64) -> f32 {
     let value = value.unwrap_or(0).max(0) as f32;
     2. + (value / max as f32) * 124.
@@ -357,7 +381,11 @@ impl RenderOnce for UsageChart {
                     );
 
                 for (index, bucket) in self.buckets.iter().enumerate() {
-                    let label = readout(bucket, self.metric, false);
+                    let label = if vals[index].is_some() {
+                        readout(bucket, self.metric, false)
+                    } else {
+                        format!("{} · 暂无数据", bucket.label)
+                    };
                     let height = bar_height(vals[index], max);
                     let active = selected == Some(index) || hovered == Some(index);
                     let fill = linear_gradient(
@@ -385,7 +413,8 @@ impl RenderOnce for UsageChart {
                         v_flex()
                             .id(format!("{id}-bucket-{index}"))
                             .test_support()
-                            .aria_label(label)
+                            .aria_label(label.clone())
+                            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(w, cx))
                             .relative()
                             .flex_1()
                             .h_full()
@@ -404,7 +433,7 @@ impl RenderOnce for UsageChart {
                                     .rounded_t(px(4.))
                                     .border_t_1()
                                     .border_color(series_color)
-                                    .bg(fill),
+                                    .bg(fill).when(vals[index].is_none(), |bar| bar.opacity(0.)),
                             ),
                     );
                 }
@@ -416,29 +445,6 @@ impl RenderOnce for UsageChart {
                     .into_any_element()
             }
             ChartMode::Line => {
-                let area_data = line_samples(&vals)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, y)| (SharedString::from(i.to_string()), y))
-                    .collect::<Vec<_>>();
-                let area = AreaChart::new(area_data)
-                    .id(format!("{id}-area"))
-                    .x(|p: &(SharedString, f64)| p.0.clone())
-                    .y(|p: &(SharedString, f64)| p.1)
-                    .stroke(series_color)
-                    .fill(linear_gradient(
-                        0.,
-                        linear_color_stop(series_color.opacity(0.32), 0.),
-                        linear_color_stop(series_color.opacity(0.02), 1.),
-                    ))
-                    .y_domain(0., max as f64)
-                    .y_padding(8., 8.)
-                    .linear()
-                    .grid(true)
-                    .x_axis(false)
-                    .interactive(false)
-                    .appear(false);
-
                 let mut overlay = div()
                     .id(id.clone())
                     .test_support()
@@ -451,13 +457,49 @@ impl RenderOnce for UsageChart {
                     .on_key_down(move |event, window, cx| on_key(event, window, cx))
                     .relative()
                     .flex_1()
-                    .h(px(152.))
-                    .child(div().absolute().inset_0().overflow_hidden().child(area));
+                    .h(px(152.));
+                // Render contiguous runs independently. Unknown samples never pull
+                // the curve down to zero or connect two unrelated observations.
+                for (start, end) in observed_runs(&vals) {
+                    if end - start < 2 { continue; }
+                    let area_data = line_samples(&vals[start..end])
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, y)| (SharedString::from(i.to_string()), y))
+                        .collect::<Vec<_>>();
+                    let area = AreaChart::new(area_data)
+                        .id(format!("{id}-area-{start}"))
+                        .x(|p: &(SharedString, f64)| p.0.clone())
+                        .y(|p: &(SharedString, f64)| p.1)
+                        .stroke(series_color)
+                        .fill(linear_gradient(
+                            0.,
+                            linear_color_stop(series_color.opacity(0.32), 0.),
+                            linear_color_stop(series_color.opacity(0.02), 1.),
+                        ))
+                        .y_domain(0., max as f64)
+                        .y_padding(8., 8.)
+                        .linear()
+                        .grid(true)
+                        .x_axis(false)
+                        .interactive(false)
+                        .appear(false);
+
+                    overlay = overlay.child(div().absolute().top_0().bottom_0()
+                        .left(relative(point(start)))
+                        .w(relative(point(end - 1) - point(start)))
+                        .overflow_hidden().child(area));
+                }
+
 
                 for (index, bucket) in self.buckets.iter().enumerate() {
-                    let label = readout(bucket, self.metric, false);
+                    let label = if vals[index].is_some() {
+                        readout(bucket, self.metric, false)
+                    } else {
+                        format!("{} · 暂无数据", bucket.label)
+                    };
                     let active = selected == Some(index) || hovered == Some(index);
-                    let diameter = if active { 9. } else { 6. };
+                    let diameter = if vals[index].is_none() { 0. } else if active { 9. } else { 6. };
                     let height = 8. + 136. * vals[index].unwrap_or(0).max(0) as f32 / max as f32;
                     let x = point(index);
                     let left = if index == 0 {
@@ -473,6 +515,10 @@ impl RenderOnce for UsageChart {
                     let on_hover = Arc::clone(&on_hover);
                     let on_select = Arc::clone(&on_select);
                     overlay = overlay
+                        .when(active && vals[index].is_some(), |layer| {
+                            layer.child(div().absolute().left_0().right_0()
+                                .bottom(px(height)).h(px(1.)).bg(series_color.opacity(0.30)))
+                        })
                         .when(active, |this| {
                             this.child(
                                 div()
@@ -489,12 +535,12 @@ impl RenderOnce for UsageChart {
                             div()
                                 .id(format!("{id}-line-point-{index}"))
                                 .test_support()
-                                .aria_label(label)
+                                .aria_label(label.clone())
                                 .absolute()
                                 .left(relative(x))
                                 .ml(px(-diameter / 2.))
                                 .bottom(px(height - diameter / 2.))
-                                .size(px(diameter))
+                                .size(px(diameter)).when(vals[index].is_none(), |dot| dot.opacity(0.))
                                 .rounded_full()
                                 .border_1()
                                 .border_color(cx.theme().secondary)
@@ -512,6 +558,7 @@ impl RenderOnce for UsageChart {
                                 .bottom_0()
                                 .left(relative(left))
                                 .w(relative(right - left))
+                                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(w, cx))
                                 .cursor_pointer()
                                 .on_hover(move |hovered, window, cx| {
                                     on_hover(&(index, *hovered), window, cx);

@@ -261,7 +261,12 @@ pub fn render_round_row<F>(
 where
     F: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 {
-    let state_color = theme::tone_color(row.state_tone, theme);
+    let launch_failed = row.reason == "browser_launch_failed";
+    let state_color = if launch_failed {
+        theme.muted_foreground
+    } else {
+        theme::tone_color(row.state_tone, theme)
+    };
     let label = SharedString::from(format!(
         "第 {} 轮 {} {} {} {}",
         row.round, row.state, row.trigger, row.outcome, row.reason
@@ -326,7 +331,12 @@ where
                         .truncate()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(row.reason.clone()),
+                        .text_color(if launch_failed { theme.danger } else { theme.muted_foreground })
+                        .child(if launch_failed {
+                            "登录浏览器启动失败".to_string()
+                        } else {
+                            row.reason.clone()
+                        }),
                 ),
         );
     if expanded {
@@ -335,6 +345,13 @@ where
                 .id(format!("logs-rounds-detail-{}", row.key))
                 .test_support()
                 .aria_label("登录轮次详情")
+                .rounded_md()
+                .bg(theme.background.opacity(0.55))
+                .pt_2()
+                .when(launch_failed, |panel| {
+                    panel.child(div().text_color(theme.danger).pb_2()
+                        .child("无法连接登录浏览器。请检查浏览器能否正常启动，再重试登录。"))
+                })
                 .w_full()
                 .min_w_0()
                 .px_3()
