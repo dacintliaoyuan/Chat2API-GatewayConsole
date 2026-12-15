@@ -10,7 +10,7 @@ use std::rc::Rc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::list::{ListDelegate, ListItem};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, IconName};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, IconName};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{div, App, IntoElement, ParentElement, Styled, Window};
@@ -60,6 +60,7 @@ pub struct ModelTableEntry {
     pub first: Option<u64>,
     pub rate: Option<u64>,
     pub selected: bool,
+    pub testing: bool,
     pub copied: bool,
 }
 
@@ -117,14 +118,12 @@ impl ListDelegate for ModelTableDelegate {
         let entry = self.entries.get(ix.row)?.clone();
         let mono = cx.theme().mono_font_family.clone();
         let muted = cx.theme().muted_foreground;
-        let success = cx.theme().success;
 
         let toggle = self.on_toggle.clone();
         let copy = self.on_copy.clone();
         let toggle_id = entry.id.clone();
         let copy_id = entry.id.clone();
         let name = entry.name.clone();
-        let copied_id = format!("model-copied-{}", entry.id);
 
         Some(
             ListItem::new(format!("model-row-{}", entry.id))
@@ -140,6 +139,7 @@ impl ListDelegate for ModelTableDelegate {
                             div().w(metric(cx, 24., 24.)).flex_shrink_0().child(
                                 Checkbox::new(format!("model-select-{}", entry.id))
                                     .checked(entry.selected)
+                                    .disabled(entry.testing)
                                     .accessibility_label(format!("选择模型 {name}"))
                                     .on_change(move |_, window, cx| {
                                         if let Some(toggle) = toggle.as_ref() {
@@ -180,29 +180,27 @@ impl ListDelegate for ModelTableDelegate {
                                         ),
                                 )
                                 .child(
-                                    Button::new(format!("model-copy-{}", entry.id))
-                                        .ghost()
-                                        .compact()
-                                        .icon(IconName::Copy)
-                                        .accessibility_label("复制模型 ID")
-                                        .tooltip(format!("复制模型 ID · {}", entry.id))
-                                        .on_click(move |_, window, cx| {
-                                            if let Some(copy) = copy.as_ref() {
+                                    super::icon_button(
+                                        format!("model-copy-{}", entry.id),
+                                        if entry.copied {
+                                            IconName::Check
+                                        } else {
+                                            IconName::Copy
+                                        },
+                                        if entry.copied {
+                                            "已复制模型 ID".to_string()
+                                        } else {
+                                            format!("复制模型 ID · {}", entry.id)
+                                        },
+                                    )
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            if let Some(copy) = &copy {
                                                 copy(&copy_id, window, cx);
                                             }
-                                        }),
-                                )
-                                .when(entry.copied, |this| {
-                                    this.child(
-                                        div()
-                                            .id(copied_id)
-                                            .test_support()
-                                            .aria_label("已复制")
-                                            .text_xs()
-                                            .text_color(success)
-                                            .child("已复制"),
-                                    )
-                                }),
+                                        },
+                                    ),
+                                ),
                         )
                         .child(value_cell("context", &entry.id, "声明", entry.context, cx))
                         .child(value_cell(
@@ -323,7 +321,12 @@ pub fn table_header(
             h_flex()
                 .justify_end()
                 .w(metric(cx, 136., 136.))
-                .child(header("floor", "实测下界", Column::Verified)),
+                .child(header("floor", "实测下界", Column::Verified))
+                .child(super::icon_button(
+                    "models-context-help",
+                    IconName::Info,
+                    "实测下界仅表示已验证的 Token 数，目录声明不代表调用成功。",
+                )),
         )
         .child(
             h_flex()

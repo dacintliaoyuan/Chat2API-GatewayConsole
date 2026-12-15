@@ -292,6 +292,7 @@ impl ModelsPage {
         self.speed.stopping = false;
         self.speed.status = "正在测速".into();
         self.speed.progress = format!("已完成 0/{total}");
+        self.sync_table(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             for (index, model) in models.into_iter().enumerate() {

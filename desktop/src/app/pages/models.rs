@@ -16,7 +16,7 @@ use std::time::Duration;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::list::{List, ListState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, IconName};
+use gpui_kit::component::{v_flex, ActiveTheme as _};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -28,8 +28,9 @@ use crate::app::components::model_table::{
     table_header, Column, ModelTableDelegate, ModelTableEntry,
 };
 use crate::app::components::page_header::PageHeader;
+use crate::app::components::picker::picker;
 use crate::app::components::probe_panel::ProbePanel;
-use crate::app::components::status_dot::StatusDot;
+use crate::app::components::refresh_button;
 use crate::app::services::Services;
 use crate::clipboard;
 use crate::models::{
@@ -68,6 +69,7 @@ pub struct ModelsPage {
     selection: Vec<String>,
     probe_batch: Option<Vec<String>>,
     catalog_loading: bool,
+    manual_catalog_refresh: bool,
     probe_loading: bool,
     copied_model: Option<String>,
     copied_reset: Option<Task<()>>,
@@ -104,6 +106,7 @@ impl ModelsPage {
             selection: Vec::new(),
             probe_batch: None,
             catalog_loading: false,
+            manual_catalog_refresh: false,
             probe_loading: false,
             copied_model: None,
             copied_reset: None,
@@ -199,7 +202,14 @@ impl ModelsPage {
     }
 
     fn read_catalog(&mut self, cx: &mut Context<Self>) {
+        // Manual refresh and the timer use the same full read. Share an in-flight
+        // request so a slower preceding result cannot overwrite a newer snapshot.
+        if self.catalog_loading {
+            cx.notify();
+            return;
+        }
         if !self.services.gateway_running() {
+            self.manual_catalog_refresh = false;
             self.catalog_loading = false;
             self.catalog = Some(catalog_failure(
                 "本机网关未运行，暂不读取模型目录".to_string(),
@@ -212,6 +222,7 @@ impl ModelsPage {
         let token = match self.services.control_token() {
             Ok(token) => token,
             Err(reason) => {
+                self.manual_catalog_refresh = false;
                 self.catalog_loading = false;
                 self.catalog = Some(catalog_failure(reason, self.catalog.as_ref()));
                 self.sync_table(cx);
@@ -223,6 +234,7 @@ impl ModelsPage {
         let base = self.services.base_url();
         let previous = self.catalog.clone();
         self.catalog_loading = true;
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let view = cx
                 .background_spawn(async move {
@@ -232,6 +244,7 @@ impl ModelsPage {
             this.update(cx, |this, cx| {
                 this.catalog = Some(view);
                 this.catalog_loading = false;
+                this.manual_catalog_refresh = false;
                 this.prune_selection();
                 this.sync_table(cx);
                 cx.notify();
@@ -524,6 +537,9 @@ impl ModelsPage {
     }
 
     fn toggle_model(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.testing() {
+            return;
+        }
         let rows = self.probe_rows();
         toggle_probe_model(&mut self.selection, &rows, id);
         self.sync_table(cx);
@@ -565,6 +581,8 @@ impl ModelsPage {
                 cx.notify();
             }
             Err(error) => {
+                self.copied_model = None;
+                self.copied_reset = None;
                 if let Some(catalog) = &mut self.catalog {
                     catalog.status = format!("复制模型 ID 失败：{error}");
                     catalog.tone = Tone::Bad;
@@ -602,9 +620,10 @@ impl ModelsPage {
             .unwrap_or_default();
         if let Some(probe) = &self.probe {
             for row in &probe.rows {
-                match rows.iter_mut().find(|known| known.model_id == row.model_id) {
-                    Some(known) => *known = row.clone(),
-                    None => rows.push(row.clone()),
+                // A probe record can outlive its model. Only rows that the
+                // catalog actually renders are eligible for the next batch.
+                if let Some(known) = rows.iter_mut().find(|known| known.model_id == row.model_id) {
+                    *known = row.clone();
                 }
             }
         }
@@ -674,6 +693,7 @@ impl ModelsPage {
                         })
                         .unwrap_or_else(|| "未测".into()),
                     selected: self.selection.iter().any(|id| id == &model.id),
+                    testing: self.testing(),
                     copied: self.copied_model.as_deref() == Some(model.id.as_str()),
                 });
             }
@@ -777,14 +797,16 @@ impl Render for ModelsPage {
             .as_ref()
             .map(|catalog| catalog.tone)
             .unwrap_or(Tone::Neutral);
-        let catalog_loading = self.catalog_loading;
-        let muted = cx.theme().muted_foreground;
+        let model_count = self.catalog.as_ref().map_or(0, |c| c.models.len());
 
         let probe_status = self
             .probe
             .as_ref()
+            .filter(|p| {
+                p.running || p.stop_requested || p.tone != Tone::Neutral || !p.history.is_empty()
+            })
             .map(|probe| probe.status.clone())
-            .unwrap_or_else(|| "尚未执行上下文探测".to_string());
+            .unwrap_or_default();
         let probe_tone = self
             .probe
             .as_ref()
@@ -824,15 +846,50 @@ impl Render for ModelsPage {
             .collect();
         history.extend(probe_history);
         let speed = &self.speed;
-        let showing_speed = !speed.status.is_empty();
+        let showing_speed = speed.running
+            || (!probe_running && probe_tone != Tone::Bad && !speed.status.is_empty());
         let mut status = if showing_speed {
             speed.status.clone()
         } else {
             probe_status
         };
         if let Some(error) = &speed.error {
-            status.push_str(&format!(" · {error}"));
+            if !status.is_empty() {
+                status.push_str(" · ");
+            }
+            status.push_str(error);
         }
+        let mode = if speed.running {
+            use gpui_kit::component::{Disableable as _, Sizable as _};
+            Button::new("models-speed-mode-menu")
+                .small()
+                .compact()
+                .disabled(true)
+                .label(if speed.standard {
+                    "标准测速 · 3 次"
+                } else {
+                    "快速测速 · 1 次"
+                })
+                .dropdown_caret(true)
+                .into_any_element()
+        } else {
+            picker(
+                "models-speed-mode",
+                "测速模式",
+                speed.standard,
+                [
+                    (false, "快速测速 · 1 次".to_owned(), "quick".to_owned()),
+                    (true, "标准测速 · 3 次".to_owned(), "standard".to_owned()),
+                ],
+                cx.listener(|page, standard, _, cx| {
+                    if !page.speed.running {
+                        page.speed.standard = *standard;
+                        cx.notify();
+                    }
+                }),
+            )
+            .into_any_element()
+        };
         let weak = cx.entity().downgrade();
         let on_speed = move |_window: &mut Window, cx: &mut gpui_kit::App| {
             if let Some(page) = weak.upgrade() {
@@ -845,7 +902,10 @@ impl Render for ModelsPage {
         let weak = cx.entity().downgrade();
         let refresh = move |_window: &mut Window, cx: &mut gpui_kit::App| {
             if let Some(page) = weak.upgrade() {
-                page.update(cx, |page, cx| page.read_catalog(cx));
+                page.update(cx, |page, cx| {
+                    page.manual_catalog_refresh = true;
+                    page.read_catalog(cx);
+                });
             }
         };
         let weak = cx.entity().downgrade();
@@ -899,6 +959,9 @@ impl Render for ModelsPage {
         // A vertical wheel must move the list or page, never the model ID column.
         // Keep the scrollbar outside the moving content so it stays reachable.
         let catalog_table = div()
+            .id("models-catalog-status")
+            .test_support()
+            .aria_label(catalog_status.clone())
             .relative()
             .w_full()
             .flex_shrink_0()
@@ -935,34 +998,15 @@ impl Render for ModelsPage {
             .min_w_0()
             .min_h_0()
             .child(
-                div().px_6().pt_6().pb_2().child(
+                div().px_4().pt_3().pb_1().child(
                     PageHeader::new("page-models-header", "模型目录").actions(
-                        h_flex()
-                            .min_w_0()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                Button::new("models-speed-mode")
-                                    .compact()
-                                    .label(if speed.standard {
-                                        "标准测速 · 3 次"
-                                    } else {
-                                        "快速测速 · 1 次"
-                                    })
-                                    .on_click(cx.listener(|page, _, _, cx| {
-                                        if !page.speed.running {
-                                            page.speed.standard = !page.speed.standard;
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("models-refresh")
-                                    .compact()
-                                    .icon(IconName::RefreshCw)
-                                    .label("刷新模型目录")
-                                    .on_click(move |_, window, cx| refresh(window, cx)),
-                            ),
+                        refresh_button(
+                            "models-refresh",
+                            "模型目录",
+                            self.manual_catalog_refresh,
+                            cx,
+                        )
+                        .on_click(move |_, window, cx| refresh(window, cx)),
                     ),
                 ),
             )
@@ -983,6 +1027,8 @@ impl Render for ModelsPage {
                     .gap_2()
                     .child(
                         ProbePanel::new(
+                            mode,
+                            model_count,
                             status,
                             if showing_speed {
                                 Tone::Neutral
@@ -1040,40 +1086,23 @@ impl Render for ModelsPage {
                             },
                         ))
                     })
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .min_w_0()
-                            .flex_shrink_0()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        StatusDot::new("models-catalog-dot", catalog_tone.into())
-                                            .label(if catalog_loading {
-                                                "读取中"
-                                            } else {
-                                                "目录状态"
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("models-catalog-status")
-                                            .test_support()
-                                            .aria_label(catalog_status.clone())
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_sm()
-                                            .whitespace_normal()
-                                            .child(catalog_status),
-                                    ),
+                    .when(
+                        catalog_tone == Tone::Bad || catalog_tone == Tone::Warn,
+                        |list| {
+                            list.child(
+                                div()
+                                    .id("models-catalog-warning")
+                                    .test_support()
+                                    .aria_label(catalog_status.clone())
+                                    .w_full()
+                                    .text_sm()
+                                    .text_color(cx.theme().danger)
+                                    .whitespace_normal()
+                                    .child(catalog_status),
                             )
-                            .child(catalog_table)
-                            .child(div().text_xs().text_color(muted).child(
-                                "实测下界仅表示已验证的 Token 数，目录声明不代表调用成功。",
-                            )),
-                    ),
+                        },
+                    )
+                    .child(catalog_table),
             )
     }
 }

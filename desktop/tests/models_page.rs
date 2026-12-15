@@ -303,6 +303,41 @@ fn refreshing_the_catalog_never_starts_a_probe(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn manual_refresh_shows_a_busy_action_then_the_failure_and_keeps_rows(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("models-manual-refresh");
+    let catalog = Arc::new(FakeCatalog::new(catalog_payload()));
+    let (mut window, _, _) = open_page(
+        cx,
+        services(&dir),
+        ModelSources {
+            catalog: catalog.clone(),
+            probe: Arc::new(FakeProbe::new(empty_probe_snapshot())),
+        },
+    );
+    *catalog.payload.lock().unwrap() = Err("目录服务不可用".into());
+    window.update(|w, cx| {
+        w.click("models-refresh", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("models-refresh").label(), Some("正在刷新模型目录"));
+    });
+    render(&mut window);
+    assert_eq!(
+        find(&mut window, "models-refresh").label(),
+        Some("刷新模型目录")
+    );
+    assert!(find(&mut window, "models-catalog-warning")
+        .label()
+        .unwrap()
+        .contains("目录服务不可用"));
+    assert!(find(&mut window, "model-row-fixture-model-a").visible());
+    *catalog.payload.lock().unwrap() = Ok(catalog_payload());
+    click(&mut window, "models-refresh");
+    render(&mut window);
+    assert!(try_find(&mut window, "models-catalog-warning").is_none());
+}
+
+#[gpui_kit::test]
 fn vertical_wheel_over_the_catalog_does_not_hide_the_model_ids(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("catalog-scroll-axis");
@@ -333,6 +368,60 @@ fn vertical_wheel_over_the_catalog_does_not_hide_the_model_ids(cx: &mut TestAppC
     assert_eq!(id_left(&mut window), original);
     scroll(&mut window, -96., 0.);
     assert!(id_left(&mut window) < original, "横向滚动仍应显示后续列");
+}
+
+#[gpui_kit::test]
+fn idle_catalog_prioritizes_models_and_actions_in_a_small_window(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("models-idle");
+    let (mut window, _, handle) = open_page(
+        cx,
+        services(&dir),
+        ModelSources {
+            catalog: Arc::new(FakeCatalog::new(catalog_payload())),
+            probe: Arc::new(FakeProbe::new(empty_probe_snapshot())),
+        },
+    );
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(484.), px(356.)));
+    window.update(|w, cx| {
+        let mut cfg = DesktopConfig::default();
+        cfg.settings.zoom = um_desktop::config::Zoom::new(150).unwrap();
+        um_desktop::app::theme::apply_metrics(&cfg, w, cx);
+        w.render_frame(cx);
+        w.render_frame(cx);
+        for id in [
+            "models-progress",
+            "models-budget",
+            "models-probe-status",
+            "models-clear-selection",
+            "models-selection-count",
+            "models-catalog-warning",
+        ] {
+            assert!(w.try_find(id).is_none(), "空闲时隐藏 {id}");
+        }
+        for id in [
+            "models-refresh",
+            "models-speed-mode-menu",
+            "models-history-toggle",
+            "models-select-all",
+            "models-start-speed",
+            "models-start-probe",
+            "model-copy-fixture-model-a",
+        ] {
+            let bounds = w.find(id).bounds();
+            assert!(
+                bounds.right() <= px(484.) && bounds.bottom() <= px(356.),
+                "{id} {bounds:?}"
+            );
+        }
+        assert_eq!(w.find("models-refresh").label(), Some("刷新模型目录"));
+        assert!(
+            w.find("model-row-fixture-model-a").bounds().bottom() <= px(356.),
+            "首屏至少完整显示一个模型"
+        );
+    });
 }
 
 #[gpui_kit::test]
@@ -382,9 +471,45 @@ fn copying_a_model_id_shows_the_copied_feedback(cx: &mut TestAppContext) {
     window.cx.run_until_parked();
     window.update(|window, cx| window.render_frame(cx));
 
-    let copied = find(&mut window, "model-copied-fixture-model-a");
+    let copied = find(&mut window, "model-copy-fixture-model-a");
     assert!(copied.visible());
-    assert_eq!(copied.label(), Some("已复制"));
+    assert_eq!(copied.label(), Some("已复制模型 ID"));
+    window
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(1600));
+    render(&mut window);
+
+    assert_eq!(
+        find(&mut window, "model-copy-fixture-model-a").label(),
+        Some("复制模型 ID · fixture-model-a")
+    );
+}
+
+#[gpui_kit::test]
+fn selecting_all_never_tests_a_removed_model_from_history(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("models-removed");
+    let mut snapshot = history_probe_snapshot();
+    snapshot["records"][0]["model_id"] = json!("removed-model");
+    let probe = Arc::new(FakeProbe::new(snapshot));
+    let (mut w, _, _) = open_page(
+        cx,
+        services(&dir),
+        ModelSources {
+            catalog: Arc::new(FakeCatalog::new(catalog_payload())),
+            probe: probe.clone(),
+        },
+    );
+    click(&mut w, "models-select-all");
+    render(&mut w);
+    assert_eq!(
+        find(&mut w, "models-selection-count").label(),
+        Some("已选 2 个模型")
+    );
+    click(&mut w, "models-start-probe");
+    render(&mut w);
+    assert_eq!(probe.batch(), ["fixture-model-a", "fixture-model-b"]);
 }
 
 #[gpui_kit::test]
@@ -410,9 +535,11 @@ fn selecting_models_runs_a_batch_and_stops_it(cx: &mut TestAppContext) {
     click(&mut window, "models-clear-selection");
     window.cx.run_until_parked();
     window.update(|window, cx| window.render_frame(cx));
+    assert!(try_find(&mut window, "models-selection-count").is_none());
+    assert!(try_find(&mut window, "models-clear-selection").is_none());
     assert_eq!(
-        find(&mut window, "models-selection-count").label(),
-        Some("已选 0 个模型")
+        find(&mut window, "models-start-probe").disabled(),
+        Some(true)
     );
     click(&mut window, "models-select-all");
     window.cx.run_until_parked();
@@ -437,6 +564,10 @@ fn selecting_models_runs_a_batch_and_stops_it(cx: &mut TestAppContext) {
     let progress = find(&mut window, "models-progress");
     assert_eq!(progress.label(), Some("已完成 0/2 · 排队 2"));
     assert!(find(&mut window, "models-stop-probe").visible());
+    assert_eq!(
+        find(&mut window, "model-select-fixture-model-a").disabled(),
+        Some(true)
+    );
 
     click(&mut window, "models-stop-probe");
     window.cx.run_until_parked();
@@ -546,15 +677,11 @@ fn a_failed_probe_read_keeps_the_reason_and_retry_recovers(cx: &mut TestAppConte
     window.cx.run_until_parked();
     window.update(|window, cx| window.render_frame(cx));
 
-    let status = find(&mut window, "models-probe-status");
     assert!(
-        status
-            .label()
-            .unwrap_or_default()
-            .contains("尚未执行上下文探测"),
-        "{:?}",
-        status.label()
+        try_find(&mut window, "models-probe-status").is_none(),
+        "空闲时不显示未执行说明"
     );
+    assert!(find(&mut window, "model-row-fixture-model-a").visible());
     assert!(
         try_find(&mut window, "models-probe-retry").is_none(),
         "恢复后不再显示重试"
@@ -680,7 +807,15 @@ fn speed_quick_streams_once_per_checked_model_and_reopens_history(cx: &mut TestA
             > 0
     );
     drop(requests);
-    assert_eq!(find(&mut w, "models-progress").label(), Some("已完成 2/2"));
+    assert!(
+        try_find(&mut w, "models-progress").is_none(),
+        "结束后隐藏队列"
+    );
+    let result = find(&mut w, "models-probe-status");
+    assert!(
+        result.label().unwrap().contains("fixture-model-b")
+            && result.label().unwrap().contains("成功")
+    );
     assert!(find(&mut w, "model-first-fixture-model-b")
         .label()
         .unwrap()
@@ -713,7 +848,9 @@ fn standard_speed_requires_three_samples_and_records_dispersion(cx: &mut TestApp
     let (mut w, _, _) = open_page(cx, service.clone(), speed_sources());
     click(&mut w, "models-select-all");
     render(&mut w);
-    click(&mut w, "models-speed-mode");
+    click(&mut w, "models-speed-mode-menu");
+    render(&mut w);
+    click(&mut w, "models-speed-mode-standard");
     render(&mut w);
     click(&mut w, "models-start-speed");
     render(&mut w);
