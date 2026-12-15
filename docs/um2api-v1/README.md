@@ -11,7 +11,11 @@ UM2API 面向 UM 用户，提供 Windows 本机模型网关与桌面管理工具
 | 哪些决定已经定下，哪些旧提议已撤销？ | [决策记录](decisions.md) |
 | 哪些任务可以并行，什么时候能删除旧功能？ | [实施路线与十二项子规格](roadmap.md) |
 | 用哪个版本、命令和统计口径复测？ | [阶段 1 工程基线](baseline.md) |
-| 首批准备调查什么，如何判断调查完成？ | [六张调查票](investigations.md) |
+| 阶段 2 的范围和完成情况如何？ | [六张调查票](investigations.md) |
+| 为什么客户端还在等，取消后是否继续发送，重试用量怎么算？ | [流式和计量](stream-study.md) · [时间转换实验](stream-timing.md) |
+| 哪些桌面交互和图表行为有实机或历史证据？ | [总览与侧栏](desktop-study.md) · [图表历史回归](chart-regression.md) |
+| 本机页面能否退役，发行包还有哪些缺口？ | [本机 Web 对等性](web-retirement.md) · [首次运行与退出](runtime-study.md) |
+| 接下来先保护什么行为，哪些改动需要分开验证？ | [阶段 3 实施候选](implementation-candidates.md) |
 | 怎样证明改动有效，哪些结果能支持发布？ | [验收标准](acceptance.md) |
 | 上次停在哪里，恢复前要核对什么？ | [进度记录](progress.md) |
 | 哪些情况需要暂停，怎样保留恢复路径？ | [风险与未决事项](risks.md) |
