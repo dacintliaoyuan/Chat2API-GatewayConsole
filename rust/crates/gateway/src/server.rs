@@ -777,6 +777,7 @@ impl<'a> ModelDispatch<'a> {
 enum RouteOutcome {
     Response(Response),
     Written { close: bool },
+    ClientDisconnected,
 }
 
 fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAddr) {
@@ -911,6 +912,10 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAdd
             RouteOutcome::Written { close } => {
                 model_dispatch.finish_capture(CaptureState::Complete);
                 (close, true)
+            }
+            RouteOutcome::ClientDisconnected => {
+                model_dispatch.finish_capture(CaptureState::Interrupted);
+                (true, false)
             }
         };
         model_dispatch.complete(write_ok);
@@ -1106,7 +1111,7 @@ fn dispatch_inner(
             match result {
                 ChatResult::Response(response) => RouteOutcome::Response(response),
                 ChatResult::Written { close, .. } => RouteOutcome::Written { close },
-                ChatResult::ClientDisconnected => RouteOutcome::Written { close: true },
+                ChatResult::ClientDisconnected => RouteOutcome::ClientDisconnected,
             },
             None,
         );
@@ -1130,7 +1135,7 @@ fn dispatch_inner(
             match result {
                 ChatResult::Response(response) => RouteOutcome::Response(response),
                 ChatResult::Written { close, .. } => RouteOutcome::Written { close },
-                ChatResult::ClientDisconnected => RouteOutcome::Written { close: true },
+                ChatResult::ClientDisconnected => RouteOutcome::ClientDisconnected,
             },
             None,
         );
@@ -1148,7 +1153,7 @@ fn dispatch_inner(
             match result {
                 ChatResult::Response(response) => RouteOutcome::Response(response),
                 ChatResult::Written { close, .. } => RouteOutcome::Written { close },
-                ChatResult::ClientDisconnected => RouteOutcome::Written { close: true },
+                ChatResult::ClientDisconnected => RouteOutcome::ClientDisconnected,
             },
             None,
         );
@@ -1166,7 +1171,7 @@ fn dispatch_inner(
             match result {
                 ChatResult::Response(response) => RouteOutcome::Response(response),
                 ChatResult::Written { close, .. } => RouteOutcome::Written { close },
-                ChatResult::ClientDisconnected => RouteOutcome::Written { close: true },
+                ChatResult::ClientDisconnected => RouteOutcome::ClientDisconnected,
             },
             None,
         );
@@ -2385,5 +2390,29 @@ mod tests {
         );
 
         assert!(matches!(dispatch.authorize_send(), Ok(true)));
+    }
+
+    #[test]
+    fn observed_disconnect_survives_wait_and_blocks_the_send_permit() {
+        let state = test_state();
+        let (stream, peer) = loopback_pair();
+        let request = request();
+        let dispatch = ModelDispatch::new(&state, &request, &stream);
+        dispatch.begin_attempt();
+        dispatch.begin_attempt();
+        dispatch.first_sent.set(Some(Instant::now()));
+        assert_eq!(
+            dispatch.wait_retry(Duration::ZERO, Instant::now() + Duration::from_secs(1)),
+            crate::retry::WaitOutcome::Elapsed
+        );
+        peer.shutdown(Shutdown::Both).expect("close client");
+        drop(peer);
+
+        assert!(dispatch.sent_any());
+        assert_eq!(dispatch.attempts.get(), 2);
+        assert!(matches!(
+            dispatch.authorize_send(),
+            Err(ChatResult::ClientDisconnected)
+        ));
     }
 }
