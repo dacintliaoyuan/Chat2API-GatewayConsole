@@ -1159,13 +1159,18 @@ pub fn apply_export_dir(
     persist(path, config, "导出目录已更新")
 }
 
+pub(crate) fn export_directory(config: &DesktopConfig, instance_dir: &Path) -> PathBuf {
+    config
+        .settings
+        .export_dir
+        .clone()
+        .unwrap_or_else(|| instance_dir.join("exports"))
+}
+
 /// The CSV export path: the configured directory, or
 /// `<instance_dir>/exports/usage.csv`.
 pub fn usage_export_path(config: &DesktopConfig, instance_dir: &Path) -> PathBuf {
-    match &config.settings.export_dir {
-        Some(dir) => dir.join("usage.csv"),
-        None => instance_dir.join("exports").join("usage.csv"),
-    }
+    export_directory(config, instance_dir).join("usage.csv")
 }
 
 fn persist(path: Option<&Path>, config: &DesktopConfig, applied: &str) -> Result<(), String> {

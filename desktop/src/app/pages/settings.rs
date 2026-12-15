@@ -1619,11 +1619,7 @@ impl SettingsPage {
 
     fn data_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let config = self.services.config_snapshot();
-        let directory = config
-            .settings
-            .export_dir
-            .clone()
-            .unwrap_or_else(|| self.services.paths.instance_dir.join("exports"));
+        let directory = config::export_directory(&config, &self.services.paths.instance_dir);
         let range = usage::Range::from_index(config.settings.usage_range.index());
 
         v_flex()
@@ -1638,7 +1634,17 @@ impl SettingsPage {
                     .items_center()
                     .justify_between()
                     .flex_wrap()
-                    .child(setting_group_title("数据导出", cx))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(setting_group_title("数据导出", cx))
+                            .child(info_button(
+                                "settings-export-path",
+                                "查看当前导出目录",
+                                directory.display().to_string(),
+                            )),
+                    )
                     .child(self.data_export_menu(range, cx)),
             )
             .child(setting_row_card(
@@ -1665,12 +1671,7 @@ impl SettingsPage {
                             .compact()
                             .label("保存目录")
                             .on_click(cx.listener(|this, _, _, cx| this.save_export_dir(cx))),
-                    )
-                    .child(info_button(
-                        "settings-export-path",
-                        "查看当前导出目录",
-                        directory.display().to_string(),
-                    )),
+                    ),
                 cx,
             ))
             .when_some(self.export_status.as_ref(), |this, (message, tone)| {

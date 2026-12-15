@@ -71,14 +71,21 @@ mod imp {
 
     impl TrayStatus {
         fn new(running: bool, auth: Option<&crate::account::AuthStatus>, healthy: bool) -> Self {
+            use crate::account::AuthState;
             let auth = auth.filter(|_| running);
             let needs_login = auth.is_some_and(|s| {
-                crate::account::manual_takeover_status(s) || crate::account::first_login_needed(s)
+                crate::account::manual_takeover_status(s)
+                    || matches!(
+                        s.state,
+                        AuthState::NeedsLogin | AuthState::Failed | AuthState::Cancelled
+                    )
             });
             Self {
                 login: auth.map_or("登录状态未知", |s| s.state.label()),
                 needs_login,
-                warning: !healthy || auth.is_none() || needs_login,
+                warning: !healthy
+                    || auth.is_none_or(|s| s.state == AuthState::Unknown)
+                    || needs_login,
             }
         }
     }
@@ -297,6 +304,9 @@ mod imp {
         let missing = TrayStatus::new(true, None, true);
         assert!(missing.warning && !missing.needs_login);
         assert_eq!(missing.login, "登录状态未知");
+        let unknown = AuthStatus::parse(&serde_json::json!({"state":"unknown"})).unwrap();
+        let unavailable = TrayStatus::new(true, Some(&unknown), true);
+        assert!(unavailable.warning && !unavailable.needs_login);
         let rejected = TrayStatus::new(true, Some(&failed), true);
         assert!(rejected.warning && rejected.needs_login);
         assert_eq!(rejected.login, "登录失败");

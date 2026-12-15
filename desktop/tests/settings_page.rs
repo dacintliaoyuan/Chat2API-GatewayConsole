@@ -1396,6 +1396,14 @@ fn exporting_usage_writes_the_default_csv(cx: &mut TestAppContext) {
         label(&mut window, "settings-export-menu").as_deref(),
         Some("选择要导出的数据")
     );
+    window.update(|w, _| {
+        let path = w.find("settings-export-path").bounds();
+        let menu = w.find("settings-export-menu").bounds();
+        assert!(
+            path.center().y >= menu.top() && path.center().y <= menu.bottom(),
+            "查看目录应和导出菜单同一行"
+        );
+    });
     assert!(window.update(|w, _| w.try_find("settings-export-usage").is_none()));
     click(&mut window, "settings-export-menu");
     render(&mut window);
