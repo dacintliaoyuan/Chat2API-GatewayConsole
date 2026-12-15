@@ -11,14 +11,36 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 PROBE = ROOT / "scripts/desktop_tray_probe.ps1"
 HOST = "127.0.0.1"
 PORT = 7998
+
+
+def verify_port_free(port):
+    """端口可能只有出站连接或绑定，没有监听。使用与桌面验收相同的独占条件。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        if os.name == "nt":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        listener.bind((HOST, port))
+        listener.listen(1)
+
+
+def verify_lifecycle(before, current):
+    for snapshot in (before, current):
+        activity = snapshot["activity"]
+        if activity.keys() != snapshot["tasks"].keys() or any(
+                not {"last", "next", "result", "state"} <= item.keys() for item in activity.values()):
+            raise RuntimeError("计划任务运行证据不完整")
+    for key, label in (("tasks", "计划任务"), ("startup", "登录启动项")):
+        if before[key] != current[key]:
+            raise RuntimeError(f"本轮未更改启动偏好，但{label}定义发生变化，请核对现场")
 
 
 def prepare(run, parent_env):
@@ -98,7 +120,7 @@ def probe(action, run, app=None, gateway=None, fault_copy=False):
     if fault_copy:
         command.append("-FaultCopy")
     result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace",
-                            timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
+                            timeout=115 if action == "AfterWatch" else 45, creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode:
         raise RuntimeError(f"{action} 失败，退出码 {result.returncode}\n{result.stderr}{result.stdout}")
 
@@ -143,8 +165,9 @@ def check_stream(server, exercise):
         conn.close()
 
 
-def check(app_path, gateway_path, run, fault_copy):
+def check(app_path, gateway_path, run, fault_copy, watch_cycle=False):
     probe("Preflight", run)
+    verify_port_free(PORT)
     env = prepare(run, os.environ)
     metadata = {"started": datetime.now(timezone.utc).isoformat(),
                 "kind": "fault-copy" if fault_copy else "ordinary"}
@@ -164,12 +187,25 @@ def check(app_path, gateway_path, run, fault_copy):
         probe("Ready", run, gateway=gateway)
         app = stack.enter_context(child(run / "um-desktop.exe", [], env, run))
         check_stream(server, lambda: probe("Exercise", run, app, gateway, fault_copy))
+        quit_started = time.monotonic()
         probe("Quit", run, app, gateway, fault_copy)
         for proc in (app, gateway):
             if proc.wait(timeout=15) != 0:
                 raise RuntimeError("实机验收进程异常退出")
-        metadata.update(app=app.pid, gateway=gateway.pid, stream="first-token → last-token → [DONE]")
-    probe("Finished", run)
+        metadata.update(app=app.pid, gateway=gateway.pid, stream="first-token → last-token → [DONE]",
+                        quit_ms=round(1000 * (time.monotonic() - quit_started)))
+        verify_port_free(PORT)
+    before = json.loads((run / "Preflight.json").read_text(encoding="utf-8"))
+    stages = ["Running", "Tray", "Finished"]
+    if watch_cycle:
+        stages.append("AfterWatch")
+    for stage in stages:
+        if stage in ("Finished", "AfterWatch"):
+            probe(stage, run)
+            verify_port_free(PORT)
+        verify_lifecycle(before, json.loads((run / f"{stage}.json").read_text(encoding="utf-8")))
+    metadata.update(rebound_port=PORT, tasks=len(before["tasks"]), startup=len(before["startup"]),
+                    watch_cycle=watch_cycle)
     metadata.update(finished=datetime.now(timezone.utc).isoformat(), passed=True)
     report.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -179,6 +215,7 @@ def main():
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--gateway", type=Path, required=True)
     parser.add_argument("--fault-copy", action="store_true", help="仅限带有测试标志文件支持的隔离副本")
+    parser.add_argument("--watch-cycle", action="store_true", help="仅用于已配置本机每分钟守护任务的环境，退出后再观察一轮")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("需要交互式 Windows 桌面")
@@ -186,7 +223,7 @@ def main():
     parent.mkdir(exist_ok=True, parents=True)
     run = Path(tempfile.mkdtemp(prefix="run-", dir=parent))
     print(f"本轮隔离目录 {run}", flush=True)
-    check(args.app.resolve(strict=True), args.gateway.resolve(strict=True), run, args.fault_copy)
+    check(args.app.resolve(strict=True), args.gateway.resolve(strict=True), run, args.fault_copy, args.watch_cycle)
     print("通过，测试窗口与网关都已退出。")
 
 

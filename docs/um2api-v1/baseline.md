@@ -15,7 +15,7 @@
 | 上述生产文件内的独立 Rust 测试项 | 不重复计文件 | 1,928 |
 | **测试与辅助合计** | **316** | **110,953** |
 
-本机 Web 专属源码目录在生产分组有 16 个文件、8,057 行，约占 5.4%。这只是目录规模。共享依赖、功能对等和实际可删范围要由[调查票 4](investigations.md)核对。既有代码行数不能证明复杂度或性能问题。
+本机 Web 专属源码目录在生产分组有 16 个文件、8,057 行，约占 5.4%。这只是目录规模。共享依赖、功能对等和实际可删范围要由[调查票 #207](investigations.md)核对。既有代码行数不能证明复杂度或性能问题。
 
 ### 如何复测
 
@@ -51,11 +51,11 @@ Windows 11 x64，Git 2.55.0.windows.5，Cargo 与 rustc 1.100.0，Node.js 26.13.
 ### 额外专项与未覆盖范围
 
 - 对另三项隔离 Edge 用例执行 `cargo test --locked -j 2 --manifest-path rust/Cargo.toml -p um-gateway --test visible_verification -- --ignored --test-threads=1`。首次 2 通过、1 失败。用例 `headless_edge_records_why_the_openwebui_control_was_not_unique` 期望 `idle_timeout`，实际为 `manual_takeover_required:unrecognized_page`。同一提交下单独复测通过，原命令整组复测 3 项通过。保留间歇失败记录，根因未定，不据此调整超时或断言。
-- 桌面常规忽略的 4 项另用本轮构建的隔离网关验证。首次在 7999 独占绑定检查处停止，未运行用例。现场已有其他程序的连接，未停止该进程。待 7997–7999 可独占时在仓库根执行下列命令，必须核对测试数及缺项，不能将端口阻塞记为通过。
+- 桌面常规忽略的 4 项首次在 7999 独占绑定检查处停止。后续在 `4e3a35a` 加本轮验收脚本改动下，外部连接释放后补跑通过 4 项，失败、忽略、缺项均为 0。退出后 7997、7998、7999 均能独占重绑。下列命令在仓库根执行，使用开发构建与隔离回环夹具。
 
 ```powershell
 $env:UM_DESKTOP_REAL_GATEWAY = (Resolve-Path rust/target/debug/um-gateway-candidate.exe).Path
-python -X utf8 scripts/check_desktop_acceptance.py --mode gateway --target-dir desktop/target/test --evidence-root tmp/um2api-phase1/gateway
+python -X utf8 scripts/check_desktop_acceptance.py --mode gateway --target-dir desktop/target/test --evidence-root tmp/um2api-phase1/gateway-rebind
 ```
 
 Web 使用 `git archive` 导出该提交的 web 到已忽略的独立目录，复用原有依赖。进入副本的 web，使用本仓库 Vite 7.3.6 执行 `vite build --mode candidate-local` 和 `vite build --mode candidate-cloud`。未覆盖生产静态目录。按 CI 设定 `CONSOLE_PRODUCTION_BUILD=1`、`CONSOLE_ROLE=local`、`CONSOLE_LOCAL_SHARE_RETIRED=1`，将原 web 的 node_modules/.bin 加入当前进程 PATH。PowerShell 首次未透传 --mode，改用 `npm.cmd run build '--' '--mode' production-local-stage` 成功。副本无独立依赖目录，指定 `PLAYWRIGHT_MODULE` 为原 web 的 node_modules/playwright/index.mjs 绝对路径后执行 `npm.cmd run check:local-release` 通过。
@@ -64,4 +64,4 @@ Web 使用 `git archive` 导出该提交的 web 到已忽略的独立目录，�
 
 在同一主分支起点以独立上下文分批运行只读探测和互不相同的 Git 文件计数。双路、四路、六路全部返回正确分支、提交和计数，已对照实际响应及本地结果。首次扩容时已完成任务占用槽位，该批仅启动三项，均返回；释放已完成槽位后重新验证完整四路。建议首批从四个轻量调查并行起步，再按反馈调整。六路仅证明短任务可同时执行，未验证重型任务或长期并发上限。
 
-本次未建立票枝，不替代实际分票后的首票探测、路径核对和批次预检。原始日志留在本地。下一步见[调查票草案](investigations.md)。
+本次未建立票枝，不替代实际分票后的首票探测、路径核对和批次预检。原始日志留在本地。下一步见[调查票](investigations.md)。

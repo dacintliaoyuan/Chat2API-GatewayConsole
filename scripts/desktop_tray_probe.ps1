@@ -1,7 +1,7 @@
 # 由 check_desktop_native.py 调用。只接受同一父进程在本轮新目录启动的程序。
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Preflight','Ready','Exercise','Quit','Finished')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Preflight','Ready','Exercise','Quit','Finished','AfterWatch')][string]$Action,
     [Parameter(Mandatory)][string]$Run,
     [int]$AppId,
     [int]$GatewayId,
@@ -27,7 +27,10 @@ function Get-PreviewListener {
     Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object { $_.LocalPort -eq 7998 }
 }
 
-if ($Action -eq 'Preflight' -or $Action -eq 'Finished') {
+. "$PSScriptRoot/desktop_lifecycle.ps1"
+if ($Action -eq 'AfterWatch') { Wait-PreviewWatch }
+
+if ($Action -in 'Preflight','Finished','AfterWatch') {
     if (![Environment]::UserInteractive) { throw '没有交互桌面' }
     $mutex = $null
     if ([Threading.Mutex]::TryOpenExisting('Local\Chat2API-UmDesktop',[ref]$mutex)) {
@@ -36,6 +39,15 @@ if ($Action -eq 'Preflight' -or $Action -eq 'Finished') {
     }
     if (Get-Process -Name um-desktop -ErrorAction SilentlyContinue) { throw '检测到其他桌面应用实例' }
     if (Get-PreviewListener) { throw '回环端口 7998 已占用' }
+    if ($Action -ne 'Preflight') {
+        $prefix = $runDir.FullName + '\'
+        $left = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+            ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) -or
+            ($_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.Contains($prefix, [StringComparison]::OrdinalIgnoreCase))
+        })
+        if ($left.Count) { throw "退出后仍有进程引用本轮隔离目录，PID $($left.ProcessId -join ',')" }
+    }
+    Save-PreviewLifecycle $Run $Action
     return
 }
 
@@ -52,8 +64,7 @@ function Get-PreviewChild([int]$ProcessId, [string]$Name) {
     return $proc
 }
 
-$gateway = Get-PreviewChild $GatewayId 'um-gateway-candidate.exe'
-Wait-DesktopCondition '本轮网关独占 7998' {
+function Test-PreviewGatewayListener {
     if ($gateway.HasExited) { throw '测试网关已退出' }
     $sockets = @(Get-PreviewListener)
     if (!$sockets.Count) { return $false }
@@ -61,6 +72,8 @@ Wait-DesktopCondition '本轮网关独占 7998' {
         $sockets[0].OwningProcess -ne $GatewayId) { throw '监听进程不属于本轮网关' }
     return $true
 }
+$gateway = Get-PreviewChild $GatewayId 'um-gateway-candidate.exe'
+Wait-DesktopCondition '本轮网关独占 7998' { Test-PreviewGatewayListener }
 if ($Action -eq 'Ready') {
     $health = Invoke-RestMethod -NoProxy -TimeoutSec 5 'http://127.0.0.1:7998/health'
     if ($health.status -ne 'ok') { throw '网关健康检查未通过' }
@@ -233,12 +246,17 @@ function Wait-PreviewVisible([bool]$Expected) {
 }
 # GPUI 首帧绘制并处理鼠标移动后才注册标题栏命中区。
 Wait-DesktopCondition '关闭按钮的原生命中结果为 HTCLOSE' { [PreviewWindow]::HitClose($window, $AppId) }
+Save-PreviewLifecycle $Run 'Running'
 [PreviewWindow]::Post($AppId, $window, 16, 0, 0) # WM_CLOSE
 Wait-PreviewVisible $false
 [PreviewWindow]::Post($AppId, $tray, 32769, 1, 514)
 Wait-PreviewVisible $true
 [PreviewWindow]::ClickClose($window, $AppId)
 Wait-PreviewVisible $false
+Save-PreviewLifecycle $Run 'Tray'
+if ($app.HasExited -or !(Test-PreviewGatewayListener)) {
+    throw '收起到托盘后未保留原应用和网关监听'
+}
 if ($FaultCopy) { [IO.File]::WriteAllText("$Run/Local/fixture-no-shell", 'unavailable') }
 if (![PreviewWindow]::RemoveOwnIcon($tray, $AppId) -or [PreviewWindow]::Registered($tray)) {
     throw '未观测到本实例图标丢失'

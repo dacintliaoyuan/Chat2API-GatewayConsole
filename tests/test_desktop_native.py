@@ -1,6 +1,9 @@
 """这些测试只用临时目录与内存对象，不创建真实系统窗口。"""
 
 import json
+import shutil
+import socket
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,6 +12,41 @@ from scripts import check_desktop_native as native
 
 
 class NativePreviewTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("pwsh"), "需要 PowerShell 7")
+    def test_watch_race_and_redacted_startup_snapshot(self):
+        with tempfile.TemporaryDirectory() as parent:
+            test = Path(__file__).with_name("desktop-lifecycle.Tests.ps1")
+            subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(test), parent],
+                           timeout=15, check=True)
+
+    def test_existing_watch_can_run_but_cannot_be_replaced_or_left_with_new_entries(self):
+        before = {"tasks": {"watch": "a"}, "startup": {"app": "a"},
+                  "activity": {"watch": {"last": "a", "next": "b", "result": 0, "state": "Ready"}}}
+        native.verify_lifecycle(before, dict(before, activity={
+            "watch": {"last": "b", "next": "c", "result": 267009, "state": "Running"}}))
+        for delta in ({"tasks": {}}, {"tasks": {"watch": "b"}},
+                      {"tasks": {"watch": "a", "unexpected": "x"}},
+                      {"startup": {}}, {"startup": {"app": "b"}}):
+            with self.subTest(delta=delta), self.assertRaises(RuntimeError):
+                native.verify_lifecycle(before, dict(before, **delta))
+
+    def test_must_distinguish_no_watch_from_missing_watch_evidence(self):
+        empty = {"tasks": {}, "startup": {}, "activity": {}}
+        native.verify_lifecycle(empty, empty)
+        for bad in (dict(empty, tasks={"watch": "a"}),
+                    dict(empty, tasks={"watch": "a"}, activity={"watch": {}})):
+            with self.assertRaises(RuntimeError):
+                native.verify_lifecycle(bad, bad)
+
+    def test_release_requires_rebinding_even_when_nobody_is_listening(self):
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            port = occupied.getsockname()[1]
+            with self.assertRaises(OSError):
+                native.verify_port_free(port)
+        native.verify_port_free(port)
+        native.verify_port_free(port)
+
     def test_setup_uses_new_profile_and_disables_gateway_fallback(self):
         with tempfile.TemporaryDirectory() as parent:
             run = Path(parent)
