@@ -17,6 +17,7 @@ use gpui_kit::FocusHandle;
 use Category::*;
 
 pub(super) struct Navigation {
+    scroll: gpui_kit::ScrollHandle,
     pub(super) active: Option<Category>,
     buttons: [FocusHandle; CATEGORIES.len()],
     back: FocusHandle,
@@ -26,6 +27,7 @@ impl Navigation {
     pub(super) fn new(cx: &App) -> Self {
         Self {
             active: None,
+            scroll: Default::default(),
             buttons: std::array::from_fn(|_| cx.focus_handle()),
             back: cx.focus_handle(),
         }
@@ -91,6 +93,9 @@ impl SettingsPage {
                     .child(content)
                     .accessibility_label(title)
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.navigation.active != Some(category) {
+                            this.navigation.scroll.set_offset(Default::default());
+                        }
                         this.navigation.active = Some(category);
                         if category == Data {
                             this.refresh_inventory(cx);
@@ -164,14 +169,16 @@ impl SettingsPage {
             )
             .into_any_element(),
         };
-        div()
-            .id("page-settings-scroll")
-            .test_support()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .child(content)
+        v_flex().relative().flex_1().min_w_0().min_h_0()
+            .child(div()
+                .id("page-settings-scroll")
+                .test_support()
+                .size_full()
+                .pr_3()
+                .overflow_y_scroll()
+                .track_scroll(&self.navigation.scroll)
+                .child(content))
+            .child(crate::app::components::scroll_rail("settings-rail", &self.navigation.scroll))
     }
 
     fn back_to_categories(&mut self, window: &mut Window, cx: &mut Context<Self>) {
