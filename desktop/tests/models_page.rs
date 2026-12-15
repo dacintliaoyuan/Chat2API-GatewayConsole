@@ -332,8 +332,21 @@ fn manual_refresh_shows_a_busy_action_then_the_failure_and_keeps_rows(cx: &mut T
         .contains("目录服务不可用"));
     assert!(find(&mut window, "model-row-fixture-model-a").visible());
     *catalog.payload.lock().unwrap() = Ok(catalog_payload());
-    click(&mut window, "models-refresh");
+    window.update(|w, cx| {
+        cx.set_reduce_motion(true);
+        let icon_width = w.find("models-refresh").bounds().size.width;
+        w.click("models-refresh", cx);
+        w.render_frame(cx);
+        let pending = w.find("models-refresh");
+        assert_eq!(pending.label(), Some("正在刷新模型目录"));
+        assert_eq!(pending.disabled(), Some(true));
+        assert!(
+            pending.bounds().size.width > icon_width,
+            "静态进度要留出文字空间"
+        );
+    });
     render(&mut window);
+    assert_ne!(find(&mut window, "models-refresh").disabled(), Some(true));
     assert!(try_find(&mut window, "models-catalog-warning").is_none());
 }
 

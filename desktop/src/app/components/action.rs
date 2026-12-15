@@ -149,6 +149,9 @@ pub(crate) fn refresh_button(
                 .button
                 .icon(IconName::LoaderCircle)
                 .label("刷新中")
+                // This is the only progress cue when motion is reduced. Block
+                // repeat activation without fading the status into the canvas.
+                .text_color(cx.theme().foreground)
                 .disabled(true)
         };
     }
