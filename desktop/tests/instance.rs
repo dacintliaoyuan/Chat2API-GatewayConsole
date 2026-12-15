@@ -88,3 +88,11 @@ mod windows_mutex {
         assert_eq!(window.calls.get(), 1);
     }
 }
+
+#[test]
+fn startup_command_quotes_exe_and_uses_tray_mode() {
+    assert_eq!(
+        um_desktop::launch_at_login::command_line(std::path::Path::new("C:/demo app/app.exe")),
+        r#""C:/demo app/app.exe" --tray"#
+    );
+}

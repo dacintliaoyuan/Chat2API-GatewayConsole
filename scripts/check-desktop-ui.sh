@@ -12,6 +12,7 @@ run() {
   "$@" || FAIL=1
 }
 
+python scripts/check_desktop_clipboard.py || exit 1
 run python scripts/check_desktop_ui.py
 run cargo test --manifest-path desktop/Cargo.toml
 

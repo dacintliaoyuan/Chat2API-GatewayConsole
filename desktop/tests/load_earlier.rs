@@ -58,6 +58,14 @@ fn ledger_row(at: &str, request_id: &str) -> Value {
 
 fn usage_row(key: &str, at: &str) -> RequestRow {
     RequestRow {
+        source: "来源未知".into(),
+        speed_raw: None,
+        tokens_raw: None,
+        timeline: Vec::new(),
+        stream: None,
+        at_ms: None,
+        first_ms: None,
+        duration_ms: None,
         key: key.into(),
         request_id: None,
         at: at.into(),
@@ -116,6 +124,7 @@ fn first_page_and_older(ledger: &Path, now: i64) -> (RequestPage, RequestPage) {
 
 fn filters(needle: &str) -> RequestFilters {
     RequestFilters {
+        source: Default::default(),
         range: Range::Today,
         model: String::new(),
         result: 0,

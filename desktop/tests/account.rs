@@ -233,6 +233,7 @@ fn first_login_is_requested_only_when_the_gateway_is_not_valid_or_already_loggin
         (AuthState::Unknown, true),
     ] {
         let status = AuthStatus {
+            round:None,
             state,
             label: String::new(),
             error: None,
@@ -363,6 +364,34 @@ fn http_auth_admin_posts_one_visible_login() {
 }
 
 #[test]
+fn http_auth_admin_cancels_the_exact_round() {
+    let (address, request, server) = serve_once(
+        "200 OK",
+        r#"{"cancelled":true,"state":"cancelled"}"#,
+    );
+    let admin = HttpAuthAdmin::new();
+    let token = ControlToken::parse(&"dc".repeat(32)).unwrap();
+    admin
+        .cancel_round(&format!("http://{address}"), &token, 7)
+        .expect("round cancel");
+    let request = request.recv().expect("request");
+    assert!(
+        request.starts_with("POST /admin/auth/cancel HTTP/1.1\r\n"),
+        "{request}"
+    );
+    assert!(
+        request.contains(&format!("X-Admin-Control: {}", token.expose())),
+        "{request}"
+    );
+    let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).expect("cancel body"),
+        serde_json::json!({"round": 7})
+    );
+    server.join().unwrap();
+}
+
+#[test]
 fn http_auth_admin_never_relays_the_response_body_on_failure() {
     let (address, _request, server) = serve_once(
         "403 Forbidden",
@@ -394,6 +423,7 @@ fn http_auth_admin_rejects_a_status_without_a_state() {
 
 fn status(state: AuthState) -> AuthStatus {
     AuthStatus {
+        round:None,
         state,
         label: state.label().to_string(),
         error: None,
@@ -763,6 +793,7 @@ impl AuthAdmin for RecordingAuthAdmin {
         self.started
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(AuthStatus {
+            round:None,
             state: AuthState::LoggingIn,
             label: "登录中".to_string(),
             error: None,
@@ -784,6 +815,7 @@ fn a_first_login_posts_exactly_one_visible_login() {
     assert!(matches!(
         auth,
         AuthRead::Status(AuthStatus {
+            round:None,
             state: AuthState::LoggingIn,
             ..
         })
@@ -802,6 +834,7 @@ fn a_running_auto_relogin_is_not_triggered_again() {
     assert!(matches!(
         auth,
         AuthRead::Status(AuthStatus {
+            round:None,
             state: AuthState::LoggingIn,
             ..
         })
@@ -820,6 +853,7 @@ fn a_valid_login_does_not_open_the_visible_edge() {
     assert!(matches!(
         auth,
         AuthRead::Status(AuthStatus {
+            round:None,
             state: AuthState::Valid,
             ..
         })

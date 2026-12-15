@@ -13,6 +13,88 @@ use std::time::Duration;
 
 use um_gateway::login::{CredentialField, LaunchRequest, LoginBrowserFactory, SystemBrowserFactory};
 
+fn respond_to_browser(mut stream: std::net::TcpStream) {
+    // Edge may connect before writing anything. Only the listener polls.
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut raw = Vec::new();
+    let mut buffer = [0u8; 1024];
+    loop {
+        if raw.len() >= 16384 {
+            return;
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(length) => raw.extend_from_slice(&buffer[..length]),
+        }
+        if raw.windows(4).any(|part| part == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let request = String::from_utf8_lossy(&raw);
+    let seed = request.starts_with("GET /seed ");
+    let restored = request.lines().any(|line| {
+        line.to_ascii_lowercase().starts_with("cookie:") && line.contains("um_fixture=retained")
+    });
+    let script = if !seed && restored {
+        "localStorage.setItem('token','cookie-restored')"
+    } else {
+        "localStorage.removeItem('token')"
+    };
+    let body = format!("<!doctype html><script>{script}</script>");
+    let cookie = if seed {
+        "Set-Cookie: um_fixture=retained; Max-Age=86400; Path=/; SameSite=Lax\r\n"
+    } else {
+        ""
+    };
+    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    let _ = stream.write_all(response.as_bytes());
+}
+
+#[test]
+fn fixture_ignores_abandoned_connections_and_waits_for_complete_headers() {
+    use std::net::{Shutdown, TcpStream};
+
+    for complete in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        // Windows accepts can inherit non-blocking mode from the listener.
+        server.set_nonblocking(true).unwrap();
+        client.write_all(b"GET /seed HTTP/1.1\r\n").unwrap();
+        let worker = thread::spawn(move || respond_to_browser(server));
+        if complete {
+            // Hold back the rest of the headers until we know no partial
+            // response has been sent. Bound this check to avoid a deadlock.
+            client
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let error = client.peek(&mut [0u8; 1]).unwrap_err();
+            assert!(matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ));
+            client.write_all(b"Host: localhost\r\n\r\n").unwrap();
+        }
+        client.shutdown(Shutdown::Write).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        worker.join().unwrap();
+        if complete {
+            assert!(response.starts_with("HTTP/1.1 200 "));
+            assert!(response.contains("Set-Cookie: um_fixture=retained;"));
+        } else {
+            assert!(response.is_empty(), "abandoned navigation was served");
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires installed Edge; only uses an isolated profile and loopback fixture"]
 fn real_edge_persists_cookie_across_close_and_reopen() {
@@ -23,49 +105,20 @@ fn real_edge_persists_cookie_across_close_and_reopen() {
     let stopped = Arc::new(AtomicBool::new(false));
     let stop_server = stopped.clone();
     let server = thread::spawn(move || {
-        while !stop_server.load(Ordering::SeqCst) {
-            let (mut stream, _) = match listener.accept() {
-                Ok(connection) => connection,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                Err(error) => panic!("loopback fixture: {error}"),
-            };
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut raw = Vec::new();
-            let mut buffer = [0u8; 1024];
-            while raw.len() < 16384 {
-                match stream.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(length) => raw.extend_from_slice(&buffer[..length]),
-                }
-                if raw.windows(4).any(|part| part == b"\r\n\r\n") {
-                    break;
-                }
+        // A speculative preconnect must not hold up the actual navigation.
+        thread::scope(|scope| {
+            while !stop_server.load(Ordering::SeqCst) {
+                let (stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(error) => panic!("loopback fixture: {error}"),
+                };
+                scope.spawn(move || respond_to_browser(stream));
             }
-            let request = String::from_utf8_lossy(&raw);
-            let seed = request.starts_with("GET /seed ");
-            let restored = request.lines().any(|line| {
-                line.to_ascii_lowercase().starts_with("cookie:")
-                    && line.contains("um_fixture=retained")
-            });
-            let script = if !seed && restored {
-                "localStorage.setItem('token','cookie-restored')"
-            } else {
-                "localStorage.removeItem('token')"
-            };
-            let body = format!("<!doctype html><script>{script}</script>");
-            let cookie = if seed {
-                "Set-Cookie: um_fixture=retained; Max-Age=86400; Path=/; SameSite=Lax\r\n"
-            } else {
-                ""
-            };
-            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-            let _ = stream.write_all(response.as_bytes());
-        }
+        });
     });
 
     let factory = SystemBrowserFactory;

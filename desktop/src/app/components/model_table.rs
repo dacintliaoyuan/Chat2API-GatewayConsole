@@ -4,34 +4,63 @@
 //! through a large UM catalog without drawing every row. Selection and copy state
 //! are owned by the page; the delegate only renders them and calls back.
 
+use crate::app::theme::metric;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::list::{ListDelegate, ListItem};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, IconName};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, IconName};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{div, px, App, IntoElement, ParentElement, Styled, Window};
+use gpui_kit::{div, App, IntoElement, ParentElement, Styled, Window};
 
-use crate::app::components::status_dot::StatusDot;
-use crate::overview::Tone;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Column {
+    Name,
+    Declared,
+    Verified,
+    First,
+    Rate,
+}
+
+fn tokens(label: &str) -> Option<u64> {
+    label
+        .strip_suffix(" Token")?
+        .trim_start_matches("≥")
+        .trim()
+        .replace(',', "")
+        .parse()
+        .ok()
+}
+
+impl Column {
+    pub fn sort(self, entries: &mut [ModelTableEntry], descending: bool) {
+        entries.sort_by(|a, b| {
+            let (x, y) = if descending { (b, a) } else { (a, b) };
+            let cmp = match self {
+                Self::First => x.first.cmp(&y.first),
+                Self::Rate => x.rate.cmp(&y.rate),
+                Self::Name => x.name.cmp(&y.name),
+                Self::Declared => tokens(&x.context).cmp(&tokens(&y.context)),
+                Self::Verified => tokens(&x.probe_summary).cmp(&tokens(&y.probe_summary)),
+            };
+            cmp.then_with(|| a.id.cmp(&b.id))
+        });
+    }
+}
 
 /// One row the model table draws.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelTableEntry {
     pub id: String,
     pub name: String,
-    /// The catalog's context value, labelled as a lower bound in the UI.
     pub context: String,
-    /// 「下界」 for a known context, 「未测」 when the catalog has no value.
-    pub context_note: String,
-    pub availability: String,
-    pub availability_tone: Tone,
-    pub probe_state: String,
     pub probe_summary: String,
-    pub probe_tone: Tone,
+    pub first: Option<u64>,
+    pub rate: Option<u64>,
     pub selected: bool,
+    pub testing: bool,
     pub copied: bool,
 }
 
@@ -40,6 +69,7 @@ type Callback = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 /// The list delegate behind the virtual model table.
 pub struct ModelTableDelegate {
     entries: Vec<ModelTableEntry>,
+    two_lines: bool,
     empty_label: gpui_kit::SharedString,
     on_toggle: Option<Callback>,
     on_copy: Option<Callback>,
@@ -53,6 +83,7 @@ impl ModelTableDelegate {
         on_copy: Option<Callback>,
     ) -> Self {
         Self {
+            two_lines: entries.iter().any(|row| row.name != row.id),
             entries,
             empty_label: empty_label.into(),
             on_toggle,
@@ -65,6 +96,8 @@ impl ModelTableDelegate {
     }
 
     pub fn set_entries(&mut self, entries: Vec<ModelTableEntry>) {
+        // The virtual list measures one height for the entire catalog.
+        self.two_lines = entries.iter().any(|row| row.name != row.id);
         self.entries = entries;
     }
 
@@ -89,19 +122,25 @@ impl ListDelegate for ModelTableDelegate {
         let entry = self.entries.get(ix.row)?.clone();
         let mono = cx.theme().mono_font_family.clone();
         let muted = cx.theme().muted_foreground;
-        let success = cx.theme().success;
 
         let toggle = self.on_toggle.clone();
         let copy = self.on_copy.clone();
         let toggle_id = entry.id.clone();
         let copy_id = entry.id.clone();
         let name = entry.name.clone();
-        let copied_id = format!("model-copied-{}", entry.id);
 
         Some(
             ListItem::new(format!("model-row-{}", entry.id))
-                .h(px(64.))
-                .accessibility_label(format!("模型 {}（{}）", entry.name, entry.id))
+                .h(if self.two_lines {
+                    metric(cx, 56., 52.)
+                } else {
+                    metric(cx, 42., 36.)
+                })
+                .accessibility_label(if entry.name == entry.id {
+                    format!("模型 {}", entry.id)
+                } else {
+                    format!("模型 {}（{}）", entry.name, entry.id)
+                })
                 .child(
                     h_flex()
                         .w_full()
@@ -109,9 +148,10 @@ impl ListDelegate for ModelTableDelegate {
                         .items_center()
                         .gap_2()
                         .child(
-                            div().w(px(24.)).flex_shrink_0().child(
+                            div().w(metric(cx, 24., 24.)).flex_shrink_0().child(
                                 Checkbox::new(format!("model-select-{}", entry.id))
                                     .checked(entry.selected)
+                                    .disabled(entry.testing)
                                     .accessibility_label(format!("选择模型 {name}"))
                                     .on_change(move |_, window, cx| {
                                         if let Some(toggle) = toggle.as_ref() {
@@ -128,100 +168,82 @@ impl ListDelegate for ModelTableDelegate {
                                 .gap_1()
                                 .child(
                                     v_flex()
-                                        .flex_1()
+                                        .flex_shrink(1.)
                                         .min_w_0()
                                         .gap_1()
-                                        .child(div().text_sm().truncate().child(entry.name.clone()))
+                                        .when(entry.name != entry.id, |cell| {
+                                            cell.child(
+                                                div()
+                                                    .text_sm()
+                                                    .truncate()
+                                                    .child(entry.name.clone()),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .id(format!("model-id-{}", entry.id))
                                                 .test_support()
                                                 .aria_label(entry.id.clone())
                                                 .font_family(mono.clone())
-                                                .text_xs()
-                                                .text_color(muted)
+                                                .when(entry.name == entry.id, |id| id.text_sm())
+                                                .when(entry.name != entry.id, |id| {
+                                                    id.text_xs().text_color(muted)
+                                                })
                                                 .truncate()
                                                 .child(entry.id.clone()),
                                         ),
                                 )
                                 .child(
-                                    Button::new(format!("model-copy-{}", entry.id))
-                                        .ghost()
-                                        .compact()
-                                        .icon(IconName::Copy)
-                                        .tooltip("复制模型 ID")
-                                        .on_click(move |_, window, cx| {
-                                            if let Some(copy) = copy.as_ref() {
+                                    super::icon_button(
+                                        format!("model-copy-{}", entry.id),
+                                        if entry.copied {
+                                            IconName::Check
+                                        } else {
+                                            IconName::Copy
+                                        },
+                                        if entry.copied {
+                                            "已复制模型 ID".to_string()
+                                        } else {
+                                            format!("复制模型 ID · {}", entry.id)
+                                        },
+                                    )
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            if let Some(copy) = &copy {
                                                 copy(&copy_id, window, cx);
                                             }
-                                        }),
-                                )
-                                .when(entry.copied, |this| {
-                                    this.child(
-                                        div()
-                                            .id(copied_id)
-                                            .test_support()
-                                            .aria_label("已复制")
-                                            .text_xs()
-                                            .text_color(success)
-                                            .child("已复制"),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div().w(px(64.)).flex_shrink_0().child(
-                                StatusDot::new(
-                                    format!("model-status-{}", entry.id),
-                                    entry.availability_tone.into(),
-                                )
-                                .label(entry.availability.clone()),
-                            ),
-                        )
-                        .child(
-                            v_flex()
-                                .w(px(88.))
-                                .flex_shrink_0()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .id(format!("model-context-{}", entry.id))
-                                        .test_support()
-                                        .aria_label(format!("上下文下界 {}", entry.context))
-                                        .font_family(mono.clone())
-                                        .text_xs()
-                                        .truncate()
-                                        .child(entry.context.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(entry.context_note.clone()),
+                                        },
+                                    ),
                                 ),
                         )
-                        .child(
-                            v_flex()
-                                .w(px(104.))
-                                .flex_shrink_0()
-                                .gap_1()
-                                .child(
-                                    StatusDot::new(
-                                        format!("model-probe-{}", entry.id),
-                                        entry.probe_tone.into(),
-                                    )
-                                    .label(entry.probe_state.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .id(format!("model-probe-summary-{}", entry.id))
-                                        .test_support()
-                                        .aria_label(entry.probe_summary.clone())
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .truncate()
-                                        .child(entry.probe_summary.clone()),
-                                ),
-                        ),
+                        .child(value_cell("context", &entry.id, "声明", entry.context, cx))
+                        .child(value_cell(
+                            "probe-summary",
+                            &entry.id,
+                            "实测",
+                            entry.probe_summary,
+                            cx,
+                        ))
+                        .child(value_cell(
+                            "first",
+                            &entry.id,
+                            "首字",
+                            entry
+                                .first
+                                .map(|v| format!("{v} ms"))
+                                .unwrap_or_else(|| "未知".into()),
+                            cx,
+                        ))
+                        .child(value_cell(
+                            "rate",
+                            &entry.id,
+                            "整次",
+                            entry
+                                .rate
+                                .map(|v| format!("{:.1} Token/s", v as f64 / 10.))
+                                .unwrap_or_else(|| "未知".into()),
+                            cx,
+                        )),
                 ),
         )
     }
@@ -250,22 +272,94 @@ impl ListDelegate for ModelTableDelegate {
     }
 }
 
-/// The column header above the virtual model table.
-pub fn table_header(cx: &gpui_kit::App) -> impl IntoElement {
-    let muted = cx.theme().muted_foreground;
+fn value_cell(key: &str, id: &str, title: &str, value: String, cx: &App) -> impl IntoElement {
+    let reading = format!("{title} {value}");
+    let missing = value == "未知";
+    div()
+        .id(format!("model-{key}-{id}"))
+        .test_support()
+        .aria_label(reading.clone())
+        .when(missing, |cell| {
+            cell.text_color(cx.theme().muted_foreground)
+                .tooltip(move |w, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(reading.clone()).build(w, cx)
+                })
+        })
+        .font_family(cx.theme().mono_font_family.clone())
+        .w(if key == "first" || key == "rate" {
+            metric(cx, 106., 106.)
+        } else {
+            metric(cx, 136., 136.)
+        })
+        .flex_shrink_0()
+        .text_right()
+        .text_xs()
+        .truncate()
+        .child(if missing { "—".to_string() } else { value })
+}
+
+pub fn table_header(
+    cx: &App,
+    active: Option<Column>,
+    descending: bool,
+    sort: impl Fn(Column, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let header = |key: &str, label: &'static str, column| {
+        let sort = sort.clone();
+        Button::new(format!("models-sort-{key}"))
+            .ghost()
+            .compact()
+            .label(label)
+            .when(active == Some(column), |button| {
+                button.icon(if descending {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronUp
+                })
+            })
+            .on_click(move |_, _, cx| sort(column, cx))
+    };
     h_flex()
         .id("models-table-header")
         .test_support()
         .w_full()
         .px_3()
-        .py_2()
         .gap_2()
         .items_center()
-        .text_xs()
-        .text_color(muted)
-        .child(div().w(px(24.)).flex_shrink_0())
-        .child(div().flex_1().min_w_0().child("模型 / ID"))
-        .child(div().w(px(64.)).flex_shrink_0().child("可用状态"))
-        .child(div().w(px(88.)).flex_shrink_0().child("上下文下界"))
-        .child(div().w(px(104.)).flex_shrink_0().child("最近探测"))
+        .child(div().w(metric(cx, 24., 24.)).flex_shrink_0())
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .child(header("name", "模型 / ID", Column::Name)),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .w(metric(cx, 136., 136.))
+                .child(header("context", "声明上下文", Column::Declared)),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .w(metric(cx, 136., 136.))
+                .child(header("floor", "实测下界", Column::Verified))
+                .child(super::info_button(
+                    "models-context-help",
+                    "实测下界说明",
+                    "实测下界仅表示已验证的 Token 数，目录声明不代表调用成功。",
+                )),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .w(metric(cx, 106., 106.))
+                .child(header("first", "首字", Column::First)),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .w(metric(cx, 106., 106.))
+                .child(header("rate", "整次速度", Column::Rate)),
+        )
 }

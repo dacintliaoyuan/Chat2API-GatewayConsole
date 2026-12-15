@@ -24,6 +24,7 @@ use gpui_kit::{px, size, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
 use um_desktop::account::{self, LoadOutcome};
 #[cfg(windows)]
 use um_desktop::app::services::Services;
+use um_desktop::capture::{CaptureClient, CaptureStartup};
 #[cfg(windows)]
 use um_desktop::app::{theme, ConsoleApp};
 #[cfg(windows)]
@@ -31,10 +32,12 @@ use um_desktop::config::{self, DesktopConfig, LoadOutcome as ConfigLoadOutcome};
 #[cfg(windows)]
 use um_desktop::gateway::{
     self, resolve_gateway_binary, GatewayState, GatewayStatus, GatewaySupervisor, HttpGateway,
-    InstancePaths, SystemLauncher, ThreadSleeper,
+    InstancePaths, Ownership, SystemLauncher, ThreadSleeper,
 };
 #[cfg(windows)]
 use um_desktop::instance::{self, InstanceError};
+#[cfg(windows)]
+use um_desktop::retention::RetentionCategory;
 #[cfg(windows)]
 use um_desktop::{tray, window_icon};
 
@@ -60,7 +63,23 @@ fn load_config() -> (DesktopConfig, Option<PathBuf>) {
         Ok(path) => {
             let (outcome, warnings) = config::load_from_with_warnings(path);
             let loaded = match outcome {
-                ConfigLoadOutcome::Missing => DesktopConfig::default(),
+                ConfigLoadOutcome::Missing => {
+                    use um_desktop::launch_at_login::{LoginLaunch, WindowsLoginLaunch};
+                    let mut config = DesktopConfig::default();
+                    if gateway_bin_override().is_none() {
+                        let result =
+                            std::env::current_exe()
+                                .map_err(|e| e.to_string())
+                                .and_then(|exe| {
+                                    WindowsLoginLaunch.set(true, &exe)?;
+                                    config::apply_launch_at_login(Some(path), &mut config, true)
+                                });
+                        if let Err(e) = result {
+                            eprintln!("um-desktop: 注册或保存自启配置失败：{e}");
+                        }
+                    }
+                    config
+                }
                 ConfigLoadOutcome::Loaded(config) => config,
                 ConfigLoadOutcome::Invalid(reason) => {
                     eprintln!("um-desktop: 配置不可用：{reason}；使用默认端口 7999");
@@ -118,6 +137,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(SystemLauncher),
         Box::new(ThreadSleeper),
     );
+    supervisor.set_limits(loaded_config.settings.gateway_limits);
+    supervisor.set_capture_retention_hours(loaded_config.retention.content_capture_hours);
     if let LoadOutcome::Loaded(credentials) = &saved_credentials {
         supervisor.set_credentials(Some(credentials.clone()));
     }
@@ -128,54 +149,89 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         base_url: paths.base_url(loaded_config.model_api_port),
         supervision_log: paths.supervision_log.clone(),
     }));
+    let capture_startup = Arc::new(CaptureStartup::new());
 
     // The supervisor start waits for /health, so it stays off the UI thread.
     {
         let supervisor = Arc::clone(&supervisor);
         let status = Arc::clone(&gateway_status);
+        let paths = paths.clone();
+        let capture_startup = Arc::clone(&capture_startup);
+        let settings_path = config_path.clone();
+        let hours = loaded_config.retention.content_capture_hours;
         std::thread::spawn(move || {
-            let next = {
-                let mut guard = supervisor
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard
-                    .as_mut()
-                    .map(|supervisor| supervisor.start_or_attach())
-            };
+            // Keep the startup check ordered with later port or retention changes.
+            let mut guard = supervisor.lock().unwrap_or_else(|p| p.into_inner());
+            let next = guard
+                .as_mut()
+                .map(|supervisor| supervisor.start_or_attach());
             if let Some(next) = next {
+                let attached = matches!(
+                    next.state,
+                    GatewayState::Running {
+                        ownership: Ownership::Attached
+                    }
+                );
                 *status
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+                if attached {
+                    match gateway::load_control_token(&paths.control_token) {
+                        Ok(token) => {
+                            let client = CaptureClient::new(
+                                paths.base_url(loaded_config.model_api_port),
+                                token,
+                            );
+                            let valid = settings_path
+                                .as_deref()
+                                .is_some_and(|path| config::write_blocker(path).is_none());
+                            client
+                                .reconcile_with_retention(&capture_startup, valid.then_some(hours));
+                        }
+                        Err(reason) => capture_startup.mark_unknown(reason),
+                    }
+                }
             }
         });
     }
 
-    let services = Arc::new(Services::new(
+    let services = Arc::new(Services::new_with_capture_startup(
         paths,
         config_path.clone(),
         loaded_config.clone(),
         saved_credentials,
         Arc::clone(&gateway_status),
         Arc::clone(&supervisor),
+        capture_startup,
     ));
+
+    {
+        let retention = Arc::clone(&services);
+        std::thread::spawn(move || {
+            if let Err(error) = retention.cleanup_retention_at(
+                chrono::Utc::now().timestamp_millis(),
+                &RetentionCategory::ALL,
+                false,
+            ) {
+                eprintln!("um-desktop: 启动自动清理失败：{error}");
+            }
+        });
+    }
 
     let window_background = theme::window_background(loaded_config.settings.reduce_transparency);
     let services = Arc::clone(&services);
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(um_desktop::app::components::DesktopIcons)
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.set_app_identity("Chat2API.UmDesktop", "Chat2API 本机控制台");
-            let tray = match tray::install() {
-                Ok(tray) => Some(tray),
-                Err(error) => {
-                    eprintln!("um-desktop: 系统托盘不可用：{error}");
-                    None
-                }
-            };
+            let tray = tray::install();
+            let silent = tray.is_ok() && std::env::args_os().any(|arg| arg == "--tray");
             let bounds = Bounds::centered(None, size(px(1060.), px(720.)), cx);
             let options = WindowOptions {
+                show: !silent,
+                focus: !silent,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(540.), px(420.))),
                 window_background,
@@ -191,10 +247,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             cx.spawn(async move |cx| {
                 match open.await {
-                    Ok((_, app)) => {
-                        if let Some(tray) = tray {
-                            app.update(cx, |app, cx| app.attach_tray(tray, cx));
-                        }
+                    Ok((handle, app)) => {
+                        app.update(cx, |app, cx| app.attach_tray(tray, silent, cx));
                         // The native window exists after the open task
                         // resolves; replace the class icon once. GPUI has no
                         // window-created callback, so this waits for the first
@@ -202,7 +256,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cx.background_executor()
                             .timer(Duration::from_millis(250))
                             .await;
-                        cx.update(|_| window_icon::apply());
+                        let _ = handle.update(cx, |_, window, _| window_icon::apply(window));
                     }
                     Err(error) => eprintln!("um-desktop: 打开窗口失败：{error}"),
                 }

@@ -1,0 +1,22 @@
+{
+  "windows": [
+    "lib::tray::badge::badge_preserves_the_original_artwork_outside_the_lower_corner",
+    "lib::tray::badge::native_badge_draws_over_a_private_copy_of_the_app_icon",
+    "lib::tray::imp::badge_and_menu_distinguish_unavailable_login_from_observed_failure",
+    "config::windows_acl::saved_config_acl_is_restricted_to_current_user",
+    "dwm::a_missing_window_is_reported_not_ignored",
+    "gateway::windows_acl::control_token_acl_is_restricted_to_current_user",
+    "gpui_shell::a_client_area_close_click_applies_the_same_tray_and_password_guards",
+    "instance::windows_mutex::dropping_the_guard_allows_a_new_instance",
+    "instance::windows_mutex::duplicate_open_reports_when_activation_failed",
+    "instance::windows_mutex::second_open_is_already_running_and_activates_the_first_window",
+    "logstream::replacement_with_the_same_head_and_length_resets_by_file_identity",
+    "retention::stale_stopped_status_cannot_replace_a_live_stderr_writer"
+  ],
+  "gateway": [
+    "gateway::a_real_gateway_is_attached_without_a_second_child",
+    "gateway::a_real_gateway_starts_stops_switches_and_attaches_on_7999",
+    "gateway::maintenance::stream::maintenance_real_sse_cancel_resumes_then_stop_waits_for_final_token",
+    "gateway::maintenance::stream::maintenance_real_sse_force_keeps_daily_and_speed_sources_separate"
+  ]
+}

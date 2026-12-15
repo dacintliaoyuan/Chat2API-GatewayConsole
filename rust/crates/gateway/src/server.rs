@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::body::{read_json_body, BodyPolicy};
+use crate::capture::{CaptureDraft, CaptureState, CaptureStore};
 use crate::chat::{handle_chat_with_dispatch, ChatResult};
 use crate::config::{AuthMode, ConfigError, GatewayConfig, Role, RunMode};
 use crate::embeddings::handle_embeddings_with_dispatch;
@@ -72,6 +73,8 @@ pub struct AppState {
     /// Set by `POST /admin/shutdown`; the process entry waits on it and then
     /// performs the graceful stop (listener, login browser, instance channel).
     pub shutdown_request: Arc<AtomicBool>,
+    /// The desktop-only visible-text capture store.
+    pub capture: Option<Arc<CaptureStore>>,
     /// The desktop-only port-switch gate; `None` outside `--desktop-instance`.
     ///
     /// Handler tests construct `AppState` directly and pass `None`; the gateway
@@ -83,6 +86,9 @@ pub struct AppState {
 #[doc(hidden)]
 #[derive(Default)]
 pub struct DesktopDrain {
+    capacity: desktop_capacity::Capacity,
+    pending_usage: std::collections::HashMap<String, desktop_trace::PendingUsage>,
+    models:usize,
     active: usize,
     lease: Option<DrainLease>,
     stopping: bool,
@@ -107,17 +113,18 @@ impl DesktopDrain {
 
 /// Counts a request from admission through its last response write, including
 /// streamed output. An idle keep-alive connection does not own an admission.
-struct DesktopRequest<'a>(&'a Mutex<DesktopDrain>);
+struct DesktopRequest<'a>(&'a Mutex<DesktopDrain>,bool);
 
 impl<'a> DesktopRequest<'a> {
-    fn admit(drain: &'a Mutex<DesktopDrain>) -> Option<Self> {
+    fn admit(drain: &'a Mutex<DesktopDrain>,model:bool) -> Option<Self> {
         let mut state = drain.lock().unwrap_or_else(|error| error.into_inner());
         state.expire_lease(Instant::now());
         if state.stopping || state.lease.is_some() {
             return None;
         }
         state.active += 1;
-        Some(Self(drain))
+        state.models+=usize::from(model);
+        Some(Self(drain,model))
     }
 }
 
@@ -125,6 +132,7 @@ impl Drop for DesktopRequest<'_> {
     fn drop(&mut self) {
         let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         state.active -= 1;
+        state.models-=usize::from(self.1);
     }
 }
 
@@ -177,6 +185,12 @@ impl GatewayServer {
         login_seam: Option<(Arc<dyn LoginBrowserFactory>, Arc<dyn CredentialProbe>)>,
     ) -> Result<ServerHandle, ServerError> {
         config.validate_bind_policy().map_err(ServerError::Config)?;
+        let mut config=config;
+        if let Some(limits)=config.desktop_limits{
+            config.first_byte_timeout=Duration::from_secs(limits.first);
+            config.socket_silence_timeout=Duration::from_secs(limits.silence);
+            config.request_total=Duration::from_secs(limits.total);
+        }
         let bearer = Arc::new(Mutex::new(config.upstream_token.clone()));
         let proxy = Arc::new(
             ProxyState::new_with_bearer(&config, Arc::clone(&bearer))
@@ -267,9 +281,16 @@ impl GatewayServer {
             .and_then(|path| ensure_control_token(path));
         let local_api_key = config.local_api_key.clone();
         let require_local_api_key = !local_api_key.is_empty();
-        let ledger = Arc::new(Ledger::new(config.usage_log.clone()));
+        let ledger = Arc::clone(&proxy.ledger);
         let event_log = Arc::clone(&proxy.event_log);
         let desktop_drain = config.desktop_instance.then(Mutex::<DesktopDrain>::default);
+        let capture = match &config.capture_dir {
+            Some(path) => Some(Arc::new(
+                CaptureStore::new(path.clone(), config.capture_retention_hours)
+                    .map_err(|error| ServerError::Config(ConfigError(error)))?,
+            )),
+            None => None,
+        };
         let state = Arc::new(AppState {
             config: config.clone(),
             proxy: Arc::clone(&proxy),
@@ -284,6 +305,7 @@ impl GatewayServer {
             watch,
             shutdown_request: Arc::new(AtomicBool::new(false)),
             desktop_drain,
+            capture,
         });
         let listener = TcpListener::bind((config.bind_host.as_str(), config.bind_port))
             .map_err(ServerError::Io)?;
@@ -358,6 +380,8 @@ impl ServerHandle {
             self.shutdown.store(true, Ordering::SeqCst);
             let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
             let _ = handle.join();
+            // 请求线程可能仍阻塞在上游读取，进程退出时它们不会执行析构。
+            desktop_trace::interrupt_pending(&self.state);
             #[cfg(unix)]
             if let Some(instance) = &mut self.instance {
                 instance.stop();
@@ -511,9 +535,17 @@ impl std::fmt::Display for ServerError {
 
 impl std::error::Error for ServerError {}
 
+mod desktop_trace;
+mod desktop_capacity;
+
 /// Request-scoped upstream admission. A successful trial only releases its
 /// slot after dispatch has delivered the response to the client.
 pub(crate) struct ModelDispatch<'a> {
+    started: Instant,
+    capacity_slot: std::cell::Cell<bool>,
+    pub(crate) first_sent:std::cell::Cell<Option<Instant>>,
+    trace: Option<desktop_trace::DesktopTrace>,
+    capture: Option<CaptureDraft>,
     state: &'a AppState,
     request: &'a Request,
     client: Option<TcpStream>,
@@ -524,7 +556,7 @@ pub(crate) struct ModelDispatch<'a> {
 
 impl<'a> ModelDispatch<'a> {
     pub(crate) fn new(state: &'a AppState, request: &'a Request, stream: &TcpStream) -> Self {
-        let client = state.proxy.recovery.as_ref().and_then(|_| {
+        let client = (state.proxy.recovery.is_some() || state.config.desktop_limits.is_some()).then_some(()).and_then(|_| {
             (request.method == "POST" && is_model_path(request.path()))
                 .then(|| stream.try_clone().ok())
                 .flatten()
@@ -532,6 +564,18 @@ impl<'a> ModelDispatch<'a> {
         Self {
             state,
             request,
+            started:Instant::now(),
+            capacity_slot:std::cell::Cell::new(false),
+            first_sent:std::cell::Cell::new(None),
+            trace: (state.config.desktop_instance && state.config.role == Role::Local
+                && request.method == "POST" && is_model_path(request.path()))
+                .then(desktop_trace::DesktopTrace::start),
+            capture: state.capture.as_ref().filter(|_| {
+                request.method == "POST"
+                    && is_model_path(request.path())
+                    && local_key_allowed(state, request).is_ok()
+                    && origin_allowed(state, request).is_ok()
+            }).and_then(|store| store.begin_current_request(request, crate::capture::now_ms())),
             client,
             permit: std::cell::RefCell::new(None),
             sent: std::cell::Cell::new(false),
@@ -556,7 +600,7 @@ impl<'a> ModelDispatch<'a> {
             _ => 0,
         };
         let started = Instant::now();
-        let result = recovery.admit(&self.request.request_id, bytes, deadline, || self.cancelled());
+        let result = recovery.admit(&self.request.request_id, bytes, deadline, || self.cancelled(), || self.mark("queued"));
         self.waiting.set(self.waiting.get() + started.elapsed());
         let error = match result {
             Ok(permit) => {
@@ -580,6 +624,30 @@ impl<'a> ModelDispatch<'a> {
         &self.state.config
     }
 
+    pub(crate) fn capture_response(&self, response: &Response) {
+        if let Some(capture) = &self.capture {
+            capture.capture_response(response, crate::capture::now_ms());
+        }
+    }
+
+    pub(crate) fn capture_stream_event(&self, raw: &[u8]) {
+        if let Some(capture) = &self.capture {
+            capture.capture_stream_event(raw, crate::capture::now_ms());
+        }
+    }
+
+    pub(crate) fn finish_capture(&self, state: CaptureState) {
+        if let Some(capture) = &self.capture {
+            capture.finish(state, crate::capture::now_ms());
+        }
+    }
+
+    pub(crate) fn capture_write_failed(&self) {
+        if let Some(capture) = &self.capture {
+            capture.write_failed();
+        }
+    }
+
     pub(crate) fn attempt_elapsed(&self, started_at: Instant) -> Duration {
         started_at.elapsed().saturating_sub(self.waiting.replace(Duration::ZERO))
     }
@@ -593,6 +661,9 @@ impl<'a> ModelDispatch<'a> {
     }
 
     pub(crate) fn authorize_send(&self) -> Result<bool, ChatResult> {
+        if self.trace.is_some() && self.state.shutdown_request.load(Ordering::SeqCst) {
+            return Err(ChatResult::Written { close: true, failed: false });
+        }
         let Some(recovery) = &self.state.proxy.recovery else {
             return Ok(true);
         };
@@ -616,6 +687,7 @@ impl<'a> ModelDispatch<'a> {
     }
 
     fn complete(&self, delivered: bool) {
+        self.release_capacity();
         if let Some(permit) = self.permit.take() {
             permit.complete(delivered);
         }
@@ -661,8 +733,10 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAdd
                 "/v1/models" | "/v1/chat/completions" | "/v1/messages" | "/v1/responses"
             );
         if head.method != "OPTIONS" && !share_path_is_hidden {
-            let desktop_allow = (path == DESKTOP_PORT_SWITCH_PATH && state.desktop_drain.is_some())
-                .then_some("POST");
+            let desktop_allow = desktop_capture_method(&path, state.capture.is_some()).or_else(|| {
+                (path == DESKTOP_PORT_SWITCH_PATH && state.desktop_drain.is_some())
+                    .then_some("POST")
+            });
             if let Some(allow) = allowed_methods(&path).or(desktop_allow) {
                 if !method_allowed(allow, &head.method) {
                     let mut response =
@@ -683,7 +757,7 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAdd
                 if head.method != "OPTIONS"
                     && (path.starts_with("/v1/") || path.starts_with("/api/")) =>
             {
-                match DesktopRequest::admit(drain) {
+                match DesktopRequest::admit(drain,head.method=="POST" && is_model_path(&path)) {
                     Some(request) => Some(request),
                     None => {
                         let mut response = GatewayError::new(
@@ -743,12 +817,21 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAdd
                 let cancelled = model_dispatch.permit.borrow().is_some()
                     && model_dispatch.cancelled();
                 let written = !cancelled && write_response(&mut stream, &response).is_ok();
+                model_dispatch.finish_capture(if written {
+                    model_dispatch.capture_response(&response);
+                    CaptureState::Complete
+                } else {
+                    CaptureState::Interrupted
+                });
                 if path == DESKTOP_PORT_SWITCH_PATH && response.status == 202 {
                     state.shutdown_request.store(true, Ordering::SeqCst);
                 }
                 (close, written)
             }
-            RouteOutcome::Written { close } => (close, true),
+            RouteOutcome::Written { close } => {
+                model_dispatch.finish_capture(CaptureState::Complete);
+                (close, true)
+            }
         };
         model_dispatch.complete(write_ok);
         release_admission(&state, admission);
@@ -796,6 +879,8 @@ fn allowed_methods(path: &str) -> Option<&'static str> {
         | "/api/v1/embeddings"
         | "/admin/share/revoke"
         | "/admin/auth/login"
+        | "/admin/auth/login-credentials/prepare"
+        | "/admin/auth/login-credentials"
         | "/admin/auth/cancel"
         | "/admin/shutdown" => Some("POST"),
         "/admin/auth/status" | "/admin/auth/verify" => Some("GET"),
@@ -921,6 +1006,14 @@ fn dispatch_inner(
         }
     }
 
+    if state.config.desktop_limits.is_some() && request.method == "POST" && is_model_path(path) {
+        if let Err(error) = local_key_allowed(state,request).and_then(|_| origin_allowed(state, request)) {
+            return (RouteOutcome::Response(error.response_for(protocol)),admission);
+        }
+        if let Err(error)=model_dispatch.acquire_capacity(){
+            return (RouteOutcome::Response(error.response_for(protocol).closing()),admission);
+        }
+    }
     if request.method == "POST" && is_chat_path(path) {
         if let Err(error) = local_key_allowed(state, request) {
             return (RouteOutcome::Response(error.response()), admission);
@@ -1116,6 +1209,19 @@ fn admit_share(
 
 fn health_snapshot(state: &AppState) -> Value {
     let mut snapshot = state.proxy.health_snapshot();
+    if let Some(drain)=&state.desktop_drain {
+        let (active,local_queue)={
+            let counters=drain.lock().unwrap_or_else(|e|e.into_inner());
+            (counters.models,counters.capacity.queued())
+        };
+        let queued=local_queue+state.proxy.recovery.as_ref().map_or(0,|r|r.queued());
+        if let Some(limits)=state.config.desktop_limits {snapshot["desktop_limits"]=json!(limits);}
+        let (first,rate)=state.ledger.latest_performance();
+        snapshot["activity"]=json!({
+            "in_flight":active.saturating_sub(queued),"queued":queued,
+            "first_token_ms":first,"output_per_second":rate
+        });
+    }
     // `ProxyState::health_snapshot()` keeps the honest pre-watch defaults;
     // the server owns the real watch state, shared with `LoginService`.
     let watch = state.watch.snapshot();
@@ -1195,6 +1301,8 @@ fn handle_get(state: &AppState, request: &Request) -> Response {
     let path = request.path();
     match path {
         "/" | "/health" => Response::json(200, &health_snapshot(state)),
+        "/admin/desktop/capture" => handle_capture_status(state, request),
+        "/admin/desktop/capture/state" => handle_capture_state(state, request),
         "/ready" => {
             let (ready, snapshot) = state.proxy.readiness_snapshot();
             Response::json(if ready { 200 } else { 503 }, &snapshot)
@@ -1296,7 +1404,11 @@ fn handle_get(state: &AppState, request: &Request) -> Response {
                 Err(error) => error.response(),
             }
         }
-        "/admin/auth/login" | "/admin/auth/cancel" | "/admin/shutdown" => {
+        "/admin/auth/login"
+        | "/admin/auth/login-credentials/prepare"
+        | "/admin/auth/login-credentials"
+        | "/admin/auth/cancel"
+        | "/admin/shutdown" => {
             if let Err(error) = control_allowed(state, request) {
                 return error.response();
             }
@@ -1314,6 +1426,7 @@ fn handle_get(state: &AppState, request: &Request) -> Response {
             }
             GatewayError::not_implemented("local_api_surface_s1a").response()
         }
+        path if capture_request_id(path).is_some() => handle_capture_request(state, request),
         _ => GatewayError::unknown_path(path).response(),
     }
 }
@@ -1321,6 +1434,9 @@ fn handle_get(state: &AppState, request: &Request) -> Response {
 fn handle_post(state: &AppState, request: &Request) -> Response {
     let path = request.path();
     match path {
+        "/admin/desktop/capture/start" => handle_capture_start(state, request),
+        "/admin/desktop/capture/stop" => handle_capture_stop(state, request),
+        "/admin/desktop/capture/retention" => handle_capture_retention(state, request),
         DESKTOP_PORT_SWITCH_PATH => handle_desktop_port_switch(state, request),
         "/admin/share/revoke" => {
             let Some(gate) = &state.gate else {
@@ -1372,8 +1488,121 @@ fn handle_post(state: &AppState, request: &Request) -> Response {
                     return GatewayError::invalid_request("visible must be a boolean").response()
                 }
             };
+            let supplied = match (body.get("account"), body.get("password")) {
+                (None, None) => None,
+                (Some(Value::String(name)),Some(Value::String(password)))
+                    if state.config.desktop_instance && !name.trim().is_empty() && !password.is_empty() =>
+                    Some((name.trim().to_owned(), password.to_owned())),
+                _ => return GatewayError::invalid_request("invalid desktop login").response(),
+            };
             match &state.login {
-                Some(login) => Response::json(202, &login.start_explicit(visible)).closing(),
+                Some(login) => Response::json(202, &login.start_desktop_login(visible, supplied)).closing(),
+                None => GatewayError::not_implemented("login_unassembled").response(),
+            }
+        }
+        "/admin/auth/login-credentials" => {
+            if let Err(error) = control_allowed(state, request) {
+                return error.response();
+            }
+            let body = match read_json_body(
+                request,
+                BodyPolicy::Share {
+                    max_request_bytes: state.config.max_request_bytes,
+                },
+            ) {
+                Ok(body) => body.unwrap_or_default(),
+                Err(error) => return error.response(),
+            };
+            let allowed = ["sync_token", "round", "remember", "account", "password"];
+            if body.keys().any(|key| !allowed.contains(&key.as_str())) {
+                return GatewayError::invalid_request("invalid desktop login credentials").response();
+            }
+            let round = body
+                .get("round")
+                .and_then(Value::as_u64)
+                .filter(|round| *round > 0);
+            let remember = body.get("remember").and_then(Value::as_bool);
+            let sync_token = body
+                .get("sync_token")
+                .and_then(Value::as_str)
+                .filter(|token| !token.is_empty());
+            let (Some(round), Some(remember), Some(sync_token)) =
+                (round, remember, sync_token)
+            else {
+                return GatewayError::invalid_request("invalid desktop login credentials").response();
+            };
+            let remembered = if remember {
+                let account = body
+                    .get("account")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|account| !account.is_empty());
+                let password = body
+                    .get("password")
+                    .and_then(Value::as_str)
+                    .filter(|password| !password.is_empty());
+                match (account, password) {
+                    (Some(account), Some(password)) => {
+                        Some((account.to_string(), password.to_string()))
+                    }
+                    _ => {
+                        return GatewayError::invalid_request(
+                            "invalid desktop login credentials",
+                        )
+                        .response()
+                    }
+                }
+            } else {
+                if body.contains_key("account") || body.contains_key("password") {
+                    return GatewayError::invalid_request(
+                        "invalid desktop login credentials",
+                    )
+                    .response();
+                }
+                None
+            };
+            match &state.login {
+                Some(login) => match login.set_desktop_login_credentials(
+                    sync_token,
+                    round,
+                    remembered,
+                ) {
+                    Ok(payload) => Response::json(200, &payload),
+                    Err(error) => error.response(),
+                },
+                None => GatewayError::not_implemented("login_unassembled").response(),
+            }
+        }
+        "/admin/auth/login-credentials/prepare" => {
+            if let Err(error) = control_allowed(state, request) {
+                return error.response();
+            }
+            let body = match read_json_body(
+                request,
+                BodyPolicy::Share {
+                    max_request_bytes: state.config.max_request_bytes,
+                },
+            ) {
+                Ok(body) => body.unwrap_or_default(),
+                Err(error) => return error.response(),
+            };
+            let allowed = ["round", "remember"];
+            if body.keys().any(|key| !allowed.contains(&key.as_str())) {
+                return GatewayError::invalid_request("invalid desktop login credentials").response();
+            }
+            let round = body
+                .get("round")
+                .and_then(Value::as_u64)
+                .filter(|round| *round > 0);
+            let remember = body.get("remember").and_then(Value::as_bool);
+            let (Some(round), Some(remember)) = (round, remember) else {
+                return GatewayError::invalid_request("invalid desktop login credentials").response();
+            };
+            match &state.login {
+                Some(login) => match login.prepare_desktop_login_credentials(round, remember) {
+                    Ok(payload) => Response::json(200, &payload),
+                    Err(error) => error.response(),
+                },
                 None => GatewayError::not_implemented("login_unassembled").response(),
             }
         }
@@ -1381,8 +1610,30 @@ fn handle_post(state: &AppState, request: &Request) -> Response {
             if let Err(error) = control_allowed(state, request) {
                 return error.response();
             }
+            let body = match read_json_body(
+                request,
+                BodyPolicy::Share {
+                    max_request_bytes: state.config.max_request_bytes,
+                },
+            ) {
+                Ok(body) => body.unwrap_or_default(),
+                Err(error) => return error.response(),
+            };
+            if body.keys().any(|key| key != "round") {
+                return GatewayError::invalid_request("invalid desktop login round").response();
+            }
+            let round = body.get("round").and_then(Value::as_u64);
+            if body.contains_key("round") && round.is_none_or(|round| round == 0) {
+                return GatewayError::invalid_request("invalid desktop login round").response();
+            }
             match &state.login {
-                Some(login) => Response::json(200, &login.cancel()).closing(),
+                Some(login) => match round {
+                    Some(round) => match login.cancel_round(round) {
+                        Ok(payload) => Response::json(200, &payload).closing(),
+                        Err(error) => error.response(),
+                    },
+                    None => Response::json(200, &login.cancel()).closing(),
+                },
                 None => GatewayError::not_implemented("login_unassembled").response(),
             }
         }
@@ -1457,6 +1708,7 @@ fn handle_post(state: &AppState, request: &Request) -> Response {
 
 fn handle_delete(state: &AppState, request: &Request) -> Response {
     match request.path() {
+        path if capture_request_id(path).is_some() => handle_capture_delete(state, request),
         "/admin/model-context/probes" => {
             if let Err(error) = control_allowed(state, request) {
                 return error.response();
@@ -1464,6 +1716,240 @@ fn handle_delete(state: &AppState, request: &Request) -> Response {
             Response::json(200, &state.proxy.admin_state().stop_probes())
         }
         _ => GatewayError::unknown_path(request.path()).response(),
+    }
+}
+
+fn desktop_capture_method(path: &str, enabled: bool) -> Option<&'static str> {
+    if !enabled {
+        return None;
+    }
+    match path {
+        "/admin/desktop/capture" | "/admin/desktop/capture/state" => Some("GET"),
+        "/admin/desktop/capture/start"
+        | "/admin/desktop/capture/stop"
+        | "/admin/desktop/capture/retention" => Some("POST"),
+        _ if capture_request_id(path).is_some() => Some("GET, DELETE"),
+        _ => None,
+    }
+}
+
+fn capture_request_id(path: &str) -> Option<&str> {
+    path.strip_prefix("/admin/desktop/capture/requests/")
+        .filter(|id| {
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        })
+}
+
+fn capture_owner(request: &Request) -> Result<&str, GatewayError> {
+    let owner = request
+        .headers
+        .get(crate::capture::CAPTURE_INSTANCE_HEADER)
+        .ok_or_else(|| {
+            GatewayError::invalid_request("missing desktop capture instance header")
+        })?;
+    crate::capture::validate_owner(owner)
+        .map_err(|_| GatewayError::invalid_request("invalid desktop capture instance header"))?;
+    Ok(owner)
+}
+
+fn capture_error(error: String) -> GatewayError {
+    if error == "capture_not_found" {
+        GatewayError::new(404, "Capture record not found", "capture_not_found")
+    } else if error.starts_with("采集记录损坏") {
+        GatewayError::new(500, error.clone(), "capture_corrupt")
+    } else {
+        GatewayError::new(500, error, "capture_storage_error")
+    }
+}
+
+fn handle_capture_status(state: &AppState, request: &Request) -> Response {
+    let Some(store) = &state.capture else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    if let Err(error) = control_allowed(state, request) {
+        return error.response();
+    }
+    let owner = match capture_owner(request) {
+        Ok(owner) => owner,
+        Err(error) => return error.response(),
+    };
+    store.refresh_index();
+    match store.status_at(owner, crate::capture::now_ms()) {
+        Ok(status) => Response::json(200, &status.json()),
+        Err(error) => capture_error(error).response(),
+    }
+}
+
+fn handle_capture_state(state: &AppState, request: &Request) -> Response {
+    let Some(store) = &state.capture else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    if let Err(error) = control_allowed(state, request) {
+        return error.response();
+    }
+    let owner = match capture_owner(request) {
+        Ok(owner) => owner,
+        Err(error) => return error.response(),
+    };
+    match store.state_at(owner, crate::capture::now_ms()) {
+        Ok(status) => Response::json(200, &status.state_json()),
+        Err(error) => capture_error(error).response(),
+    }
+}
+
+fn handle_capture_start(state: &AppState, request: &Request) -> Response {
+    let Some(store) = &state.capture else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    if let Err(error) = control_allowed(state, request) {
+        return error.response();
+    }
+    let owner = match capture_owner(request) {
+        Ok(owner) => owner,
+        Err(error) => return error.response(),
+    };
+    let body = match read_json_body(
+        request,
+        BodyPolicy::Console {
+            max_request_bytes: crate::body::console_max_request_bytes(),
+        },
+    ) {
+        Ok(Some(body)) => body,
+        Ok(None) => {
+            return GatewayError::invalid_request("capture duration is required").response()
+        }
+        Err(error) => return error.response(),
+    };
+    let Some(minutes) = body.get("minutes").and_then(Value::as_u64) else {
+        return GatewayError::new(
+            400,
+            "capture duration must be 5, 15, 30 or 60 minutes",
+            "invalid_capture_duration",
+        )
+        .response();
+    };
+    match store.start_at(owner, minutes, crate::capture::now_ms()) {
+        Ok(status) => Response::json(200, &status.json()),
+        Err(error) => GatewayError::new(
+            400,
+            error,
+            "invalid_capture_duration",
+        )
+        .response(),
+    }
+}
+
+fn handle_capture_stop(state: &AppState, request: &Request) -> Response {
+    let Some(store) = &state.capture else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    if let Err(error) = control_allowed(state, request) {
+        return error.response();
+    }
+    let owner = match capture_owner(request) {
+        Ok(owner) => owner,
+        Err(error) => return error.response(),
+    };
+    match store.stop_at(owner, crate::capture::now_ms()) {
+        Ok(status) => Response::json(200, &status.json()),
+        Err(error) => capture_error(error).response(),
+    }
+}
+
+fn handle_capture_retention(state: &AppState, request: &Request) -> Response {
+    let Some(store) = &state.capture else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    if let Err(error) = control_allowed(state, request) {
+        return error.response();
+    }
+    let owner = match capture_owner(request) {
+        Ok(owner) => owner,
+        Err(error) => return error.response(),
+    };
+    let body = match read_json_body(
+        request,
+        BodyPolicy::Console {
+            max_request_bytes: crate::body::console_max_request_bytes(),
+        },
+    ) {
+        Ok(Some(body)) => body,
+        Ok(None) => {
+            return GatewayError::invalid_request("capture retention is required").response()
+        }
+        Err(error) => return error.response(),
+    };
+    let Some(hours) = body.get("hours").and_then(Value::as_u64) else {
+        return GatewayError::new(
+            400,
+            "capture retention must be 1-720 hours",
+            "invalid_capture_retention",
+        )
+        .response();
+    };
+    let Ok(hours) = u32::try_from(hours) else {
+        return GatewayError::new(
+            400,
+            "capture retention must be 1-720 hours",
+            "invalid_capture_retention",
+        )
+        .response();
+    };
+    match store.set_retention_at(owner, hours, crate::capture::now_ms()) {
+        Ok(status) => Response::json(200, &status.json()),
+        Err(error) => GatewayError::new(
+            400,
+            error,
+            "invalid_capture_retention",
+        )
+        .response(),
+    }
+}
+
+fn handle_capture_request(state: &AppState, request: &Request) -> Response {
+    let Some(store) = &state.capture else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    if let Err(error) = control_allowed(state, request) {
+        return error.response();
+    }
+    let owner = match capture_owner(request) {
+        Ok(owner) => owner,
+        Err(error) => return error.response(),
+    };
+    let Some(id) = capture_request_id(request.path()) else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    match store.read(owner, id, crate::capture::now_ms()) {
+        Ok(record) => Response::json(
+            200,
+            &serde_json::to_value(record)
+                .unwrap_or_else(|_| json!({"error": "capture_serialization_failed"})),
+        ),
+        Err(error) => capture_error(error).response(),
+    }
+}
+
+fn handle_capture_delete(state: &AppState, request: &Request) -> Response {
+    let Some(store) = &state.capture else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    if let Err(error) = control_allowed(state, request) {
+        return error.response();
+    }
+    let owner = match capture_owner(request) {
+        Ok(owner) => owner,
+        Err(error) => return error.response(),
+    };
+    let Some(id) = capture_request_id(request.path()) else {
+        return GatewayError::unknown_path(request.path()).response();
+    };
+    match store.delete(owner, id, crate::capture::now_ms()) {
+        Ok(deleted) => Response::json(200, &json!({"deleted": deleted, "id": id})),
+        Err(error) => capture_error(error).response(),
     }
 }
 
@@ -1551,6 +2037,9 @@ fn cors_allow_origin(state: &AppState, headers: &Headers) -> Option<String> {
 }
 
 fn local_key_allowed(state: &AppState, request: &Request) -> Result<(), GatewayError> {
+    if state.login.as_ref().is_some_and(|login|login.signed_out()) {
+        return Err(GatewayError::new(401,"请先登录 UM","um_login_required"));
+    }
     if !state.require_local_api_key {
         return Ok(());
     }
@@ -1571,7 +2060,7 @@ fn local_key_allowed(state: &AppState, request: &Request) -> Result<(), GatewayE
     Ok(())
 }
 
-fn control_allowed(state: &AppState, request: &Request) -> Result<(), GatewayError> {
+pub(crate) fn control_allowed(state: &AppState, request: &Request) -> Result<(), GatewayError> {
     if !is_local_control_request(
         request.peer_ip,
         request.headers.get("Host").unwrap_or_default(),

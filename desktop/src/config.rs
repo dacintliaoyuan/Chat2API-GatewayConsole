@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use crate::retention::RetentionConfig;
+
 pub const DEFAULT_MODEL_API_PORT: u16 = 7999;
 pub const MODEL_API_HOST: &str = "127.0.0.1";
 pub const CONFIG_VERSION: i64 = 2;
@@ -62,6 +64,7 @@ impl AutoRefresh {
 pub enum TimeRange {
     #[default]
     Today,
+    Yesterday,
     Day,
     Week,
     Month,
@@ -72,6 +75,7 @@ impl TimeRange {
     pub fn index(self) -> i32 {
         match self {
             Self::Today => 0,
+            Self::Yesterday => 5,
             Self::Day => 1,
             Self::Week => 2,
             Self::Month => 3,
@@ -85,6 +89,7 @@ impl TimeRange {
             2 => Self::Week,
             3 => Self::Month,
             4 => Self::All,
+            5 => Self::Yesterday,
             _ => Self::Today,
         }
     }
@@ -92,6 +97,7 @@ impl TimeRange {
     pub fn key(self) -> &'static str {
         match self {
             Self::Today => "today",
+            Self::Yesterday => "yesterday",
             Self::Day => "24h",
             Self::Week => "7d",
             Self::Month => "30d",
@@ -102,6 +108,7 @@ impl TimeRange {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "today" => Some(Self::Today),
+            "yesterday" => Some(Self::Yesterday),
             "24h" => Some(Self::Day),
             "7d" => Some(Self::Week),
             "30d" => Some(Self::Month),
@@ -123,6 +130,7 @@ pub enum RequestResult {
     ClientDisconnected,
     Cancelled,
     Unknown,
+    Retried,
 }
 
 impl RequestResult {
@@ -135,6 +143,7 @@ impl RequestResult {
             Self::ClientDisconnected => 4,
             Self::Cancelled => 5,
             Self::Unknown => 6,
+            Self::Retried => 7,
         }
     }
 
@@ -146,6 +155,7 @@ impl RequestResult {
             4 => Self::ClientDisconnected,
             5 => Self::Cancelled,
             6 => Self::Unknown,
+            7 => Self::Retried,
             _ => Self::All,
         }
     }
@@ -159,6 +169,7 @@ impl RequestResult {
             Self::ClientDisconnected => "client_disconnected",
             Self::Cancelled => "cancelled",
             Self::Unknown => "unknown",
+            Self::Retried => "retried",
         }
     }
 
@@ -171,6 +182,7 @@ impl RequestResult {
             "client_disconnected" => Some(Self::ClientDisconnected),
             "cancelled" => Some(Self::Cancelled),
             "unknown" => Some(Self::Unknown),
+            "retried" => Some(Self::Retried),
             _ => None,
         }
     }
@@ -442,9 +454,74 @@ impl MotionPreference {
     }
 }
 
+pub const ZOOM_LEVELS: [u16; 5] = [90, 100, 110, 125, 150];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Zoom(u16);
+impl Default for Zoom {
+    fn default() -> Self {
+        Self(100)
+    }
+}
+impl Zoom {
+    pub fn new(percent: u16) -> Option<Self> {
+        ZOOM_LEVELS.contains(&percent).then_some(Self(percent))
+    }
+    pub fn percent(self) -> u16 {
+        self.0
+    }
+    pub fn step(self, direction: i32) -> Self {
+        let index = ZOOM_LEVELS.iter().position(|&p| p == self.0).unwrap_or(1);
+        Self(ZOOM_LEVELS[(index as i32 + direction).clamp(0, 4) as usize])
+    }
+}
+
 /// Every page setting that survives a restart.
+pub const NOTICES: [(&str, &str, bool); 10] = [
+    ("enabled", "允许系统通知", true),
+    ("duo", "Duo 需要确认", true),
+    ("manual", "需要人工处理登录", true),
+    ("password", "账号密码错误", true),
+    ("gateway_failed", "网关恢复失败", true),
+    ("upstream", "上游持续不可用", true),
+    ("batch", "模型批量测试完成", true),
+    ("gateway_restored", "网关已恢复", false),
+    ("auth_restored", "自动重新登录成功", false),
+    ("request_failed", "单次请求失败", false),
+];
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotificationSettings(pub [bool; NOTICES.len()]);
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self(NOTICES.map(|(_, _, default)| default))
+    }
+}
+impl NotificationSettings {
+    pub fn allows(&self, key: &str) -> bool {
+        self.0[0]
+            && NOTICES
+                .iter()
+                .position(|entry| entry.0 == key)
+                .is_some_and(|i| self.0[i])
+    }
+    fn json(&self) -> Value {
+        Value::Object(
+            NOTICES
+                .iter()
+                .enumerate()
+                .map(|(i, (key, _, _))| (key.to_string(), Value::Bool(self.0[i])))
+                .collect(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Settings {
+    pub gateway_limits: um_gateway::config::DesktopLimits,
+    pub disable_recovery: bool,
+    pub notifications: NotificationSettings,
+    pub compact: bool,
+    pub zoom: Zoom,
     pub auto_refresh: AutoRefresh,
     pub usage_range: TimeRange,
     pub request_range: TimeRange,
@@ -465,8 +542,7 @@ pub struct Settings {
     /// `<instance_dir>/exports/usage.csv`.
     pub export_dir: Option<PathBuf>,
     /// The request page's manual chart disclosure choice. `None` means no
-    /// explicit choice yet, so the window follows its viewport height and the
-    /// failure filter.
+    /// explicit choice yet. The request chart starts expanded.
     pub request_chart_collapsed: Option<bool>,
 }
 
@@ -530,8 +606,10 @@ impl AccentMode {
 pub struct DesktopConfig {
     pub model_api_port: u16,
     pub intro_dismissed: bool,
+    pub tray_hint_seen: bool,
     pub theme: ThemeMode,
     pub settings: Settings,
+    pub retention: RetentionConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -544,13 +622,23 @@ pub enum LoadOutcome {
     Invalid(String),
 }
 
+impl DesktopConfig {
+    /// Called only after the user has successfully hidden the main window.
+    pub fn take_tray_hint(&mut self) -> bool {
+        !std::mem::replace(&mut self.tray_hint_seen, true)
+            && self.settings.notifications.allows("enabled")
+    }
+}
+
 impl Default for DesktopConfig {
     fn default() -> Self {
         Self {
             model_api_port: DEFAULT_MODEL_API_PORT,
             intro_dismissed: false,
+            tray_hint_seen: false,
             theme: ThemeMode::System,
             settings: Settings::default(),
+            retention: RetentionConfig::default(),
         }
     }
 }
@@ -622,21 +710,112 @@ pub fn parse_config_with_warnings(text: &str) -> Result<(DesktopConfig, Vec<Stri
         _ => ThemeMode::System,
     };
     let (settings, warnings) = parse_settings(&body);
+    let (retention, retention_warnings) = parse_retention(&body, RetentionConfig::default());
+    let mut warnings = warnings;
+    warnings.extend(retention_warnings);
     Ok((
         DesktopConfig {
             model_api_port: port as u16,
             intro_dismissed,
+            tray_hint_seen: body
+                .get("tray_hint_seen")
+                .map(|v| {
+                    v.as_bool()
+                        .ok_or_else(|| "配置 tray_hint_seen 不是布尔值".to_string())
+                })
+                .transpose()?
+                .unwrap_or(false),
             theme,
             settings,
+            retention,
         },
         warnings,
     ))
+}
+
+pub(crate) fn retention_values(retention: &RetentionConfig) -> Value {
+    serde_json::json!({
+                "usage_ledger_days": retention.usage_ledger_days,
+                "request_metadata_days": retention.request_metadata_days,
+                "model_test_history_days": retention.model_test_history_days,
+                "runtime_log_days": retention.runtime_log_days,
+                "login_round_days": retention.login_round_days,
+                "content_capture_hours": retention.content_capture_hours,
+    })
+}
+
+pub(crate) fn parse_retention(
+    body: &Value,
+    mut retention: RetentionConfig,
+) -> (RetentionConfig, Vec<String>) {
+    let mut warnings = Vec::new();
+    let Some(values) = body.get("retention") else {
+        return (retention, warnings);
+    };
+    if !values.is_object() {
+        warnings.push("配置 retention 无效（需要对象），已使用默认值".to_string());
+        return (retention, warnings);
+    }
+    let mut days = |field: &str, target: &mut Option<u32>| {
+        let Some(value) = values.get(field) else {
+            return;
+        };
+        if value.is_null() {
+            *target = None;
+            return;
+        }
+        match value.as_u64().and_then(|value| u32::try_from(value).ok()) {
+            Some(value) if RetentionConfig::is_valid_days(value) => *target = Some(value),
+            _ => warnings.push(invalid_setting(field, "null 或 1-3650", "长期保留")),
+        }
+    };
+    days("usage_ledger_days", &mut retention.usage_ledger_days);
+    days(
+        "request_metadata_days",
+        &mut retention.request_metadata_days,
+    );
+    days(
+        "model_test_history_days",
+        &mut retention.model_test_history_days,
+    );
+    days("runtime_log_days", &mut retention.runtime_log_days);
+    days("login_round_days", &mut retention.login_round_days);
+    if let Some(value) = values.get("content_capture_hours") {
+        match value.as_u64().and_then(|value| u32::try_from(value).ok()) {
+            Some(value) if RetentionConfig::is_valid_capture_hours(value) => {
+                retention.content_capture_hours = value
+            }
+            _ => warnings.push(invalid_setting("content_capture_hours", "1-720", "24 小时")),
+        }
+    }
+    (retention, warnings)
 }
 
 fn parse_settings(body: &Value) -> (Settings, Vec<String>) {
     let mut settings = Settings::default();
     let mut warnings = Vec::new();
 
+    if let Some(value) = body.get("compact") {
+        if let Some(v) = value.as_bool() {
+            settings.compact = v;
+        } else {
+            warnings.push(invalid_setting("compact", "布尔值", "标准"));
+        }
+    }
+    if let Some(value) = body.get("zoom_percent") {
+        match value
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .and_then(Zoom::new)
+        {
+            Some(v) => settings.zoom = v,
+            None => warnings.push(invalid_setting(
+                "zoom_percent",
+                "90、100、110、125、150",
+                "100%",
+            )),
+        }
+    }
     if let Some(value) = body.get("auto_refresh") {
         match value
             .as_i64()
@@ -741,6 +920,32 @@ fn parse_settings(body: &Value) -> (Settings, Vec<String>) {
             None => warnings.push(invalid_setting("accent", "unified 或 system", "unified")),
         }
     }
+    if let Some(raw) = body.get("gateway_limits") {
+        match serde_json::from_value::<um_gateway::config::DesktopLimits>(raw.clone()) {
+            Ok(limits) if limits.validate().is_ok() => settings.gateway_limits = limits,
+            _ => warnings.push("gateway_limits 参数无效，已使用默认值".into()),
+        }
+    }
+    if let Some(raw) = body.get("auto_recovery") {
+        match raw.as_bool() {
+            Some(v) => settings.disable_recovery = !v,
+            None => warnings.push("auto_recovery 必须为布尔值".into()),
+        }
+    }
+    if let Some(values) = body.get("notifications") {
+        if !values.is_object() {
+            warnings.push("通知设置无效，已用默认值".into());
+        }
+        for (index, (key, _, _)) in NOTICES.iter().enumerate() {
+            if let Some(value) = values.get(*key) {
+                if let Some(enabled) = value.as_bool() {
+                    settings.notifications.0[index] = enabled;
+                } else {
+                    warnings.push(format!("通知选项 {key} 无效，已用默认值"));
+                }
+            }
+        }
+    }
     if let Some(value) = body.get("launch_at_login") {
         match value.as_bool() {
             Some(parsed) => settings.launch_at_login = parsed,
@@ -763,7 +968,7 @@ fn parse_settings(body: &Value) -> (Settings, Vec<String>) {
             None => warnings.push(invalid_setting(
                 "request_chart_collapsed",
                 "布尔值",
-                "跟随窗口高度",
+                "默认展开",
             )),
         }
     }
@@ -797,12 +1002,28 @@ pub fn load_from_with_warnings(path: &Path) -> (LoadOutcome, Vec<String>) {
     }
 }
 
+/// 保留无法读取或只能部分恢复的原始配置，避免下一次普通操作把默认值写回原件。
+pub fn write_blocker(path: &Path) -> Option<String> {
+    let (outcome, warnings) = load_from_with_warnings(path);
+    let reason = match outcome {
+        LoadOutcome::Invalid(reason) => reason,
+        LoadOutcome::Loaded(_) if !warnings.is_empty() => warnings.join("。"),
+        _ => return None,
+    };
+    Some(format!(
+        "配置不可用，未覆盖原文件。请检查 {} 后重启。{reason}",
+        path.display()
+    ))
+}
+
 /// Writes the settings atomically and reduces the file ACL to the current user.
 ///
 /// The temp file is hardened before the rename so the final path never exists with
 /// the inherited profile ACL. A failed hardening removes the temp file and reports
 /// the error instead of leaving a half-protected config behind.
 pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
+    config.settings.gateway_limits.validate()?;
+    config.retention.validate()?;
     if config.model_api_port == 0 {
         return Err("端口必须在 1-65535".to_string());
     }
@@ -815,8 +1036,11 @@ pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
         "version": CONFIG_VERSION,
         "model_api_port": config.model_api_port,
         "intro_dismissed": config.intro_dismissed,
+        "tray_hint_seen": config.tray_hint_seen,
         "theme": config.theme.key(),
         "auto_refresh": settings.auto_refresh.seconds(),
+        "compact":settings.compact,
+        "zoom_percent":settings.zoom.percent(),
         "usage_range": settings.usage_range.key(),
         "request_range": settings.request_range.key(),
         "request_result": settings.request_result.key(),
@@ -828,29 +1052,35 @@ pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
         "reduced_motion": settings.reduced_motion.key(),
         "reduce_transparency": settings.reduce_transparency,
         "accent": settings.accent.key(),
+        "notifications":settings.notifications.json(),
+        "gateway_limits":settings.gateway_limits,
+        "auto_recovery":!settings.disable_recovery,
         "launch_at_login": settings.launch_at_login,
+        "retention": retention_values(&config.retention),
     });
     if let Some(dir) = &settings.export_dir {
         body["export_dir"] = json!(dir.to_string_lossy());
     }
-    // An absent key means the window still follows its height; writing false
-    // would turn an auto default into a manual choice.
+    // Preserve the distinction between the default and a manual expansion.
     if let Some(collapsed) = settings.request_chart_collapsed {
         body["request_chart_collapsed"] = json!(collapsed);
     }
     let text =
         serde_json::to_string_pretty(&body).map_err(|error| format!("序列化配置失败：{error}"))?;
-    let temp = parent.join(format!(".desktop.json.{}.tmp", std::process::id()));
-    std::fs::write(&temp, format!("{text}\n"))
+    use std::io::Write;
+    if let Some(reason) = write_blocker(path) {
+        return Err(reason);
+    }
+    let mut temp = tempfile::Builder::new()
+        .prefix(".desktop-")
+        .tempfile_in(parent)
+        .map_err(|error| format!("创建临时配置失败：{error}"))?;
+    harden_private_file(temp.path())?;
+    writeln!(temp, "{text}")
+        .and_then(|_| temp.as_file().sync_all())
         .map_err(|error| format!("写入临时配置失败：{error}"))?;
-    if let Err(error) = harden_private_file(&temp) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(error);
-    }
-    if let Err(error) = std::fs::rename(&temp, path) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(format!("替换配置文件失败：{error}"));
-    }
+    temp.persist(path)
+        .map_err(|error| format!("替换配置文件失败：{}", error.error))?;
     Ok(())
 }
 
@@ -929,13 +1159,18 @@ pub fn apply_export_dir(
     persist(path, config, "导出目录已更新")
 }
 
+pub(crate) fn export_directory(config: &DesktopConfig, instance_dir: &Path) -> PathBuf {
+    config
+        .settings
+        .export_dir
+        .clone()
+        .unwrap_or_else(|| instance_dir.join("exports"))
+}
+
 /// The CSV export path: the configured directory, or
 /// `<instance_dir>/exports/usage.csv`.
 pub fn usage_export_path(config: &DesktopConfig, instance_dir: &Path) -> PathBuf {
-    match &config.settings.export_dir {
-        Some(dir) => dir.join("usage.csv"),
-        None => instance_dir.join("exports").join("usage.csv"),
-    }
+    export_directory(config, instance_dir).join("usage.csv")
 }
 
 fn persist(path: Option<&Path>, config: &DesktopConfig, applied: &str) -> Result<(), String> {

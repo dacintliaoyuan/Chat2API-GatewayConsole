@@ -1,35 +1,56 @@
 # 桌面 App 构建、预览与安全重启
 
-`desktop/` 是独立的 GPUI Kit crate（`um-desktop`），它不随 `rust/` workspace 构建，也不由 8000/8001 启动器拉起。本文只写本机 UI 迭代和重启的安全边界。
+`desktop/` 是独立的 GPUI Kit crate，二进制名为 `um-desktop`。从仓库根运行下面的命令。8000 和 8001 由其他启动器管理，桌面预览不操作它们。
 
-## 迭代顺序
+## 窗口测试与构建
 
-1. **只改 UI 时用 GPUI 窗口测试**：`desktop/tests/gpui_shell.rs` 用 `#[gpui_kit::test]` 的 headless 窗口检查六页导航、侧栏收起、窄窗与主题；不要停真实 App，也不要动 8000/8001。夹具的合成数据必须按产品实际格式生成（千分位/亿、本页口径），否则评审会把夹具文案当成产品缺陷。
-2. **要真实 App 截图时用 smoke**：`python output/desktop-sse-smoke.py` 用隔离的 `LOCALAPPDATA` 和随机端口启动 App，结束时只停本轮启动的 App 和它的子网关。本机实机验收用 `output/spec168-acceptance/launch.ps1` 与 `ui.ps1`（隔离 7998、假网关、截图与测量，均不入库）；结果见 [docs/acceptance/168-windows.md](../acceptance/168-windows.md)。
-3. **要重建 `desktop/target/debug` 时用独立 target**：
+- 调整 UI 时先跑 `bash scripts/check-desktop.sh --test gpui_shell`。无头窗口覆盖六页导航、侧栏、窄窗、缩放和主题。夹具按页面实际的时间、千分位和统计范围生成数据。复制操作只访问内存剪贴板。
+- [桌面测试入口](../../desktop/README.md#实机验收)按程序核对矩阵和平台用例。`bash scripts/check.sh --desktop` 和 `--full` 使用独立的 `desktop/target/test`，限制编译并行度为 2 并关闭增量编译，避开本机出现过的链接内存不足和编译器崩溃。
+- Windows 会锁住正在运行的二进制。构建预览时使用单独的 target，保留已有实例。直接打开普通构建会读取个人配置，隔离演练请使用下方脚本。
 
-   ```bash
-   CARGO_TARGET_DIR=desktop/target/preview cargo build --manifest-path desktop/Cargo.toml
-   desktop/target/preview/debug/um-desktop.exe
-   ```
+## 原生窗口与托盘
 
-   运行中的 `desktop/target/debug/um-desktop.exe` 会被 Windows 锁住；独立 target 不碰它，因此不需要停 App。
+需要有通知区的交互式 Windows 桌面、PowerShell 7、Python 3.11 以上和 Rust。使用独立 PowerShell 会话，先确认没有其他桌面实例或正在执行的端口测试。脚本发现冲突会停止，保留现有进程。执行期间会显示窗口和通知区菜单。
 
-4. **桌面测试用 `scripts/check-desktop.sh`**，单独构建到 `desktop/target/test`。脚本将编译并行度限制为 2 并关闭增量编译，避免本机触发 `link.exe` 1102 与 rustc ICE。`scripts/check.sh --desktop` 和 `--full` 都走这个脚本。
+```powershell
+$ErrorActionPreference = 'Stop'
+$env:CARGO_INCREMENTAL = '0'
+$env:CARGO_PROFILE_DEV_DEBUG = '0'
+$target = Join-Path $PWD 'tmp/desktop-178/cargo'
+cargo build --locked -j 2 --manifest-path desktop/Cargo.toml --bin um-desktop --target-dir $target
+if ($LASTEXITCODE) { throw '桌面构建失败' }
+cargo build --locked -j 2 --manifest-path rust/Cargo.toml -p um-gateway --bin um-gateway-candidate --target-dir $target
+if ($LASTEXITCODE) { throw '网关构建失败' }
+$gateway = Join-Path $target 'debug/um-gateway-candidate.exe'
+python -X utf8 scripts/check_desktop_native.py --app "$target/debug/um-desktop.exe" --gateway $gateway
+if ($LASTEXITCODE) { throw '普通构建验收失败' }
+```
+
+[启动脚本](../../scripts/check_desktop_native.py)在 `tmp/desktop-native/run-*` 内创建独立的本地数据、漫游数据和合成账号资料。脚本先启动本轮 7998 网关，连接随机端口上的回环上游，再打开 App。[窗口检查](../../scripts/desktop_tray_probe.ps1)等待首段流式响应后，核对关闭按钮的原生命中、原生关闭、托盘恢复和普通点击。窗口隐藏后只移除本实例的图标，等待它重新注册，恢复原窗口后再放行末段和结束标志，最后从托盘退出。
+
+### 模拟托盘持续不可用
+
+在普通构建通过后，用同一会话和相同版本的网关再跑一轮。先确认当前检出版本，下面的[副本构建脚本](../../scripts/build_desktop_tray_fixture.py)只取已提交的 `HEAD`，未提交的改动不在内。
+
+```powershell
+$build = python -X utf8 scripts/build_desktop_tray_fixture.py --target-dir $target
+if ($LASTEXITCODE) { throw '故障副本构建失败' }
+$fixture = $build | ConvertFrom-Json
+if ($fixture.head -ne (git rev-parse HEAD) -or (Get-FileHash -LiteralPath $fixture.app).Hash -ne $fixture.sha256) {
+    throw '故障副本与本次构建不符'
+}
+python -X utf8 scripts/check_desktop_native.py --fault-copy --app $fixture.app --gateway $gateway
+if ($LASTEXITCODE) { throw '故障副本验收失败' }
+```
+
+脚本在 `tmp/desktop-native/fixture-*` 单独解出源码，记录版本和文件哈希，生成独立的 `tray-fallback-fixture.exe`。仅此副本会在本轮 `Local/fixture-no-shell` 存在时报告托盘注册失败。`--fault-copy` 检查原窗口退回任务栏并能还原，然后撤销模拟故障并核对图标恢复。普通构建没有此开关。两轮分别核对 `evidence.json` 的 `kind`、哈希、进程号、流式结果、`passed`。在 `window.json` 中核对原窗口恢复和关闭命中，在 `quit.json` 中核对菜单高亮路径及退出命令。临时文件与截图留在本机。
 
 ## 安全停止
 
-App 的 7999 网关是 App 的子进程；生产 8000 入口是另一个进程，只是共用 `um-gateway-candidate.exe` 这个名字。停止时必须同时匹配：
-
-- 父 PID 是本轮 App 的 PID；
-- 可执行文件路径是本轮启动的 `um-gateway-candidate.exe`；
-- 进程创建时间不早于本轮 App 的启动时间。
-
-`output/desktop-sse-smoke.py` 的 `stop_round_processes` 是模板：它先记录 App PID 和启动时间，再按上述三项筛选子网关，最后只终止这些进程。不要写 `Get-Process um-gateway-candidate | Stop-Process`、`Stop-Process -Name um-gateway-candidate` 或 `taskkill /IM um-gateway-candidate.exe`：这些会误伤 8000。
+- 上述验收由同一启动器创建网关和 App。检查父进程、路径、启动时间、7998 监听和窗口归属。退出异常时只用创建进程时保留的句柄清理本轮实例。
+- 普通 App 自行拉起的网关应同时匹配 App 父 PID、本轮二进制路径和启动时间。已接入的外部网关不能按子进程处理。优先通过托盘「退出并停止网关」正常退出。
+- 生产 8000 入口与测试网关共用进程名。禁止按进程名批量停止。
 
 ## 动效与视觉核对
 
-- 静态截图：`output/capture-screen.ps1`。
-- 动效：`output/record-screen.ps1 -Seconds 4` 录 4 秒，再切页/分段/侧栏；Read 工具可直接看视频。
-- Magpie 参考界面在本机 App 里；不要把它的截图提交到仓库（含账号与项目数据）。需要对比时在本机看，或用 `output/record-screen.ps1` 重新录。
-- 设计评审用 `impeccable` 的 `critique`；`impeccable detect` 只覆盖 web，GPUI 界面以窗口截图和 `desktop/tests/gpui_shell.rs` 为准。
+用隔离窗口的截图检查窄窗、焦点和主题。录制翻页与侧栏收起过程检查动效。涉及本机账号或项目的参考画面只在本地查看。设计评审可用 `impeccable` 的 `critique`，`impeccable detect` 只覆盖 Web。历史测量见 [#168 验收](../acceptance/168-windows.md)和[图标与托盘验收](../acceptance/desktop-icons-tray-windows.md)。

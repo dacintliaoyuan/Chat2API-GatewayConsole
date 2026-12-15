@@ -60,8 +60,9 @@ fn claim(name: &str) -> Result<InstanceGuard, InstanceError> {
         .chain(std::iter::once(0))
         .collect();
     unsafe {
-        let handle = CreateMutexW(None, true, PCWSTR(wide.as_ptr()))
-            .map_err(|error| InstanceError::Unsupported(format!("创建单实例互斥量失败：{error}")))?;
+        let handle = CreateMutexW(None, true, PCWSTR(wide.as_ptr())).map_err(|error| {
+            InstanceError::Unsupported(format!("创建单实例互斥量失败：{error}"))
+        })?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(handle);
             return Err(InstanceError::AlreadyRunning { activated: false });
@@ -113,6 +114,26 @@ impl ExistingWindow for Win32Window {
             .chain(std::iter::once(0))
             .collect();
         unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                FindWindowExW, PostMessageW, HWND_MESSAGE, WM_APP,
+            };
+            if let Ok(tray) = FindWindowExW(
+                Some(HWND_MESSAGE),
+                None,
+                windows::core::w!("UmDesktopTrayWnd"),
+                windows::core::w!("um-desktop-tray"),
+            ) {
+                if PostMessageW(
+                    Some(tray),
+                    WM_APP + 2,
+                    Default::default(),
+                    Default::default(),
+                )
+                .is_ok()
+                {
+                    return true;
+                }
+            }
             let Ok(hwnd) = FindWindowW(None, PCWSTR(wide.as_ptr())) else {
                 return false;
             };
@@ -129,3 +150,22 @@ impl ExistingWindow for Win32Window {
 #[cfg(not(windows))]
 #[derive(Debug)]
 pub struct InstanceGuard;
+
+/// 只操作当前 GPUI 窗口。其他程序也可能使用相同的 Windows 窗口类。
+#[cfg(windows)]
+pub(crate) fn native_handle(window: &gpui_kit::Window) -> Option<windows::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
+    else {
+        return None;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut std::ffi::c_void);
+    let mut owner = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut owner));
+    }
+    (owner == std::process::id()).then_some(hwnd)
+}

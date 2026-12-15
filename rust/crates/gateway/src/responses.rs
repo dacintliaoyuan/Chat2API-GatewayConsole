@@ -1147,12 +1147,13 @@ pub(crate) fn handle_responses_with_dispatch(
             .or_insert_with(|| json!({"include_usage": true}));
     }
     let started_at = Instant::now();
-    let deadline = started_at + state.config.request_total;
+    let deadline = dispatch.deadline(started_at);
     let origin = request
         .headers
         .get("Origin")
         .filter(|origin| state.config.allowed_origins.contains(*origin))
         .map(str::to_string);
+    dispatch.track_usage(&model, client_stream, "responses", "daily", started_at);
     let context = ResponsesContext {
         state,
         dispatch,
@@ -1206,7 +1207,8 @@ fn handle_via_messages(
         messages_body.insert("stream".to_string(), Value::Bool(true));
     }
     let started_at = Instant::now();
-    let deadline = started_at + state.config.request_total;
+    let deadline = dispatch.deadline(started_at);
+    dispatch.track_usage(&model, client_stream, "responses", "daily", started_at);
     let context = ResponsesContext {
         state,
         dispatch,
@@ -1246,7 +1248,7 @@ fn record_usage_with_first_token(
     output_estimate: u64,
     first_token_ms: Option<u64>,
 ) {
-    context.state.ledger.record(UsageRecord {
+    context.dispatch.record_usage(UsageRecord {
         model: context.model,
         stream: context.client_stream,
         started_at: context.started_at,
@@ -1396,6 +1398,7 @@ fn forward_json_inner(
         if status != 200 {
             match reauth::handle_non_success(
                 context.state,
+                context.dispatch,
                 &mut retry_state,
                 &mut last,
                 response,
@@ -1580,6 +1583,7 @@ fn forward_aggregate_inner(
         if status != 200 {
             match reauth::handle_non_success(
                 context.state,
+                context.dispatch,
                 &mut retry_state,
                 &mut last,
                 response,
@@ -1906,6 +1910,7 @@ fn forward_stream_with_inner(
         if status != 200 {
             match reauth::handle_non_success(
                 context.state,
+                context.dispatch,
                 &mut retry_state,
                 &mut last,
                 response,
@@ -1948,12 +1953,7 @@ fn forward_stream_with_inner(
         let watcher = ClientWatcher::start(stream);
         let reader = StreamReader::start(response.body);
         let mut state = ResponsesStreamState::new(created_event.clone());
-        let first_byte_deadline = Instant::now()
-            + context
-                .state
-                .config
-                .first_byte_timeout
-                .min(context.deadline.saturating_duration_since(Instant::now()));
+        let first_byte_deadline = context.dispatch.first_deadline(context.deadline);
         loop {
             if watcher.as_ref().is_some_and(ClientWatcher::disconnected) {
                 state.status = "client_disconnected".to_string();
@@ -2112,7 +2112,9 @@ fn forward_stream_with_inner(
                 context.http_request_id,
                 &failure,
             );
-            let _ = write_sse_event(stream, "response.failed", &payload);
+            if write_sse_event(stream, "response.failed", &payload).is_err() {
+                context.dispatch.capture_write_failed();
+            }
             state.failure_written = true;
         }
         record_stream_usage(
@@ -2282,8 +2284,10 @@ fn handle_responses_stream_event(
     if state.committed {
         if write_chunk(stream, &event).is_err() {
             state.status = "client_disconnected".to_string();
+            context.dispatch.capture_write_failed();
             return false;
         }
+        context.dispatch.capture_stream_event(&event);
         if has_output {
             state.output.observe(context.started_at);
         }
@@ -2305,8 +2309,10 @@ fn handle_responses_stream_event(
         }
         if write_chunk(stream, &event).is_err() {
             state.status = "client_disconnected".to_string();
+            context.dispatch.capture_write_failed();
             return false;
         }
+        context.dispatch.capture_stream_event(&event);
         if has_output {
             state.output.observe(context.started_at);
         }
@@ -2348,12 +2354,15 @@ fn commit_responses_stream(
         headers.push(("Access-Control-Allow-Origin".to_string(), origin.clone()));
     }
     if write_response_head(stream, 200, &headers).is_err() {
+        context.dispatch.capture_write_failed();
         return false;
     }
     let prelude = std::mem::take(&mut state.prelude);
     if write_chunk(stream, &prelude).is_err() {
+        context.dispatch.capture_write_failed();
         return false;
     }
+    context.dispatch.capture_stream_event(&prelude);
     if record_first_token {
         crate::ledger::mark_first_token(context.started_at, &mut state.first_token_ms);
     }

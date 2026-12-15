@@ -5,9 +5,10 @@ use std::path::Path;
 use chrono::DateTime;
 use serde_json::{json, Value};
 use um_desktop::usage::{
-    export_requests_csv, export_usage_csv, keep_previous_on_failure, read_request_logs,
-    read_requests, read_usage, request_detail, Coverage, Range, RequestFilters, RequestNav,
-    RequestReadOutcome, RequestSummary,
+    export_request_rows_with_cancel, export_requests_csv, export_requests_csv_with_cancel,
+    export_usage_csv, keep_previous_on_failure, read_request_logs, read_requests, read_usage,
+    request_detail, write_export_with_cancel, Coverage, ExportCancel, ExportError, Range,
+    RequestFilters, RequestNav, RequestReadOutcome, RequestSummary,
 };
 
 const REQUEST: &str = "f314e7d8c7526367baec95ac155b6406";
@@ -157,6 +158,68 @@ fn missing_empty_partial_and_unreadable_ledgers_are_distinct() {
 }
 
 #[test]
+fn interrupted_without_usage_is_not_a_zero_speed_sample() {
+    let dir = common::TempDir::new("interrupted-no-speed");
+    let path = dir.path().join("usage.jsonl");
+    let at = "2026-12-15T10:20:00+08:00";
+    let now = time("2026-12-15T12:00:00+08:00");
+    let mut interrupted = failed_row(at, "lotus-chat", REQUEST);
+    interrupted["status"] = json!("cancelled");
+    interrupted["stream"] = json!(true);
+    interrupted["request_source"] = json!("daily");
+    interrupted["estimated"] = json!(true);
+    interrupted["duration_ms"] = json!(17_066);
+    write_rows(&path, &[interrupted.clone()]);
+    let read = || read_requests(&path, Range::Today, None, 0, "", None, now);
+    let page = read();
+    assert_eq!(page.summary.request_total, "1");
+    assert_eq!(page.rows[0].result, "已取消");
+    assert_eq!(page.rows[0].duration_ms, Some(17_066));
+    assert_eq!(page.summary.cards()[4].value, "—");
+    assert_eq!(page.model_speeds[0].speed, "—");
+    assert_eq!(page.chart.points[10].speed_count, None);
+    assert_eq!(page.rows[0].speed_raw, None);
+    assert!(request_detail(&page.rows[0], None)
+        .body
+        .contains("速度  不可用"));
+
+    // 合计仅使用有输出读数的样本，取消行仍属于所选范围。
+    let mut valid = ledger_row(at, "ok", "lotus-chat", true, "chat", 80, 18, OTHER_REQUEST);
+    valid["duration_ms"] = json!(1000);
+    write_rows(&path, &[interrupted, valid.clone()]);
+    let mixed = read();
+    assert_eq!(mixed.summary.request_total, "2");
+    assert_eq!(mixed.summary.speed, "约 18.0");
+    assert_eq!(mixed.model_speeds[0].speed, "约 18.0");
+    assert_eq!(mixed.chart.points[10].speed_count, Some(18.0));
+
+    // 明确报告输出零个 Token 时，零速是真实读数。
+    valid["output_tokens"] = json!(0);
+    valid["total_tokens"] = json!(80);
+    write_rows(&path, &[valid]);
+    let zero = read();
+    assert_eq!(zero.summary.speed, "0.0");
+    assert_eq!(zero.rows[0].speed_raw, Some(0));
+    assert_eq!(zero.model_speeds[0].speed, "0.0");
+    assert_eq!(zero.chart.points[10].speed_count, Some(0.0));
+}
+
+#[test]
+fn fractional_first_token_averages_remain_visible_in_totals_and_per_model() {
+    let tmp = common::TempDir::new("fractional-first-token");
+    let path = tmp.path().join("usage.jsonl");
+    let now = "2026-11-20T12:00:00+08:00";
+    let mut a = ledger_row(now, "ok", "alpha", true, "chat", 3, 7, REQUEST);
+    let mut b = ledger_row(now, "ok", "alpha", true, "chat", 3, 7, OTHER_REQUEST);
+    a["first_token_ms"] = json!(130);
+    b["first_token_ms"] = json!(131);
+    write_rows(&path, &[a, b]);
+    let page = read_requests(&path, Range::Today, None, 0, "", None, time(now));
+    assert_eq!(page.summary.first_token, "130.5 ms");
+    assert_eq!(page.model_speeds[0].first_token, "130.5 ms");
+}
+
+#[test]
 fn request_page_keeps_summary_model_speeds_chart_and_first_token_across_the_page() {
     let tmp = common::TempDir::new("usage-analytics");
     let ledger = tmp.path().join("usage.jsonl");
@@ -221,6 +284,7 @@ fn request_page_keeps_summary_model_speeds_chart_and_first_token_across_the_page
 
 fn request_filters(range: Range) -> RequestFilters {
     RequestFilters {
+        source: Default::default(),
         range,
         model: String::new(),
         result: 0,
@@ -239,6 +303,43 @@ fn request_page_with_cursor(cursor: Option<&str>) -> um_desktop::usage::RequestP
         chart: Default::default(),
         models: Vec::new(),
     }
+}
+
+#[test]
+fn only_a_successfully_applied_filter_can_be_exported() {
+    let mut nav = RequestNav::default();
+    let first = nav.query(request_filters(Range::Today), 1000);
+    nav.finish(&first, request_page_with_cursor(Some("more")))
+        .unwrap();
+    assert_eq!(
+        nav.export_snapshot(),
+        Some((request_filters(Range::Today), 1000))
+    );
+    let append = nav.append().unwrap();
+    nav.defer_query();
+    assert!(
+        nav.export_snapshot().is_none(),
+        "输入暂未提交时不能导出旧列表"
+    );
+    let next = nav.query(request_filters(Range::Week), 2000);
+    assert!(nav
+        .finish(&append, request_page_with_cursor(None))
+        .is_none());
+    assert!(nav.export_snapshot().is_none(), "旧追加返回不应开启导出");
+    let mut failed = request_page_with_cursor(None);
+    failed.coverage = Coverage::Unavailable;
+    nav.finish(&next, failed).unwrap();
+    assert!(
+        nav.export_snapshot().is_none(),
+        "新筛选读取失败时保留旧表但不能导出"
+    );
+    let retry = nav.retry().unwrap();
+    assert!(nav.export_snapshot().is_none());
+    nav.finish(&retry, request_page_with_cursor(None)).unwrap();
+    assert_eq!(
+        nav.export_snapshot(),
+        Some((request_filters(Range::Week), 2000))
+    );
 }
 
 #[test]
@@ -601,7 +702,8 @@ fn range_indices_match_the_segmented_control_order() {
     assert_eq!(Range::from_index(2), Range::Week);
     assert_eq!(Range::from_index(3), Range::Month);
     assert_eq!(Range::from_index(4), Range::All);
-    assert_eq!(Range::from_index(5), Range::Today);
+    assert_eq!(Range::from_index(5), Range::Yesterday);
+    assert_eq!(Range::from_index(6), Range::Today);
 }
 
 #[test]
@@ -918,6 +1020,61 @@ fn exporting_usage_writes_csv_and_refuses_empty_or_unreadable_ledgers() {
 }
 
 #[test]
+fn usage_export_preserves_an_existing_file_and_reports_the_actual_path() {
+    let tmp = common::TempDir::new("usage-export-existing");
+    let ledger = tmp.path().join("usage.jsonl");
+    let now = time("2026-11-23T19:00:00+08:00");
+    write_rows(
+        &ledger,
+        &[row("2026-11-23T09:00:00+08:00", "ok", 1000, 200)],
+    );
+    let out = tmp.path().join("exports").join("usage.csv");
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    std::fs::write(&out, "existing export\n").unwrap();
+
+    let message = export_usage_csv(&ledger, Range::Today, now, &out).expect("export usage");
+    let actual = tmp.path().join("exports").join("usage-1.csv");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "existing export\n");
+    assert!(
+        std::fs::read_to_string(&actual)
+            .unwrap()
+            .contains("09:00,1200,1"),
+        "the new export must be written to the collision-free path"
+    );
+    assert!(
+        message.contains(&actual.display().to_string()),
+        "the success message must report the actual path: {message}"
+    );
+}
+
+#[test]
+fn cancelled_export_publishes_no_file_and_leaves_existing_exports_untouched() {
+    let tmp = common::TempDir::new("usage-export-cancel");
+    let out = tmp.path().join("logs.txt");
+    std::fs::write(&out, "existing export\n").unwrap();
+    let cancel = ExportCancel::new();
+    cancel.cancel();
+
+    let result = write_export_with_cancel(&out, b"new export\n", &cancel);
+    assert_eq!(result, Err(ExportError::Cancelled));
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "existing export\n");
+    assert!(
+        !tmp.path().join("logs-1.txt").exists(),
+        "cancellation before commit must not publish a partial or alternate file"
+    );
+    assert!(
+        std::fs::read_dir(tmp.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".um-export-")
+        }),
+        "cancellation must clean up the private staging file"
+    );
+}
+
+#[test]
 fn exporting_requests_writes_the_displayed_rows_and_refuses_an_empty_list() {
     let tmp = common::TempDir::new("requests-export");
     let ledger = tmp.path().join("usage.jsonl");
@@ -938,6 +1095,39 @@ fn exporting_requests_writes_the_displayed_rows_and_refuses_an_empty_list() {
     );
     assert!(csv.contains(REQUEST), "{csv}");
     assert!(export_requests_csv(&[], &out).is_err());
+}
+
+#[test]
+fn cancelled_request_export_returns_no_rows_and_preserves_existing_file() {
+    let tmp = common::TempDir::new("requests-export-cancel");
+    let ledger = tmp.path().join("usage.jsonl");
+    let now = time("2026-11-23T19:00:00+08:00");
+    write_rows(
+        &ledger,
+        &[row("2026-11-23T09:00:00+08:00", "ok", 1000, 200)],
+    );
+    let page = read_requests(&ledger, Range::Today, None, 0, "", None, now);
+    let out = tmp.path().join("requests.csv");
+    std::fs::write(&out, "existing requests\n").unwrap();
+    let cancel = ExportCancel::new();
+    cancel.cancel();
+
+    assert_eq!(
+        export_request_rows_with_cancel(&ledger, &request_filters(Range::Today), now, &cancel),
+        Err(ExportError::Cancelled)
+    );
+    assert_eq!(
+        export_requests_csv_with_cancel(&page.rows, &out, &cancel),
+        Err(ExportError::Cancelled)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "existing requests\n"
+    );
+    assert!(
+        !tmp.path().join("requests-1.csv").exists(),
+        "cancellation must not publish rows collected before the user stopped"
+    );
 }
 
 #[test]
@@ -969,6 +1159,13 @@ fn request_export_reads_every_page_of_the_current_filter() {
     let page = read.load(&ledger);
     assert_eq!(page.rows.len(), 60, "the first page still holds 60 rows");
     nav.finish(&read, page).unwrap();
+
+    let progress = ExportCancel::new();
+    let collected =
+        export_request_rows_with_cancel(&ledger, &request_filters(Range::Today), now, &progress)
+            .unwrap();
+    assert_eq!(progress.processed(), 65);
+    assert_eq!(collected.len(), 65);
 
     let (exported, failure) = nav.export_rows(&ledger);
     assert_eq!(failure, None);
@@ -1021,4 +1218,17 @@ fn request_metric_cards_keep_exact_totals_in_the_detail() {
         "a missing request total must not invent one: {}",
         missing[1].detail
     );
+}
+
+#[test]
+fn usage_export_refuses_partial_buckets_instead_of_reporting_complete() {
+    let tmp = common::TempDir::new("usage-export-partial");
+    let ledger = tmp.path().join("usage.jsonl");
+    let out = tmp.path().join("output.csv");
+    let now = time("2026-11-23T19:00:00+08:00");
+    let ok = row("2026-11-23T09:00:00+08:00", "ok", 1000, 200);
+    std::fs::write(&ledger, format!("{ok}\n{{bad JSON\n")).unwrap();
+    let error = export_usage_csv(&ledger, Range::Today, now, &out).unwrap_err();
+    assert!(error.contains("不完整"), "{error}");
+    assert!(!out.exists());
 }

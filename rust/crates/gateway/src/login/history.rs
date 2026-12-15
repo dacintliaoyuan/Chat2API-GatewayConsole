@@ -168,6 +168,7 @@ impl LoginRoundRecord {
 
 /// One writer for the local 8000 gateway.
 pub struct LoginHistory {
+    desktop: bool,
     path: Option<PathBuf>,
     /// The driver label every round of this process records.
     driver: Option<String>,
@@ -224,7 +225,23 @@ impl LoginHistory {
         limits: HistoryLimits,
         now: f64,
     ) -> Self {
+        Self::open_inner(path, driver, limits, now, false)
+    }
+
+    /// 桌面实例由本机设置统一保留。服务器的七天和轮换上限不能先行删除历史。
+    pub fn open_desktop(path: Option<PathBuf>, driver: Option<String>, now: f64) -> Self {
+        Self::open_inner(path, driver, HistoryLimits::default(), now, true)
+    }
+
+    fn open_inner(
+        path: Option<PathBuf>,
+        driver: Option<String>,
+        limits: HistoryLimits,
+        now: f64,
+        desktop: bool,
+    ) -> Self {
         let history = Self {
+            desktop,
             path,
             driver,
             run_id: new_run_id(),
@@ -411,6 +428,9 @@ impl LoginHistory {
 
     /// Apply the seven-day and total-size bounds now.
     pub fn prune_at(&self, now: f64) {
+        if self.desktop {
+            return;
+        }
         let Some(_) = &self.path else {
             return;
         };
@@ -470,20 +490,26 @@ impl LoginHistory {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         fs::create_dir_all(&parent)?;
-        self.prune_if_needed_locked(now)?;
+        let _retention = crate::retention_lock::RetentionLock::for_writer(path, self.desktop)?;
+        if !self.desktop {
+            self.prune_if_needed_locked(now)?;
+        }
         let raw = serde_json::to_string(&record.as_json())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let line = format!("{raw}\n");
         let active_size = fs::metadata(path)
             .map(|metadata| metadata.len())
             .unwrap_or(0);
-        if active_size > 0 && active_size + line.len() as u64 > self.limits.rotate_bytes {
+        if !self.desktop
+            && active_size > 0
+            && active_size + line.len() as u64 > self.limits.rotate_bytes
+        {
             self.rotate_locked()?;
         }
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         file.write_all(line.as_bytes())?;
         file.flush()?;
-        if self.total_bytes_locked()? > self.limits.max_total_bytes {
+        if !self.desktop && self.total_bytes_locked()? > self.limits.max_total_bytes {
             self.prune_locked(now)?;
         }
         Ok(())

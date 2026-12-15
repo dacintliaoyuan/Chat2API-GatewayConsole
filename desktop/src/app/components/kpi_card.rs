@@ -2,7 +2,7 @@
 //! failure counts and crisp tabular numeric alignment.
 
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
+use gpui_kit::component::{tooltip::Tooltip, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -46,52 +46,33 @@ impl KpiCard {
 
 impl RenderOnce for KpiCard {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let changed = theme::highlight(self.id.clone(), &self.card.value, _window, cx);
         let danger = tone(&self.card) == KpiTone::Danger;
-        let detail_color = if danger {
-            cx.theme().danger
-        } else {
-            cx.theme().muted_foreground
-        };
-        let card_bg = if danger {
-            theme::heat_tint(Tone::Bad, cx.theme())
-        } else {
-            cx.theme().secondary
-        };
-        let border_color = if danger {
-            cx.theme().danger.opacity(0.32)
-        } else {
-            cx.theme().border
-        };
         let mono = cx.theme().mono_font_family.clone();
-        let long_value = self.card.value.chars().count() > 6;
-
+        let detail = self.card.detail;
+        let value = self.card.value;
+        let hint = format!("{} · {}\n{}", self.card.label, value, detail);
         v_flex()
             .id(self.id)
             .test_support()
             .aria_label(self.card.label.clone())
-            .aria_description(self.card.detail.clone())
-            .flex_1()
-            .min_w(px(110.))
-            .gap(px(4.))
-            .rounded_lg()
-            .border_1()
-            .border_color(border_color)
-            .bg(card_bg)
-            .px(px(14.))
-            .py(px(12.))
+            .aria_description(detail)
+            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+            .min_w_0()
+            .w_full()
+            .rounded_md()
+            .gap(px(2.))
+            .when(changed && !danger, |card| card.bg(cx.theme().accent))
+            .when(danger, |card| {
+                card.bg(theme::heat_tint(Tone::Bad, cx.theme()))
+            })
+            .px_1()
+            .py_1()
             .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.card.label.clone()),
-                    )
-                    .when(danger, |this| {
-                        this.child(div().size(px(6.)).rounded_full().bg(cx.theme().danger))
-                    }),
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(self.card.label),
             )
             .child(
                 div()
@@ -102,15 +83,12 @@ impl RenderOnce for KpiCard {
                     } else {
                         cx.theme().foreground
                     })
-                    .when(long_value, |this| this.text_lg())
-                    .when(!long_value, |this| this.text_xl())
-                    .child(self.card.value.clone()),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(detail_color)
-                    .child(self.card.detail.clone()),
+                    .text_size(if value.chars().count() > 7 {
+                        theme::metric(cx, 15., 14.)
+                    } else {
+                        theme::metric(cx, 18., 16.)
+                    })
+                    .child(value),
             )
     }
 }

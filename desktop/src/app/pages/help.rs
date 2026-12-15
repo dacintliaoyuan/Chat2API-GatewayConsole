@@ -8,9 +8,9 @@
 use std::sync::Arc;
 
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::v_flex;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -49,7 +49,7 @@ pub fn help_catalog() -> Vec<HelpCategory> {
                 HelpSection {
                     title: "关闭与恢复窗口",
                     keywords: &["Esc", "托盘", "隐藏", "恢复"],
-                    body: "关闭主窗会收起到系统托盘并暂停页面刷新。点击托盘图标恢复窗口；退出 App 会先停止本实例网关。",
+                    body: "关闭主窗后网关继续运行。点任务栏右下角或上箭头菜单里的程序图标恢复窗口。右键选择「退出并停止网关」可退出。",
                 },
             ],
         },
@@ -94,7 +94,7 @@ pub fn help_catalog() -> Vec<HelpCategory> {
                 HelpSection {
                     title: "导出用量 CSV",
                     keywords: &["导出", "CSV", "用量", "exports"],
-                    body: "设置页「数据与导出」按当前用量范围导出 CSV。默认写入实例目录的 exports/usage.csv；可在设置里指定导出目录。",
+                    body: "在设置的「数据与隐私」中点下载图标，选择当前范围的用量 CSV。默认写入实例目录的 exports/usage.csv，可修改导出目录。",
                 },
                 HelpSection {
                     title: "本实例数据路径",
@@ -109,7 +109,7 @@ pub fn help_catalog() -> Vec<HelpCategory> {
                 HelpSection {
                     title: "录入与更新账号密码",
                     keywords: &["账号", "密码", "凭据", "清除", "损坏"],
-                    body: "在设置页「UM 账号」卡片录入或更新账号密码。密码栏打开时为空并遮挡；凭据文件损坏时提示不可用并允许重新录入。清除已保存凭据需要二次确认。",
+                    body: "从侧栏底部登录或更新 UM 账号。点密码框右侧的眼睛查看密码，切换窗口后会重新遮挡。勾选记住账号和密码会在本机明文保存。也可使用浏览器登录。清除已保存凭据需要二次确认。",
                 },
                 HelpSection {
                     title: "按需登录与人工接管",
@@ -221,8 +221,7 @@ impl HelpPage {
         if self.search_input.is_some() {
             return;
         }
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索快捷键、术语或排错步骤"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索帮助"));
         let subscription =
             cx.subscribe_in(&input, window, |this, input, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -250,10 +249,8 @@ impl Render for HelpPage {
             }
             let mut cards = Vec::new();
             for section in filtered {
-                let keywords = section.keywords.join(" · ");
                 cards.push(
                     SectionCard::new(format!("help-section-{}", section.title), section.title)
-                        .description(keywords)
                         .child(div().text_sm().child(section.body)),
                 );
             }
@@ -270,15 +267,17 @@ impl Render for HelpPage {
         let empty = categories.is_empty();
 
         let actions = input.map(|input| {
-            div().w(px(280.)).child(
-                Input::new(&input)
-                    .id("help-search")
-                    .small()
-                    .aria_label("搜索帮助"),
-            )
+            div()
+                .w(px(280.))
+                .max_w_full()
+                .child(crate::app::components::search_input(
+                    "help-search",
+                    "搜索帮助",
+                    &input,
+                    cx,
+                ))
         });
-        let header = PageHeader::new("page-help-header", "帮助")
-            .description("可搜索的只读指引：快捷键、术语、维护、导出与排错。");
+        let header = PageHeader::new("page-help-header", "帮助");
         let header = match actions {
             Some(actions) => header.actions(actions),
             None => header,

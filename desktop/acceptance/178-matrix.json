@@ -1,0 +1,493 @@
+{
+  "ticket": 200,
+  "parent": 178,
+  "source": "https://github.com/dacintliaoyuan/Chat2API-GatewayConsole/issues/178",
+  "report": "docs/acceptance/178-windows.md",
+  "stories": [
+    {
+      "id": 1,
+      "title": "优先看到能否使用和下一步操作",
+      "automation": [
+        "overview_page::three_status_cards_show_success_failure_and_not_logged_in",
+        "overview_page::the_recent_issue_evidence_opens_requests_with_the_preset"
+      ],
+      "windows": [
+        "总览首屏三态与下一步操作"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "从侧栏底部管理账号",
+      "automation": [
+        "gpui_shell::enlarged_account_entry_keeps_its_name_and_status_in_the_sidebar",
+        "gpui_shell::account_dialog_first_open_skip_and_both_entries"
+      ],
+      "windows": [
+        "侧栏账号入口与窄窗状态"
+      ]
+    },
+    {
+      "id": 3,
+      "title": "每个实例只使用一个 UM 账号",
+      "automation": [
+        "lib::gateway::change::tests::live_requests_stay_on_a_until_commit_then_restart_uses_only_b",
+        "account::an_account_mismatch_shows_the_reason_and_continue_without_auto_submitting"
+      ],
+      "windows": [
+        "换号后只保留一个当前身份"
+      ]
+    },
+    {
+      "id": 4,
+      "title": "首次登录可跳过到总览",
+      "automation": [
+        "gpui_shell::account_dialog_first_open_skip_and_both_entries",
+        "account::a_first_login_posts_exactly_one_visible_login"
+      ],
+      "windows": [
+        "首次启动跳过与再次配置账号"
+      ]
+    },
+    {
+      "id": 5,
+      "title": "账号菜单提供重新登录、更新密码、更换和退出",
+      "automation": [
+        "gpui_shell::changing_account_opens_an_empty_isolated_form_and_cancel_keeps_a",
+        "account::a_manual_takeover_keeps_its_reason_and_offers_continue_login"
+      ],
+      "windows": [
+        "账号菜单动作与异常优先处理"
+      ]
+    },
+    {
+      "id": 6,
+      "title": "首次和再次登录共用居中弹窗",
+      "automation": [
+        "gpui_shell::account_dialog_first_open_skip_and_both_entries"
+      ],
+      "windows": [
+        "登录弹窗背景、居中与窄窗"
+      ]
+    },
+    {
+      "id": 7,
+      "title": "默认记住账号密码，取消后不保存密码",
+      "automation": [
+        "gpui_shell::account_dialog::unremembered_login_and_browser_do_not_persist_a_password",
+        "login_credentials_api::clearing_remembered_credentials_stops_the_next_round_from_reusing_old_password"
+      ],
+      "windows": [
+        "记住与不记住密码两种登录"
+      ]
+    },
+    {
+      "id": 8,
+      "title": "退出清除本实例登录信息并保留历史",
+      "automation": [
+        "gateway::maintenance::sign_out_removes_only_local_login_and_keeps_history",
+        "gpui_shell::account_dialog::signed_out_gateway_rejects_inference_until_verified_login"
+      ],
+      "windows": [
+        "退出后重启不自动登回"
+      ]
+    },
+    {
+      "id": 9,
+      "title": "换号先隔离核验，失败保留原账号",
+      "automation": [
+        "lib::gateway::change::tests::candidate_probe_must_verify_identity_before_replacing_session",
+        "lib::gateway::change::tests::cancelled_candidate_leaves_no_workspace_or_login",
+        "lib::gateway::change::tests::failed_install_restores_a_token_password_and_profile",
+        "lib::gateway::change::tests::timeout_does_not_change_active_credentials"
+      ],
+      "windows": [
+        "换号失败、取消和超时保留原账号"
+      ]
+    },
+    {
+      "id": 10,
+      "title": "自动恢复安静，仅在需要本人时提示",
+      "automation": [
+        "account::a_running_auto_relogin_is_not_triggered_again",
+        "settings_page::the_console_posts_a_system_notification_once_per_state"
+      ],
+      "windows": [
+        "后台自动恢复通知行为"
+      ]
+    },
+    {
+      "id": 11,
+      "title": "键盘提交、密码显隐、字段错误、进度与取消",
+      "automation": [
+        "gpui_shell::account_dialog_keyboard_validation_and_privacy",
+        "gpui_shell::account_dialog::cancelled_duo_does_not_save_login"
+      ],
+      "windows": [
+        "真实键盘与中文输入法"
+      ]
+    },
+    {
+      "id": 12,
+      "title": "在途请求选择等待或立即中断",
+      "automation": [
+        "gateway::maintenance::maintenance_waiting_can_be_cancelled_without_shutdown",
+        "gateway::maintenance::explicit_interrupt_stops_the_owned_gateway"
+      ],
+      "windows": [
+        "流式请求期间关闭窗口、维护与退出"
+      ]
+    },
+    {
+      "id": 13,
+      "title": "总览展示状态、真实并发、排队、性能和用量",
+      "automation": [
+        "overview_page::activity_uses_current_gateway_not_daily_averages",
+        "overview_page::the_pulse_strip_never_invents_a_zero_for_missing_readings",
+        "overview_page::recent_issues_use_the_models_page_read_result",
+        "recent_issues::pending_model_sources_are_not_counted_as_failures_or_zero_issues"
+      ],
+      "windows": [
+        "总览实时脉搏与近期问题"
+      ]
+    },
+    {
+      "id": 14,
+      "title": "任意页处理异常并恢复原页",
+      "automation": [
+        "gpui_shell::recovery_banner_follows_the_round_and_preserves_navigation",
+        "gpui_shell::account_dialog::banner_recovery_saves_the_verified_update_and_returns_to_the_original_page"
+      ],
+      "windows": [
+        "通知点击返回原页面"
+      ]
+    },
+    {
+      "id": 15,
+      "title": "按范围查看请求、成功率、Token、缓存与性能",
+      "automation": [
+        "overview_page::usage_scope_tracks_yesterday_and_excludes_cancelled",
+        "usage::request_metric_cards_keep_exact_totals_in_the_detail",
+        "usage::fractional_first_token_averages_remain_visible_in_totals_and_per_model",
+        "overview_page::usage_metrics_pair_requests_and_tokens_in_a_narrow_window"
+      ],
+      "windows": [
+        "用量范围切换与持久化"
+      ]
+    },
+    {
+      "id": 16,
+      "title": "宽窗并排图表，窄窗上下排列",
+      "automation": [
+        "overview_page::the_usage_chart_switches_metric_and_mode_and_pins_a_bucket",
+        "overview_page::test_usage_filters_summary_and_model_legend",
+        "overview_page::pinned_usage_keeps_the_exact_count_and_compares_a_different_hour",
+        "overview_page::zoomed_trend_readout_precedes_the_ring_and_five_model_rows_fit"
+      ],
+      "windows": [
+        "宽窗、窄窗、悬停和固定读数"
+      ]
+    },
+    {
+      "id": 17,
+      "title": "一次切换用量范围并记住选择",
+      "automation": [
+        "overview_page::usage_scope_tracks_yesterday_and_excludes_cancelled",
+        "config::save_then_load_keeps_every_setting"
+      ],
+      "windows": [
+        "重开 App 后保留范围"
+      ]
+    },
+    {
+      "id": 18,
+      "title": "区分失败、截断、断开、取消和未知",
+      "automation": [
+        "usage::success_failure_stream_and_embeddings_rows_are_counted_from_the_ledger",
+        "recent_issues::request_failures_truncations_and_client_disconnects_come_from_the_ledger"
+      ],
+      "windows": [
+        "失败率与结果筛选"
+      ]
+    },
+    {
+      "id": 19,
+      "title": "模型表格排序、复制、多选与历史",
+      "automation": [
+        "models_page::catalog_sorts_numeric_declarations_separately_from_verified_floors",
+        "models_page::copying_a_model_id_shows_the_copied_feedback",
+        "models_page::selecting_models_runs_a_batch_and_stops_it",
+        "models_page::a_failed_probe_read_keeps_the_reason_and_retry_recovers",
+        "models_page::zoomed_catalog_keeps_model_identity_inside_its_row",
+        "models_page::vertical_wheel_over_the_catalog_does_not_hide_the_model_ids"
+      ],
+      "windows": [
+        "模型表排序、多选和复制"
+      ]
+    },
+    {
+      "id": 20,
+      "title": "同一内容快速或标准测速",
+      "automation": [
+        "models_page::speed_quick_streams_once_per_checked_model_and_reopens_history",
+        "models_page::standard_speed_requires_three_samples_and_records_dispersion"
+      ],
+      "windows": [
+        "真实流式测速与取消"
+      ]
+    },
+    {
+      "id": 21,
+      "title": "区分日常调用与测试消耗，总数保留",
+      "automation": [
+        "overview_page::test_usage_filters_summary_and_model_legend",
+        "requests_page::request_source_distinguishes_unmarked_rows_from_daily_and_tests"
+      ],
+      "windows": [
+        "测速和探测计入全部用量一次"
+      ]
+    },
+    {
+      "id": 22,
+      "title": "筛选并排序请求以定位异常",
+      "automation": [
+        "requests_page::an_interleaved_filter_keeps_the_old_list_and_pauses_paging",
+        "requests_page::diagnostics_retry_filter_includes_successful_retries_across_pages",
+        "requests_page::a_failed_read_keeps_the_last_result_and_retry_recovers",
+        "requests_page::narrow_diagnostics_keep_per_model_readings_under_their_own_label",
+        "requests_page::request_trend_uses_whole_counts_from_zero_for_sparse_and_busy_hours"
+      ],
+      "windows": [
+        "失败、截断和重试筛选"
+      ]
+    },
+    {
+      "id": 23,
+      "title": "右侧抽屉展示时间线、重试、性能与用量",
+      "automation": [
+        "requests_page::sorted_request_opens_its_own_recorded_timeline",
+        "request_detail::retry_steps_expand_with_each_retry_and_logs_keep_only_this_request",
+        "usage::interrupted_without_usage_is_not_a_zero_speed_sample"
+      ],
+      "windows": [
+        "请求详情抽屉"
+      ]
+    },
+    {
+      "id": 24,
+      "title": "从问题直达请求、日志或登录轮次并返回",
+      "automation": [
+        "acceptance_178::filtered_export_and_related_logs_preserve_the_request_context",
+        "acceptance_178::a_cleaned_request_notification_returns_to_logs_without_an_unrelated_drawer",
+        "overview_page::log_link_uses_exact_request_and_returns_to_live_tab",
+        "acceptance_178::returning_from_a_request_preserves_the_narrow_log_viewport",
+        "gpui_shell::account_dialog::recent_login_opens_the_exact_run_and_never_substitutes_a_reused_number"
+      ],
+      "windows": [
+        "请求、日志和登录轮次交叉跳转"
+      ]
+    },
+    {
+      "id": 25,
+      "title": "实时流筛选、暂停、复制和全时段检索",
+      "automation": [
+        "logs_page::live_stream_backfills_incrementally_without_duplicates",
+        "logs_page::scrolling_up_pauses_follow_and_the_new_log_button_resumes_it",
+        "logs_page::keyword_reaches_older_pages_without_manual_loading",
+        "logs_page::small_window_keeps_each_log_list_reachable_below_wrapped_filters",
+        "logs_page::zoomed_log_actions_do_not_overlap_the_next_entry"
+      ],
+      "windows": [
+        "实时流延迟、暂停和复制"
+      ]
+    },
+    {
+      "id": 26,
+      "title": "一键复制脱敏诊断并导出筛选结果",
+      "automation": [
+        "requests_page::export_csv_writes_every_page_of_the_current_filter",
+        "logs_page::exports_preserve_existing_files_and_exclude_sensitive_fields",
+        "logs_page::history_export_reads_unloaded_pages_and_does_not_overwrite"
+      ],
+      "windows": [
+        "脱敏诊断与筛选导出"
+      ]
+    },
+    {
+      "id": 27,
+      "title": "主动开启临时正文记录并随时停止或删除",
+      "automation": [
+        "capture_api::visible_text_protects_credentials_across_stream_chunks_and_marks_length",
+        "capture_api::attached_gateway_ends_the_old_recording_before_the_saved_retention_is_applied",
+        "gpui_shell::capture_banner_stops_the_same_session_from_another_page",
+        "requests_page::temporary_body_is_explicit_and_deletion_needs_confirmation"
+      ],
+      "windows": [
+        "临时正文记录默认关闭、限时与删除"
+      ]
+    },
+    {
+      "id": 28,
+      "title": "宽窗分类设置，窄窗逐级进入",
+      "automation": [
+        "settings_page::settings_wide_categories_show_only_selected_rows_and_version",
+        "settings_page::settings_narrow_keyboard_and_back_preserve_gateway_draft",
+        "settings_page::narrow_settings_show_category_destinations_and_wrap_the_full_config_path"
+      ],
+      "windows": [
+        "设置宽窄两种布局"
+      ]
+    },
+    {
+      "id": 29,
+      "title": "托盘状态、复制地址、维护网关和继续登录",
+      "automation": [
+        "gpui_shell::closing_hides_to_the_tray_and_tray_events_map_to_actions",
+        "account::the_tray_tooltip_reports_the_login_state_without_sensitive_values"
+      ],
+      "windows": [
+        "真实托盘菜单与恢复"
+      ]
+    },
+    {
+      "id": 30,
+      "title": "调整端口、并发、队列、超时和异常恢复",
+      "automation": [
+        "settings_page::gateway_limits_validate_before_saving_and_restore_defaults",
+        "gateway_limits::desktop_queue_rejects_excess_and_releases_disconnected_waiters",
+        "gateway::configured_capacity_reaches_the_child_and_only_unexpected_exit_recovers"
+      ],
+      "windows": [
+        "端口切换和异常恢复"
+      ]
+    },
+    {
+      "id": 31,
+      "title": "停止、重启或退出前保护在途请求",
+      "automation": [
+        "gateway::maintenance::maintenance_stop_offers_wait_by_default_and_can_be_declined",
+        "gateway::switch_port_waits_for_zero_and_quit_cancels_without_saving"
+      ],
+      "windows": [
+        "真实流式请求等待与立即中断"
+      ]
+    },
+    {
+      "id": 32,
+      "title": "控制通知，同一故障只提醒一次并可定位",
+      "automation": [
+        "settings_page::activated_login_notification_uses_original_round",
+        "settings_page::notification_preferences_persist_without_changing_other_categories",
+        "settings_page::the_console_posts_a_system_notification_once_per_state"
+      ],
+      "windows": [
+        "Windows 通知外观与点击定位"
+      ]
+    },
+    {
+      "id": 33,
+      "title": "查看占用并管理不同数据的保留与清理",
+      "automation": [
+        "settings_page::retention_panel::clearing_one_category_notifies_readers_and_keeps_newer_records",
+        "settings_page::retention_panel::duration_changes_are_checked_and_clear_requires_consent",
+        "retention::sanitized_export_excludes_bodies_credentials_and_content_capture",
+        "retention::automatic_cleanup_does_not_ask_to_stop_for_absent_empty_or_recent_stderr",
+        "retention::undated_stderr_uses_the_file_time_and_keeps_post_confirmation_output",
+        "retention::gateway_running_cleans_cooperative_logs_and_reports_stderr_timing",
+        "retention::retention_lock_blocks_a_real_writer_until_cleanup_finishes"
+      ],
+      "windows": [
+        "数据占用、保留与清理"
+      ]
+    },
+    {
+      "id": 34,
+      "title": "JSON 预览和迁移普通设置，排除登录资料",
+      "automation": [
+        "acceptance_178::ordinary_config_migration_keeps_preferences_and_omits_login_material",
+        "settings_page::migration_panel::migration_invalid_input_and_port_conflict_keep_the_previous_settings",
+        "gpui_shell::import_live::imported_preferences_reach_the_open_request_page_and_the_next_window",
+        "settings_page::migration_panel::migration_preview_can_be_cancelled_before_persisting_only_confirmed_choices",
+        "settings_page::migration_panel::importing_gateway_limits_explains_when_they_take_effect"
+      ],
+      "windows": [
+        "导入导出普通设置且不含登录资料"
+      ]
+    },
+    {
+      "id": 35,
+      "title": "浅深色、Mica、系统强调色与状态语义色",
+      "automation": [
+        "gpui_shell::theme_modes_switch_between_dark_light_and_system",
+        "gpui_shell::reduced_transparency_uses_opaque_and_default_uses_mica"
+      ],
+      "windows": [
+        "系统主题、Mica 与强调色"
+      ]
+    },
+    {
+      "id": 36,
+      "title": "标准和紧凑信息密度",
+      "automation": [
+        "settings_page::appearance_controls_apply_immediately_and_persist"
+      ],
+      "windows": [
+        "两种密度与 150% DPI"
+      ]
+    },
+    {
+      "id": 37,
+      "title": "正常状态一行看清，异常卡展开原因和操作",
+      "automation": [
+        "overview_page::three_status_cards_show_success_failure_and_not_logged_in",
+        "overview_page::the_upstream_fault_rows_open_requests_with_the_failed_preset"
+      ],
+      "windows": [
+        "异常卡展开与收起"
+      ]
+    },
+    {
+      "id": 38,
+      "title": "收起侧栏仍能识别导航和账号状态",
+      "automation": [
+        "gpui_shell::collapsing_the_sidebar_keeps_icons_and_navigation",
+        "gpui_shell::the_narrow_window_uses_the_icon_rail_and_keeps_the_page_reachable"
+      ],
+      "windows": [
+        "窄窗图标栏与提示"
+      ]
+    },
+    {
+      "id": 39,
+      "title": "底栏查看网关、端口和最后刷新时间并调整间隔",
+      "automation": [
+        "gpui_shell::shell_preferences_and_refresh_survive_reopening",
+        "overview_page::address_chips_follow_the_current_gateway_port"
+      ],
+      "windows": [
+        "底栏刷新和网关详情"
+      ]
+    },
+    {
+      "id": 40,
+      "title": "轻量动效并遵循减少动画偏好",
+      "automation": [
+        "config::default_motion_preference_follows_the_system_setting",
+        "settings_page::appearance_controls_apply_immediately_and_persist"
+      ],
+      "windows": [
+        "减少动画偏好"
+      ]
+    },
+    {
+      "id": 41,
+      "title": "独立调节应用缩放并快捷键恢复默认",
+      "automation": [
+        "gpui_shell::keyboard_zoom_changes_logical_size_and_restores_default",
+        "gpui_shell::enlarged_narrow_overview_scrolls_past_the_toolbar_even_with_an_alert"
+      ],
+      "windows": [
+        "Ctrl 加减与 Ctrl 0"
+      ]
+    }
+  ]
+}
