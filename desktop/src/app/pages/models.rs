@@ -72,6 +72,7 @@ pub struct ModelsPage {
     manual_catalog_refresh: bool,
     probe_loading: bool,
     copied_model: Option<String>,
+    copy_error: Option<String>,
     copied_reset: Option<Task<()>>,
     history_expanded: bool,
     sort: Option<Column>,
@@ -109,6 +110,7 @@ impl ModelsPage {
             manual_catalog_refresh: false,
             probe_loading: false,
             copied_model: None,
+            copy_error: None,
             copied_reset: None,
             history_expanded: false,
             sort: None,
@@ -559,9 +561,15 @@ impl ModelsPage {
         cx.notify();
     }
 
-    fn copy_model_id(&mut self, id: &str, cx: &mut Context<Self>) {
-        match clipboard::write_in_app(id, cx) {
+    fn model_copy_finished(
+        &mut self,
+        id: &str,
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
             Ok(()) => {
+                self.copy_error = None;
                 self.copied_model = Some(id.to_string());
                 let copied = id.to_string();
                 self.copied_reset = Some(cx.spawn(async move |this, cx| {
@@ -577,20 +585,15 @@ impl ModelsPage {
                     })
                     .ok();
                 }));
-                self.sync_table(cx);
-                cx.notify();
             }
             Err(error) => {
                 self.copied_model = None;
                 self.copied_reset = None;
-                if let Some(catalog) = &mut self.catalog {
-                    catalog.status = format!("复制模型 ID 失败：{error}");
-                    catalog.tone = Tone::Bad;
-                }
-                self.sync_table(cx);
-                cx.notify();
+                self.copy_error = Some(format!("复制模型 ID 失败：{error}"));
             }
         }
+        self.sync_table(cx);
+        cx.notify();
     }
 
     fn prune_selection(&mut self) {
@@ -736,7 +739,8 @@ impl ModelsPage {
         let on_copy: Rc<dyn Fn(&str, &mut Window, &mut gpui_kit::App)> =
             Rc::new(move |id, _window, cx| {
                 if let Some(page) = weak.upgrade() {
-                    page.update(cx, |page, cx| page.copy_model_id(id, cx));
+                    let result = clipboard::write_in_app(id, cx);
+                    page.update(cx, |page, cx| page.model_copy_finished(id, result, cx));
                 }
             });
         let delegate =
@@ -797,6 +801,20 @@ impl Render for ModelsPage {
             .as_ref()
             .map(|catalog| catalog.tone)
             .unwrap_or(Tone::Neutral);
+        // Clipboard failures are local to the copy action. Keep the last
+        // catalog result intact for both the table and the overview.
+        let danger = cx.theme().danger;
+        let warning = |id: &'static str, reason: String| {
+            div()
+                .id(id)
+                .test_support()
+                .aria_label(reason.clone())
+                .w_full()
+                .text_sm()
+                .text_color(danger)
+                .whitespace_normal()
+                .child(reason)
+        };
         let model_count = self.catalog.as_ref().map_or(0, |c| c.models.len());
 
         let probe_status = self
@@ -1088,21 +1106,84 @@ impl Render for ModelsPage {
                     })
                     .when(
                         catalog_tone == Tone::Bad || catalog_tone == Tone::Warn,
-                        |list| {
-                            list.child(
-                                div()
-                                    .id("models-catalog-warning")
-                                    .test_support()
-                                    .aria_label(catalog_status.clone())
-                                    .w_full()
-                                    .text_sm()
-                                    .text_color(cx.theme().danger)
-                                    .whitespace_normal()
-                                    .child(catalog_status),
-                            )
-                        },
+                        |list| list.child(warning("models-catalog-warning", catalog_status)),
                     )
+                    .when_some(self.copy_error.clone(), |list, reason| {
+                        list.child(warning("models-copy-error", reason))
+                    })
                     .child(catalog_table),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account::LoadOutcome;
+    use crate::config::DesktopConfig;
+    use crate::gateway::{GatewayState, GatewayStatus, InstancePaths};
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{size, TestAppContext, VisualTestContext};
+    use std::sync::Mutex;
+
+    #[gpui_kit::test]
+    fn retrying_a_model_copy_clears_only_the_clipboard_error(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = InstancePaths::under(dir.path());
+        let status = GatewayStatus {
+            state: GatewayState::Stopped,
+            port: 7999,
+            base_url: paths.base_url(7999),
+            supervision_log: paths.supervision_log.clone(),
+        };
+        let services = Arc::new(Services::new(
+            paths,
+            None,
+            DesktopConfig::default(),
+            LoadOutcome::Missing,
+            Arc::new(Mutex::new(status)),
+            Arc::new(Mutex::new(None)),
+        ));
+        let page = cx.new(|cx| {
+            let mut page = ModelsPage::new(cx, services);
+            let catalog = crate::models::parse_catalog(&serde_json::json!({
+                "models": [{"id":"atlas"}]
+            }))
+            .unwrap();
+            page.catalog = Some(catalog_failure("目录暂时不可用".into(), Some(&catalog)));
+            page
+        });
+        let handle = cx.open_window(size(px(1060.), px(900.)), |window, cx| {
+            Root::new(page.clone(), window, cx)
+        });
+        let mut window = VisualTestContext::from_window(handle.into(), cx);
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            let catalog = w.find("models-catalog-warning").label().unwrap().to_owned();
+            assert!(catalog.contains("目录暂时不可用"));
+            page.update(cx, |page, cx| {
+                page.model_copy_finished("atlas", Err("剪贴板被占用".into()), cx);
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("models-catalog-warning").label(),
+                Some(catalog.as_str())
+            );
+            assert_eq!(
+                w.find("models-copy-error").label(),
+                Some("复制模型 ID 失败：剪贴板被占用")
+            );
+            assert!(cx.is_test());
+            w.click("model-copy-atlas", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find("model-copy-atlas").label(), Some("已复制模型 ID"));
+            assert!(w.try_find("models-copy-error").is_none());
+            assert_eq!(
+                w.find("models-catalog-warning").label(),
+                Some(catalog.as_str())
+            );
+        });
     }
 }
