@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use um_gateway::retention_lock::RetentionLock;
 
 use crate::gateway::InstancePaths;
-use crate::usage::write_export;
+use crate::usage::{write_export_with_cancel, ExportCancel, ExportError};
 
 pub const MIN_RETENTION_DAYS: u32 = 1;
 pub const MAX_RETENTION_DAYS: u32 = 3_650;
@@ -408,48 +408,59 @@ impl RetentionStore {
         now_ms: i64,
         destination: &Path,
     ) -> Result<ExportReport, String> {
+        self.export_sanitized_with_cancel(now_ms, destination, &ExportCancel::default())
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn export_sanitized_with_cancel(
+        &self,
+        now_ms: i64,
+        destination: &Path,
+        cancel: &ExportCancel,
+    ) -> Result<ExportReport, ExportError> {
+        if cancel.is_cancelled() {
+            return Err(ExportError::Cancelled);
+        }
         let capture_root = self.paths.instance_dir.join("capture");
         if destination.starts_with(&capture_root) {
-            return Err("普通导出不能写入临时正文目录".to_string());
+            return Err(ExportError::Write("普通导出不能写入临时正文目录".to_string()));
         }
         let mut records = Vec::new();
-        let mut count = 0_u64;
-        let mut push = |category: &'static str, value: Value| {
-            let Some(value) = sanitize_export(value) else {
-                return;
-            };
-            count += 1;
-            records.push(json!({
-                "category": category,
-                "record": value,
-            }));
+        let mut push = |category: &'static str, value: Value| -> Result<(), ExportError> {
+            if cancel.is_cancelled() {
+                return Err(ExportError::Cancelled);
+            }
+            if let Some(value) = sanitize_export(value) {
+                records.push(json!({ "category": category, "record": value }));
+                cancel.report(records.len());
+            }
+            Ok(())
         };
-        for value in self.snapshot_lines(&self.paths.usage_log, "用量账本")? {
-            push("ledger", value);
-        }
-        for value in self.snapshot_lines(&self.speed_path(), "模型测速")? {
-            push("model_test_history", value);
-        }
-        if let Some(value) = read_json_locked(&self.probe_path())? {
+        self.export_lines(&self.paths.usage_log, "用量账本", |v| push("ledger", v))?;
+        self.export_lines(&self.speed_path(), "模型测速", |v| push("model_test_history", v))?;
+        if let Some(value) = read_json_locked(&self.probe_path()).map_err(ExportError::Read)? {
             for value in probe_export_records(&value) {
-                push("model_test_history", value);
+                push("model_test_history", value)?;
             }
         }
         // 子进程的 stderr 是非结构化文本，不作为常规诊断元数据来源。
         for path in [&self.paths.service_log, &self.paths.supervision_log] {
-            for value in self.snapshot_lines(path, "运行日志")? {
-                push("runtime_logs", value);
-            }
+            self.export_lines(path, "运行日志", |v| push("runtime_logs", v))?;
         }
         for path in self.login_paths() {
-            for value in self.snapshot_lines(&path, "登录轮次")? {
-                push("login_rounds", value);
-            }
+            self.export_lines(&path, "登录轮次", |v| push("login_rounds", v))?;
+        }
+        if cancel.is_cancelled() {
+            return Err(ExportError::Cancelled);
         }
         if records.is_empty() {
-            return Err("没有可安全导出的诊断元数据".to_string());
+            return Err(ExportError::Empty("没有可安全导出的诊断元数据".to_string()));
         }
-        let inventory = self.inventory_at(now_ms, &RetentionConfig::default())?;
+        let count = records.len() as u64;
+        let inventory = self.inventory_at(now_ms, &RetentionConfig::default()).map_err(ExportError::Read)?;
+        if cancel.is_cancelled() {
+            return Err(ExportError::Cancelled);
+        }
         let body = json!({
             "version": 1,
             "exported_at_ms": now_ms,
@@ -457,8 +468,8 @@ impl RetentionStore {
             "records": records,
         });
         let text = serde_json::to_string_pretty(&body)
-            .map_err(|error| format!("序列化普通导出失败：{error}"))?;
-        let path = write_export(destination, format!("{text}\n").as_bytes())?;
+            .map_err(|error| ExportError::Write(format!("序列化普通导出失败：{error}")))?;
+        let path = write_export_with_cancel(destination, format!("{text}\n").as_bytes(), cancel)?;
         Ok(ExportReport {
             path: path.clone(),
             bytes: fs::metadata(&path)
@@ -806,22 +817,28 @@ impl RetentionStore {
         Ok((text.len() as u64, records))
     }
 
-    fn snapshot_lines(&self, path: &Path, category: &str) -> Result<Vec<Value>, String> {
-        let Some(text) = read_text_locked(path)? else {
-            return Ok(Vec::new());
+    fn export_lines(
+        &self,
+        path: &Path,
+        category: &str,
+        mut push: impl FnMut(Value) -> Result<(), ExportError>,
+    ) -> Result<(), ExportError> {
+        let Some(text) = read_text_locked(path).map_err(ExportError::Read)? else {
+            return Ok(());
         };
-        text.lines()
-            .enumerate()
-            .filter(|(_, line)| !line.trim().is_empty())
-            .map(|(index, line)| {
-                serde_json::from_str::<Value>(line)
-                    .ok()
-                    .filter(Value::is_object)
-                    .ok_or_else(|| {
-                        format!("{category}第 {} 行格式无效，未导出部分记录。", index + 1)
-                    })
-            })
-            .collect()
+        for (index, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let value = serde_json::from_str::<Value>(line)
+                .ok()
+                .filter(Value::is_object)
+                .ok_or_else(|| {
+                    ExportError::Read(format!("{category}第 {} 行格式无效，未导出部分记录。", index + 1))
+                })?;
+            push(value)?;
+        }
+        Ok(())
     }
 
     fn probe_usage(&self, path: &Path) -> Result<(u64, u64), String> {

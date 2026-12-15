@@ -104,8 +104,21 @@ pub fn export_json(config: &DesktopConfig) -> Result<String, String> {
 /// `path` is a requested name. On collision, a numeric suffix is added and the
 /// actual path is returned. JSON and CSV use the same no-clobber writer.
 pub fn export_to(path: &Path, config: &DesktopConfig) -> Result<PathBuf, String> {
-    let text = export_json(config)?;
-    crate::usage::write_export(path, text.as_bytes())
+    export_to_with_cancel(path, config, &crate::usage::ExportCancel::default())
+        .map_err(|error| error.to_string())
+}
+
+pub fn export_to_with_cancel(
+    path: &Path,
+    config: &DesktopConfig,
+    cancel: &crate::usage::ExportCancel,
+) -> Result<PathBuf, crate::usage::ExportError> {
+    if cancel.is_cancelled() {
+        return Err(crate::usage::ExportError::Cancelled);
+    }
+    let text = export_json(config).map_err(crate::usage::ExportError::Write)?;
+    cancel.report(1);
+    crate::usage::write_export_with_cancel(path, text.as_bytes(), cancel)
 }
 
 pub fn preview_file(path: &Path, current: &DesktopConfig) -> Result<Preview, String> {

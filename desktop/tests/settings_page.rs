@@ -810,13 +810,52 @@ fn the_model_api_address_has_a_visible_copy_button(cx: &mut TestAppContext) {
     );
     assert_eq!(
         label(&mut window, "settings-gateway-copy").as_deref(),
-        Some("复制")
+        Some("复制模型 API 地址")
     );
     click(&mut window, "settings-gateway-copy");
     render(&mut window);
     assert_eq!(
-        label(&mut window, "settings-gateway-copy-status").as_deref(),
-        Some("地址已复制")
+        label(&mut window, "settings-gateway-copy").as_deref(),
+        Some("已复制")
+    );
+    assert_eq!(
+        window.update(|_, cx| cx.read_from_clipboard().and_then(|v| v.text())),
+        label(&mut window, "settings-gateway-address")
+    );
+    window
+        .cx
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(1600));
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "settings-gateway-copy").as_deref(),
+        Some("复制模型 API 地址")
+    );
+}
+
+#[gpui_kit::test]
+fn a_running_gateway_with_unknown_access_never_copies_a_guessed_address(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("settings-unavailable");
+    let svc = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    svc.gateway.lock().unwrap().state = GatewayState::Running {
+        ownership: um_desktop::gateway::Ownership::Managed,
+    };
+    let (mut w, _) = open_page(cx, svc, isolated_sources());
+    render(&mut w);
+    click(&mut w, "settings-nav-gateway");
+    render(&mut w);
+    assert!(label(&mut w, "settings-access-status")
+        .unwrap()
+        .contains("读取接入信息失败"));
+    assert_eq!(
+        label(&mut w, "settings-gateway-address").as_deref(),
+        Some("地址不可用")
+    );
+    assert_eq!(
+        w.update(|win, _| win.find("settings-gateway-copy-button").disabled()),
+        Some(true)
     );
 }
 
@@ -1300,7 +1339,7 @@ fn exporting_usage_writes_the_default_csv(cx: &mut TestAppContext) {
         format!(
             "{}\n",
             json!({
-                "time": chrono::Utc::now().to_rfc3339(),
+                "time": "2026-12-10T12:00:00+08:00",
                 "service": "chat2api",
                 "model": "fixture-model",
                 "stream": true,
@@ -1353,6 +1392,23 @@ fn exporting_usage_writes_the_default_csv(cx: &mut TestAppContext) {
     click(&mut window, "settings-nav-data");
     render(&mut window);
 
+    assert_eq!(
+        label(&mut window, "settings-export-usage").as_deref(),
+        Some("导出全部用量为 CSV")
+    );
+    window.update(|w, cx| {
+        w.click("settings-export-usage", cx);
+        w.render_frame(cx);
+        assert!(w.find("settings-export-usage-progress").visible());
+        assert_eq!(w.find("settings-export-usage").label(), Some("取消导出"));
+        w.click("settings-export-usage", cx);
+    });
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(label(&mut window, "settings-export-status")
+        .unwrap()
+        .contains("已取消"));
+    assert!(!dir.path().join("instance/exports/usage.csv").exists());
     click(&mut window, "settings-export-usage");
     window.cx.run_until_parked();
     render(&mut window);
@@ -1383,7 +1439,7 @@ fn the_export_dir_input_persists_and_the_export_button_uses_it(cx: &mut TestAppC
         format!(
             "{}\n",
             json!({
-                "time": chrono::Utc::now().to_rfc3339(),
+                "time": "2026-12-10T12:00:00+08:00",
                 "service": "chat2api",
                 "model": "fixture-model",
                 "stream": true,
@@ -1645,6 +1701,64 @@ fn isolated_sources() -> SettingsSources {
         }),
         Arc::new(FakeLoginLaunch::new(false)),
     )
+}
+
+#[gpui_kit::test]
+fn data_inventory_refresh_has_a_target_and_sanitized_export_can_be_cancelled(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-inventory");
+    let svc = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    svc.paths.ensure_dirs().expect("隔离数据目录");
+    std::fs::write(&svc.paths.usage_log,format!("{}\n",json!({"time":"2026-12-10T12:00:00+08:00","input_tokens":1,"request_id":"sample","request_body":"not-in-export"}))).unwrap();
+    let output = svc.paths.instance_dir.join("exports/records.json");
+    let (mut w, _) = open_sized_page(cx, svc, isolated_sources(), 1060., 1650.);
+    render(&mut w);
+    click(&mut w, "settings-nav-data");
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert_eq!(
+        label(&mut w, "inventory-refresh").as_deref(),
+        Some("刷新数据占用")
+    );
+    w.update(|win, cx| {
+        win.click("inventory-refresh", cx);
+        win.render_frame(cx);
+        assert_eq!(
+            win.find("inventory-refresh").label(),
+            Some("正在刷新数据占用")
+        );
+        assert_eq!(win.find("inventory-export").disabled(), Some(true));
+    });
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert_eq!(
+        label(&mut w, "inventory-export").as_deref(),
+        Some("导出本实例全部脱敏记录为 JSON")
+    );
+    w.update(|win, cx| {
+        win.click("inventory-export", cx);
+        win.render_frame(cx);
+        assert!(win.find("inventory-export-progress").visible());
+        win.click("inventory-export", cx);
+    });
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert!(label(&mut w, "retention-feedback")
+        .unwrap()
+        .contains("已取消"));
+    assert!(!output.exists());
+    click(&mut w, "inventory-export");
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert!(label(&mut w, "retention-feedback")
+        .unwrap()
+        .contains("已导出 1 条"));
+    assert!(!std::fs::read_to_string(output)
+        .unwrap()
+        .contains("not-in-export"));
 }
 
 #[gpui_kit::test]

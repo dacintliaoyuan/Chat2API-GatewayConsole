@@ -59,8 +59,24 @@ fn migration_preview_can_be_cancelled_before_persisting_only_confirmed_choices(
     let (mut window, svc, switch) = panel(cx, &dir);
     let original = svc.config_snapshot();
     let path = svc.config_path.as_ref().unwrap();
-    act(&mut window, "migration-export");
     let out = svc.paths.instance_dir.join("exports/desktop-settings.json");
+    assert_eq!(
+        label(&mut window, "migration-export").as_deref(),
+        Some("导出全部普通设置为 JSON")
+    );
+    window.update(|w, cx| {
+        w.click("migration-export", cx);
+        w.render_frame(cx);
+        assert!(w.find("migration-export-progress").visible());
+        w.click("migration-export", cx);
+    });
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(!out.exists());
+    assert!(label(&mut window, "migration-status")
+        .unwrap()
+        .contains("已取消"));
+    act(&mut window, "migration-export");
     assert!(out.is_file());
     assert!(label(&mut window, "migration-status")
         .unwrap()

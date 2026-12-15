@@ -21,6 +21,9 @@ pub(super) struct Panel {
     models: Option<gpui_kit::WeakEntity<ModelsPage>>,
     inventory: Option<RetentionInventory>,
     loading: bool,
+    manual_refresh: bool,
+    inventory_error: Option<String>,
+    exporting: Option<usage::ExportCancel>,
     working: bool,
     editor: Option<(Category, Entity<InputState>)>,
     pending: Option<(Category, i64)>,
@@ -165,11 +168,15 @@ impl SettingsPage {
                     page.refresh_inventory(cx);
                     return;
                 }
+                page.retention.manual_refresh = false;
                 match result {
-                    Ok(summary) => page.retention.inventory = Some(summary),
+                    Ok(summary) => {
+                        page.retention.inventory = Some(summary);
+                        page.retention.inventory_error = None;
+                    }
                     Err(e) => {
                         page.retention.inventory = None;
-                        page.retention.feedback = Some((format!("无法读取占用：{e}"), Tone::Bad));
+                        page.retention.inventory_error = Some(format!("无法读取占用：{e}"));
                     }
                 }
                 cx.notify();
@@ -338,13 +345,65 @@ impl SettingsPage {
         .detach();
     }
 
+    fn export_records(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.retention.exporting {
+            cancel.cancel();
+            cx.notify();
+            return;
+        }
+        if self.retention.working || self.retention.loading || self.retention.inventory.is_none() {
+            return;
+        }
+        let path = config::usage_export_path(
+            &self.services.config_snapshot(),
+            &self.services.paths.instance_dir,
+        )
+        .with_file_name("records.json");
+        let store = RetentionStore::new(self.services.paths.clone());
+        let cancel = export_job(cx);
+        self.retention.exporting = Some(cancel.clone());
+        self.retention.working = true;
+        self.retention.active_row = None;
+        self.retention.feedback = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    store.export_sanitized_with_cancel(
+                        chrono::Utc::now().timestamp_millis(),
+                        &path,
+                        &cancel,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                page.retention.exporting = None;
+                page.retention.working = false;
+                page.retention.feedback = Some(match result {
+                    Ok(output) => (
+                        format!(
+                            "已导出 {} 条脱敏记录至 {}，不含 stderr 原文和临时正文。",
+                            output.records,
+                            output.path.display()
+                        ),
+                        Tone::Good,
+                    ),
+                    Err(error) if error.is_cancelled() => (error.to_string(), Tone::Neutral),
+                    Err(error) => (error.to_string(), Tone::Bad),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn retention_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let cfg = self.services.config_snapshot();
         let state = &self.retention;
         let blocked = state.loading || state.working;
-        let title = if state.loading {
+        let title = if state.loading && !state.manual_refresh {
             "正在统计…".to_string()
-        } else if state.working {
+        } else if state.working && state.exporting.is_none() {
             "正在处理…".to_string()
         } else if let Some(data) = &state.inventory {
             format!("合计 {} · 共享文件只计一次", bytes(data.total_bytes))
@@ -371,12 +430,12 @@ impl SettingsPage {
                             .child(title),
                     )
                     .child(
-                        Button::new("inventory-refresh")
-                            .ghost()
-                            .compact()
+                        refresh_button("inventory-refresh", "数据占用", state.manual_refresh, cx)
                             .disabled(blocked)
-                            .label("刷新")
-                            .on_click(cx.listener(|p, _, _, cx| p.refresh_inventory(cx))),
+                            .on_click(cx.listener(|p, _, _, cx| {
+                                p.retention.manual_refresh = true;
+                                p.refresh_inventory(cx)
+                            })),
                     )
                     .child(
                         Button::new("inventory-open")
@@ -392,32 +451,26 @@ impl SettingsPage {
                                 });
                             })),
                     )
-                    .child(
-                        Button::new("inventory-export")
-                            .compact()
-                            .disabled(blocked)
-                            .label("导出脱敏记录")
-                            .on_click(cx.listener(|page, _, _, cx| {
-                                let path = config::usage_export_path(
-                                    &page.services.config_snapshot(),
-                                    &page.services.paths.instance_dir,
-                                )
-                                .with_file_name("records.json");
-                                let store = RetentionStore::new(page.services.paths.clone());
-                                page.run_data_action(cx, move || {
-                                    let output = store.export_sanitized_at(
-                                        chrono::Utc::now().timestamp_millis(),
-                                        &path,
-                                    )?;
-                                    Ok(format!(
-                                        "已导出 {} 条结构化记录至 {}，不含 stderr 原文和临时正文。",
-                                        output.records,
-                                        output.path.display()
-                                    ))
-                                });
-                            })),
-                    ),
+                    .child(export_button(
+                        "inventory-export",
+                        "导出本实例全部脱敏记录为 JSON",
+                        state.exporting.as_ref(),
+                        !blocked && state.inventory.is_some(),
+                        "条",
+                        cx.listener(|page, _, _, cx| page.export_records(cx)),
+                    )),
             );
+        if let Some(error) = state.inventory_error.clone() {
+            group = group.child(
+                div()
+                    .id("inventory-error")
+                    .test_support()
+                    .aria_label(error.clone())
+                    .text_sm()
+                    .text_color(cx.theme().danger)
+                    .child(error),
+            );
+        }
         if let Some(error) = state.automatic_error.clone() {
             group = group.child(
                 div()

@@ -8,6 +8,7 @@ pub(super) struct Panel {
     file: Option<Entity<InputState>>,
     preview: Option<Preview>,
     busy: bool,
+    exporting: Option<usage::ExportCancel>,
     status: Option<(String, Tone)>,
 }
 
@@ -73,21 +74,38 @@ impl SettingsPage {
     }
 
     fn export_settings(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.migration.exporting {
+            cancel.cancel();
+            cx.notify();
+            return;
+        }
+        if self.migration.busy || self.switching_port {
+            return;
+        }
+        let cancel = export_job(cx);
+        self.migration.exporting = Some(cancel.clone());
         let config = self.services.config_snapshot();
         let path = config::usage_export_path(&config, &self.services.paths.instance_dir)
             .with_file_name("desktop-settings.json");
         self.migration.busy = true;
-        self.migration.status = Some(("正在导出设置…".into(), Tone::Neutral));
+        self.migration.status = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { migration::export_to(&path, &config) })
+                .background_spawn(async move {
+                    migration::export_to_with_cancel(&path, &config, &cancel)
+                })
                 .await;
             let _ = this.update(cx, |page, cx| {
+                page.migration.exporting = None;
                 match result {
-                    Ok(actual) => page
-                        .migration
-                        .finish(format!("已导出至 {}", actual.display()), Tone::Good),
+                    Ok(actual) => page.migration.finish(
+                        format!("已导出 1 份普通设置至 {}", actual.display()),
+                        Tone::Good,
+                    ),
+                    Err(reason) if reason.is_cancelled() => {
+                        page.migration.finish(reason.to_string(), Tone::Neutral)
+                    }
                     Err(reason) => page
                         .migration
                         .finish(format!("导出失败：{reason}"), Tone::Bad),
@@ -243,17 +261,21 @@ impl SettingsPage {
                     .items_center()
                     .justify_between()
                     .child(div().font_semibold().child("迁移桌面设置"))
-                    .child(
-                        Button::new("migration-export")
-                            .compact()
-                            .label("导出 JSON")
-                            .disabled(busy)
-                            .on_click(cx.listener(|page, _, _, cx| page.export_settings(cx))),
-                    ),
+                    .child(export_button(
+                        "migration-export",
+                        "导出全部普通设置为 JSON",
+                        panel.exporting.as_ref(),
+                        !busy,
+                        "份设置",
+                        cx.listener(|page, _, _, cx| page.export_settings(cx)),
+                    )),
             )
-            .child(div().text_xs().text_color(muted).child(
-                "只迁移普通偏好，不包含账号、登录态、密钥或对话正文。导出文件保存到当前导出目录。",
-            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("仅迁移普通偏好，不含账号、登录状态、密钥和对话正文。"),
+            )
             .when_some(panel.file.as_ref(), |card, input| {
                 card.child(
                     h_flex()

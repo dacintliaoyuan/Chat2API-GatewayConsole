@@ -114,13 +114,26 @@ impl SettingsPage {
                 cx,
             ))
             .child(
-                Button::new("limits-toggle")
-                    .label(if expanded {
-                        "收起运行参数"
-                    } else {
-                        "高级运行参数"
-                    })
-                    .on_click(cx.listener(|page, _, window, cx| page.edit_limits(window, cx))),
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(div().font_semibold().text_sm().child("高级运行参数"))
+                    .child(
+                        icon_button(
+                            "limits-toggle",
+                            if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            },
+                            if expanded {
+                                "收起高级运行参数"
+                            } else {
+                                "展开高级运行参数"
+                            },
+                        )
+                        .on_click(cx.listener(|page, _, window, cx| page.edit_limits(window, cx))),
+                    ),
             );
         if expanded {
             group=group.child(div().text_xs().child("保存后下次启动网关生效。总超时优先。并发上限启用时，排队还受 64 MiB 请求体总量限制。"));
