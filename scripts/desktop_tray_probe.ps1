@@ -146,6 +146,18 @@ public static class PreviewWindow {
         Post(pid, window, 0x201, 1, point);
         Post(pid, window, 0x202, 0, point);
     }
+    public static int Highlighted(int pid, IntPtr h) {
+        if (!Owns(h, pid) || !IsWindowVisible(h)) return -1;
+        IntPtr menu = SendMessageW(h, 0x1e1, IntPtr.Zero, IntPtr.Zero);
+        int count = GetMenuItemCount(menu);
+        if (count < 2 || GetMenuItemID(menu, count - 1) != 1002) return -2;
+        for (int i = 0; i < count; i++) {
+            uint state = GetMenuState(menu, (uint)i, 0x400);
+            if (state == uint.MaxValue) return -2;
+            if ((state & 0x80) != 0) return i;
+        }
+        return count; // 打开时没有选中项。
+    }
     public static int QuitState(IntPtr h, int pid) {
         if (!Owns(h, pid) || !IsWindowVisible(h)) return -1;
         IntPtr menu = SendMessageW(h, 0x1e1, IntPtr.Zero, IntPtr.Zero);
@@ -165,6 +177,16 @@ Wait-DesktopCondition '本轮控制台窗口和托盘' {
 }
 $window = [PreviewWindow]::Find($AppId, 'Zed::Window')
 $tray = [PreviewWindow]::Find($AppId, 'UmDesktopTrayWnd')
+function Step-PreviewMenu([IntPtr]$Handle, [int]$Key) {
+    $previous = [PreviewWindow]::Highlighted($AppId, $Handle)
+    if ($previous -lt 0) { return }
+    [PreviewWindow]::Post($AppId, $Handle, 256, $Key, 1)
+    [PreviewWindow]::Post($AppId, $Handle, 257, $Key, 0xc0000001L)
+    Wait-DesktopCondition "菜单离开位置 $previous" {
+        [PreviewWindow]::Highlighted($AppId, $Handle) -ne $previous
+    } 2
+}
+
 if ($Action -eq 'Quit') {
     # 菜单失去焦点会自行消失。只在原菜单已关闭、且没有发出回车时重新打开一次。
     for ($attempt = 0; $attempt -lt 2; $attempt++) {
@@ -176,20 +198,28 @@ if ($Action -eq 'Quit') {
             return $state -ge 0 -and ($state -band 3) -eq 0
         }
         $menu = [PreviewWindow]::Find($AppId, '#32768')
-        # 原生弹出菜单初始没有选中项。End 不会建立选择，向上键会选中末项。
-        if (([PreviewWindow]::QuitState($menu, $AppId) -band 0x83) -ne 0x80) {
-            [PreviewWindow]::Post($AppId, $menu, 256, 38, 1)
-            [PreviewWindow]::Post($AppId, $menu, 257, 38, 0xc0000001L)
+        # 故障副本同时覆盖菜单已有选中项的情形，只移动高亮，不触发命令。
+        if ($FaultCopy) {
+            foreach ($step in 1..3) { Step-PreviewMenu $menu 40 }
         }
-        Wait-DesktopCondition '选中退出项或原菜单已关闭' {
+        # 鼠标所在位置可能已让某行高亮。从实际位置向上走，最多走到首项再回到末项。
+        $position = [PreviewWindow]::Highlighted($AppId, $menu)
+        $visited = @($position)
+        for ($left = $position + 1; $left -gt 0; $left--) {
             $state = [PreviewWindow]::QuitState($menu, $AppId)
-            return $state -lt 0 -or ($state -band 0x83) -eq 0x80
-        } 3
+            if ($state -lt 0 -or ($state -band 0x83) -eq 0x80) { break }
+            Step-PreviewMenu $menu 38
+            $position = [PreviewWindow]::Highlighted($AppId, $menu)
+            $visited += $position
+            if ($position -lt 0) { break }
+        }
         $state = [PreviewWindow]::QuitState($menu, $AppId)
         if ($state -eq -1 -and ![PreviewWindow]::IsWindowVisible($menu)) { continue }
         if (($state -band 0x83) -ne 0x80) { throw "未确认退出菜单项 $state" }
         [PreviewWindow]::Post($AppId, $menu, 256, 13, 1)
         [PreviewWindow]::Post($AppId, $menu, 257, 13, 0xc0000001L)
+        @{ positions=$visited; command=1002; attempt=$attempt + 1 } |
+            ConvertTo-Json | Set-Content -LiteralPath "$Run/quit.json" -Encoding utf8
         return
     }
     throw '托盘菜单在确认退出前关闭'

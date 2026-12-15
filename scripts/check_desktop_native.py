@@ -164,7 +164,7 @@ def check(app_path, gateway_path, run, fault_copy):
         probe("Ready", run, gateway=gateway)
         app = stack.enter_context(child(run / "um-desktop.exe", [], env, run))
         check_stream(server, lambda: probe("Exercise", run, app, gateway, fault_copy))
-        probe("Quit", run, app, gateway)
+        probe("Quit", run, app, gateway, fault_copy)
         for proc in (app, gateway):
             if proc.wait(timeout=15) != 0:
                 raise RuntimeError("实机验收进程异常退出")
