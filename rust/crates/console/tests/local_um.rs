@@ -487,6 +487,130 @@ fn retries_attach_in_reverse_order_and_include_every_attempt_once() {
 }
 
 #[test]
+fn same_id_logical_rows_count_each_physical_retry_once_in_analytics() {
+    let temp = temp();
+    let request_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let ledger = write_ledger_rows(
+        &temp,
+        &[
+            json!({
+                "time": "2026-11-17T10:00:00+08:00",
+                "model": "m1",
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "status": "ok",
+                "request_id": request_id,
+                "usage_source": "upstream",
+                "request_source": "daily",
+            }),
+            json!({
+                "time": "2026-11-17T11:05:00+08:00",
+                "model": "m1",
+                "input_tokens": 5,
+                "output_tokens": 0,
+                "status": "upstream_transient_retried",
+                "request_id": request_id,
+                "usage_source": "upstream",
+                "request_source": "daily",
+            }),
+            json!({
+                "time": "2026-11-17T09:10:00+08:00",
+                "model": "m1",
+                "input_tokens": 40,
+                "output_tokens": 4,
+                "status": "ok",
+                "request_id": request_id,
+                "usage_source": "upstream",
+                "request_source": "daily",
+            }),
+        ],
+    );
+
+    let console =
+        um_requests(&ledger, "today", None, "all", "", None, 60, now()).expect("console page");
+    let console_rows = console["page"]["rows"].as_array().expect("console rows");
+    assert_eq!(console_rows.len(), 2);
+    assert!(console_rows
+        .iter()
+        .all(|row| row["retries"].as_array().map(Vec::len) == Some(1)));
+
+    let desktop = scoped_requests(
+        &ledger,
+        "today",
+        Some("m1"),
+        "all",
+        "",
+        None,
+        1,
+        now(),
+        RequestSource::Daily,
+    )
+    .expect("desktop page");
+    assert_eq!(desktop["page"]["rows"].as_array().map(Vec::len), Some(1));
+    assert!(desktop["page"]["earlier"].is_string());
+    assert_eq!(
+        desktop["summary"]["tokens"]["total"],
+        json!({"kind": "exact", "value": 169})
+    );
+    assert_eq!(
+        desktop["summary"]["requests"]["recorded"],
+        json!({"kind": "exact", "value": 2})
+    );
+    assert_eq!(
+        desktop["modelSpeeds"][0]["requests"],
+        json!({"kind": "exact", "value": 2})
+    );
+    assert_eq!(
+        desktop["modelSpeeds"][0]["output"],
+        json!({"kind": "exact", "value": 24})
+    );
+
+    let buckets = desktop["buckets"].as_array().expect("buckets");
+    let first = buckets
+        .iter()
+        .find(|bucket| bucket["label"] == json!("10:00"))
+        .expect("first hour");
+    let second = buckets
+        .iter()
+        .find(|bucket| bucket["label"] == json!("09:00"))
+        .expect("second hour");
+    assert_eq!(
+        first["tokens"],
+        json!({"kind": "exact", "value": 120})
+    );
+    assert_eq!(
+        first["requests"],
+        json!({"kind": "exact", "value": 1})
+    );
+    assert_eq!(
+        second["tokens"],
+        json!({"kind": "exact", "value": 44})
+    );
+    assert_eq!(
+        second["requests"],
+        json!({"kind": "exact", "value": 1})
+    );
+    let retry = buckets
+        .iter()
+        .find(|bucket| bucket["label"] == json!("11:00"))
+        .expect("retry hour");
+    assert_eq!(
+        retry["tokens"],
+        json!({"kind": "exact", "value": 5})
+    );
+    assert_eq!(
+        retry["requests"],
+        json!({"kind": "exact", "value": 0})
+    );
+    assert_eq!(
+        first["tokens"]["value"].as_i64().expect("first tokens")
+            + second["tokens"]["value"].as_i64().expect("second tokens")
+            + retry["tokens"]["value"].as_i64().expect("retry tokens"),
+        169
+    );
+}
+
+#[test]
 fn retry_unknown_tokens_stay_unknown_while_explicit_zero_stays_exact() {
     let temp = temp();
     let request_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
