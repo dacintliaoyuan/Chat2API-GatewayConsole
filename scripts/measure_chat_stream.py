@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import tempfile
@@ -48,6 +49,22 @@ def now():
 def percentiles(values):
     values = sorted(values)
     return {f"p{p}": round(values[math.ceil(p * len(values) / 100) - 1], 3) for p in (50, 95, 99)}
+
+
+def run_context(binary, rounds):
+    """只保留仓库相对路径，仓库外的构建按结果中的程序摘要核对。"""
+    root, cwd = native.ROOT, Path.cwd()
+    source = binary.relative_to(root).as_posix() if binary.is_relative_to(root) else "<外部网关>"
+    return {
+        "cwd": cwd.relative_to(root).as_posix() if cwd.is_relative_to(root) else "<仓库外>",
+        "replay_from_root": ["python", "-X", "utf8", "scripts/measure_chat_stream.py",
+                             "--gateway", source, "--rounds", str(rounds)],
+        "python": platform.python_version(),
+        "platform": [platform.system(), platform.version(), platform.machine()],
+        "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "native_sha256": hashlib.sha256(Path(native.__file__).read_bytes()).hexdigest(),
+        "scope": "仅测回环 Chat 合成短流，不含真实上游、并发、长稳和其他协议",
+    }
 
 
 @dataclass
@@ -282,10 +299,14 @@ def resources(gateway, source_port):
             ConvertTo-Json -Compress -Depth 4
     """
     start = now()
-    output = subprocess.run(
-        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", probe],
-        env=dict(os.environ, FIXTURE_PID=str(gateway.pid)), check=True, capture_output=True,
-        timeout=20, creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        output = subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", probe],
+            env=dict(os.environ, FIXTURE_PID=str(gateway.pid)), check=True, capture_output=True,
+            encoding="utf-8", errors="replace", timeout=20, creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.CalledProcessError as error:
+        reason = (error.stderr or "").strip() or (error.stdout or "").strip() or "没有输出诊断信息"
+        raise RuntimeError(f"资源快照失败，pwsh 退出码 {error.returncode}，{reason}") from error
     if gateway.poll() is not None:
         raise RuntimeError("采集资源时测试网关已经退出")
     data = json.loads(output.stdout)
@@ -353,6 +374,8 @@ def main():
     args = parser.parse_args()
     if os.name != "nt" or not 1 <= args.rounds <= 100:
         parser.error("仅限 Windows 隔离验收，每组 2 到 200 个样本")
+    source = args.gateway.resolve(strict=True)
+    context = run_context(source, args.rounds)
     parent = native.ROOT / "tmp/desktop-native"
     parent.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="run-", dir=parent))
@@ -360,7 +383,7 @@ def main():
     native.verify_port_free(native.PORT)
     env = native.prepare(run, os.environ)
     root = run / "Local/Chat2API/instance"
-    binary = Path(shutil.copyfile(args.gateway.resolve(strict=True), run / "um-gateway-candidate.exe"))
+    binary = Path(shutil.copyfile(source, run / "um-gateway-candidate.exe"))
     with ExitStack() as stack:
         stack.callback(native.verify_port_free, native.PORT)
         server = stack.enter_context(FixtureServer())
@@ -379,6 +402,7 @@ def main():
                     raise RuntimeError("隔离网关未正常退出")
     rows = (root / "usage.jsonl").read_text(encoding="utf-8").splitlines()
     result = summarize(server.expected, timings, [json.loads(row) for row in rows])
+    result["context"] = context
     result["resources"] = snapshots
     with binary.open("rb") as reader:
         result["sha256"] = hashlib.file_digest(reader, "sha256").hexdigest()

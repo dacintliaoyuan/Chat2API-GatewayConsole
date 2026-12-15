@@ -1,11 +1,41 @@
 """流式测量的预期独立于网关内部计时。"""
 
+from pathlib import Path
+import subprocess
 import unittest
+from unittest.mock import Mock, patch
 
 from scripts import measure_chat_stream as bench
 
 
 class ChatMeasurementTests(unittest.TestCase):
+    @patch.object(subprocess, "CREATE_NO_WINDOW", 0, create=True)
+    def test_failed_probe_reports_its_exit_and_reason_instead_of_a_snapshot(self):
+        gateway = Mock(pid=123)
+        gateway.poll.return_value = None
+        for stderr, stdout, message in (("无法读取连接", "", "无法读取连接"),
+                                        ("", "无法读取连接", "无法读取连接"),
+                                        (None, None, "没有输出诊断信息")):
+            error = subprocess.CalledProcessError(7, ["pwsh"], output=stdout, stderr=stderr)
+            with patch.object(bench.subprocess, "run", side_effect=error):
+                with self.assertRaisesRegex(RuntimeError, f"资源快照.*7.*{message}"):
+                    bench.resources(gateway, 34567)
+
+    def test_replay_context_identifies_the_tools_without_copying_external_paths(self):
+        root = bench.native.ROOT
+        with patch.object(Path, "cwd", return_value=root):
+            info = bench.run_context(root / "tmp/gateway.exe", 3)
+            self.assertEqual(info["cwd"], ".")
+            self.assertEqual(info["replay_from_root"][-4:], ["--gateway", "tmp/gateway.exe", "--rounds", "3"])
+            for digest in ("script_sha256", "native_sha256"):
+                self.assertRegex(info[digest], "^[a-f0-9]{64}$")
+            self.assertTrue(info["python"] and info["platform"] and info["scope"])
+        outside = root.parent / "private-location"
+        with patch.object(Path, "cwd", return_value=outside):
+            external = bench.run_context(outside / "private-binary.exe", 5)
+            self.assertNotIn("private-", str(external))
+            self.assertNotEqual(external["cwd"], ".")
+
     def test_gateway_snapshot_separates_the_listener_from_live_fixture_connections(self):
         snapshot = bench.connection_summary([
             {"LocalPort": 7998, "RemotePort": 0, "State": "Listen"},
