@@ -1643,18 +1643,22 @@ impl Render for RequestsPage {
                     ),
                 )
                 .child(
-                    div()
-                        .id("page-requests-scroll")
-                        .test_support()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll_handle)
-                        .px_5()
-                        .pb_5()
-                        .pt_2()
-                        .child(body),
+                    gpui_kit::component::v_flex().relative().w_full().min_h_0().min_w_0().flex_1()
+                    .child(
+                        div()
+                            .id("page-requests-scroll")
+                            .test_support()
+                            .size_full()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
+                            .px_5()
+                            .pb_5()
+                            .pt_2()
+                            .child(body),
+                    )
+                    .child(crate::app::components::scroll_rail("page-requests-scroll-rail", &self.scroll_handle)),
                 );
         if let Some(drawer) = self.drawer(window, cx) {
             root = root.child(drawer);

@@ -1322,6 +1322,11 @@ impl LogsPage {
                     .min_h_0()
                     .w_full()
                     .child(list)
+                    .child(div().absolute().inset_0().child(
+                        gpui_kit::component::scroll::Scrollbar::vertical(&self.live.scroll)
+                            .id("logs-live-rail")
+                            .mode(gpui_kit::component::scroll::ScrollbarMode::Always),
+                    ))
                     .when(!self.live.follow && self.live.new_count > 0, |this| {
                         this.child(
                             div()
@@ -1456,50 +1461,53 @@ impl LogsPage {
                     }),
             )
             .child(
-                div()
-                    .id("logs-history-scroll")
-                    .test_support()
-                    .aria_label("历史日志列表")
-                    .when(!stacked, |d| d.flex_1())
-                    .when(stacked, |d| d.h(px(248.)).flex_shrink_0())
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.history_scroll)
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .min_w_0()
-                            .gap_1()
-                            .when(empty && !self.history.loading, |this| {
-                                this.child(
-                                    div()
-                                        .id("logs-history-empty")
-                                        .test_support()
-                                        .aria_label("历史日志空态")
-                                        .py_12()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child("读取范围内没有符合条件的日志"),
-                                )
-                            })
-                            .when(
-                                view_has_rows && rows.is_empty() && !self.history.loading,
-                                |this| {
+                gpui_kit::component::v_flex().relative().w_full().min_h_0().min_w_0().when(!stacked, |d| d.flex_1()).when(stacked, |d| d.h(px(248.)).flex_shrink_0())
+                .child(
+                    div()
+                        .id("logs-history-scroll")
+                        .test_support()
+                        .aria_label("历史日志列表")
+                        .size_full().pr_3()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.history_scroll)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_1()
+                                .when(empty && !self.history.loading, |this| {
                                     this.child(
                                         div()
-                                            .id("logs-history-filtered-empty")
+                                            .id("logs-history-empty")
                                             .test_support()
-                                            .aria_label("关键词无匹配")
+                                            .aria_label("历史日志空态")
                                             .py_12()
                                             .text_sm()
                                             .text_color(theme.muted_foreground)
-                                            .child("没有匹配关键词的行"),
+                                            .child("读取范围内没有符合条件的日志"),
                                     )
-                                },
-                            )
-                            .children(row_elements),
-                    ),
+                                })
+                                .when(
+                                    view_has_rows && rows.is_empty() && !self.history.loading,
+                                    |this| {
+                                        this.child(
+                                            div()
+                                                .id("logs-history-filtered-empty")
+                                                .test_support()
+                                                .aria_label("关键词无匹配")
+                                                .py_12()
+                                                .text_sm()
+                                                .text_color(theme.muted_foreground)
+                                                .child("没有匹配关键词的行"),
+                                        )
+                                    },
+                                )
+                                .children(row_elements),
+                        ),
+                )
+                .child(crate::app::components::scroll_rail("logs-history-scroll-rail", &self.history_scroll)),
             )
             .into_any_element()
     }
@@ -1639,47 +1647,50 @@ impl LogsPage {
                     }),
             )
             .child(
-                div()
-                    .id("logs-rounds-scroll")
-                    .test_support()
-                    .aria_label("登录轮次列表")
-                    .when(!stacked, |d| d.flex_1())
-                    .when(stacked, |d| d.h(px(248.)).flex_shrink_0())
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.rounds_scroll)
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .min_w_0()
-                            .gap_1()
-                            .when(view.is_none() && !self.rounds.loading, |this| {
-                                this.child(
-                                    div()
-                                        .id("logs-rounds-empty")
-                                        .test_support()
-                                        .aria_label("登录轮次空态")
-                                        .py_12()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child("尚未读取登录轮次"),
-                                )
-                            })
-                            .when(!empty_text.is_empty(), |this| {
-                                this.child(
-                                    div()
-                                        .id("logs-rounds-empty")
-                                        .test_support()
-                                        .aria_label("登录轮次空态")
-                                        .py_12()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child(empty_text.clone()),
-                                )
-                            })
-                            .children(row_elements),
-                    ),
+                gpui_kit::component::v_flex().relative().w_full().min_h_0().min_w_0().when(!stacked, |d| d.flex_1()).when(stacked, |d| d.h(px(248.)).flex_shrink_0())
+                .child(
+                    div()
+                        .id("logs-rounds-scroll")
+                        .test_support()
+                        .aria_label("登录轮次列表")
+                        .size_full().pr_3()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.rounds_scroll)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_1()
+                                .when(view.is_none() && !self.rounds.loading, |this| {
+                                    this.child(
+                                        div()
+                                            .id("logs-rounds-empty")
+                                            .test_support()
+                                            .aria_label("登录轮次空态")
+                                            .py_12()
+                                            .text_sm()
+                                            .text_color(theme.muted_foreground)
+                                            .child("尚未读取登录轮次"),
+                                    )
+                                })
+                                .when(!empty_text.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .id("logs-rounds-empty")
+                                            .test_support()
+                                            .aria_label("登录轮次空态")
+                                            .py_12()
+                                            .text_sm()
+                                            .text_color(theme.muted_foreground)
+                                            .child(empty_text.clone()),
+                                    )
+                                })
+                                .children(row_elements),
+                        ),
+                )
+                .child(crate::app::components::scroll_rail("logs-rounds-scroll-rail", &self.rounds_scroll)),
             )
             .into_any_element()
     }
@@ -1734,7 +1745,7 @@ impl Render for LogsPage {
             LogsTab::LoginRounds => self.render_rounds(stacked, cx),
         };
 
-        v_flex()
+        let page = v_flex()
             .id("page-logs")
             .test_support()
             .aria_label("运行日志")
@@ -1765,7 +1776,12 @@ impl Render for LogsPage {
                     .px_5()
                     .pb_4()
                     .child(content),
-            )
+            );
+        v_flex().relative().size_full().min_h_0().min_w_0()
+            .child(page)
+            .when(stacked, |outer| {
+                outer.child(crate::app::components::scroll_rail("logs-page-rail", &self.page_scroll))
+            })
     }
 }
 
