@@ -955,7 +955,7 @@ fn the_first_read_shows_skeletons_instead_of_a_full_page_spinner(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-fn usage_metrics_pair_requests_and_tokens_in_a_narrow_window(cx: &mut TestAppContext) {
+fn usage_metrics_stack_without_success_in_a_narrow_window(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-metric-pairs");
     let (mut window, page) = open_page(
@@ -982,14 +982,11 @@ fn usage_metrics_pair_requests_and_tokens_in_a_narrow_window(cx: &mut TestAppCon
     render(&mut window);
     window.update(|w, _| {
         let requests = w.find("usage-requests").bounds();
-        let success = w.find("usage-success").bounds();
+        assert!(w.try_find("usage-success").is_none());
         let input = w.find("usage-input").bounds();
         let output = w.find("usage-output").bounds();
-        assert_eq!(requests.top(), success.top());
-        assert_eq!(input.top(), output.top());
-        assert!(input.top() > requests.bottom());
-        assert_eq!(requests.left(), input.left());
-        assert_eq!(success.left(), output.left());
+        assert!(input.top() >= requests.bottom());
+        assert!(output.top() >= input.bottom());
     });
 }
 
@@ -1082,20 +1079,14 @@ fn usage_scope_tracks_yesterday_and_excludes_cancelled(cx: &mut TestAppContext) 
     );
     read(cx, &page);
     render(&mut window);
-    assert_eq!(
-        label(&mut window, "usage-success").as_deref(),
-        Some("50.00%")
-    );
+    window.update(|w, _| assert!(w.try_find("usage-success").is_none()));
     assert_eq!(label(&mut window, "usage-requests").as_deref(), Some("3"));
     let detail = label(&mut window, "usage-performance").unwrap();
     assert!(detail.contains("平均首字") && !detail.contains("结果未知"));
     click(&mut window, "usage-range-yesterday");
     window.cx.run_until_parked();
     render(&mut window);
-    assert_eq!(
-        label(&mut window, "usage-success").as_deref(),
-        Some("100.00%")
-    );
+    window.update(|w, _| assert!(w.try_find("usage-success").is_none()));
     assert_eq!(label(&mut window, "usage-requests").as_deref(), Some("1"));
     assert!(label(&mut window, "usage-share-0")
         .unwrap()
