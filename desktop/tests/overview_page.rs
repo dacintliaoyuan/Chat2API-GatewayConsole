@@ -1363,24 +1363,33 @@ fn unpin_button_stays_stable_on_hover_and_clears_via_toggle_button_or_escape(
     });
 }
 
-#[gpui_kit::test]
-fn line_chart_keeps_grid_and_blocks_pinning_missing_samples(cx: &mut TestAppContext) {
+fn chart_with_missing_tokens(
+    cx: &mut TestAppContext,
+    dir: &TempDir,
+    missing_hours: &[i64],
+) -> VisualTestContext {
     cx.update(gpui_kit::init);
-    let dir = TempDir::new("overview-missing-samples");
-    let mut missing = ledger_row(
-        &beijing(noon_ms()),
-        "unknown",
-        "gpt-test",
-        &format!("{:032x}", 1),
-    );
-    missing["input_tokens"] = Value::Null;
-    missing["output_tokens"] = Value::Null;
-    missing["total_tokens"] = Value::Null;
-    missing["usage_source"] = json!("missing");
-    write_ledger(&dir, &[missing]);
+    // 指定时段有请求但没报 Token。其余时段没有请求，用量为有效的 0。
+    let rows = missing_hours
+        .iter()
+        .map(|hour| {
+            let mut row = ledger_row(
+                &beijing(noon_ms() + (hour - 12) * 3_600_000),
+                "unknown",
+                "gpt-test",
+                &format!("{hour:032x}"),
+            );
+            row["input_tokens"] = Value::Null;
+            row["output_tokens"] = Value::Null;
+            row["total_tokens"] = Value::Null;
+            row["usage_source"] = json!("missing");
+            row
+        })
+        .collect::<Vec<_>>();
+    write_ledger(dir, &rows);
     let (mut window, page) = open_page(
         cx,
-        services(&dir, LoadOutcome::Missing),
+        services(dir, LoadOutcome::Missing),
         sources(Ok(health(
             json!({"state":"valid"}),
             json!({"state":"idle"}),
@@ -1389,6 +1398,13 @@ fn line_chart_keeps_grid_and_blocks_pinning_missing_samples(cx: &mut TestAppCont
     );
     read(cx, &page);
     render(&mut window);
+    window
+}
+
+#[gpui_kit::test]
+fn line_chart_keeps_grid_and_blocks_pinning_missing_samples(cx: &mut TestAppContext) {
+    let dir = TempDir::new("overview-missing-samples");
+    let mut window = chart_with_missing_tokens(cx, &dir, &[12]);
 
     assert!(
         visible(&mut window, "overview-chart-line-grid"),
@@ -1416,6 +1432,62 @@ fn line_chart_keeps_grid_and_blocks_pinning_missing_samples(cx: &mut TestAppCont
     render(&mut window);
     assert!(visible(&mut window, "overview-chart-pinned"));
     click(&mut window, "overview-chart-metric-tokens-button");
+    render(&mut window);
+    window.update(|w, _| {
+        assert!(w.try_find("overview-chart-pinned").is_none());
+        assert!(w.try_find("usage-unpin").is_none());
+    });
+    // 无数据时固定读数会被隐藏，切回原指标才能确认固定状态确实清空。
+    click(&mut window, "overview-chart-metric-requests-button");
+    render(&mut window);
+    window.update(|w, _| {
+        assert!(w.try_find("overview-chart-pinned").is_none());
+        assert!(w.try_find("usage-unpin").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn chart_arrows_skip_gaps_and_pin_real_zeroes(cx: &mut TestAppContext) {
+    let dir = TempDir::new("overview-keyboard-gaps");
+    let mut window = chart_with_missing_tokens(cx, &dir, &[0, 1, 3, 4, 22, 23]);
+    click(&mut window, "overview-chart");
+    render(&mut window);
+    for (key, hour) in [
+        ("escape", None),
+        ("right", Some(2)),
+        ("right", Some(5)),
+        ("left", Some(2)),
+        ("left", Some(2)),
+        ("escape", None),
+        ("left", Some(21)),
+        ("right", Some(21)),
+    ] {
+        press(&mut window, key);
+        render(&mut window);
+        let pinned = window.update(|w, _| {
+            w.try_find("overview-chart-pinned")
+                .and_then(|node| node.label().map(str::to_string))
+        });
+        let expected = hour.map(|h| format!("已固定 · {h:02}:00 · Token 0"));
+        assert_eq!(pinned, expected, "按 {key} 后应跳过缺失时段，不跨越边界");
+    }
+}
+
+#[gpui_kit::test]
+fn chart_arrows_never_pin_a_day_without_samples(cx: &mut TestAppContext) {
+    let dir = TempDir::new("overview-keyboard-all-missing");
+    let mut window = chart_with_missing_tokens(cx, &dir, &(0..24).collect::<Vec<_>>());
+    click(&mut window, "overview-chart");
+    render(&mut window);
+    for key in ["escape", "right", "left"] {
+        press(&mut window, key);
+        render(&mut window);
+        window.update(|w, _| {
+            assert!(w.try_find("overview-chart-pinned").is_none());
+            assert!(w.try_find("usage-unpin").is_none());
+        });
+    }
+    click(&mut window, "overview-chart-metric-requests-button");
     render(&mut window);
     window.update(|w, _| {
         assert!(w.try_find("overview-chart-pinned").is_none());
