@@ -423,6 +423,7 @@ fn spawn_auth_watch(state: Arc<AppState>, shutdown: Arc<AtomicBool>) -> JoinHand
             .unwrap_or(AUTH_WATCH_INTERVAL);
         let mut interval = base_interval;
         let mut next_probe = Instant::now() + interval;
+        let mut probed_retry_epoch: Option<f64> = None;
         state.proxy.record_next_check_after(interval);
         while !shutdown.load(Ordering::SeqCst) {
             if state.config.role != crate::config::Role::Local {
@@ -431,6 +432,7 @@ fn spawn_auth_watch(state: Arc<AppState>, shutdown: Arc<AtomicBool>) -> JoinHand
             let recovery = state.proxy.recovery.as_ref();
             let mut shared_probe = None;
             let mut quota_check = None;
+            let mut retry_wakeup_epoch = None;
             while !shutdown.load(Ordering::SeqCst) {
                 let now = Instant::now();
                 shared_probe = recovery.and_then(|gate| gate.take_probe(now));
@@ -439,8 +441,24 @@ fn spawn_auth_watch(state: Arc<AppState>, shutdown: Arc<AtomicBool>) -> JoinHand
                     *deadline <= now
                         && state.login.as_ref().is_some_and(|login| login.begin_quota_recheck(*deadline))
                 });
-                let wake_at = quota_deadline.map_or(next_probe, |quota| next_probe.min(quota));
-                if shared_probe.is_some() || quota_check.is_some() || next_probe <= now {
+                let retry_schedule = state
+                    .login
+                    .as_ref()
+                    .and_then(|login| login.scheduled_retry_deadline())
+                    .filter(|(epoch, _)| probed_retry_epoch != Some(*epoch));
+                let retry_due = retry_schedule.filter(|(_, deadline)| *deadline <= now);
+                if let Some((epoch, _)) = retry_due {
+                    retry_wakeup_epoch = Some(epoch);
+                }
+                let mut wake_at = quota_deadline.map_or(next_probe, |quota| next_probe.min(quota));
+                if let Some((_, retry_deadline)) = retry_schedule {
+                    wake_at = wake_at.min(retry_deadline);
+                }
+                if shared_probe.is_some()
+                    || quota_check.is_some()
+                    || retry_due.is_some()
+                    || next_probe <= now
+                {
                     break;
                 }
                 let tick = if recovery.is_some() {
@@ -457,6 +475,9 @@ fn spawn_auth_watch(state: Arc<AppState>, shutdown: Arc<AtomicBool>) -> JoinHand
             }
             if shutdown.load(Ordering::SeqCst) {
                 break;
+            }
+            if let Some(epoch) = retry_wakeup_epoch {
+                probed_retry_epoch = Some(epoch);
             }
             let needs_login = state.proxy.observe_catalog(
                 crate::upstream_fault::FaultSource::BackgroundProbe,
@@ -500,8 +521,12 @@ fn spawn_auth_watch(state: Arc<AppState>, shutdown: Arc<AtomicBool>) -> JoinHand
                 continue;
             };
             // Unavailable or malformed catalogs follow the existing recheck
-            // schedule. Only current missing or explicitly rejected credentials log in.
-            if !needs_login || state.config.browser_disabled {
+            // schedule. Only current missing or explicitly rejected credentials log in,
+            // and never while an active upstream outage is still open.
+            if !needs_login
+                || state.config.browser_disabled
+                || state.proxy.has_active_upstream_fault()
+            {
                 continue;
             }
             let budget_limit = state

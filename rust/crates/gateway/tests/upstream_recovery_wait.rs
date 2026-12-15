@@ -69,7 +69,16 @@ impl Fixture {
     }
 
     fn start_worker(&self, directory: &TempDir, request_total: Duration) -> ServerHandle {
-        let config = GatewayConfig {
+        self.start_worker_with(directory, request_total, |_| {})
+    }
+
+    fn start_worker_with(
+        &self,
+        directory: &TempDir,
+        request_total: Duration,
+        configure: impl FnOnce(&mut GatewayConfig),
+    ) -> ServerHandle {
+        let mut config = GatewayConfig {
             run_mode: RunMode::Worker,
             role: Role::Local,
             upstream_base_url: format!("http://{}", self.address),
@@ -82,6 +91,7 @@ impl Fixture {
             max_slow_retries: 0,
             ..GatewayConfig::default()
         };
+        configure(&mut config);
         start_worker(config, &directory.path().join("worker.port")).expect("start local worker")
     }
 
@@ -685,4 +695,40 @@ fn the_shared_wait_queue_rejects_overflow_before_any_request_is_sent() {
     drop(waiting);
     upstream.assert_quiet();
     catalog.catalog();
+}
+
+#[test]
+fn confirmed_outage_releases_waiting_requests_when_probe_receives_401() {
+    let directory = TempDir::new("um-upstream-recovery-401-release-");
+    let upstream = Fixture::start();
+    let fault_log = directory.path().join("upstream-faults.json");
+    let worker = upstream.start_worker_with(&directory, Duration::from_secs(10), |config| {
+        config.upstream_fault_log = Some(fault_log.clone());
+    });
+    let address = worker.addr();
+
+    report_confirmed_outage(&upstream, address);
+    let probe = upstream.call(CATALOG_PATH);
+    let started = Instant::now();
+    let mut waiting = chat_client(address, "release on 401", false);
+    upstream.assert_quiet();
+
+    // UM is reachable again and now answers 401 instead of 503.
+    probe.json(401, json!({"detail": "Not authenticated"}));
+    let chat = upstream.call(CHAT_PATH);
+    assert_eq!(chat.marker(), "release on 401");
+    chat.json(401, json!({"detail": "Not authenticated"}));
+
+    let (status, body) = response(&mut waiting);
+    assert_eq!(status, 503);
+    assert_eq!(error_code(&body), json!("reauthentication_required"));
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "401 must release upstream recovery wait promptly instead of waiting for request budget: {:?}",
+        started.elapsed()
+    );
+    let faults: Value =
+        serde_json::from_str(&std::fs::read_to_string(&fault_log).expect("fault log"))
+            .expect("fault json");
+    assert_eq!(faults["active"], Value::Null, "401 proves upstream is reachable again: {faults}");
 }

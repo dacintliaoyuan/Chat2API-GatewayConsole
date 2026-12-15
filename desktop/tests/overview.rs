@@ -90,6 +90,19 @@ fn expired_credentials_are_not_reported_as_not_logged_in() {
 }
 
 #[test]
+fn failed_authentication_maps_consistently_in_overview_and_account_label() {
+    let overview = read(Ok(gateway_health(
+        json!({"state": "failed"}),
+        json!({"state": "ok"}),
+    )));
+    assert_eq!(overview.auth.value, "认证失败");
+    assert_eq!(overview.account_label, "认证失败");
+    assert_eq!(overview.auth.tone, Tone::Bad);
+    assert_eq!(overview.account_tone, Tone::Bad);
+    assert!(overview.auth.detail.contains("UM 登录记录"));
+}
+
+#[test]
 fn gateway_failure_keeps_the_reason_and_never_becomes_normal() {
     let overview = read(Err("本机网关: connection refused".to_string()));
     assert_eq!(overview.gateway.value, "不可用");

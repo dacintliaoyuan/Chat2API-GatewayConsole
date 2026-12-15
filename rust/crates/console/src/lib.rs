@@ -50,7 +50,7 @@ pub use model_sync::ModelSyncExecutor;
 pub use retained_actions::RetainedActionExecutor;
 pub use runtime::{
     LinuxPidFileConfig, LinuxPidFileFacts, LocalTcpFacts, ProcessProbe, RuntimeError, RuntimeFacts,
-    RuntimeSnapshot,
+    RuntimeSnapshot, LOCAL_PROBE_TIMEOUT,
 };
 pub use server::{AppState, ConsoleServer, ServerError, ServerHandle};
 pub use service_actions::PowerShellServiceExecutor;

@@ -163,12 +163,12 @@
     },
     {
       "id": 15,
-      "title": "按范围查看请求、成功率、Token、缓存与性能",
+      "title": "按范围查看请求、Token、缓存与性能",
       "automation": [
         "overview_page::usage_scope_tracks_yesterday_and_excludes_cancelled",
         "usage::request_metric_cards_keep_exact_totals_in_the_detail",
         "usage::fractional_first_token_averages_remain_visible_in_totals_and_per_model",
-        "overview_page::usage_metrics_pair_requests_and_tokens_in_a_narrow_window"
+        "overview_page::usage_metrics_stack_without_success_in_a_narrow_window"
       ],
       "windows": [
         "用量范围切换与持久化"

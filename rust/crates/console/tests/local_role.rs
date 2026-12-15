@@ -429,10 +429,24 @@ fn local_runtime_facts_probe_the_chat2api_loopback_port() {
     let snapshot = um_console::LocalTcpFacts::new(port)
         .snapshot()
         .expect("closed snapshot");
-    // A just-closed loopback port answers refused on Linux and a connect
-    // timeout on Windows; both are non-running and the timeout stays unknown.
+    // A closed loopback port is not running. The probe budget
+    // (LOCAL_PROBE_TIMEOUT) is above the Windows refusal delay, so the
+    // refusal is actually observed and the verdict is `stopped`; the
+    // `unknown` fallback stays for a port that swallows the connection
+    // without answering at all.
     assert!(matches!(snapshot.state.as_str(), "stopped" | "unknown"));
     assert!(!snapshot.healthy);
+}
+
+#[test]
+fn local_probe_budget_exceeds_the_windows_refusal_delay() {
+    // A closed loopback port refuses after roughly two seconds on Windows
+    // (measured on this machine). A shorter budget would time out first and
+    // report a stopped gateway as `unknown`（状态未知）.
+    assert!(
+        um_console::LOCAL_PROBE_TIMEOUT > std::time::Duration::from_millis(2500),
+        "the local probe budget must outlast the loopback refusal delay"
+    );
 }
 
 #[test]

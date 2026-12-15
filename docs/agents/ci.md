@@ -30,3 +30,4 @@ gh run view $run --json event,headBranch,headSha,attempt,status,conclusion,jobs,
 1. 定位首个失败步骤。运行结束后用 `gh run view $run --job $job --log-failed`。若其他任务还在跑，用 `gh api "repos/{owner}/{repo}/actions/jobs/$job/logs"` 读取已结束任务的日志。
 2. 复现并修复后，按新 SHA 重新核对。用 `gh run watch $run --exit-status` 等待完成。若重跑同一 SHA，保留首轮失败原因和新的尝试编号。
 3. 合入前重新读取 PR 当前头提交。核对该版本的 PR 与分支运行，确认预期任务均已成功。合入后用 `gh pr view $pr --json state,mergeCommit` 取得合并 SHA，再用 `gh run list --workflow check.yml --branch main --commit $mergeSha` 核对主线 `push` 的五项检查，分别记录链接和结果。
+4. `main` 受仓库 Ruleset 保护：禁止直接 `git push origin main`，所有改动必须经 Pull Request 并通过必需状态检查后合入。外部首次贡献者的 PR 默认不会自动触发 GitHub Actions，需在 PR 页面批准运行 workflow，或将提交并入站内分支提 PR 触发 CI。

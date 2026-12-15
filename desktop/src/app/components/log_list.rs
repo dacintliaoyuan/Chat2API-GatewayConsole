@@ -261,7 +261,12 @@ pub fn render_round_row<F>(
 where
     F: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 {
-    let state_color = theme::tone_color(row.state_tone, theme);
+    let browser_failure = crate::account::browser_launch_failure_reason(&row.reason);
+    let state_color = if browser_failure.is_some() {
+        theme.muted_foreground
+    } else {
+        theme::tone_color(row.state_tone, theme)
+    };
     let label = SharedString::from(format!(
         "第 {} 轮 {} {} {} {}",
         row.round, row.state, row.trigger, row.outcome, row.reason
@@ -325,8 +330,15 @@ where
                         .min_w_0()
                         .truncate()
                         .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(row.reason.clone()),
+                        .text_color(if browser_failure.is_some() {
+                            theme.danger
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .child(match browser_failure {
+                            Some((short, _)) => short.to_string(),
+                            None => row.reason.clone(),
+                        }),
                 ),
         );
     if expanded {
@@ -335,6 +347,12 @@ where
                 .id(format!("logs-rounds-detail-{}", row.key))
                 .test_support()
                 .aria_label("登录轮次详情")
+                .rounded_md()
+                .bg(theme.background.opacity(0.55))
+                .pt_2()
+                .when_some(browser_failure, |panel, (_, hint)| {
+                    panel.child(div().text_color(theme.danger).pb_2().child(hint))
+                })
                 .w_full()
                 .min_w_0()
                 .px_3()

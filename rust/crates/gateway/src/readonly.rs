@@ -1129,6 +1129,11 @@ impl ProxyState {
             .record_next_check(epoch_now() + interval.as_secs_f64());
     }
 
+    /// Whether the upstream currently has an unrecovered outage record.
+    pub(crate) fn has_active_upstream_fault(&self) -> bool {
+        self.faults.has_active()
+    }
+
     /// Record contract-valid business success as recovery evidence.
     pub fn record_business_success(
         &self,
@@ -1488,6 +1493,7 @@ impl CredentialObservation {
         use crate::upstream_recovery::ProbeEvidence;
         match self.verdict {
             "valid" => ProbeEvidence::Valid,
+            "rejected" if self.upstream_status.is_some() => ProbeEvidence::AuthRequired,
             "unknown"
                 if self.confirms_outage()
                     || matches!(

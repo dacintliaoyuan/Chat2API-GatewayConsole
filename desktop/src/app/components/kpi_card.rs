@@ -66,8 +66,11 @@ impl RenderOnce for KpiCard {
             .when(danger, |card| {
                 card.bg(theme::heat_tint(Tone::Bad, cx.theme()))
             })
-            .px_1()
+            .px_2()
             .py_1()
+            .when(!changed && !danger, |card| {
+                card.bg(cx.theme().background.opacity(0.45))
+            })
             .child(
                 div()
                     .text_xs()

@@ -66,6 +66,26 @@ pub fn nav_indicator_color(theme: &Theme) -> Hsla {
     theme.primary
 }
 
+/// Eight-slot model share palette anchored on the active theme's five chart
+/// slots, with three light/dark-adapted extensions kept in this single module.
+pub fn chart_palette(theme: &Theme) -> [Hsla; 8] {
+    let extra = if theme.is_dark() {
+        [hex(0xa799ee), hex(0x2dd4bf), hex(0xe58a62)]
+    } else {
+        [hex(0x7d6bd1), hex(0x0f8a85), hex(0xc26840)]
+    };
+    [
+        theme.chart_1,
+        theme.chart_2,
+        theme.chart_3,
+        theme.chart_4,
+        theme.chart_5,
+        extra[0],
+        extra[1],
+        extra[2],
+    ]
+}
+
 /// The saved appearance choices the shell consumes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppearanceSettings {

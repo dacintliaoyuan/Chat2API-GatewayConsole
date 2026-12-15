@@ -39,7 +39,7 @@ pub const DEFAULT_REQUEST_TOTAL_SECONDS: u64 = 540;
 pub const MIN_REQUEST_TOTAL_SECONDS: u64 = 10;
 pub const MAX_REQUEST_TOTAL_SECONDS: u64 = 3600;
 /// The cumulative authentication wait of one logical request (#63).
-pub const DEFAULT_AUTH_WAIT_BUDGET_SECONDS: f64 = 30.0;
+pub const DEFAULT_AUTH_WAIT_BUDGET_SECONDS: f64 = 60.0;
 /// The cloud process keeps Python's 180 second default (the share gateway).
 pub const DEFAULT_CLOUD_AUTH_WAIT_BUDGET_SECONDS: f64 = 180.0;
 pub const MIN_AUTH_WAIT_BUDGET_SECONDS: f64 = 1.0;
@@ -69,7 +69,7 @@ pub const DEFAULT_LOGIN_NAVIGATION_ATTEMPTS: usize = 2;
 /// The Python recovery cycle's bounded session budget.
 pub const DEFAULT_LOGIN_MAX_SESSIONS: usize = 6;
 /// The bounded automatic re-open interval after a retryable exhausted round.
-pub const DEFAULT_RECOVERY_RETRY_INTERVAL_SECONDS: u64 = 1800;
+pub const DEFAULT_RECOVERY_RETRY_INTERVAL_SECONDS: u64 = 300;
 pub const MIN_RECOVERY_RETRY_INTERVAL_SECONDS: u64 = 60;
 pub const MAX_RECOVERY_RETRY_INTERVAL_SECONDS: u64 = 86_400;
 /// Automatic re-open rounds allowed inside one rolling day.

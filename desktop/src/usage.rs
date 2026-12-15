@@ -241,7 +241,6 @@ pub struct ReadingView {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RequestSummary {
-    pub success_rate: String,
     pub unknown_count: u64,
     pub cached: String,
     pub shares: Vec<(String, u64)>,
@@ -267,7 +266,6 @@ pub struct RequestSummary {
 impl Default for RequestSummary {
     fn default() -> Self {
         Self {
-            success_rate: "暂无".into(),
             unknown_count: 0,
             cached: "未报告".into(),
             shares: Vec::new(),
@@ -1425,7 +1423,6 @@ fn request_summary(value: &Value, models: &Value) -> RequestSummary {
             .as_u64()
             .unwrap_or_default()
     };
-    let total = count("success") + count("failed") + count("truncated");
     let mut shares: Vec<_> = models
         .as_array()
         .into_iter()
@@ -1442,11 +1439,6 @@ fn request_summary(value: &Value, models: &Value) -> RequestSummary {
     RequestSummary {
         shares,
         unknown_count: count("unknown"),
-        success_rate: if total == 0 {
-            "暂无".into()
-        } else {
-            format!("{:.2}%", count("success") as f64 * 100. / total as f64)
-        },
         cached: if amount(cache).is_some() {
             amount_display(cache)
         } else {

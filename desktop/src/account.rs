@@ -80,20 +80,11 @@ pub enum LoginCredentialSyncError {
     /// 预检发现不是调用方声明的轮次，磁盘和运行态均未改变。
     StaleRound(String),
     /// 本轮核验后、提交前出现了新轮次；磁盘已恢复原快照。
-    RoundChanged {
-        detail: String,
-        disk_restored: bool,
-    },
+    RoundChanged { detail: String, disk_restored: bool },
     /// 本机凭据落盘失败；网关运行态已尝试清空旧记忆。
-    PersistenceFailed {
-        detail: String,
-        runtime: String,
-    },
+    PersistenceFailed { detail: String, runtime: String },
     /// 网关提交结果无法确认；磁盘已恢复原快照，运行态需要按详情处理。
-    CommitUnknown {
-        detail: String,
-        disk_restored: bool,
-    },
+    CommitUnknown { detail: String, disk_restored: bool },
 }
 
 impl fmt::Display for LoginCredentialSyncError {
@@ -248,8 +239,7 @@ fn write_private_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .ok_or_else(|| "凭据路径没有父目录".to_string())?;
     std::fs::create_dir_all(parent).map_err(|error| format!("创建凭据目录失败：{error}"))?;
     let temp = parent.join(format!(".credentials.json.{}.tmp", std::process::id()));
-    std::fs::write(&temp, bytes)
-        .map_err(|error| format!("写入临时凭据失败：{error}"))?;
+    std::fs::write(&temp, bytes).map_err(|error| format!("写入临时凭据失败：{error}"))?;
     if let Err(error) = crate::config::harden_private_file(&temp) {
         let _ = std::fs::remove_file(&temp);
         return Err(error);
@@ -353,12 +343,7 @@ fn sync_verified_login_credentials_with_store(
         }
     })?;
     let lease = auth_admin
-        .prepare_login_credentials(
-            base_url,
-            token,
-            verified_round,
-            credentials.is_some(),
-        )
+        .prepare_login_credentials(base_url, token, verified_round, credentials.is_some())
         .map_err(|error| match error {
             LoginCredentialSyncError::RoundNotVerified(detail) => {
                 LoginCredentialSyncError::RoundNotVerified(detail)
@@ -366,22 +351,15 @@ fn sync_verified_login_credentials_with_store(
             LoginCredentialSyncError::StaleRound(detail) => {
                 LoginCredentialSyncError::StaleRound(detail)
             }
-            LoginCredentialSyncError::Gateway(detail) => {
-                LoginCredentialSyncError::CommitUnknown {
-                    detail,
-                    disk_restored: true,
-                }
-            }
+            LoginCredentialSyncError::Gateway(detail) => LoginCredentialSyncError::CommitUnknown {
+                detail,
+                disk_restored: true,
+            },
             other => other,
         })?;
     let persisted = store.write(credentials_path, credentials);
     if let Err(detail) = persisted {
-        let runtime = match auth_admin.commit_login_credentials(
-            base_url,
-            token,
-            &lease,
-            None,
-        ) {
+        let runtime = match auth_admin.commit_login_credentials(base_url, token, &lease, None) {
             Ok(_) => "已清空旧运行态凭据".to_string(),
             Err(LoginCredentialSyncError::StaleRound(reason)) => {
                 format!("轮次已变化，未清空：{reason}")
@@ -562,7 +540,7 @@ impl AuthState {
 /// `error` may carry the same reason behind `manual_takeover_required:`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthStatus {
-    pub round:Option<u64>,
+    pub round: Option<u64>,
     pub state: AuthState,
     pub label: String,
     pub error: Option<String>,
@@ -608,7 +586,7 @@ impl AuthStatus {
             .and_then(Value::as_str)
             .map(str::to_string);
         Ok(Self {
-            round:body["recovery"]["round"].as_u64().filter(|v|*v>0),
+            round: body["recovery"]["round"].as_u64().filter(|v| *v > 0),
             state: AuthState::from_gateway(state),
             label,
             error,
@@ -668,6 +646,27 @@ pub fn manual_reason_label(reason: &str) -> String {
         "openwebui_click_swallowed" => "Open WebUI 登录按钮点击后页面未响应".to_string(),
         "timeout" => "登录窗口已超时".to_string(),
         other => format!("需要人工处理：{other}"),
+    }
+}
+
+/// Explains a browser-launch error code shared by login prompts and log rows.
+///
+/// Returns `(short_label, detail_hint)` when `code` is a known browser failure.
+pub fn browser_launch_failure_reason(code: &str) -> Option<(&'static str, &'static str)> {
+    match code {
+        "browser_launch_failed" => Some((
+            "登录浏览器启动失败",
+            "无法连接登录浏览器。请检查浏览器能否正常启动，再重试登录。",
+        )),
+        "edge_missing" => Some((
+            "未找到 Microsoft Edge",
+            "未找到 Microsoft Edge，请检查安装位置后重试登录。",
+        )),
+        "browser_config_error" => Some((
+            "无法打开指定的浏览器",
+            "无法打开指定的浏览器，请检查浏览器路径配置后重试登录。",
+        )),
+        _ => None,
     }
 }
 
@@ -1099,12 +1098,7 @@ impl HttpAuthAdmin {
             .map_err(|e| admin_error(&url, e))
     }
 
-    pub fn cancel_round(
-        &self,
-        base: &str,
-        token: &ControlToken,
-        round: u64,
-    ) -> Result<(), String> {
+    pub fn cancel_round(&self, base: &str, token: &ControlToken, round: u64) -> Result<(), String> {
         let url = format!("{base}/admin/auth/cancel");
         self.agent
             .post(&url)
@@ -1198,11 +1192,9 @@ impl LoginCredentialAdmin for HttpAuthAdmin {
                 "remember": remember,
             }))
             .map_err(|error| credential_admin_error(&url, error))?;
-        let body: Value = response
-            .into_json()
-            .map_err(|error| LoginCredentialSyncError::Gateway(format!(
-                "{url}: 预检结果不是有效 JSON：{error}"
-            )))?;
+        let body: Value = response.into_json().map_err(|error| {
+            LoginCredentialSyncError::Gateway(format!("{url}: 预检结果不是有效 JSON：{error}"))
+        })?;
         let response_round = body.get("round").and_then(Value::as_u64);
         let response_remember = body.get("remember").and_then(Value::as_bool);
         let sync_token = body
@@ -1262,11 +1254,9 @@ impl LoginCredentialAdmin for HttpAuthAdmin {
             .set("X-Admin-Control", token.expose())
             .send_json(body)
             .map_err(|error| credential_admin_error(&url, error))?;
-        let body: Value = response
-            .into_json()
-            .map_err(|error| LoginCredentialSyncError::Gateway(format!(
-                "{url}: 提交结果不是有效 JSON：{error}"
-            )))?;
+        let body: Value = response.into_json().map_err(|error| {
+            LoginCredentialSyncError::Gateway(format!("{url}: 提交结果不是有效 JSON：{error}"))
+        })?;
         let round = body.get("round").and_then(Value::as_u64);
         let remembered = body.get("remember").and_then(Value::as_bool);
         if body.get("updated") != Some(&Value::Bool(true))
@@ -1321,9 +1311,9 @@ fn credential_admin_error(url: &str, error: ureq::Error) -> LoginCredentialSyncE
             })
         }
         ureq::Error::Transport(error) => match error.kind() {
-            ureq::ErrorKind::ConnectionFailed => LoginCredentialSyncError::Gateway(format!(
-                "{url}: 无法连接本机网关（连接被拒绝）"
-            )),
+            ureq::ErrorKind::ConnectionFailed => {
+                LoginCredentialSyncError::Gateway(format!("{url}: 无法连接本机网关（连接被拒绝）"))
+            }
             _ => LoginCredentialSyncError::Gateway(format!("{url}: 无法连接本机网关")),
         },
     }

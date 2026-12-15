@@ -17,6 +17,8 @@ use gpui_kit::FocusHandle;
 use Category::*;
 
 pub(super) struct Navigation {
+    scroll: gpui_kit::ScrollHandle,
+    categories_scroll: gpui_kit::ScrollHandle,
     pub(super) active: Option<Category>,
     buttons: [FocusHandle; CATEGORIES.len()],
     back: FocusHandle,
@@ -26,6 +28,8 @@ impl Navigation {
     pub(super) fn new(cx: &App) -> Self {
         Self {
             active: None,
+            scroll: Default::default(),
+            categories_scroll: Default::default(),
             buttons: std::array::from_fn(|_| cx.focus_handle()),
             back: cx.focus_handle(),
         }
@@ -48,11 +52,11 @@ impl SettingsPage {
         let mut list = v_flex()
             .id("settings-categories")
             .test_support()
-            .when(narrow, |list| list.w_full())
-            .when(!narrow, |list| list.w(theme::metric(cx, 158., 158.)))
-            .flex_shrink_0()
+            .size_full()
             .min_h_0()
+            .pr_3()
             .overflow_y_scroll()
+            .track_scroll(&self.navigation.categories_scroll)
             .gap_1();
         for (category, id, title) in CATEGORIES {
             let icon = match category {
@@ -91,6 +95,9 @@ impl SettingsPage {
                     .child(content)
                     .accessibility_label(title)
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.navigation.active.unwrap_or(General) != category {
+                            this.navigation.scroll.set_offset(Default::default());
+                        }
                         this.navigation.active = Some(category);
                         if category == Data {
                             this.refresh_inventory(cx);
@@ -104,7 +111,18 @@ impl SettingsPage {
                     })),
             );
         }
-        list
+        v_flex()
+            .relative()
+            .when(narrow, |rail| rail.flex_1().w_full())
+            .when(!narrow, |rail| {
+                rail.w(theme::metric(cx, 158., 158.)).flex_shrink_0()
+            })
+            .min_h_0()
+            .child(list)
+            .child(crate::app::components::scroll_rail(
+                "settings-categories-rail",
+                &self.navigation.categories_scroll,
+            ))
     }
 
     fn category_rows(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -164,18 +182,30 @@ impl SettingsPage {
             )
             .into_any_element(),
         };
-        div()
-            .id("page-settings-scroll")
-            .test_support()
+        v_flex()
+            .relative()
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .overflow_y_scroll()
-            .child(content)
+            .child(
+                div()
+                    .id("page-settings-scroll")
+                    .test_support()
+                    .size_full()
+                    .pr_3()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.navigation.scroll)
+                    .child(content),
+            )
+            .child(crate::app::components::scroll_rail(
+                "settings-rail",
+                &self.navigation.scroll,
+            ))
     }
 
     fn back_to_categories(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_purge();
+        self.navigation.scroll.set_offset(Default::default());
         if let Some(category) = self.navigation.active.take() {
             self.navigation.buttons[category as usize].focus(window, cx);
             cx.notify();

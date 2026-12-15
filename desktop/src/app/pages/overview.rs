@@ -141,6 +141,7 @@ pub struct OverviewPage {
     usage: Option<UsageView>,
     source: RequestSource,
     scope: RequestSummary,
+    legend_scroll: gpui_kit::ScrollHandle,
     hidden_models: std::collections::HashSet<String>,
     scope_error: Option<String>,
     issues: Option<IssueSources>,
@@ -184,8 +185,12 @@ impl OverviewPage {
     ) -> Self {
         let base = services.base_url();
         let v1 = format!("{base}/v1");
-        let copy_base = cx.new(|cx| CopyButton::new("overview-address-base-copy", base, cx).named("复制网关地址"));
-        let copy_v1 = cx.new(|cx| CopyButton::new("overview-address-v1-copy", v1, cx).named("复制模型 API 地址"));
+        let copy_base = cx.new(|cx| {
+            CopyButton::new("overview-address-base-copy", base, cx).named("复制网关地址")
+        });
+        let copy_v1 = cx.new(|cx| {
+            CopyButton::new("overview-address-v1-copy", v1, cx).named("复制模型 API 地址")
+        });
         let access_modal = cx.new(|cx| {
             AccessModal::new(cx, services.clone(), Arc::new(HttpConnectivityProbe::new()))
         });
@@ -206,6 +211,7 @@ impl OverviewPage {
             usage: None,
             source: RequestSource::All,
             scope: Default::default(),
+            legend_scroll: Default::default(),
             hidden_models: Default::default(),
             scope_error: None,
             issues: None,
@@ -226,8 +232,7 @@ impl OverviewPage {
             maintenance_open: false,
             maintenance_confirm: None,
             copy_diagnostic: cx.new(|cx| {
-                CopyButton::new("copy-service-diagnostic", "", cx)
-                    .diagnostic("复制服务诊断信息")
+                CopyButton::new("copy-service-diagnostic", "", cx).diagnostic("复制服务诊断信息")
             }),
             manual_refresh: false,
             maintenance_result: None,
@@ -834,8 +839,7 @@ fn pulse_metric(
     id: &'static str,
     label: &'static str,
     value: String,
-    note: Option<String>,
-    dot_color: gpui_kit::Hsla,
+    highlight_color: gpui_kit::Hsla,
     mono: SharedString,
     cx: &mut App,
 ) -> impl IntoElement {
@@ -849,31 +853,19 @@ fn pulse_metric(
         .min_w(px(140.))
         .gap(px(4.))
         .rounded_md()
-        .border_1()
-        .border_color(if changed {
-            cx.theme().primary
-        } else {
-            cx.theme().border
-        })
-        .bg(cx.theme().background.opacity(0.45))
-        .px(px(12.))
-        .py(px(10.))
+        .when(changed, |cell| cell.bg(highlight_color.opacity(0.09)))
+        .px(px(8.))
+        .py(px(4.))
         .child(
-            h_flex()
-                .items_center()
-                .gap(px(6.))
-                .child(div().size(px(6.)).rounded_full().bg(dot_color))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(label),
-                ),
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
         )
         .child(
             div()
                 .font_family(mono)
-                .text_base()
+                .text_size(px(if muted_val { 15. } else { 19. }))
                 .font_semibold()
                 .text_color(if muted_val {
                     cx.theme().muted_foreground
@@ -882,15 +874,6 @@ fn pulse_metric(
                 })
                 .child(value),
         )
-        .when_some(note, |item, note| {
-            item.child(
-                div()
-                    .id(format!("{id}-note"))
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(note),
-            )
-        })
 }
 
 fn metric_pill(
@@ -1173,11 +1156,10 @@ impl Render for OverviewPage {
         let auth_card = match &self.overview {
             Some(overview) => {
                 let mut value = overview.auth.value.clone();
-                let detail = overview.auth.detail.clone();
                 if matches!(credentials, LoadOutcome::Missing) && value == "未知" {
                     value = "尚未登录".to_string();
                 }
-                (value, detail, overview.auth.tone)
+                (value, overview.auth.detail.clone(), overview.auth.tone)
             }
             None if matches!(credentials, LoadOutcome::Missing) => (
                 "尚未登录".to_string(),
@@ -1246,13 +1228,14 @@ impl Render for OverviewPage {
         let pinned_readout = self.pinned.and_then(|index| {
             usage_buckets
                 .get(index)
+                .filter(|bucket| usage_chart::has_sample(bucket, self.metric))
                 .map(|bucket| usage_chart::readout(bucket, self.metric, true))
         });
         let chart_readout = self
             .hovered
-            .filter(|index| Some(*index) != self.pinned)
+            .filter(|index| Some(*index) != self.pinned || pinned_readout.is_none())
             .and_then(|index| usage_buckets.get(index))
-            .map(|bucket| usage_chart::readout(bucket, self.metric, false))
+            .map(|bucket| usage_chart::bucket_label(bucket, self.metric, false))
             .or_else(|| {
                 pinned_readout
                     .is_none()
@@ -1280,7 +1263,6 @@ impl Render for OverviewPage {
         let c_requests = cx.theme().chart_2;
         let c_speed = cx.theme().chart_3;
         let c_ttft = cx.theme().chart_4;
-        let c_primary = cx.theme().primary;
 
         let chart_controls = h_flex()
             .gap(px(6.))
@@ -1294,6 +1276,15 @@ impl Render for OverviewPage {
                 cx,
                 |this, cx| {
                     this.metric = ChartMetric::Tokens;
+                    if this.pinned.is_some_and(|i| {
+                        !this
+                            .usage
+                            .as_ref()
+                            .and_then(|u| u.buckets.get(i))
+                            .is_some_and(|b| usage_chart::has_sample(b, this.metric))
+                    }) {
+                        this.pinned = None;
+                    }
                     cx.notify();
                 },
             ))
@@ -1305,6 +1296,15 @@ impl Render for OverviewPage {
                 cx,
                 |this, cx| {
                     this.metric = ChartMetric::Requests;
+                    if this.pinned.is_some_and(|i| {
+                        !this
+                            .usage
+                            .as_ref()
+                            .and_then(|u| u.buckets.get(i))
+                            .is_some_and(|b| usage_chart::has_sample(b, this.metric))
+                    }) {
+                        this.pinned = None;
+                    }
                     cx.notify();
                 },
             ))
@@ -1376,7 +1376,15 @@ impl Render for OverviewPage {
             }),
         )
         .on_select(cx.listener(|this, index: &usize, _, cx| {
-            this.pinned = Some(*index);
+            let valid = this
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.buckets.get(*index))
+                .is_some_and(|bucket| usage_chart::has_sample(bucket, this.metric));
+            if !valid {
+                return;
+            }
+            this.pinned = (this.pinned != Some(*index)).then_some(*index);
             this.hovered = Some(*index);
             cx.notify();
         }))
@@ -1388,15 +1396,40 @@ impl Render for OverviewPage {
                 return;
             }
             let delta = match event.keystroke.key.as_str() {
+                "escape" | "esc" => {
+                    if this.pinned.is_some() || this.hovered.is_some() {
+                        this.pinned = None;
+                        this.hovered = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    return;
+                }
                 "left" | "arrowleft" => -1isize,
                 "right" | "arrowright" => 1isize,
                 _ => return,
             };
-            let current = this.pinned.unwrap_or(0) as isize;
-            let next = (current + delta).clamp(0, usage.buckets.len() as isize - 1) as usize;
-            this.pinned = Some(next);
-            this.hovered = Some(next);
-            cx.notify();
+            let start = match this.pinned {
+                Some(current) => current as isize + delta,
+                None if delta < 0 => usage.buckets.len() as isize - 1,
+                None => 0,
+            };
+            let mut next = None;
+            let mut cursor = start;
+            while (0..usage.buckets.len() as isize).contains(&cursor) {
+                let candidate = cursor as usize;
+                if usage_chart::has_sample(&usage.buckets[candidate], this.metric) {
+                    next = Some(candidate);
+                    break;
+                }
+                cursor += delta;
+            }
+            if let Some(next) = next {
+                this.pinned = Some(next);
+                this.hovered = Some(next);
+                cx.stop_propagation();
+                cx.notify();
+            }
         }));
 
         let usage_message = self
@@ -1422,397 +1455,432 @@ impl Render for OverviewPage {
             .size_full()
             .min_w_0()
             .min_h_0()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "escape" | "esc")
+                    && this.pinned.is_some()
+                {
+                    this.pinned = None;
+                    this.hovered = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .children(fixed)
             .child(
-                div()
-                    .id("page-overview-scroll")
-                    .test_support()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.page_scroll)
-                    .px_5()
-                    .pb_5()
-                    .pt_2()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .children(inline)
-                    .child(
-                        div()
-                            .id("overview-status-cards")
-                            .flex()
-                            .items_stretch()
-                            .gap_3()
-                            .when(narrow, |this| this.flex_col())
-                            .when(!narrow, |this| this.flex_row())
-                            .child(
-                                StatusCard::new(
-                                    "overview-status-gateway",
-                                    "服务状态",
-                                    StatusTone::from(gateway_tone),
+                gpui_kit::component::v_flex().relative().w_full().min_h_0().min_w_0().flex_1()
+                .child(
+                    div()
+                        .id("page-overview-scroll")
+                        .test_support()
+                        .relative()
+                        .size_full()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.page_scroll)
+                        .px_5()
+                        .pb_5()
+                        .pt_2()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(inline)
+                        .child(
+                            div()
+                                .id("overview-status-cards")
+                                .flex()
+                                .items_stretch()
+                                .gap_2()
+                                .when(narrow, |this| this.flex_col())
+                                .when(!narrow, |this| this.flex_row())
+                                .child(
+                                    StatusCard::new(
+                                        "overview-status-gateway",
+                                        "服务状态",
+                                        StatusTone::from(gateway_tone),
+                                    )
+                                    .value(gateway_value)
+                                    .detail(gateway_detail)
+                                    .loading(loading)
+                                    .when_some(restart_action, |this, action| this.actions(action)),
                                 )
-                                .value(gateway_value)
-                                .detail(gateway_detail)
-                                .loading(loading)
-                                .when_some(restart_action, |this, action| this.actions(action)),
-                            )
-                            .child(
-                                StatusCard::new(
-                                    "overview-status-auth",
-                                    "上游认证状态",
-                                    StatusTone::from(auth_card.2),
+                                .child(
+                                    StatusCard::new(
+                                        "overview-status-auth",
+                                        "上游认证状态",
+                                        StatusTone::from(auth_card.2),
+                                    )
+                                    .dot_id("overview-login-dot")
+                                    .value(auth_card.0)
+                                    .detail(auth_card.1)
+                                    .loading(loading)
+                                    .when(show_configure, |this| {
+                                        this.actions(
+                                            div()
+                                                .id("overview-configure-account")
+                                                .test_support()
+                                                .aria_label("配置账号")
+                                                .child(
+                                                    Button::new("overview-configure-account-button")
+                                                        .primary()
+                                                        .label("配置账号")
+                                                        .on_click(cx.listener(|_, _, _, cx| {
+                                                            cx.emit(PageEvent::ConfigureAccount);
+                                                        })),
+                                                ),
+                                        )
+                                    }),
                                 )
-                                .dot_id("overview-login-dot")
-                                .value(auth_card.0)
-                                .detail(auth_card.1)
-                                .loading(loading)
-                                .when(show_configure, |this| {
-                                    this.actions(
+                                .child(
+                                    StatusCard::new(
+                                        "overview-status-upstream",
+                                        "上游可用性",
+                                        StatusTone::from(upstream_tone),
+                                    )
+                                    .value(upstream_value)
+                                    .detail(upstream_detail)
+                                    .loading(loading),
+                                ),
+                        )
+                        .child(
+                            SectionCard::new("overview-pulse-card", "实时状态")
+                                .header_right(crate::app::components::info_button(
+                                    "overview-pulse-help",
+                                    "实时状态说明",
+                                    "并发和排队显示当前请求数。首字耗时从请求开始算到首个输出，整次平均输出速度包含首字等待。",
+                                ))
+                                .when(loading, |this| {
+                                    this.child(
                                         div()
-                                            .id("overview-configure-account")
+                                            .id("overview-pulse-skeleton")
                                             .test_support()
-                                            .aria_label("配置账号")
+                                            .aria_label("正在读取…")
+                                            .text_sm()
+                                            .text_color(muted)
+                                            .child("正在读取实时状态…"),
+                                    )
+                                })
+                                .when(!loading, |this| {
+                                    this.child(
+                                        v_flex()
+                                            .w_full()
+                                            .gap_2()
                                             .child(
-                                                Button::new("overview-configure-account-button")
-                                                    .primary()
-                                                    .label("配置账号")
-                                                    .on_click(cx.listener(|_, _, _, cx| {
-                                                        cx.emit(PageEvent::ConfigureAccount);
-                                                    })),
+                                                h_flex()
+                                                    .w_full()
+                                                    .gap_2()
+                                                    .flex_wrap()
+                                                    .child(pulse_metric(
+                                                        window,
+                                                        "overview-pulse-inflight",
+                                                        "在途并发",
+                                                        pulse_inflight,
+                                                        c_tokens,
+                                                        mono.clone(),
+                                                        cx,
+                                                    ))
+                                                    .child(pulse_metric(
+                                                        window,
+                                                        "overview-pulse-first-token",
+                                                        "最近首字耗时",
+                                                        pulse_first_token,
+                                                        c_ttft,
+                                                        mono.clone(),
+                                                        cx,
+                                                    ))
+                                                    .child(pulse_metric(
+                                                        window,
+                                                        "overview-pulse-speed",
+                                                        "整次平均输出速率",
+                                                        pulse_speed,
+                                                        c_speed,
+                                                        mono.clone(),
+                                                        cx,
+                                                    ))
+                                                    .child(pulse_metric(
+                                                        window,
+                                                        "overview-pulse-queue",
+                                                        "排队等待",
+                                                        queue,
+                                                        muted,
+                                                        mono.clone(),
+                                                        cx,
+                                                    )),
+                                            )
+                                            .when(
+                                                !matches!(
+                                                    recovery_state,
+                                                    None | Some("idle" | "restored")
+                                                ),
+                                                |v| {
+                                                    v.child(
+                                                        h_flex()
+                                                    .w_full().flex_wrap().gap_2()
+                                                    .rounded_md().px_2().py_1()
+                                                    .bg(cx.theme().warning.opacity(0.08))
+                                                    .text_xs()
+                                                    .child(div().id("overview-pulse-recovery").test_support()
+                                                        .aria_label(recovery.clone()).font_medium()
+                                                        .text_color(cx.theme().warning).child(recovery))
+                                                    .child(div().text_color(muted).child(format!("认证：{pulse_auth}")))
+                                                    .child(div().id("overview-pulse-watch").test_support()
+                                                        .aria_label(watch.clone()).text_color(muted)
+                                                        .child(format!("已完成检查 {watch}"))),
+                                                    )
+                                                },
                                             ),
                                     )
+                                })
+                                .when(refresh_failed, |this| {
+                                    let full_failure = refresh_failure.clone();
+                                    let summary =
+                                        if crate::overview::is_connection_refused(&refresh_failure)
+                                        {
+                                            "网关连接中断，实时指标暂不可用".to_string()
+                                        } else {
+                                            refresh_failure
+                                        };
+                                    this.child(
+                                        div()
+                                            .id("overview-refresh-status")
+                                            .test_support()
+                                            .aria_label(full_failure.clone())
+                                            .text_sm()
+                                            .text_color(cx.theme().danger)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .tooltip(move |w, cx| {
+                                                gpui_kit::component::tooltip::Tooltip::new(
+                                                    full_failure.clone(),
+                                                )
+                                                .build(w, cx)
+                                            })
+                                            .child(summary),
+                                    )
                                 }),
-                            )
-                            .child(
-                                StatusCard::new(
-                                    "overview-status-upstream",
-                                    "上游可用性",
-                                    StatusTone::from(upstream_tone),
-                                )
-                                .value(upstream_value)
-                                .detail(upstream_detail)
-                                .loading(loading),
-                            ),
-                    )
-                    .child(
-                        SectionCard::new("overview-pulse-card", "实时状态")
-                            .header_right(crate::app::components::info_button(
-                                "overview-pulse-help",
-                                "实时状态说明",
-                                "并发和排队显示当前请求数。首字耗时从请求开始算到首个输出，整次平均输出速度包含首字等待。",
-                            ))
-                            .when(loading, |this| {
-                                this.child(
-                                    div()
-                                        .id("overview-pulse-skeleton")
-                                        .test_support()
-                                        .aria_label("正在读取…")
-                                        .text_sm()
-                                        .text_color(muted)
-                                        .child("正在读取实时状态…"),
-                                )
-                            })
-                            .when(!loading, |this| {
-                                this.child(
-                                    v_flex()
+                        )
+                        .child(
+                            SectionCard::new("overview-usage-card", "用量趋势")
+                                .header_right(chart_controls)
+                                .child(self.usage_filters(cx))
+                                .when(loading, |this| {
+                                    this.child(
+                                        div()
+                                            .id("overview-chart-skeleton")
+                                            .test_support()
+                                            .aria_label("正在读取…")
+                                            .text_sm()
+                                            .text_color(muted)
+                                            .child("正在读取用量…"),
+                                    )
+                                })
+                                .when(!loading, |this| {
+                                    let readings = h_flex()
                                         .w_full()
+                                        .items_center()
+                                        .justify_between()
                                         .gap_2()
-                                        .child(
-                                            h_flex()
-                                                .w_full()
-                                                .gap_2()
-                                                .flex_wrap()
-                                                .child(pulse_metric(
-                                                    window,
-                                                    "overview-pulse-inflight",
-                                                    "在途并发",
-                                                    pulse_inflight,
-                                                    None,
-                                                    c_tokens,
-                                                    mono.clone(),
-                                                    cx,
-                                                ))
-                                                .child(pulse_metric(
-                                                    window,
-                                                    "overview-pulse-first-token",
-                                                    "最近首字耗时",
-                                                    pulse_first_token,
-                                                    None,
-                                                    c_ttft,
-                                                    mono.clone(),
-                                                    cx,
-                                                ))
-                                                .child(pulse_metric(
-                                                    window,
-                                                    "overview-pulse-speed",
-                                                    "整次平均输出速率",
-                                                    pulse_speed,
-                                                    None,
-                                                    c_speed,
-                                                    mono.clone(),
-                                                    cx,
-                                                ))
-                                                .child(pulse_metric(
-                                                    window,
-                                                    "overview-pulse-queue",
-                                                    "排队等待",
-                                                    queue,
-                                                    None,
-                                                    muted,
-                                                    mono.clone(),
+                                        .flex_wrap()
+                                        .when_some(pinned_readout, |this, pinned| {
+                                            this.child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .id("overview-chart-pinned")
+                                                            .test_support()
+                                                            .aria_label(pinned.clone())
+                                                            .font_family(mono.clone())
+                                                            .text_xs()
+                                                            .text_color(cx.theme().primary)
+                                                            .child(pinned),
+                                                    )
+                                                    .child(
+                                                        Button::new("usage-unpin")
+                                                            .compact()
+                                                            .ghost()
+                                                            .label("取消固定")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.pinned = None;
+                                                                    this.hovered = None;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                        })
+                                        .when_some(chart_readout, |this, chart_readout| {
+                                            this.child(
+                                                div()
+                                                    .id("overview-chart-readout")
+                                                    .test_support()
+                                                    .aria_label(chart_readout.clone())
+                                                    .font_family(mono.clone())
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(chart_readout),
+                                            )
+                                        });
+                                    this.child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_3()
+                                            .items_stretch()
+                                            .when(narrow, |r| r.flex_col())
+                                            .child(
+                                                v_flex()
+                                                    .gap_2()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .when(narrow, |d| d.flex_none().w_full())
+                                                    .child(chart)
+                                                    .child(readings),
+                                            )
+                                            .child(self.model_share(narrow, cx)),
+                                    )
+                                })
+                                .when_some(usage_message, |this, message| {
+                                    this.child(
+                                        div()
+                                            .id("overview-usage-message")
+                                            .test_support()
+                                            .aria_label(message.clone())
+                                            .text_sm()
+                                            .text_color(cx.theme().warning)
+                                            .child(message),
+                                    )
+                                }),
+                        )
+                        .child(self.scope_panel(narrow, cx))
+                        .child(
+                            SectionCard::new("overview-issues-card", "近期问题")
+                                .when(loading, |this| {
+                                    this.child(
+                                        div()
+                                            .id("overview-issues-skeleton")
+                                            .test_support()
+                                            .aria_label("正在读取…")
+                                            .text_sm()
+                                            .text_color(muted)
+                                            .child("正在读取近期问题…"),
+                                    )
+                                })
+                                .when(!loading, |this| {
+                                    let mut card = this;
+                                    if let Some(issues) = issues {
+                                        card = card
+                                            .child(
+                                                div()
+                                                    .id("overview-issues-status")
+                                                    .test_support()
+                                                    .aria_label(issues.status.clone())
+                                                    .text_sm()
+                                                    .text_color(crate::app::theme::tone_color(
+                                                        issues.tone,
+                                                        cx.theme(),
+                                                    ))
+                                                    .child(issues.status.clone()),
+                                            )
+                                            .children(
+                                                issues
+                                                    .rows
+                                                    .iter()
+                                                    .enumerate()
+                                                    .map(|(index, row)| issue_row(index, row, cx)),
+                                            );
+                                    }
+                                    card
+                                }),
+                        )
+                        .child(
+                            SectionCard::new("overview-faults-card", "上游故障")
+                                .when(loading, |this| {
+                                    this.child(
+                                        div()
+                                            .id("overview-faults-skeleton")
+                                            .test_support()
+                                            .aria_label("正在读取…")
+                                            .text_sm()
+                                            .text_color(muted)
+                                            .child("正在读取上游故障记录…"),
+                                    )
+                                })
+                                .when_some(faults, |this, faults| {
+                                    this.child(
+                                        div()
+                                            .id("overview-fault-status")
+                                            .test_support()
+                                            .aria_label(faults.status.clone())
+                                            .text_sm()
+                                            .text_color(crate::app::theme::tone_color(
+                                                faults.tone,
+                                                cx.theme(),
+                                            ))
+                                            .child(faults.status.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("overview-fault-check")
+                                            .test_support()
+                                            .aria_label(faults.check.clone())
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(faults.check.clone()),
+                                    )
+                                    .when_some(faults.active.clone(), |this, active| {
+                                        this.child(
+                                            v_flex()
+                                                .id("overview-fault-active")
+                                                .test_support()
+                                                .aria_label(active.title.clone())
+                                                .gap_1()
+                                                .child(div().font_semibold().child(active.title))
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .text_color(muted)
+                                                        .child(active.detail),
+                                                )
+                                                .child(fault_diagnose_button(
+                                                    "overview-fault-active-diagnose".to_string(),
                                                     cx,
                                                 )),
                                         )
-                                        .when(
-                                            !matches!(
-                                                recovery_state,
-                                                None | Some("idle" | "restored")
-                                            ),
-                                            |v| {
-                                                v.child(
-                                                    h_flex()
-                                                        .w_full()
-                                                        .gap_2()
-                                                        .flex_wrap()
-                                                        .child(pulse_metric(
-                                                            window,
-                                                            "overview-pulse-recovery",
-                                                            "自动重登",
-                                                            recovery,
-                                                            Some(format!("认证：{pulse_auth}")),
-                                                            c_requests,
-                                                            mono.clone(),
-                                                            cx,
-                                                        ))
-                                                        .child(pulse_metric(
-                                                            window,
-                                                            "overview-pulse-watch",
-                                                            "自动重登检查",
-                                                            watch,
-                                                            Some("已完成轮次".to_string()),
-                                                            c_primary,
-                                                            mono.clone(),
-                                                            cx,
-                                                        )),
-                                                )
-                                            },
-                                        ),
-                                )
-                            })
-                            .when(refresh_failed, |this| {
-                                this.child(
-                                    div()
-                                        .id("overview-refresh-status")
-                                        .test_support()
-                                        .aria_label(refresh_failure.clone())
-                                        .text_sm()
-                                        .text_color(cx.theme().danger)
-                                        .child(refresh_failure),
-                                )
-                            }),
-                    )
-                    .child(self.scope_panel(narrow, cx))
-                    .child(
-                        SectionCard::new("overview-usage-card", "用量趋势")
-                            .header_right(chart_controls)
-                            .when(loading, |this| {
-                                this.child(
-                                    div()
-                                        .id("overview-chart-skeleton")
-                                        .test_support()
-                                        .aria_label("正在读取…")
-                                        .text_sm()
-                                        .text_color(muted)
-                                        .child("正在读取用量…"),
-                                )
-                            })
-                            .when(!loading, |this| {
-                                let readings = h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .flex_wrap()
-                                    .when_some(pinned_readout, |this, pinned| {
-                                        this.child(
-                                            div()
-                                                .id("overview-chart-pinned")
-                                                .test_support()
-                                                .aria_label(pinned.clone())
-                                                .font_family(mono.clone())
-                                                .text_xs()
-                                                .text_color(cx.theme().primary)
-                                                .child(pinned),
-                                        )
                                     })
-                                    .when_some(chart_readout, |this, chart_readout| {
-                                        this.child(
-                                            div()
-                                                .id("overview-chart-readout")
-                                                .test_support()
-                                                .aria_label(chart_readout.clone())
-                                                .font_family(mono.clone())
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child(chart_readout),
-                                        )
-                                    });
-                                this.child(
-                                    h_flex()
-                                        .w_full()
-                                        .gap_3()
-                                        .items_stretch()
-                                        .when(narrow, |r| r.flex_col())
-                                        .child(
+                                    .children(
+                                        faults.history.iter().enumerate().map(|(index, row)| {
                                             v_flex()
-                                                .gap_2()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .when(narrow, |d| d.flex_none().w_full())
-                                                .child(chart)
-                                                .child(readings),
-                                        )
-                                        .child(self.model_share(narrow, cx)),
-                                )
-                            })
-                            .when_some(usage_message, |this, message| {
-                                this.child(
-                                    div()
-                                        .id("overview-usage-message")
-                                        .test_support()
-                                        .aria_label(message.clone())
-                                        .text_sm()
-                                        .text_color(cx.theme().warning)
-                                        .child(message),
-                                )
-                            }),
-                    )
-                    .child(
-                        SectionCard::new("overview-issues-card", "近期问题")
-                            .when(loading, |this| {
-                                this.child(
-                                    div()
-                                        .id("overview-issues-skeleton")
-                                        .test_support()
-                                        .aria_label("正在读取…")
-                                        .text_sm()
-                                        .text_color(muted)
-                                        .child("正在读取近期问题…"),
-                                )
-                            })
-                            .when(!loading, |this| {
-                                let mut card = this;
-                                if let Some(issues) = issues {
-                                    card = card
-                                        .child(
-                                            div()
-                                                .id("overview-issues-status")
+                                                .id(format!("overview-fault-row-{index}"))
                                                 .test_support()
-                                                .aria_label(issues.status.clone())
-                                                .text_sm()
-                                                .text_color(crate::app::theme::tone_color(
-                                                    issues.tone,
-                                                    cx.theme(),
+                                                .aria_label(row.title.clone())
+                                                .gap_1()
+                                                .child(div().font_semibold().child(row.title.clone()))
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .text_color(muted)
+                                                        .child(row.detail.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .child(row.evidence.clone()),
+                                                )
+                                                .child(fault_diagnose_button(
+                                                    format!("overview-fault-diagnose-{index}"),
+                                                    cx,
                                                 ))
-                                                .child(issues.status.clone()),
-                                        )
-                                        .children(
-                                            issues
-                                                .rows
-                                                .iter()
-                                                .enumerate()
-                                                .map(|(index, row)| issue_row(index, row, cx)),
-                                        );
-                                }
-                                card
-                            }),
-                    )
-                    .child(
-                        SectionCard::new("overview-faults-card", "上游故障")
-                            .when(loading, |this| {
-                                this.child(
-                                    div()
-                                        .id("overview-faults-skeleton")
-                                        .test_support()
-                                        .aria_label("正在读取…")
-                                        .text_sm()
-                                        .text_color(muted)
-                                        .child("正在读取上游故障记录…"),
-                                )
-                            })
-                            .when_some(faults, |this, faults| {
-                                this.child(
-                                    div()
-                                        .id("overview-fault-status")
-                                        .test_support()
-                                        .aria_label(faults.status.clone())
-                                        .text_sm()
-                                        .text_color(crate::app::theme::tone_color(
-                                            faults.tone,
-                                            cx.theme(),
-                                        ))
-                                        .child(faults.status.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .id("overview-fault-check")
-                                        .test_support()
-                                        .aria_label(faults.check.clone())
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(faults.check.clone()),
-                                )
-                                .when_some(faults.active.clone(), |this, active| {
-                                    this.child(
-                                        v_flex()
-                                            .id("overview-fault-active")
-                                            .test_support()
-                                            .aria_label(active.title.clone())
-                                            .gap_1()
-                                            .child(div().font_semibold().child(active.title))
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(muted)
-                                                    .child(active.detail),
-                                            )
-                                            .child(fault_diagnose_button(
-                                                "overview-fault-active-diagnose".to_string(),
-                                                cx,
-                                            )),
+                                        }),
                                     )
-                                })
-                                .children(
-                                    faults.history.iter().enumerate().map(|(index, row)| {
-                                        v_flex()
-                                            .id(format!("overview-fault-row-{index}"))
-                                            .test_support()
-                                            .aria_label(row.title.clone())
-                                            .gap_1()
-                                            .child(div().font_semibold().child(row.title.clone()))
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(muted)
-                                                    .child(row.detail.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child(row.evidence.clone()),
-                                            )
-                                            .child(fault_diagnose_button(
-                                                format!("overview-fault-diagnose-{index}"),
-                                                cx,
-                                            ))
-                                    }),
-                                )
-                            }),
-                    ),
+                                }),
+                        ),
+                )
+                .child(crate::app::components::scroll_rail("page-overview-scroll-rail", &self.page_scroll)),
             )
     }
 }

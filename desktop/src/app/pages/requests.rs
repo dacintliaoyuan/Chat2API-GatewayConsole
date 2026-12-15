@@ -22,8 +22,8 @@ use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::v_flex;
-use gpui_kit::component::{ActiveTheme as _, IconName};
 use gpui_kit::component::Sizable as _;
+use gpui_kit::component::{ActiveTheme as _, IconName};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -999,8 +999,8 @@ impl RequestsPage {
             .test_support()
             .aria_label(state_label)
             .child(toggle);
-        let mut card = SectionCard::new("requests-analysis", "请求分析")
-            .header_right(header_controls);
+        let mut card =
+            SectionCard::new("requests-analysis", "请求分析").header_right(header_controls);
         if chart_open {
             card = card
                 .child(self.chart_body(narrow, cx))
@@ -1643,18 +1643,30 @@ impl Render for RequestsPage {
                     ),
                 )
                 .child(
-                    div()
-                        .id("page-requests-scroll")
-                        .test_support()
-                        .flex_1()
-                        .min_h_0()
+                    gpui_kit::component::v_flex()
+                        .relative()
                         .w_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll_handle)
-                        .px_5()
-                        .pb_5()
-                        .pt_2()
-                        .child(body),
+                        .min_h_0()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .id("page-requests-scroll")
+                                .test_support()
+                                .size_full()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll_handle)
+                                .px_5()
+                                .pb_5()
+                                .pt_2()
+                                .child(body),
+                        )
+                        .child(crate::app::components::scroll_rail(
+                            "page-requests-scroll-rail",
+                            &self.scroll_handle,
+                        )),
                 );
         if let Some(drawer) = self.drawer(window, cx) {
             root = root.child(drawer);
