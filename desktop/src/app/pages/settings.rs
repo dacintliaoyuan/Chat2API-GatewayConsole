@@ -991,6 +991,11 @@ impl SettingsPage {
 
     fn account_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = account::account_view(&self.saved, self.auth.as_ref());
+        let saved = if matches!(self.saved, LoadOutcome::Missing) {
+            "本机未保存账号".to_owned()
+        } else {
+            view.saved_account.clone()
+        };
         let duo = self
             .auth
             .as_ref()
@@ -1012,15 +1017,17 @@ impl SettingsPage {
                     .id("settings-account-saved")
                     .test_support()
                     .gap_1()
-                    .child(div().text_xs().text_color(muted).child("已保存账号"))
+                    .when(matches!(self.saved, LoadOutcome::Loaded(_)), |row| {
+                        row.child(div().text_xs().text_color(muted).child("本机已保存"))
+                    })
                     .child(
                         div()
                             .id("settings-account-saved-value")
                             .test_support()
-                            .aria_label(view.saved_account.clone())
+                            .aria_label(saved.clone())
                             .font_family(mono.clone())
                             .text_sm()
-                            .child(view.saved_account.clone()),
+                            .child(saved),
                     )
                     .when_some(unavailable, |this, reason| {
                         this.child(
@@ -1031,14 +1038,6 @@ impl SettingsPage {
                                 .text_sm()
                                 .text_color(cx.theme().danger)
                                 .child(format!("凭据不可用：{reason}")),
-                        )
-                    })
-                    .when(!view.saved_detail.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().danger)
-                                .child(view.saved_detail.clone()),
                         )
                     }),
             )
@@ -1620,9 +1619,11 @@ impl SettingsPage {
 
     fn data_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let config = self.services.config_snapshot();
-        let muted = cx.theme().muted_foreground;
-        let mono = cx.theme().mono_font_family.clone();
-        let export_path = config::usage_export_path(&config, &self.services.paths.instance_dir);
+        let directory = config
+            .settings
+            .export_dir
+            .clone()
+            .unwrap_or_else(|| self.services.paths.instance_dir.join("exports"));
         let range = usage::Range::from_index(config.settings.usage_range.index());
 
         v_flex()
@@ -1632,12 +1633,19 @@ impl SettingsPage {
             .w_full()
             .gap(px(6.))
             .child(self.capture_controls(cx))
-            .child(setting_group_title("数据与导出", cx))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .child(setting_group_title("数据导出", cx))
+                    .child(self.data_export_menu(range, cx)),
+            )
             .child(setting_row_card(
                 "settings-export-dir-row",
                 IconName::File,
                 "导出目录",
-                "留空使用默认目录。",
+                "",
                 h_flex()
                     .items_center()
                     .gap_2()
@@ -1658,24 +1666,13 @@ impl SettingsPage {
                             .label("保存目录")
                             .on_click(cx.listener(|this, _, _, cx| this.save_export_dir(cx))),
                     )
-                    .child(export_button(
-                        "settings-export-usage",
-                        format!("导出{}用量为 CSV", range.label()),
-                        self.exporting.as_ref(),
-                        true,
-                        "个时段",
-                        cx.listener(|this, _, _, cx| this.export_usage(cx)),
+                    .child(info_button(
+                        "settings-export-path",
+                        "查看当前导出目录",
+                        directory.display().to_string(),
                     )),
                 cx,
             ))
-            .child(
-                div()
-                    .px_2()
-                    .font_family(mono)
-                    .text_xs()
-                    .text_color(muted)
-                    .child(format!("当前导出目标：{}", export_path.display())),
-            )
             .when_some(self.export_status.as_ref(), |this, (message, tone)| {
                 this.child(
                     div()

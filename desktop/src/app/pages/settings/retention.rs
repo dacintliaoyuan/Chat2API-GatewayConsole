@@ -345,13 +345,20 @@ impl SettingsPage {
         .detach();
     }
 
+    fn can_export_records(&self) -> bool {
+        !self.retention.working
+            && !self.retention.loading
+            && self.retention.inventory.is_some()
+            && self.exporting.is_none()
+    }
+
     fn export_records(&mut self, cx: &mut Context<Self>) {
         if let Some(cancel) = &self.retention.exporting {
             cancel.cancel();
             cx.notify();
             return;
         }
-        if self.retention.working || self.retention.loading || self.retention.inventory.is_none() {
+        if !self.can_export_records() {
             return;
         }
         let path = config::usage_export_path(
@@ -361,6 +368,7 @@ impl SettingsPage {
         .with_file_name("records.json");
         let store = RetentionStore::new(self.services.paths.clone());
         let cancel = export_job(cx);
+        self.export_status = None;
         self.retention.exporting = Some(cancel.clone());
         self.retention.working = true;
         self.retention.active_row = None;
@@ -395,6 +403,74 @@ impl SettingsPage {
             });
         })
         .detach();
+    }
+
+    pub(super) fn data_export_menu(
+        &self,
+        range: usage::Range,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let usage = format!("导出{}用量为 CSV", range.label());
+        let records = "导出本实例全部脱敏记录为 JSON";
+        if self.exporting.is_some() {
+            return export_button(
+                "settings-export-usage",
+                usage,
+                self.exporting.as_ref(),
+                true,
+                "个时段",
+                cx.listener(|page, _, _, cx| page.export_usage(cx)),
+            );
+        }
+        if self.retention.exporting.is_some() {
+            return export_button(
+                "inventory-export",
+                records,
+                self.retention.exporting.as_ref(),
+                true,
+                "条",
+                cx.listener(|page, _, _, cx| page.export_records(cx)),
+            );
+        }
+
+        let page = cx.entity().downgrade();
+        gpui_kit::component::popover::Popover::new("settings-data-choices")
+            .p_1()
+            .trigger(icon_button(
+                "settings-export-menu",
+                gpui_kit::assets::IconName::Download,
+                "选择要导出的数据",
+            ))
+            .content(move |_, _, cx| {
+                let Some(page) = page.upgrade() else {
+                    return v_flex();
+                };
+                let ready = page.read(cx).can_export_records();
+                let csv = page.clone();
+                v_flex()
+                    .child(
+                        Button::new("settings-export-usage")
+                            .ghost()
+                            .w_full()
+                            .label(usage.clone())
+                            .on_click(cx.listener(move |popup, _, window, cx| {
+                                popup.dismiss(window, cx);
+                                csv.update(cx, |page, cx| page.export_usage(cx));
+                            })),
+                    )
+                    .child(
+                        Button::new("inventory-export")
+                            .ghost()
+                            .w_full()
+                            .label(records)
+                            .disabled(!ready)
+                            .on_click(cx.listener(move |popup, _, window, cx| {
+                                popup.dismiss(window, cx);
+                                page.update(cx, |page, cx| page.export_records(cx));
+                            })),
+                    )
+            })
+            .into_any_element()
     }
 
     pub(super) fn retention_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -450,15 +526,7 @@ impl SettingsPage {
                                         .map(|_| "已打开本实例目录".to_owned())
                                 });
                             })),
-                    )
-                    .child(export_button(
-                        "inventory-export",
-                        "导出本实例全部脱敏记录为 JSON",
-                        state.exporting.as_ref(),
-                        !blocked && state.inventory.is_some(),
-                        "条",
-                        cx.listener(|page, _, _, cx| page.export_records(cx)),
-                    )),
+                    ),
             );
         if let Some(error) = state.inventory_error.clone() {
             group = group.child(

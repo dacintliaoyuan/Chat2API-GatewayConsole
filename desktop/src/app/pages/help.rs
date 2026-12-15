@@ -49,7 +49,7 @@ pub fn help_catalog() -> Vec<HelpCategory> {
                 HelpSection {
                     title: "关闭与恢复窗口",
                     keywords: &["Esc", "托盘", "隐藏", "恢复"],
-                    body: "关闭主窗会收起到系统托盘并暂停页面刷新。点击托盘图标恢复窗口；退出 App 会先停止本实例网关。",
+                    body: "关闭主窗后网关继续运行。点任务栏右下角或上箭头菜单里的程序图标恢复窗口。右键选择「退出并停止网关」可退出。",
                 },
             ],
         },
@@ -94,7 +94,7 @@ pub fn help_catalog() -> Vec<HelpCategory> {
                 HelpSection {
                     title: "导出用量 CSV",
                     keywords: &["导出", "CSV", "用量", "exports"],
-                    body: "设置页「数据与导出」按当前用量范围导出 CSV。默认写入实例目录的 exports/usage.csv；可在设置里指定导出目录。",
+                    body: "在设置的「数据与隐私」中点下载图标，选择当前范围的用量 CSV。默认写入实例目录的 exports/usage.csv，可修改导出目录。",
                 },
                 HelpSection {
                     title: "本实例数据路径",
@@ -109,7 +109,7 @@ pub fn help_catalog() -> Vec<HelpCategory> {
                 HelpSection {
                     title: "录入与更新账号密码",
                     keywords: &["账号", "密码", "凭据", "清除", "损坏"],
-                    body: "从侧栏底部登录 UM 或更新账号密码。密码默认遮挡，核验成功后按选择记住账号密码。也可使用浏览器登录。清除已保存凭据需要二次确认。",
+                    body: "从侧栏底部登录或更新 UM 账号。点密码框右侧的眼睛查看密码，切换窗口后会重新遮挡。勾选记住账号和密码会在本机明文保存。也可使用浏览器登录。清除已保存凭据需要二次确认。",
                 },
                 HelpSection {
                     title: "按需登录与人工接管",

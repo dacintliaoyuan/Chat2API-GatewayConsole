@@ -1393,6 +1393,22 @@ fn exporting_usage_writes_the_default_csv(cx: &mut TestAppContext) {
     render(&mut window);
 
     assert_eq!(
+        label(&mut window, "settings-export-menu").as_deref(),
+        Some("选择要导出的数据")
+    );
+    assert!(window.update(|w, _| w.try_find("settings-export-usage").is_none()));
+    click(&mut window, "settings-export-menu");
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "inventory-export").as_deref(),
+        Some("导出本实例全部脱敏记录为 JSON")
+    );
+    press(&mut window, "escape");
+    assert!(!dir.path().join("instance/exports/usage.csv").exists());
+    assert!(!dir.path().join("instance/exports/records.json").exists());
+    click(&mut window, "settings-export-menu");
+    render(&mut window);
+    assert_eq!(
         label(&mut window, "settings-export-usage").as_deref(),
         Some("导出全部用量为 CSV")
     );
@@ -1409,6 +1425,8 @@ fn exporting_usage_writes_the_default_csv(cx: &mut TestAppContext) {
         .unwrap()
         .contains("已取消"));
     assert!(!dir.path().join("instance/exports/usage.csv").exists());
+    click(&mut window, "settings-export-menu");
+    render(&mut window);
     click(&mut window, "settings-export-usage");
     window.cx.run_until_parked();
     render(&mut window);
@@ -1517,6 +1535,8 @@ fn the_export_dir_input_persists_and_the_export_button_uses_it(cx: &mut TestAppC
         .unwrap_or_default()
         .contains("导出目录已设为"));
 
+    click(&mut window, "settings-export-menu");
+    render(&mut window);
     click(&mut window, "settings-export-usage");
     window.cx.run_until_parked();
     render(&mut window);
@@ -1730,9 +1750,15 @@ fn data_inventory_refresh_has_a_target_and_sanitized_export_can_be_cancelled(
             win.find("inventory-refresh").label(),
             Some("正在刷新数据占用")
         );
+        win.click("settings-export-menu", cx);
+        win.render_frame(cx);
         assert_eq!(win.find("inventory-export").disabled(), Some(true));
+        assert_ne!(win.find("settings-export-usage").disabled(), Some(true));
+        win.press("escape", cx);
     });
     w.cx.run_until_parked();
+    render(&mut w);
+    click(&mut w, "settings-export-menu");
     render(&mut w);
     assert_eq!(
         label(&mut w, "inventory-export").as_deref(),
@@ -1750,6 +1776,8 @@ fn data_inventory_refresh_has_a_target_and_sanitized_export_can_be_cancelled(
         .unwrap()
         .contains("已取消"));
     assert!(!output.exists());
+    click(&mut w, "settings-export-menu");
+    render(&mut w);
     click(&mut w, "inventory-export");
     w.cx.run_until_parked();
     render(&mut w);
@@ -1797,6 +1825,12 @@ fn settings_wide_categories_show_only_selected_rows_and_version(cx: &mut TestApp
         click(&mut window, category);
         render(&mut window);
         assert!(visible(&mut window, row), "{title}");
+        if category == "settings-nav-login" {
+            assert_eq!(
+                label(&mut window, "settings-account-saved-value").as_deref(),
+                Some("本机未保存账号")
+            );
+        }
         assert!(visible(&mut window, "settings-nav-general"));
     }
     assert_eq!(

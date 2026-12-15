@@ -132,6 +132,13 @@ fn the_filter_matches_title_keywords_and_body_case_insensitively() {
             .collect::<Vec<_>>()
     );
 
+    let tray = filter_sections("图标", &sections);
+    assert!(tray
+        .iter()
+        .any(|s| s.title == "关闭与恢复窗口" && s.body.contains("上箭头")));
+    assert!(filter_sections("眼睛", &sections)
+        .iter()
+        .any(|s| s.body.contains("遮挡")));
     let by_body = filter_sections("exports/usage.csv", &sections);
     assert!(by_body
         .iter()
