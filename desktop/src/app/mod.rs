@@ -879,6 +879,12 @@ impl Render for ConsoleApp {
             }
         };
         let weak = cx.entity().downgrade();
+        let on_close = move |window: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |app, cx| {
+                app.handle_shell_event(ShellEvent::CloseRequested, window, cx);
+            });
+        };
+        let weak = cx.entity().downgrade();
         let on_select = move |page: Page, _window: &mut Window, cx: &mut App| {
             if let Some(this) = weak.upgrade() {
                 this.update(cx, |this, cx| this.set_page_inner(page, cx));
@@ -906,6 +912,7 @@ impl Render for ConsoleApp {
                 surface,
                 window.is_maximized(),
                 on_toggle,
+                on_close,
                 cx,
             ))
             .when_some(self.tray_error.as_ref(), |root, message| {

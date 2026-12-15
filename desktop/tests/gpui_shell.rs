@@ -727,6 +727,29 @@ fn losing_the_tray_never_leaves_a_hidden_console(cx: &mut TestAppContext) {
     });
 }
 
+#[cfg(windows)]
+#[gpui_kit::test]
+fn a_client_area_close_click_applies_the_same_tray_and_password_guards(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("client-close");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let (mut win, app, _) = open_window(cx, svc.clone(), size(px(540.), px(420.)));
+    win.update(|w, cx| {
+        w.activate_window();
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        w.click("login-toggle", cx);
+        assert_eq!(w.find("login-password").label(), Some("UM 密码，已显示"));
+        assert!(w.try_find("tray-unavailable").is_none());
+        w.click("close", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("login-password").label(), Some("UM 密码，已隐藏"));
+        assert!(w.find("tray-unavailable").visible());
+        assert!(app.read(cx).shell_state().visible());
+        assert!(!svc.paused() && !svc.config_snapshot().tray_hint_seen);
+    });
+}
+
 #[gpui_kit::test]
 fn login_never_covers_window_buttons_or_the_tray_failure_notice(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);

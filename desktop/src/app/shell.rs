@@ -36,6 +36,7 @@ pub fn render_title_bar(
     surface: Hsla,
     maximized: bool,
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+    on_close: impl Fn(&mut Window, &mut App) + Clone + 'static,
     cx: &App,
 ) -> impl IntoElement {
     let label = if collapsed {
@@ -100,13 +101,17 @@ pub fn render_title_bar(
         .bg(surface)
         .child(div().flex_1().min_w_0().child(title))
         .when(cfg!(windows), |bar| {
-            bar.child(window_buttons(maximized, cx))
+            bar.child(window_buttons(maximized, on_close, cx))
         })
 }
 
 // Keep native hit testing (including Windows snap layouts) while giving the
 // close affordance the actual action name. TitleBar has no tooltip override.
-fn window_buttons(maximized: bool, cx: &App) -> impl IntoElement {
+fn window_buttons(
+    maximized: bool,
+    on_close: impl Fn(&mut Window, &mut App) + Clone + 'static,
+    cx: &App,
+) -> impl IntoElement {
     use gpui_kit::WindowControlArea;
     let max = if maximized {
         ("restore", "还原", IconName::WindowRestore)
@@ -150,6 +155,20 @@ fn window_buttons(maximized: bool, cx: &App) -> impl IntoElement {
             .justify_center()
             .flex_shrink_0()
             .window_control_area(area)
+            // Windows can deliver a client click before GPUI's caption hit
+            // test updates. Own both halves of the close gesture so a caption
+            // click cannot also send WM_CLOSE. Leave snap and minimize native.
+            .when(close, |button| {
+                let on_close = on_close.clone();
+                button
+                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_close(window, cx);
+                    })
+            })
             .hover(move |s| s.bg(bg).text_color(fg))
             .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
             .child(Icon::from(icon).size(px(16.)))
