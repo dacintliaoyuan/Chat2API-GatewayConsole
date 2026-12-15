@@ -194,4 +194,13 @@ fn typing_in_the_search_box_filters_sections_and_browsing_stays_available(cx: &m
         label(&mut window, "help-empty").as_deref(),
         Some("没有匹配的帮助条目")
     );
+    assert_eq!(
+        label(&mut window, "help-search-clear").as_deref(),
+        Some("清空搜索")
+    );
+    window.update(|w, cx| w.click("help-search-clear", cx));
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(visible(&mut window, "help-section-导航"));
+    assert!(window.update(|w, _| w.try_find("help-search-clear").is_none()));
 }

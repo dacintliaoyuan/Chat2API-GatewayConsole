@@ -8,9 +8,9 @@
 use std::sync::Arc;
 
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::v_flex;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -270,15 +270,17 @@ impl Render for HelpPage {
         let empty = categories.is_empty();
 
         let actions = input.map(|input| {
-            div().w(px(280.)).child(
-                Input::new(&input)
-                    .id("help-search")
-                    .small()
-                    .aria_label("搜索帮助"),
-            )
+            div()
+                .w(px(280.))
+                .max_w_full()
+                .child(crate::app::components::search_input(
+                    "help-search",
+                    "搜索帮助",
+                    &input,
+                    cx,
+                ))
         });
-        let header = PageHeader::new("page-help-header", "帮助")
-            .description("可搜索的只读指引：快捷键、术语、维护、导出与排错。");
+        let header = PageHeader::new("page-help-header", "帮助");
         let header = match actions {
             Some(actions) => header.actions(actions),
             None => header,

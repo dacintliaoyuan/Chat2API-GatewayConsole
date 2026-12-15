@@ -427,7 +427,11 @@ fn history_filters_pages_and_retries_without_losing_rows(cx: &mut TestAppContext
         assert!(window.find("logs-history-earlier").visible());
     });
 
-    window.update(|window, cx| window.click("logs-history-level-error", cx));
+    window.update(|window, cx| {
+        window.click("logs-filter", cx);
+        window.click("logs-history-level-error", cx);
+        assert_eq!(window.find("logs-export").disabled(), Some(true));
+    });
     window.cx.run_until_parked();
     assert_eq!(with_page(cx, &page, |page| page.history_rows().len()), 1);
 
@@ -439,7 +443,14 @@ fn history_filters_pages_and_retries_without_losing_rows(cx: &mut TestAppContext
         "an older page appends without duplicating rows"
     );
 
-    window.update(|window, cx| window.click("logs-history-refresh", cx));
+    window.update(|window, cx| {
+        window.click("logs-history-refresh", cx);
+        assert_eq!(
+            window.find("logs-history-refresh").label(),
+            Some("正在刷新历史日志")
+        );
+        assert_eq!(window.find("logs-export").disabled(), Some(true));
+    });
     window.cx.run_until_parked();
     let view = with_page(cx, &page, |page| page.history_view().cloned()).expect("history view");
     assert!(view.status.contains("读取失败"), "{}", view.status);
@@ -449,7 +460,15 @@ fn history_filters_pages_and_retries_without_losing_rows(cx: &mut TestAppContext
         "a failed read keeps the previous rows"
     );
 
-    window.update(|window, cx| window.click("logs-history-retry", cx));
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("logs-export").disabled(), Some(true));
+        assert_eq!(
+            window.find("logs-history-refresh").label(),
+            Some("刷新历史日志")
+        );
+        window.click("logs-history-retry", cx);
+    });
     window.cx.run_until_parked();
     assert_eq!(with_page(cx, &page, |page| page.history_rows().len()), 2);
 
@@ -725,6 +744,7 @@ fn filtering_resets_the_copy_selection(cx: &mut TestAppContext) {
     page.update(cx, |p, cx| p.refresh_now(cx));
     w.update(|w, cx| {
         w.render_frame(cx);
+        assert!(w.try_find("logs-live-copy").is_none());
         w.click("logs-select-0", cx);
         w.click("logs-select-7", cx);
         assert_eq!(w.find("logs-live-copy").label(), Some("复制所选 (2)"));
@@ -734,8 +754,17 @@ fn filtering_resets_the_copy_selection(cx: &mut TestAppContext) {
     w.cx.run_until_parked();
     w.update(|w, cx| {
         w.render_frame(cx);
-        assert_eq!(w.find("logs-match-count").label(), Some("1"));
-        assert_eq!(w.find("logs-live-copy").label(), Some("复制所选 (0)"));
+        assert_eq!(
+            w.find("logs-live-status").label(),
+            Some("匹配 1 / 2 条 · 跟随中")
+        );
+        assert!(w.try_find("logs-live-copy").is_none());
+        w.click("logs-live-keyword-clear", cx);
+    });
+    w.cx.run_until_parked();
+    w.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("logs-live-status").label(), Some("2 条 · 跟随中"));
     });
 }
 
@@ -809,4 +838,167 @@ fn exports_preserve_existing_files_and_exclude_sensitive_fields() {
             "{key}"
         );
     }
+}
+
+#[gpui_kit::test]
+fn live_toolbar_combines_counts_and_only_shows_relevant_actions(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-live-counts");
+    let svc = services(&dir);
+    let log = svc.paths.service_log.clone();
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let rows = (0..120)
+        .map(|index| format!("{} {index}\n", if index < 4 { "needle" } else { "other" }))
+        .collect::<String>();
+    fs::write(&log, rows).unwrap();
+    let (mut window, page) = open_logs_window(
+        cx,
+        svc,
+        sources(
+            Arc::new(FakeHistory::new(Vec::new())),
+            Arc::new(FakeRounds::new(Vec::new())),
+        ),
+    );
+    page.update(cx, |p, cx| p.refresh_now(cx));
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("logs-live-status").label(), Some("120 条 · 跟随中"));
+        assert!(w.try_find("logs-match-count").is_none());
+        assert!(w.try_find("logs-live-copy").is_none());
+        assert!(w.try_find("logs-live-source-menu").is_none());
+        assert_eq!(
+            w.find("logs-export").label(),
+            Some("导出实时列表的全部匹配日志为 TXT")
+        );
+        w.click("logs-live-keyword", cx);
+        w.input("needle", cx);
+    });
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("logs-live-status").label(),
+            Some("匹配 4 / 120 条 · 跟随中")
+        );
+        assert_eq!(w.find("logs-filter").label(), Some("筛选日志，已应用 1 项"));
+        assert_eq!(w.find("logs-pause").label(), Some("暂停跟随"));
+        w.click("logs-pause", cx);
+        assert_eq!(w.find("logs-pause").label(), Some("恢复跟随"));
+        assert_eq!(
+            w.find("logs-live-status").label(),
+            Some("匹配 4 / 120 条 · 已暂停跟随")
+        );
+        w.click("logs-filter", cx);
+        w.click("logs-live-level-menu", cx);
+        w.click("logs-live-level-error", cx);
+        assert_eq!(
+            w.find("logs-live-status").label(),
+            Some("匹配 0 / 120 条 · 已暂停跟随")
+        );
+        assert_eq!(w.find("logs-filter").label(), Some("筛选日志，已应用 2 项"));
+        w.click("logs-filter", cx);
+        assert!(w.try_find("logs-live-source-menu").is_none());
+        w.click("logs-live-remove-level", cx);
+        assert_eq!(
+            w.find("logs-live-status").label(),
+            Some("匹配 4 / 120 条 · 已暂停跟随")
+        );
+        w.click("logs-clear-filters", cx);
+    });
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("logs-live-status").label(),
+            Some("120 条 · 已暂停跟随")
+        );
+        assert!(w.try_find("logs-clear-filters").is_none());
+        w.click("logs-pause", cx);
+        assert_eq!(w.find("logs-live-status").label(), Some("120 条 · 跟随中"));
+        assert_eq!(w.find("logs-clear").label(), Some("清空显示"));
+    });
+}
+
+#[gpui_kit::test]
+fn failed_filter_before_the_reader_starts_rejects_a_late_page(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-history-superseded");
+    let svc = services(&dir);
+    let simulated_control_file = svc.paths.control_token.clone();
+    let history = Arc::new(FakeHistory::new(vec![
+        Ok(history_page(
+            vec![history_line("1", "info", "prior")],
+            Value::Null,
+        )),
+        Ok(history_page(
+            vec![history_line("2", "error", "new")],
+            Value::Null,
+        )),
+    ]));
+    let (mut window, page) = open_logs_window(
+        cx,
+        svc,
+        sources(history.clone(), Arc::new(FakeRounds::new(Vec::new()))),
+    );
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("logs-tab-history", cx);
+        fs::remove_file(&simulated_control_file).unwrap();
+        w.click("logs-filter", cx);
+        w.click("logs-history-level-error", cx);
+    });
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(page.read(cx).history_rows().is_empty());
+        assert!(w.try_find("logs-history-retry").is_some());
+        assert_eq!(w.find("logs-export").disabled(), Some(true));
+        fs::write(&simulated_control_file, format!("{}\n", "a".repeat(64))).unwrap();
+        w.click("logs-history-retry", cx);
+    });
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        let rows = page.read(cx).history_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "new");
+        assert_eq!(w.find("logs-filter").label(), Some("筛选日志，已应用 1 项"));
+        assert_ne!(w.find("logs-export").disabled(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+fn paused_filtered_tail_only_counts_new_matching_lines(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-filtered-paused");
+    let svc = services(&dir);
+    let log = svc.paths.service_log.clone();
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, "target\n").unwrap();
+    let (mut window, page) = open_logs_window(
+        cx,
+        svc,
+        sources(
+            Arc::new(FakeHistory::new(vec![])),
+            Arc::new(FakeRounds::new(vec![])),
+        ),
+    );
+    page.update(cx, |p, cx| p.refresh_now(cx));
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("logs-live-keyword", cx);
+        w.input("target", cx);
+    });
+    window.cx.run_until_parked();
+    window.update(|w, cx| w.click("logs-pause", cx));
+    append(&log, "another\ntarget two\n");
+    page.update(cx, |p, cx| p.refresh_now(cx));
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("logs-live-status").label(),
+            Some("匹配 2 / 3 条 · 已暂停跟随")
+        );
+        assert_eq!(page.read(cx).new_count(), 1);
+    });
 }

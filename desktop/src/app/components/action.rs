@@ -241,3 +241,30 @@ fn desktop_source_has_toolbar_and_default_component_icons() {
         assert!(DesktopIcons.load(&icon.path()).unwrap().is_some());
     }
 }
+
+/// Keep the keyboard path and clear operation identical in every search field.
+pub(crate) fn search_input(
+    id: &'static str,
+    title: &'static str,
+    field: &gpui_kit::Entity<gpui_kit::component::input::InputState>,
+    cx: &App,
+) -> gpui_kit::component::input::Input {
+    let input = field.clone();
+    gpui_kit::component::input::Input::new(field)
+        .id(id)
+        .aria_label(title)
+        .small()
+        .prefix(IconName::Search)
+        .when(!field.read(cx).value().is_empty(), |view| {
+            view.suffix(
+                icon_button(format!("{id}-clear"), IconName::Close, "清空搜索").on_click(
+                    move |_, window, cx| {
+                        input.update(cx, |input, cx| {
+                            input.clean(window, cx);
+                            input.focus(window, cx);
+                        });
+                    },
+                ),
+            )
+        })
+}
