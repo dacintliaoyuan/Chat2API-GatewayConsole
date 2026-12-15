@@ -1409,6 +1409,18 @@ fn line_chart_keeps_grid_and_blocks_pinning_missing_samples(cx: &mut TestAppCont
             "缺失样本不应被固定"
         );
     });
+    // 切换指标到请求数（该桶有 1 条请求），再切回 Token（该桶无 Token 样本）时不应残留隐藏固定态
+    click(&mut window, "overview-chart-metric-requests-button");
+    render(&mut window);
+    click(&mut window, missing_interval);
+    render(&mut window);
+    assert!(visible(&mut window, "overview-chart-pinned"));
+    click(&mut window, "overview-chart-metric-tokens-button");
+    render(&mut window);
+    window.update(|w, _| {
+        assert!(w.try_find("overview-chart-pinned").is_none());
+        assert!(w.try_find("usage-unpin").is_none());
+    });
 }
 
 #[gpui_kit::test]

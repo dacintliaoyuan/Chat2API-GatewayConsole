@@ -1276,6 +1276,15 @@ impl Render for OverviewPage {
                 cx,
                 |this, cx| {
                     this.metric = ChartMetric::Tokens;
+                    if this.pinned.is_some_and(|i| {
+                        !this
+                            .usage
+                            .as_ref()
+                            .and_then(|u| u.buckets.get(i))
+                            .is_some_and(|b| usage_chart::has_sample(b, this.metric))
+                    }) {
+                        this.pinned = None;
+                    }
                     cx.notify();
                 },
             ))
@@ -1287,6 +1296,15 @@ impl Render for OverviewPage {
                 cx,
                 |this, cx| {
                     this.metric = ChartMetric::Requests;
+                    if this.pinned.is_some_and(|i| {
+                        !this
+                            .usage
+                            .as_ref()
+                            .and_then(|u| u.buckets.get(i))
+                            .is_some_and(|b| usage_chart::has_sample(b, this.metric))
+                    }) {
+                        this.pinned = None;
+                    }
                     cx.notify();
                 },
             ))
@@ -1391,12 +1409,27 @@ impl Render for OverviewPage {
                 "right" | "arrowright" => 1isize,
                 _ => return,
             };
-            let current = this.pinned.unwrap_or(0) as isize;
-            let next = (current + delta).clamp(0, usage.buckets.len() as isize - 1) as usize;
-            this.pinned = Some(next);
-            this.hovered = Some(next);
-            cx.stop_propagation();
-            cx.notify();
+            let start = match this.pinned {
+                Some(current) => current as isize + delta,
+                None if delta < 0 => usage.buckets.len() as isize - 1,
+                None => 0,
+            };
+            let mut next = None;
+            let mut cursor = start;
+            while (0..usage.buckets.len() as isize).contains(&cursor) {
+                let candidate = cursor as usize;
+                if usage_chart::has_sample(&usage.buckets[candidate], this.metric) {
+                    next = Some(candidate);
+                    break;
+                }
+                cursor += delta;
+            }
+            if let Some(next) = next {
+                this.pinned = Some(next);
+                this.hovered = Some(next);
+                cx.stop_propagation();
+                cx.notify();
+            }
         }));
 
         let usage_message = self
