@@ -52,6 +52,8 @@ if ($LASTEXITCODE) { throw '独立网关验收失败' }
 - 每轮在 `tmp/desktop-178` 写入对应模式的 `*-summary.json` 和测试日志。用 `-EvidenceRoot` 可以另选输出目录。检查每个测试程序的退出码、完整性和 `unmet`，缺项会列出用例名和相关故事。实际 Edge 另用 `bash scripts/check-rust.sh --edge` 验证。
 - 对通知区、标题栏和任务栏还原的验证需要[交互式 Windows 桌面](../docs/agents/desktop-preview.md#原生窗口与托盘)。普通构建与模拟故障副本各自留证。
 
+[五项复盘改进](../docs/acceptance/desktop-201-guardrails.md)记录剪贴板隔离、持续回归、矩阵、分工与导航的核对结果。
+
 [图标与托盘验收](../docs/acceptance/desktop-icons-tray-windows.md)记录六页工具栏、登录和后台驻留的 20 项复核结果。[#178 验收记录](../docs/acceptance/178-windows.md)列出 41 条故事的自动化入口、原生窗口实测和未覆盖项。
 
 [上轮 Windows 验收](../docs/acceptance/168-windows.md)保留 2026-12-11 的冷启动、托盘驻留及实时日志延迟测量结果。该记录对应当时版本。
