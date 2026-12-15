@@ -999,7 +999,7 @@ impl RequestsPage {
             .test_support()
             .aria_label(state_label)
             .child(toggle);
-        let mut card = SectionCard::new("requests-analysis", "请求分析（所选范围）")
+        let mut card = SectionCard::new("requests-analysis", "请求分析")
             .header_right(header_controls);
         if chart_open {
             card = card

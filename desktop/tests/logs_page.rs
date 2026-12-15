@@ -260,6 +260,13 @@ fn zoomed_log_actions_do_not_overlap_the_next_entry(cx: &mut TestAppContext) {
     );
     page.update(cx, |p, cx| p.refresh_now(cx));
     w.update(|w, cx| {
+        w.render_frame(cx);
+        let link = w.find(format!("log-request-{id}"));
+        assert_eq!(link.label(), Some("查看请求"));
+        assert!(
+            link.bounds().size.width <= px(40.),
+            "宽窗也应为日志保留空间"
+        );
         let mut cfg = DesktopConfig::default();
         cfg.settings.zoom = config::Zoom::new(150).unwrap();
         um_desktop::app::theme::apply_metrics(&cfg, w, cx);

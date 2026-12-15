@@ -425,6 +425,41 @@ fn idle_catalog_prioritizes_models_and_actions_in_a_small_window(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn identical_names_use_one_line_without_losing_missing_readings(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("models-single-line");
+    let sources = ModelSources {
+        catalog: Arc::new(FakeCatalog::new(json!({"models":[
+            {"id":"atlas","name":"atlas","efforts":[]},
+            {"id":"lotus","name":"lotus","efforts":[]}
+        ]}))),
+        probe: Arc::new(FakeProbe::new(empty_probe_snapshot())),
+    };
+    let (mut window, _, _) = open_page(cx, services(&dir), sources);
+    for (key, name) in [
+        ("context", "声明 未知"),
+        ("probe-summary", "实测 未测"),
+        ("first", "首字 未知"),
+        ("rate", "整次 未知"),
+    ] {
+        assert_eq!(
+            find(&mut window, &format!("model-{key}-atlas")).label(),
+            Some(name)
+        );
+    }
+    window.update(|w, _| {
+        let first = w.find("model-row-atlas").bounds();
+        let next = w.find("model-row-lotus").bounds();
+        let copy = w.find("model-copy-atlas").bounds();
+        let id = w.find("model-id-atlas").bounds();
+        let sort = w.find("models-sort-name").bounds();
+        assert!(next.top() - first.top() <= px(46.), "单行模型应紧凑");
+        assert!(copy.right() <= id.left() + px(180.), "复制应靠近短 ID");
+        assert!(sort.left() <= id.left() + px(12.) && sort.right() < copy.right() + px(72.));
+    });
+}
+
+#[gpui_kit::test]
 fn zoomed_catalog_keeps_model_identity_inside_its_row(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("models-zoom");

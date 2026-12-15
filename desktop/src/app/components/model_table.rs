@@ -69,6 +69,7 @@ type Callback = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 /// The list delegate behind the virtual model table.
 pub struct ModelTableDelegate {
     entries: Vec<ModelTableEntry>,
+    two_lines: bool,
     empty_label: gpui_kit::SharedString,
     on_toggle: Option<Callback>,
     on_copy: Option<Callback>,
@@ -82,6 +83,7 @@ impl ModelTableDelegate {
         on_copy: Option<Callback>,
     ) -> Self {
         Self {
+            two_lines: entries.iter().any(|row| row.name != row.id),
             entries,
             empty_label: empty_label.into(),
             on_toggle,
@@ -94,6 +96,8 @@ impl ModelTableDelegate {
     }
 
     pub fn set_entries(&mut self, entries: Vec<ModelTableEntry>) {
+        // The virtual list measures one height for the entire catalog.
+        self.two_lines = entries.iter().any(|row| row.name != row.id);
         self.entries = entries;
     }
 
@@ -127,8 +131,16 @@ impl ListDelegate for ModelTableDelegate {
 
         Some(
             ListItem::new(format!("model-row-{}", entry.id))
-                .h(metric(cx, 56., 52.))
-                .accessibility_label(format!("模型 {}（{}）", entry.name, entry.id))
+                .h(if self.two_lines {
+                    metric(cx, 56., 52.)
+                } else {
+                    metric(cx, 42., 36.)
+                })
+                .accessibility_label(if entry.name == entry.id {
+                    format!("模型 {}", entry.id)
+                } else {
+                    format!("模型 {}（{}）", entry.name, entry.id)
+                })
                 .child(
                     h_flex()
                         .w_full()
@@ -156,7 +168,7 @@ impl ListDelegate for ModelTableDelegate {
                                 .gap_1()
                                 .child(
                                     v_flex()
-                                        .flex_1()
+                                        .flex_shrink(1.)
                                         .min_w_0()
                                         .gap_1()
                                         .when(entry.name != entry.id, |cell| {
@@ -173,8 +185,10 @@ impl ListDelegate for ModelTableDelegate {
                                                 .test_support()
                                                 .aria_label(entry.id.clone())
                                                 .font_family(mono.clone())
-                                                .text_xs()
-                                                .text_color(muted)
+                                                .when(entry.name == entry.id, |id| id.text_sm())
+                                                .when(entry.name != entry.id, |id| {
+                                                    id.text_xs().text_color(muted)
+                                                })
                                                 .truncate()
                                                 .child(entry.id.clone()),
                                         ),
@@ -259,10 +273,18 @@ impl ListDelegate for ModelTableDelegate {
 }
 
 fn value_cell(key: &str, id: &str, title: &str, value: String, cx: &App) -> impl IntoElement {
+    let reading = format!("{title} {value}");
+    let missing = value == "未知";
     div()
         .id(format!("model-{key}-{id}"))
         .test_support()
-        .aria_label(format!("{title} {value}"))
+        .aria_label(reading.clone())
+        .when(missing, |cell| {
+            cell.text_color(cx.theme().muted_foreground)
+                .tooltip(move |w, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(reading.clone()).build(w, cx)
+                })
+        })
         .font_family(cx.theme().mono_font_family.clone())
         .w(if key == "first" || key == "rate" {
             metric(cx, 106., 106.)
@@ -273,7 +295,7 @@ fn value_cell(key: &str, id: &str, title: &str, value: String, cx: &App) -> impl
         .text_right()
         .text_xs()
         .truncate()
-        .child(value)
+        .child(if missing { "—".to_string() } else { value })
 }
 
 pub fn table_header(
@@ -306,7 +328,7 @@ pub fn table_header(
         .items_center()
         .child(div().w(metric(cx, 24., 24.)).flex_shrink_0())
         .child(
-            div()
+            h_flex()
                 .flex_1()
                 .min_w_0()
                 .child(header("name", "模型 / ID", Column::Name)),

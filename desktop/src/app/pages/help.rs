@@ -221,8 +221,7 @@ impl HelpPage {
         if self.search_input.is_some() {
             return;
         }
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索快捷键、术语或排错步骤"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索帮助"));
         let subscription =
             cx.subscribe_in(&input, window, |this, input, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -250,10 +249,8 @@ impl Render for HelpPage {
             }
             let mut cards = Vec::new();
             for section in filtered {
-                let keywords = section.keywords.join(" · ");
                 cards.push(
                     SectionCard::new(format!("help-section-{}", section.title), section.title)
-                        .description(keywords)
                         .child(div().text_sm().child(section.body)),
                 );
             }

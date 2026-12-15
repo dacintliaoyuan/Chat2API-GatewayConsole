@@ -834,7 +834,7 @@ fn pulse_metric(
     id: &'static str,
     label: &'static str,
     value: String,
-    note: String,
+    note: Option<String>,
     dot_color: gpui_kit::Hsla,
     mono: SharedString,
     cx: &mut App,
@@ -882,13 +882,15 @@ fn pulse_metric(
                 })
                 .child(value),
         )
-        .child(
-            div()
-                .id(format!("{id}-note"))
-                .text_xs()
-                .text_color(cx.theme().muted_foreground.opacity(0.85))
-                .child(note),
-        )
+        .when_some(note, |item, note| {
+            item.child(
+                div()
+                    .id(format!("{id}-note"))
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(note),
+            )
+        })
 }
 
 fn metric_pill(
@@ -1496,7 +1498,12 @@ impl Render for OverviewPage {
                             ),
                     )
                     .child(
-                        SectionCard::new("overview-pulse-card", "实时脉搏")
+                        SectionCard::new("overview-pulse-card", "实时状态")
+                            .header_right(crate::app::components::info_button(
+                                "overview-pulse-help",
+                                "实时状态说明",
+                                "并发和排队显示当前请求数。首字耗时从请求开始算到首个输出，整次平均输出速度包含首字等待。",
+                            ))
                             .when(loading, |this| {
                                 this.child(
                                     div()
@@ -1505,7 +1512,7 @@ impl Render for OverviewPage {
                                         .aria_label("正在读取…")
                                         .text_sm()
                                         .text_color(muted)
-                                        .child("正在读取实时脉搏…"),
+                                        .child("正在读取实时状态…"),
                                 )
                             })
                             .when(!loading, |this| {
@@ -1523,7 +1530,7 @@ impl Render for OverviewPage {
                                                     "overview-pulse-inflight",
                                                     "在途并发",
                                                     pulse_inflight,
-                                                    "实时在途计数".to_string(),
+                                                    None,
                                                     c_tokens,
                                                     mono.clone(),
                                                     cx,
@@ -1533,7 +1540,7 @@ impl Render for OverviewPage {
                                                     "overview-pulse-first-token",
                                                     "最近首字耗时",
                                                     pulse_first_token,
-                                                    "请求开始到首个输出".to_string(),
+                                                    None,
                                                     c_ttft,
                                                     mono.clone(),
                                                     cx,
@@ -1543,7 +1550,7 @@ impl Render for OverviewPage {
                                                     "overview-pulse-speed",
                                                     "整次平均输出速率",
                                                     pulse_speed,
-                                                    "整次平均，含首字等待".to_string(),
+                                                    None,
                                                     c_speed,
                                                     mono.clone(),
                                                     cx,
@@ -1553,7 +1560,7 @@ impl Render for OverviewPage {
                                                     "overview-pulse-queue",
                                                     "排队等待",
                                                     queue,
-                                                    "排队计数".to_string(),
+                                                    None,
                                                     muted,
                                                     mono.clone(),
                                                     cx,
@@ -1575,7 +1582,7 @@ impl Render for OverviewPage {
                                                             "overview-pulse-recovery",
                                                             "自动重登",
                                                             recovery,
-                                                            format!("认证：{pulse_auth}"),
+                                                            Some(format!("认证：{pulse_auth}")),
                                                             c_requests,
                                                             mono.clone(),
                                                             cx,
@@ -1585,7 +1592,7 @@ impl Render for OverviewPage {
                                                             "overview-pulse-watch",
                                                             "自动重登检查",
                                                             watch,
-                                                            "已完成轮次".to_string(),
+                                                            Some("已完成轮次".to_string()),
                                                             c_primary,
                                                             mono.clone(),
                                                             cx,

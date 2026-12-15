@@ -543,6 +543,7 @@ fn enlarged_narrow_overview_scrolls_past_the_toolbar_even_with_an_alert(cx: &mut
     let dir = TempDir::new("large-overview-toolbar");
     let svc = services(&dir, LoadOutcome::Missing);
     let mut cfg = svc.config_snapshot();
+    cfg.settings.auto_refresh = um_desktop::config::AutoRefresh::Off;
     cfg.settings.zoom = um_desktop::config::Zoom::new(150).unwrap();
     cfg.settings.compact = true;
     svc.store_config(&cfg);
@@ -565,6 +566,15 @@ fn enlarged_narrow_overview_scrolls_past_the_toolbar_even_with_an_alert(cx: &mut
         assert!(header.top() >= scroll.top());
         assert!(header.right() <= scroll.right());
         assert!(window.find("overview-refresh").bounds().right() <= scroll.right());
+        let refresh = window.find("status-bar-refresh-toggle");
+        assert_eq!(refresh.label(), Some("自动刷新已关闭"));
+        let stamp = window.find("status-last-refresh").bounds();
+        assert!(stamp.left() >= window.find("status-port").bounds().right());
+        assert!(refresh.bounds().right() <= window.find("console-status-bar").bounds().right());
+        assert_eq!(
+            window.find("status-refresh-caption").label(),
+            Some("自动刷新已关闭")
+        );
     });
 }
 

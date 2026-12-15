@@ -47,6 +47,12 @@ impl ConsoleApp {
             format!("每 {} 秒刷新", interval.seconds())
         };
         let short = window.viewport_size().width < window.rem_size() * 36.;
+        // An unqualified “已关闭” next to the port reads as a stopped gateway.
+        let caption = if short && interval != AutoRefresh::Off {
+            format!("{} 秒", interval.seconds())
+        } else {
+            label.clone()
+        };
         let mono = cx.theme().mono_font_family.clone();
         h_flex()
             .id("console-status-bar")
@@ -129,15 +135,13 @@ impl ConsoleApp {
                                 cx.notify()
                             }))
                             .font_family(mono)
-                            .child(if short {
-                                if interval == AutoRefresh::Off {
-                                    "已关闭".into()
-                                } else {
-                                    format!("{} 秒", interval.seconds())
-                                }
-                            } else {
-                                label
-                            })
+                            .child(
+                                div()
+                                    .id("status-refresh-caption")
+                                    .test_support()
+                                    .aria_label(caption.clone())
+                                    .child(caption),
+                            )
                             .child(
                                 gpui_kit::component::Icon::from(
                                     gpui_kit::component::IconName::ChevronUp,

@@ -1288,7 +1288,7 @@ impl LogsPage {
                                     })),
                             )
                             .when_some(request_id(&line.detail), |r, id| {
-                                r.child(request_link(id, stacked, cx))
+                                r.child(request_link(id, cx))
                             })
                             .child(div().flex_1().min_w_0().child(item))
                             .into_any_element(),
@@ -1390,7 +1390,7 @@ impl LogsPage {
                 this.toggle_history_row(key.clone(), cx);
             });
             if let Some(id) = request_id(&row.detail).or_else(|| request_id(&row.text)) {
-                row_elements.push(request_link(id, false, cx));
+                row_elements.push(request_link(id, cx));
             }
             row_elements.push(log_list::render_history_row(
                 log_list::RowLayout::new(stacked, cx),
@@ -1784,19 +1784,14 @@ fn request_id(text: &str) -> Option<String> {
         .filter(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()))
         .map(str::to_owned)
 }
-fn request_link(id: String, compact: bool, cx: &mut Context<LogsPage>) -> AnyElement {
-    Button::new(format!("log-request-{id}"))
-        .compact()
-        .accessibility_label("查看请求")
-        .when(!compact, |button| button.label("查看请求"))
-        .when(compact, |button| {
-            button
-                .ghost()
-                .icon(gpui_kit::component::IconName::ArrowRight)
-                .tooltip("查看请求")
-        })
-        .on_click(cx.listener(move |_, _, _, cx| {
-            cx.emit(crate::app::evidence::Target::Request(id.clone()))
-        }))
-        .into_any_element()
+fn request_link(id: String, cx: &mut Context<LogsPage>) -> AnyElement {
+    crate::app::components::icon_button(
+        format!("log-request-{id}"),
+        gpui_kit::component::IconName::ArrowRight,
+        "查看请求",
+    )
+    .on_click(
+        cx.listener(move |_, _, _, cx| cx.emit(crate::app::evidence::Target::Request(id.clone()))),
+    )
+    .into_any_element()
 }

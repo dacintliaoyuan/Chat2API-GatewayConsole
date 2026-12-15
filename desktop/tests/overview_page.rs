@@ -1087,6 +1087,8 @@ fn usage_scope_tracks_yesterday_and_excludes_cancelled(cx: &mut TestAppContext) 
         Some("50.00%")
     );
     assert_eq!(label(&mut window, "usage-requests").as_deref(), Some("3"));
+    let detail = label(&mut window, "usage-performance").unwrap();
+    assert!(detail.contains("平均首字") && !detail.contains("结果未知"));
     click(&mut window, "usage-range-yesterday");
     window.cx.run_until_parked();
     render(&mut window);
@@ -1102,6 +1104,21 @@ fn usage_scope_tracks_yesterday_and_excludes_cancelled(cx: &mut TestAppContext) 
         svc.config_snapshot().settings.usage_range.key(),
         "yesterday"
     );
+    write_ledger(
+        &dir,
+        &[ledger_row(
+            &beijing(now),
+            "unknown",
+            "today",
+            &format!("{:032x}", 5),
+        )],
+    );
+    click(&mut window, "usage-range-today");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(label(&mut window, "usage-performance")
+        .unwrap()
+        .contains("结果未知 1 条"));
 }
 
 #[gpui_kit::test]
@@ -1170,6 +1187,14 @@ fn activity_uses_current_gateway_not_daily_averages(cx: &mut TestAppContext) {
     ] {
         assert_eq!(label(&mut w, id).as_deref(), Some(value));
     }
+    assert_eq!(
+        label(&mut w, "overview-pulse-card").as_deref(),
+        Some("实时状态")
+    );
+    click(&mut w, "overview-pulse-help");
+    assert!(label(&mut w, "overview-pulse-help-text")
+        .unwrap()
+        .contains("首字等待"));
     w.update(|w, _| assert!(w.try_find("overview-pulse-watch").is_none()));
 }
 

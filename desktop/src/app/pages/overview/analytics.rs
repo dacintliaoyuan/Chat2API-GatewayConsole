@@ -81,22 +81,27 @@ impl OverviewPage {
                     ),
             );
         }
+        let unknown = if summary.unknown_count == 0 {
+            String::new()
+        } else {
+            format!("结果未知 {} 条 · ", summary.unknown_count)
+        };
+        let performance = format!(
+            "{unknown}平均首字 {} · 整次平均 {} Token/s · 缓存读取 {} · 命中率 {}",
+            summary.first_token, summary.speed, summary.cached, summary.cache_hit_rate
+        );
         SectionCard::new("usage-panel", "用量分析")
             .header_right(ranges)
             .child(sources)
             .child(row)
             .child(
                 div()
+                    .id("usage-performance")
+                    .test_support()
+                    .aria_label(performance.clone())
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                    "结果未知 {} 条 · 平均首字 {} · 整次平均 {} Token/s · 缓存读取 {} · 命中率 {}",
-                    summary.unknown_count,
-                    summary.first_token,
-                    summary.speed,
-                    summary.cached,
-                    summary.cache_hit_rate
-                )),
+                    .child(performance),
             )
             .when_some(self.scope_error.clone(), |card, e| {
                 card.child(format!("范围偏好未保存：{e}"))
