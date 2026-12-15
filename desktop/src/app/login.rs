@@ -24,6 +24,18 @@ use std::{
     time::Duration,
 };
 
+fn login_failure_text(status: &account::AuthStatus) -> String {
+    for code in [&status.error, &status.manual_reason, &status.detail].into_iter().flatten() {
+        match code.as_str() {
+            "browser_launch_failed" => return "登录浏览器启动失败，请查看登录记录".into(),
+            "edge_missing" => return "未找到 Microsoft Edge，请检查安装位置".into(),
+            "browser_config_error" => return "无法打开指定的浏览器，请检查路径".into(),
+            _ => {}
+        }
+    }
+    status.label.clone()
+}
+
 pub(super) struct Dialog {
     opened: std::time::Instant,
     first: bool,
@@ -388,7 +400,7 @@ impl ConsoleApp {
                             _ => {
                                 d.progress = None;
                                 d.error =
-                                    Some(status.manual_reason_label().unwrap_or(status.label));
+                                    Some(status.manual_reason_label().unwrap_or_else(|| login_failure_text(&status)));
                                 false
                             }
                         }
@@ -503,6 +515,7 @@ impl ConsoleApp {
         cx: &mut Context<Self>,
     ) {
         self.login_generation = self.login_generation.wrapping_add(1);
+        self.dismissed_login_round = None;
         self.login_result = Some(message);
         self.auth_status = Some(status);
         self.signed_in = true;
@@ -542,23 +555,29 @@ impl ConsoleApp {
             AuthState::LoggingIn => ("正在自动恢复 UM 登录…".into(), None),
             AuthState::Unknown => ("暂时无法核验 UM 登录状态".into(), None),
             AuthState::Cancelled => ("已取消登录".into(), Some("重新登录")),
-            AuthState::Failed => (auth.label.clone(), Some("继续登录")),
+            AuthState::Failed => (login_failure_text(auth), Some("继续登录")),
             AuthState::NeedsLogin if self.account_name().is_some() => {
                 ("UM 需要重新登录".into(), Some("继续登录"))
             }
             AuthState::NeedsLogin => return None,
         };
+        if auth.state == AuthState::Failed && auth.round.is_some()
+            && self.dismissed_login_round == auth.round {
+            return None;
+        }
         Some(
             h_flex()
                 .id("login-banner")
                 .test_support()
                 .aria_label(message.clone())
-                .px_4()
-                .py_2()
-                .gap_3()
+                .px_3()
+                .py_1()
+                .text_sm()
+                .gap_2()
                 .items_center()
                 .bg(cx.theme().warning.opacity(0.10))
-                .child(div().flex_1().min_w_0().child(message))
+                .flex_wrap()
+                .child(div().flex_1().min_w(px(132.)).child(message))
                 .when_some(auth.round, |s, round| {
                     s.child(
                         Button::new("account-round")
@@ -582,6 +601,14 @@ impl ConsoleApp {
                                 app.open_recovery(window, cx);
                             })),
                     )
+                })
+                .when(auth.state == AuthState::Failed && auth.round.is_some(), |bar| {
+                    let round = auth.round;
+                    bar.child(Button::new("dismiss-login-round").compact().ghost().label("收起")
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.dismissed_login_round = round;
+                            cx.notify();
+                        })))
                 })
                 .into_any_element(),
         )
@@ -866,6 +893,7 @@ impl Dialog {
                                     )),
                                 ),
                         )
+                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child("UM 账号"))
                         .child(
                             Input::new(&self.account)
                                 .id("login-account")
@@ -878,6 +906,7 @@ impl Dialog {
                                 FormError::AccountRequired.message().into(),
                             ))
                         })
+                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child("密码"))
                         .child(
                             Input::new(&self.password)
                                 .id("login-password")

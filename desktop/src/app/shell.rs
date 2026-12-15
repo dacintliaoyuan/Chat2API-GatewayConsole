@@ -33,6 +33,7 @@ pub fn sidebar_width(collapsed: bool) -> Pixels {
 /// minimize/maximize/close controls.
 pub fn render_title_bar(
     collapsed: bool,
+    forced: bool,
     surface: Hsla,
     maximized: bool,
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
@@ -74,7 +75,7 @@ pub fn render_title_bar(
                         .text_color(cx.theme().foreground)
                         .child("AI 网关控制台"),
                 )
-                .child(
+                .when(!forced, |row| row.child(
                     div().occlude().child(
                         super::components::icon_button(
                             "sidebar-toggle",
@@ -87,7 +88,7 @@ pub fn render_title_bar(
                         )
                         .on_click(move |_, window, cx| on_toggle(window, cx)),
                     ),
-                ),
+                )),
         );
     // GPUI chooses the first matching window control. TitleBar registers its
     // entire child region as Drag, so the native caption buttons must be
@@ -189,6 +190,7 @@ pub struct Sidebar {
     collapsed: bool,
     surface: Hsla,
     transition: f32,
+    expanded: f32,
     account: Option<gpui_kit::AnyElement>,
     on_select: Option<Rc<dyn Fn(Page, &mut Window, &mut App)>>,
 }
@@ -201,8 +203,14 @@ impl Sidebar {
             surface,
             account: None,
             transition: 1.,
+            expanded: theme::SIDEBAR_EXPANDED_WIDTH,
             on_select: None,
         }
+    }
+
+    pub fn expanded_width(mut self, width: f32) -> Self {
+        self.expanded = width;
+        self
     }
 
     pub fn transition(mut self, t: f32) -> Self {
@@ -224,15 +232,17 @@ fn nav_item(
     page: Page,
     selected: bool,
     collapsed: bool,
+    reveal: f32,
     on_select: Option<Rc<dyn Fn(Page, &mut Window, &mut App)>>,
     cx: &App,
 ) -> impl IntoElement {
     let handler = on_select.clone();
     let label = page.label();
     let selected_bg = theme::nav_selected_surface(cx.theme());
+    let pressed = cx.theme().primary.opacity(if selected { 0.18 } else { 0.10 });
     let indicator = theme::nav_indicator_color(cx.theme());
     let hover_bg = if selected {
-        selected_bg
+        cx.theme().primary.opacity(0.14)
     } else if cx.theme().is_dark() {
         gpui_kit::white().opacity(0.05)
     } else {
@@ -246,34 +256,31 @@ fn nav_item(
     let text_color = if selected {
         cx.theme().foreground
     } else {
-        cx.theme().sidebar_foreground
+        cx.theme().muted_foreground
     };
+    let ink = cx.theme().foreground;
 
     h_flex()
         .id(format!("nav-{}", page.key()))
         .test_support()
         .aria_label(label)
         .w_full()
-        .h(px(34.))
+        .h(px(36.))
+        .text_color(text_color)
         .px(px(if collapsed { 2. } else { 8. }))
-        .gap(px(if collapsed { 3. } else { 10. }))
+        .gap(px(if collapsed { 3. } else { 9. }))
         .items_center()
         .when(collapsed, |this| this.justify_center())
         .when(!collapsed, |this| this.justify_start())
-        .rounded_md()
-        .border_1()
-        .border_color(if selected {
-            cx.theme().border
-        } else {
-            gpui_kit::transparent_black()
-        })
+        .rounded(px(4.))
         .bg(if selected {
             selected_bg
         } else {
             gpui_kit::transparent_black()
         })
         .cursor_pointer()
-        .hover(move |style| style.bg(hover_bg))
+        .hover(move |style| style.bg(hover_bg).text_color(ink))
+        .active(move |style| style.bg(pressed))
         .on_click(move |_, window, cx| {
             if let Some(handler) = handler.as_ref() {
                 handler(page, window, cx);
@@ -285,7 +292,7 @@ fn nav_item(
         .child(
             div()
                 .w(px(3.))
-                .h(px(16.))
+                .h(px(18.))
                 .rounded_full()
                 .flex_shrink_0()
                 .bg(if selected {
@@ -296,10 +303,12 @@ fn nav_item(
         )
         .child(
             Icon::from(page.icon())
-                .size(px(16.))
+                .size(px(17.))
                 .text_color(icon_color)
                 .flex_shrink_0(),
         )
+        // Equal space on either side of the icon in rail mode.
+        .when(collapsed, |row| row.child(div().w(px(3.)).flex_shrink_0()))
         .when(!collapsed, |this| {
             this.child(
                 div()
@@ -308,9 +317,9 @@ fn nav_item(
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
+                    .opacity(reveal)
                     .text_sm()
                     .when(selected, |text| text.font_semibold())
-                    .text_color(text_color)
                     .child(label),
             )
         })
@@ -320,15 +329,17 @@ fn nav_group(
     group: NavGroup,
     page: Page,
     collapsed: bool,
+    reveal: f32,
     on_select: Option<Rc<dyn Fn(Page, &mut Window, &mut App)>>,
     cx: &App,
 ) -> impl IntoElement {
-    let mut rows = v_flex().w_full().gap(px(3.));
+    let mut rows = v_flex().w_full().gap(px(2.));
     for item in Page::ALL.into_iter().filter(|item| item.group() == group) {
         rows = rows.child(nav_item(
             item,
             item == page,
             collapsed,
+            reveal,
             on_select.clone(),
             cx,
         ));
@@ -338,9 +349,11 @@ fn nav_group(
 
 impl RenderOnce for Sidebar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let width = sidebar_width(!self.collapsed) * (1. - self.transition)
-            + sidebar_width(self.collapsed) * self.transition;
+        let progress = if self.collapsed { 1. - self.transition } else { self.transition };
+        let width = sidebar_width(true) * (1. - progress) + px(self.expanded) * progress;
         let on_select = self.on_select.clone();
+        // Delay labels until the expanding rail can fit them.
+        let reveal = ((self.transition - 0.35) / 0.65).clamp(0., 1.);
         v_flex()
             .id("console-sidebar")
             .test_support()
@@ -359,6 +372,7 @@ impl RenderOnce for Sidebar {
                 NavGroup::Observe,
                 self.page,
                 self.collapsed,
+                reveal,
                 on_select.clone(),
                 cx,
             ))
@@ -369,9 +383,11 @@ impl RenderOnce for Sidebar {
                 NavGroup::Configure,
                 self.page,
                 self.collapsed,
+                reveal,
                 on_select,
                 cx,
             ))
+            .child(div().mx_2().my_1().h(px(1.)).flex_shrink_0().bg(cx.theme().sidebar_border))
             .children(self.account)
     }
 }

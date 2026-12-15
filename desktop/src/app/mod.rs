@@ -62,6 +62,9 @@ pub struct ConsoleApp {
     account_menu: bool,
     page_changed: Option<std::time::Instant>,
     rail_changed: Option<std::time::Instant>,
+    rail_width: f32,
+    resizing_rail: bool,
+    dismissed_login_round: Option<u64>,
     sidebar_collapsed: bool,
     popup: Option<status::Popup>,
     save_error: Option<String>,
@@ -121,6 +124,9 @@ impl ConsoleApp {
             page: Page::Overview,
             page_changed: None,
             rail_changed: None,
+            rail_width: theme::SIDEBAR_EXPANDED_WIDTH,
+            resizing_rail: false,
+            dismissed_login_round: None,
             sidebar_collapsed,
             popup: None,
             save_error: None,
@@ -868,12 +874,17 @@ fn native_window_visibility(_window: &Window, _visible: bool) {}
 impl Render for ConsoleApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let collapsed = self.effective_collapsed(window);
+        let forced = shell::effective_collapsed(false, window.viewport_size().width);
+        if collapsed { self.resizing_rail = false; }
+        let max_width = (f32::from(window.viewport_size().width) - 620.).clamp(180., 256.);
+        let rail_width = self.rail_width.min(max_width);
         let opacity = theme::progress(self.page_changed, 150, window, cx);
         let rail = theme::progress(self.rail_changed, 180, window, cx);
         let config = self.services.config_snapshot();
         let surface = theme::shell_surface(&config, cx);
         let weak = cx.entity().downgrade();
         let on_toggle = move |_window: &mut Window, cx: &mut App| {
+            if forced { return; }
             if let Some(this) = weak.upgrade() {
                 this.update(cx, |this, cx| this.toggle_sidebar_inner(cx));
             }
@@ -907,8 +918,24 @@ impl Render for ConsoleApp {
             .min_w_0()
             .min_h_0()
             .bg(surface)
+            .on_mouse_move(cx.listener(move |app, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                if !app.resizing_rail { return; }
+                if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
+                    app.resizing_rail = false;
+                    return;
+                }
+                let width = f32::from(event.position.x).clamp(160., max_width);
+                if (app.rail_width - width).abs() >= 1. {
+                    app.rail_width = width;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|app, _, _, _| {
+                app.resizing_rail = false;
+            }))
             .child(shell::render_title_bar(
                 collapsed,
+                forced,
                 surface,
                 window.is_maximized(),
                 on_toggle,
@@ -967,10 +994,21 @@ impl Render for ConsoleApp {
                             .items_stretch()
                             .child(
                                 Sidebar::new(self.page, collapsed, surface)
-                                    .transition(rail)
+                                    .transition(rail).expanded_width(rail_width)
                                     .on_select(on_select)
                                     .account(self.account_entry(collapsed, cx)),
                             )
+                            .when(!collapsed, |row| {
+                                row.child(div().id("sidebar-resize").w(gpui_kit::px(5.))
+                                    .ml(gpui_kit::px(-5.)).h_full().flex_shrink_0()
+                                    .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
+                                    .hover(|s| s.bg(gpui_kit::rgb(0x498dcc).opacity(0.40)))
+                                    .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|app, _, _, cx| {
+                                        app.resizing_rail = true;
+                                        cx.stop_propagation();
+                                    }))
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_1()
