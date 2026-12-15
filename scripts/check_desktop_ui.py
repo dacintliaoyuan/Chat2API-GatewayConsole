@@ -32,6 +32,73 @@ def read(path: Path) -> str:
         raise SystemExit(f"{path.relative_to(ROOT)}: 无法读取（{error}）")
 
 
+def check_hardcoded_colors(relative: Path, source: str) -> list[str]:
+    if relative == Path("src/app/theme.rs"):
+        return []
+    problems: list[str] = []
+    pattern = re.compile(r"\b(?:gpui_kit::)?(?:rgb|rgba|hsla)\s*\(|\bRgba\s*\{")
+    for match in pattern.finditer(source):
+        line = source.count("\n", 0, match.start()) + 1
+        problems.append(
+            f"{relative}:{line}: 禁止在 app/theme.rs 外硬编码颜色字面量；请从 cx.theme() 或 app/theme.rs 取色"
+        )
+    return problems
+
+
+def _extract_brace_block(source: str, start: int) -> str | None:
+    open_brace = source.find("{", start)
+    if open_brace == -1:
+        return None
+    depth = 0
+    for idx in range(open_brace, len(source)):
+        ch = source[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[open_brace + 1 : idx]
+    return None
+
+
+def check_page_root(relative: Path, source: str, page: str) -> list[str]:
+    problems: list[str] = []
+    page_id = f'.id("page-{page}")'
+    render_match = re.search(r"impl\s+Render\s+for\s+\w+", source)
+    if render_match is None:
+        problems.append(f"{relative}: 缺少 impl Render 页面实现")
+        return problems
+    render_block = _extract_brace_block(source, render_match.start())
+    if render_block is None:
+        problems.append(f"{relative}: 无法解析 impl Render 块")
+        return problems
+    fn_match = re.search(r"fn\s+render\s*\(", render_block)
+    fn_body = _extract_brace_block(render_block, fn_match.start()) if fn_match else render_block
+    if fn_body is None or page_id not in fn_body:
+        problems.append(f"{relative}: impl Render 根元素缺少稳定 id page-{page}")
+        return problems
+
+    id_pos = fn_body.find(page_id)
+    stmt_start = fn_body.rfind(";", 0, id_pos)
+    stmt_start = 0 if stmt_start == -1 else stmt_start + 1
+    stmt_end = fn_body.find(";", id_pos)
+    stmt = fn_body[stmt_start:] if stmt_end == -1 else fn_body[stmt_start:stmt_end]
+    if ".test_support()" not in stmt:
+        problems.append(f"{relative}: 页面根元素 page-{page} 缺少链式 test_support()")
+
+    binding = re.match(r"\s*let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", stmt)
+    if binding is not None and stmt_end != -1:
+        var = binding.group(1)
+        tail = fn_body[stmt_end + 1 :].strip()
+        # If the page root is assigned to a local variable, it must be returned
+        # directly (not wrapped inside another anonymous container via .child(var)).
+        if re.search(rf"\.child\s*\(\s*{re.escape(var)}\s*\)", tail):
+            problems.append(
+                f"{relative}: 页面根元素 page-{page} 不能再包进外层匿名容器；请将 id(\"page-{page}\") 保留在最外层"
+            )
+    return problems
+
+
 def main() -> int:
     problems: list[str] = []
 
@@ -56,6 +123,7 @@ def main() -> int:
             problems.append(f"{relative}: 不要手绘图标 Path；改用 IconName")
         if re.search(r"\bblue\b|#0078d4|0x0078d4|rgb\(0,\s*120,\s*212\)", source):
             problems.append(f"{relative}: 键盘焦点不要用蓝色描边")
+        problems.extend(check_hardcoded_colors(relative, source))
 
     shell = sources.get(Path("src/app/shell.rs"), "")
     if "IconName::" not in shell:
@@ -73,10 +141,7 @@ def main() -> int:
         if relative.parent.name != "pages" or relative.name == "mod.rs":
             continue
         page = relative.stem
-        if f'.id("page-{page}")' not in source:
-            problems.append(f"{relative}: 页面缺少稳定 id page-{page}")
-        if ".test_support()" not in source:
-            problems.append(f"{relative}: 页面根元素缺少 test_support")
+        problems.extend(check_page_root(relative, source, page))
         if ".overflow_y_scroll()" not in source:
             problems.append(f"{relative}: 页面内容必须可滚动")
 
