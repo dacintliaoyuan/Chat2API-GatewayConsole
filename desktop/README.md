@@ -4,10 +4,11 @@
 
 ## 构建与测试
 
+从仓库根运行。测试入口先检查剪贴板隔离，再用独立目录编译，避免 Windows 上运行中的应用锁住测试产物。
+
 ```bash
-cd desktop
-CARGO_INCREMENTAL=0 cargo build --manifest-path Cargo.toml
-CARGO_INCREMENTAL=0 cargo test -j 2 --manifest-path Cargo.toml --lib --tests
+CARGO_INCREMENTAL=0 cargo build --locked -j 2 --manifest-path desktop/Cargo.toml
+bash scripts/check-desktop.sh --no-fail-fast
 ```
 
 窗口级测试在 `desktop/tests/gpui_shell.rs`，用 `#[gpui_kit::test]` 的 headless 窗口检查六页导航、侧栏收起、540×420 + 150% 缩放、主题切换、关闭收起托盘与首启「尚未登录」。
@@ -26,6 +27,7 @@ CARGO_INCREMENTAL=0 cargo test -j 2 --manifest-path Cargo.toml --lib --tests
 
 ## 账号和数据
 
+- 首次启动可以跳过登录，稍后从侧栏底部登录一个 UM 账号。跳过登录时仍能查看本地记录和设置，调用模型需要可用的登录状态。
 - 点击密码框右侧的眼睛可查看或隐藏密码。切换窗口、提交、关闭弹窗或收起应用都会重新遮挡。主动取消会清空本轮输入。「记住账号和密码」会在本机明文保存。
 - 从侧栏底部打开 UM 账号菜单。更换账号时先隔离核验，退出登录只清除当前实例的登录信息，保留用量与历史记录。
 - 在「设置 → 数据与隐私」管理日志保留和临时正文。正文默认关闭，开启后全局显示剩余时间。停止记录后，已保存的内容可在请求详情中单独确认删除。
@@ -33,9 +35,24 @@ CARGO_INCREMENTAL=0 cargo test -j 2 --manifest-path Cargo.toml --lib --tests
 
 ## 实机验收
 
-[图标与托盘验收](../docs/acceptance/desktop-icons-tray-windows.md)记录六页工具栏、登录和后台驻留的 20 项复核结果。
+从仓库根在独立 PowerShell 7 会话中运行。先确保 7997、7998 和 7999 可供测试使用。以下各组串行执行，使用隔离资料、合成账号和回环上游。
 
-[#178 验收记录](../docs/acceptance/178-windows.md)列出 41 条故事的自动化入口、原生窗口实测和未覆盖项。在仓库根运行 `pwsh -NoProfile -File scripts/check-desktop-178-acceptance.ps1 -Mode Full` 可核对完整桌面测试与验收矩阵。实际 Edge 和独立网关进程另行验证。
+```powershell
+$target = Join-Path $PWD 'tmp/desktop-178/cargo'
+pwsh -NoProfile -File scripts/check-desktop-178-acceptance.ps1 -Mode Full -CargoTargetDir $target
+if ($LASTEXITCODE) { throw '窗口或矩阵核对失败' }
+cargo build --locked -j 2 --manifest-path rust/Cargo.toml -p um-gateway --bin um-gateway-candidate --target-dir $target
+if ($LASTEXITCODE) { throw '隔离网关构建失败' }
+$env:UM_DESKTOP_REAL_GATEWAY = Join-Path $target 'debug/um-gateway-candidate.exe'
+pwsh -NoProfile -File scripts/check-desktop-178-acceptance.ps1 -Mode Gateway -CargoTargetDir $target
+if ($LASTEXITCODE) { throw '独立网关验收失败' }
+```
+
+- `Headless` 快速检查跨页故事。`Full` 运行全部常规测试，按完整用例名核对 [41 条故事](acceptance/178-matrix.json)。Windows 还核对[平台专项](acceptance/platform-cases.json)。`Gateway` 单独运行默认忽略的真实二进制启停、接入和流式维护测试。
+- 每轮在 `tmp/desktop-178` 写入对应模式的 `*-summary.json` 和测试日志。用 `-EvidenceRoot` 可以另选输出目录。检查每个测试程序的退出码、完整性和 `unmet`，缺项会列出用例名和相关故事。实际 Edge 另用 `bash scripts/check-rust.sh --edge` 验证。
+- 对通知区、标题栏和任务栏还原的验证需要[交互式 Windows 桌面](../docs/agents/desktop-preview.md#原生窗口与托盘)。普通构建与模拟故障副本各自留证。
+
+[图标与托盘验收](../docs/acceptance/desktop-icons-tray-windows.md)记录六页工具栏、登录和后台驻留的 20 项复核结果。[#178 验收记录](../docs/acceptance/178-windows.md)列出 41 条故事的自动化入口、原生窗口实测和未覆盖项。
 
 [上轮 Windows 验收](../docs/acceptance/168-windows.md)保留 2026-12-11 的冷启动、托盘驻留及实时日志延迟测量结果。该记录对应当时版本。
 

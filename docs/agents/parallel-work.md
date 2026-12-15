@@ -13,7 +13,7 @@ python -X utf8 scripts/check_agent_work.py probe --worktree .
 python -X utf8 scripts/check_agent_work.py preflight --plan tmp/batch.json
 ```
 
-将计划放在已忽略的 `tmp/batch.json`。下例只有一张票，实际使用时替换示例值。路径相对于仓库根，用正斜杠表示文件或目录。工作树写绝对路径，提交用完整 SHA。保留范围与每张票的路径均为列表。计划只存核对所需的字段，凭据和原始请求留在原处。
+将计划放在已忽略的 `tmp/batch.json`。下例中主对话保留桌面界面与 Web，并负责评审、集成。实际使用时按当次授权替换分工和示例值。路径相对于仓库根，用正斜杠表示文件或目录。工作树写绝对路径，提交用完整 SHA。保留范围与每张票的路径均为列表。计划只存核对所需的字段，凭据和原始请求留在原处。
 
 ```json
 {
@@ -26,7 +26,7 @@ python -X utf8 scripts/check_agent_work.py preflight --plan tmp/batch.json
     "served": "model",
     "status": 200,
     "tool": {
-      "worktree": "C:/worktrees/task-a/repo",
+      "worktree": "C:/Users/<用户名>/.codex/worktrees/task-a/repo",
       "branch": "codex/task-a",
       "head": "<第一张票的完整起点 SHA>"
     }
@@ -35,7 +35,7 @@ python -X utf8 scripts/check_agent_work.py preflight --plan tmp/batch.json
     {
       "ticket": "A",
       "owner": "执行者甲",
-      "worktree": "C:/worktrees/task-a/repo",
+      "worktree": "C:/Users/<用户名>/.codex/worktrees/task-a/repo",
       "branch": "codex/task-a",
       "base": "<第一张票的完整起点 SHA>",
       "paths": ["rust/crates/gateway/tests/example.rs"]
