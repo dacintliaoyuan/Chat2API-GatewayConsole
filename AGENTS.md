@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`Chat2API-GatewayConsole` 的项目级入口。本文件只写本项目特有的事实和导航。
+`UM2API` 的项目级入口。本文件只写本项目特有的事实和导航。
 
 ## 1. 项目特有事实
 
@@ -77,7 +77,7 @@
 
 ### Issue tracker
 
-本仓库的 issue 与 spec 使用 GitHub Issues（origin：`dacintliaoyuan/Chat2API-GatewayConsole`），通过 `gh` CLI 读写。见 `docs/agents/issue-tracker.md`。
+本仓库的 issue 与 spec 使用 GitHub Issues（origin：`dacintliaoyuan/UM2API`），通过 `gh` CLI 读写。见 `docs/agents/issue-tracker.md`。
 
 ### Triage labels
 

@@ -28,7 +28,7 @@ Colab 是**按需的一次性 Linux 补充环境**，不是部署机、不是 Wi
 
 允许：
 
-- 公开仓库代码（`https://github.com/dacintliaoyuan/Chat2API-GatewayConsole.git`）；
+- 公开仓库代码（`https://github.com/dacintliaoyuan/UM2API.git`）；
 - 仓库内的合成夹具（`tests/fixtures/`、fake UM、临时 SQLite）；
 - 专用测试分享 Key（`UM_COLAB_PROBE_KEY`），用完可撤销。
 
@@ -97,7 +97,7 @@ Key 不打印、不写进 `probe.json`；仍只允许可随时吊销的专用只
 - 本机：Ryzen 9 9955HX 16C/32T、32 GiB，比 Colab CPU 快，所以 Colab 不用来"加速"；
 - `check:cloud-console` 用 `channel: "chrome"`，脚本会装 Google Chrome stable。试点记录为 73/74，随后 `617732b` 固定了该渲染测试的时区。
 - 试点记录的 8 个 `unix_socket` 失败来自临时目录权限。随后 `5b8db8f` 给测试目录显式设置了 0700。
-- 两处修复已包含在 [`b1414c3` 的 GitHub 全量验收](https://github.com/dacintliaoyuan/Chat2API-GatewayConsole/actions/runs/47598272195) 中。
+- 两处修复已包含在 [`b1414c3` 的 GitHub 全量验收](https://github.com/dacintliaoyuan/UM2API/actions/runs/47598272195) 中。
 - `rust-smoke`（`display_rfb`）2026-11-25 实跑 9/9，`91c0272` 的 Linux 编译修复已验证；
 - `um-cloud-deploy/run-linux-checks.sh` 仍启动已删除的 `chat2api/chat2api.py`，这条链现在是死的，不在 Colab 里跑。
 
