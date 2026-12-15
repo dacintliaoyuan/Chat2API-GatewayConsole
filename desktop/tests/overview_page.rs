@@ -1279,3 +1279,196 @@ fn recent_issues_use_the_models_page_read_result(cx: &mut TestAppContext) {
     assert!(status.contains("上下文探测读取失败"), "{status}");
     assert!(!status.contains("目录/测试读取失败") && !status.contains("尚未读取"));
 }
+
+#[gpui_kit::test]
+fn unpin_button_stays_stable_on_hover_and_clears_via_toggle_button_or_escape(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-unpin");
+    write_ledger(
+        &dir,
+        &[ledger_row(
+            &beijing(noon_ms()),
+            "ok",
+            "gpt-test",
+            &format!("{:032x}", 1),
+        )],
+    );
+    let (mut window, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+
+    let peak = "overview-chart-line-point-12";
+    click(&mut window, peak);
+    render(&mut window);
+    let pinned_pos = window.update(|w, _| w.find("overview-chart-pinned").bounds().origin);
+    let unpin_pos = window.update(|w, _| w.find("usage-unpin").bounds().origin);
+
+    window.update(|w, cx| w.hover("overview-chart-line-point-13", cx));
+    render(&mut window);
+    window.update(|w, _| {
+        assert_eq!(
+            w.find("overview-chart-pinned").bounds().origin,
+            pinned_pos,
+            "悬停对比时固定读数不应位移"
+        );
+        assert_eq!(
+            w.find("usage-unpin").bounds().origin,
+            unpin_pos,
+            "悬停对比时取消固定按钮不应跳动"
+        );
+    });
+
+    // 再次点击同一时段取消固定
+    click(&mut window, peak);
+    render(&mut window);
+    window.update(|w, _| {
+        assert!(w.try_find("overview-chart-pinned").is_none());
+        assert!(w.try_find("usage-unpin").is_none());
+    });
+
+    // 再次固定并通过按钮取消
+    click(&mut window, peak);
+    render(&mut window);
+    assert!(visible(&mut window, "usage-unpin"));
+    click(&mut window, "usage-unpin");
+    render(&mut window);
+    window.update(|w, _| {
+        assert!(w.try_find("overview-chart-pinned").is_none());
+        assert!(w.try_find("usage-unpin").is_none());
+    });
+
+    // 再次固定，将焦点移到柱状/折线切换按钮后按 Esc 仍能取消固定
+    click(&mut window, peak);
+    render(&mut window);
+    click(&mut window, "overview-chart-mode-bar-button");
+    render(&mut window);
+    assert!(visible(&mut window, "overview-chart-pinned"));
+    window.simulate_keystrokes("escape");
+    render(&mut window);
+    window.update(|w, _| {
+        assert!(
+            w.try_find("overview-chart-pinned").is_none(),
+            "焦点移出图表后按 Esc 也应取消固定"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn line_chart_keeps_grid_and_blocks_pinning_missing_samples(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-missing-samples");
+    let mut missing = ledger_row(
+        &beijing(noon_ms()),
+        "unknown",
+        "gpt-test",
+        &format!("{:032x}", 1),
+    );
+    missing["input_tokens"] = Value::Null;
+    missing["output_tokens"] = Value::Null;
+    missing["total_tokens"] = Value::Null;
+    missing["usage_source"] = json!("missing");
+    write_ledger(&dir, &[missing]);
+    let (mut window, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+
+    assert!(
+        visible(&mut window, "overview-chart-line-grid"),
+        "即使存在缺失样本，折线图也应保留完整背景网格线"
+    );
+    let missing_interval = "overview-chart-interval-12";
+    window.update(|w, cx| w.hover(missing_interval, cx));
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "overview-chart-readout").as_deref(),
+        Some("12:00 · 暂无数据")
+    );
+    click(&mut window, missing_interval);
+    render(&mut window);
+    window.update(|w, _| {
+        assert!(
+            w.try_find("overview-chart-pinned").is_none(),
+            "缺失样本不应被固定"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn model_share_hides_merged_note_when_tail_models_are_hidden_and_restores_all(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-model-merge");
+    let mut rows = Vec::new();
+    let mut seq = 1u64;
+    for model_idx in 1..=10 {
+        // 保持排序稳定：模型 1 请求最多，模型 9/10 请求最少
+        let count = 11 - model_idx;
+        for _ in 0..count {
+            rows.push(ledger_row(
+                &beijing(noon_ms()),
+                "ok",
+                &format!("model-{model_idx:02}"),
+                &format!("{seq:032x}"),
+            ));
+            seq += 1;
+        }
+    }
+    write_ledger(&dir, &rows);
+    let (mut window, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+    assert!(visible(&mut window, "usage-models-merged-note"));
+    window.update(|w, _| assert!(w.try_find("usage-restore-models").is_none()));
+
+    window.update(|w, cx| {
+        w.scroll(
+            "usage-models",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-240.))),
+            cx,
+        );
+    });
+    render(&mut window);
+    click(&mut window, "usage-share-8");
+    render(&mut window);
+    click(&mut window, "usage-share-9");
+    render(&mut window);
+    window.update(|w, _| {
+        assert!(
+            w.try_find("usage-models-merged-note").is_none(),
+            "其余模型全部隐藏后不应继续提示灰色合并扇区"
+        );
+    });
+    assert!(visible(&mut window, "usage-restore-models"));
+
+    click(&mut window, "usage-restore-models");
+    render(&mut window);
+    assert!(visible(&mut window, "usage-models-merged-note"));
+    window.update(|w, _| assert!(w.try_find("usage-restore-models").is_none()));
+}

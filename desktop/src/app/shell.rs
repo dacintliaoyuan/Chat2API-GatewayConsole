@@ -75,20 +75,22 @@ pub fn render_title_bar(
                         .text_color(cx.theme().foreground)
                         .child("AI 网关控制台"),
                 )
-                .when(!forced, |row| row.child(
-                    div().occlude().child(
-                        super::components::icon_button(
-                            "sidebar-toggle",
-                            if collapsed {
-                                IconName::PanelLeftOpen
-                            } else {
-                                IconName::PanelLeftClose
-                            },
-                            label,
-                        )
-                        .on_click(move |_, window, cx| on_toggle(window, cx)),
-                    ),
-                )),
+                .when(!forced, |row| {
+                    row.child(
+                        div().occlude().child(
+                            super::components::icon_button(
+                                "sidebar-toggle",
+                                if collapsed {
+                                    IconName::PanelLeftOpen
+                                } else {
+                                    IconName::PanelLeftClose
+                                },
+                                label,
+                            )
+                            .on_click(move |_, window, cx| on_toggle(window, cx)),
+                        ),
+                    )
+                }),
         );
     // GPUI chooses the first matching window control. TitleBar registers its
     // entire child region as Drag, so the native caption buttons must be
@@ -239,7 +241,10 @@ fn nav_item(
     let handler = on_select.clone();
     let label = page.label();
     let selected_bg = theme::nav_selected_surface(cx.theme());
-    let pressed = cx.theme().primary.opacity(if selected { 0.18 } else { 0.10 });
+    let pressed = cx
+        .theme()
+        .primary
+        .opacity(if selected { 0.18 } else { 0.10 });
     let indicator = theme::nav_indicator_color(cx.theme());
     let hover_bg = if selected {
         cx.theme().primary.opacity(0.14)
@@ -349,7 +354,11 @@ fn nav_group(
 
 impl RenderOnce for Sidebar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let progress = if self.collapsed { 1. - self.transition } else { self.transition };
+        let progress = if self.collapsed {
+            1. - self.transition
+        } else {
+            self.transition
+        };
         let width = sidebar_width(true) * (1. - progress) + px(self.expanded) * progress;
         let on_select = self.on_select.clone();
         // Delay labels until the expanding rail can fit them.
@@ -387,7 +396,14 @@ impl RenderOnce for Sidebar {
                 on_select,
                 cx,
             ))
-            .child(div().mx_2().my_1().h(px(1.)).flex_shrink_0().bg(cx.theme().sidebar_border))
+            .child(
+                div()
+                    .mx_2()
+                    .my_1()
+                    .h(px(1.))
+                    .flex_shrink_0()
+                    .bg(cx.theme().sidebar_border),
+            )
             .children(self.account)
     }
 }

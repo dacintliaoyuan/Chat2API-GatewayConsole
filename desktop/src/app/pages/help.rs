@@ -294,36 +294,45 @@ impl Render for HelpPage {
             .min_h_0()
             .child(div().px_6().pt_6().pb_4().child(header))
             .child(
-                gpui_kit::component::v_flex().relative().w_full().min_h_0().min_w_0().flex_1()
-                .child(
-                    div()
-                        .id("page-help-scroll")
-                        .test_support()
-                        .size_full()
-                        .min_h_0()
-                        .w_full()
-                        .overflow_y_scroll().track_scroll(&self.page_scroll)
-                        .p_6()
-                        .child(
-                            v_flex()
-                                .id("help-results")
-                                .test_support()
-                                .gap_5()
-                                .children(categories)
-                                .when(empty, |this| {
-                                    this.child(
-                                        div()
-                                            .id("help-empty")
-                                            .test_support()
-                                            .aria_label("没有匹配的帮助条目")
-                                            .text_sm()
-                                            .text_color(muted)
-                                            .child("没有匹配的帮助条目，换个关键词试试。"),
-                                    )
-                                }),
-                        ),
-                )
-                .child(crate::app::components::scroll_rail("page-help-scroll-rail", &self.page_scroll)),
+                gpui_kit::component::v_flex()
+                    .relative()
+                    .w_full()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .id("page-help-scroll")
+                            .test_support()
+                            .size_full()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.page_scroll)
+                            .p_6()
+                            .child(
+                                v_flex()
+                                    .id("help-results")
+                                    .test_support()
+                                    .gap_5()
+                                    .children(categories)
+                                    .when(empty, |this| {
+                                        this.child(
+                                            div()
+                                                .id("help-empty")
+                                                .test_support()
+                                                .aria_label("没有匹配的帮助条目")
+                                                .text_sm()
+                                                .text_color(muted)
+                                                .child("没有匹配的帮助条目，换个关键词试试。"),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(crate::app::components::scroll_rail(
+                        "page-help-scroll-rail",
+                        &self.page_scroll,
+                    )),
             )
     }
 }

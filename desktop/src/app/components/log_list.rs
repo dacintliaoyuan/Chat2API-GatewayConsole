@@ -261,8 +261,8 @@ pub fn render_round_row<F>(
 where
     F: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 {
-    let launch_failed = row.reason == "browser_launch_failed";
-    let state_color = if launch_failed {
+    let browser_failure = crate::account::browser_launch_failure_reason(&row.reason);
+    let state_color = if browser_failure.is_some() {
         theme.muted_foreground
     } else {
         theme::tone_color(row.state_tone, theme)
@@ -330,12 +330,14 @@ where
                         .min_w_0()
                         .truncate()
                         .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .text_color(if launch_failed { theme.danger } else { theme.muted_foreground })
-                        .child(if launch_failed {
-                            "登录浏览器启动失败".to_string()
+                        .text_color(if browser_failure.is_some() {
+                            theme.danger
                         } else {
-                            row.reason.clone()
+                            theme.muted_foreground
+                        })
+                        .child(match browser_failure {
+                            Some((short, _)) => short.to_string(),
+                            None => row.reason.clone(),
                         }),
                 ),
         );
@@ -348,9 +350,8 @@ where
                 .rounded_md()
                 .bg(theme.background.opacity(0.55))
                 .pt_2()
-                .when(launch_failed, |panel| {
-                    panel.child(div().text_color(theme.danger).pb_2()
-                        .child("无法连接登录浏览器。请检查浏览器能否正常启动，再重试登录。"))
+                .when_some(browser_failure, |panel, (_, hint)| {
+                    panel.child(div().text_color(theme.danger).pb_2().child(hint))
                 })
                 .w_full()
                 .min_w_0()

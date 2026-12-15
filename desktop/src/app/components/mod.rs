@@ -25,13 +25,15 @@ pub(crate) use action::{
 
 /// Keep the thumb stationary while the content scrolls. The active page owns
 /// the handle, so the scrollbar and mouse wheel share the same offset.
-pub(crate) fn scroll_rail(
-    id: &'static str,
-    handle: &gpui_kit::ScrollHandle,
-) -> impl gpui_kit::IntoElement {
+pub(crate) fn scroll_rail<H>(id: &'static str, handle: &H) -> impl gpui_kit::IntoElement
+where
+    H: gpui_kit::component::scroll::ScrollbarHandle + Clone,
+{
     use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
     use gpui_kit::{div, ParentElement, Styled};
     div().absolute().inset_0().child(
-        Scrollbar::vertical(handle).id(id).mode(ScrollbarMode::Always),
+        Scrollbar::vertical(handle)
+            .id(id)
+            .mode(ScrollbarMode::Always),
     )
 }

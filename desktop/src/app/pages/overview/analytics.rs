@@ -2,6 +2,14 @@ use super::*;
 use gpui_kit::component::chart::PieChart;
 
 impl OverviewPage {
+    fn reset_scope_view(&mut self, cx: &mut Context<Self>) {
+        self.pinned = None;
+        self.hovered = None;
+        self.hidden_models.clear();
+        self.legend_scroll.set_offset(Default::default());
+        self.refresh_at(self.now, cx);
+    }
+
     pub(super) fn usage_filters(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut ranges = h_flex().gap_1().flex_wrap();
         for (key, title, range) in [
@@ -18,11 +26,7 @@ impl OverviewPage {
                     let mut config = page.services.config_snapshot();
                     config.settings.usage_range = range;
                     page.scope_error = page.services.save_config(&config).err();
-                    page.pinned = None;
-                    page.hovered = None;
-                    page.hidden_models.clear();
-                    page.legend_scroll.set_offset(Default::default());
-                    page.refresh_at(page.now, cx);
+                    page.reset_scope_view(cx);
                 }));
             ranges = ranges.child(if self.range == Range::from_index(range.index()) {
                 button.primary()
@@ -38,11 +42,7 @@ impl OverviewPage {
                 .on_click(cx.listener(move |page, _, _, cx| {
                     page.services.set_request_source(scope);
                     page.source = scope;
-                    page.pinned = None;
-                    page.hovered = None;
-                    page.hidden_models.clear();
-                    page.legend_scroll.set_offset(Default::default());
-                    page.refresh_at(page.now, cx);
+                    page.reset_scope_view(cx);
                 }));
             sources = sources.child(if self.source == scope {
                 btn.primary()
@@ -50,8 +50,14 @@ impl OverviewPage {
                 btn.ghost()
             });
         }
-        h_flex().w_full().flex_wrap().gap_2().justify_between()
-            .child(sources).child(ranges).into_any_element()
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap_2()
+            .justify_between()
+            .child(sources)
+            .child(ranges)
+            .into_any_element()
     }
 
     pub(super) fn scope_panel(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -66,9 +72,12 @@ impl OverviewPage {
             ("usage-input", "输入 Token", &summary.token_input),
             ("usage-output", "输出 Token", &summary.token_output),
         ] {
+            let empty = matches!(value.as_str(), "暂无" | "—" | "-");
             row = row.child(
                 v_flex()
-                    .when(narrow, |metric| metric.flex_row().items_center().justify_between())
+                    .when(narrow, |metric| {
+                        metric.flex_row().items_center().justify_between()
+                    })
                     .min_w_0()
                     .gap_1()
                     .child(
@@ -83,12 +92,12 @@ impl OverviewPage {
                             .test_support()
                             .aria_label(value.clone())
                             .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(if matches!(value.as_str(), "暂无" | "—" | "-") {
+                            .text_size(if empty {
                                 crate::app::theme::metric(cx, 15., 14.)
                             } else {
                                 crate::app::theme::metric(cx, if narrow { 16. } else { 20. }, 16.)
                             })
-                            .text_color(if matches!(value.as_str(), "暂无" | "—" | "-") {
+                            .text_color(if empty {
                                 cx.theme().muted_foreground
                             } else {
                                 cx.theme().foreground
@@ -123,29 +132,26 @@ impl OverviewPage {
             .into_any_element()
     }
     pub(super) fn model_share(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
-        let colors = [
-            cx.theme().chart_1,
-            cx.theme().chart_2,
-            cx.theme().chart_3,
-            cx.theme().chart_4,
-            cx.theme().chart_5,
-            gpui_kit::rgb(0x9381df).into(),
-            gpui_kit::rgb(0x168e89).into(),
-            gpui_kit::rgb(0xc26840).into(),
-        ];
+        let colors = crate::app::theme::chart_palette(cx.theme());
         let row_height = crate::app::theme::metric(cx, 24., 22.);
         let mut legend = v_flex()
             .id("usage-models")
             .test_support()
             .max_h(row_height * 5.)
-            .pr_3().overflow_y_scroll().track_scroll(&self.legend_scroll);
+            .pr_3()
+            .overflow_y_scroll()
+            .track_scroll(&self.legend_scroll);
         let mut points = Vec::new();
         let mut other = 0u64;
         let total = self.scope.shares.iter().map(|(_, n)| *n).sum::<u64>();
         for (i, (model, n)) in self.scope.shares.iter().enumerate() {
             let visible = !self.hidden_models.contains(model);
             let grouped = i >= colors.len();
-            let color = if grouped { cx.theme().muted_foreground } else { colors[i] };
+            let color = if grouped {
+                cx.theme().muted_foreground
+            } else {
+                colors[i]
+            };
             if visible {
                 if grouped {
                     other = other.saturating_add(*n);
@@ -173,7 +179,9 @@ impl OverviewPage {
                     } else {
                         cx.theme().border
                     }))
-                    .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(w, cx))
+                    .tooltip(move |w, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(w, cx)
+                    })
                     .child(div().text_xs().min_w_0().truncate().child(caption))
                     .on_click(cx.listener(move |page, _, _, cx| {
                         if !page.hidden_models.remove(&name) {
@@ -184,7 +192,11 @@ impl OverviewPage {
             );
         }
         if other > 0 {
-            points.push(("其他模型".to_string(), other as f32, cx.theme().muted_foreground));
+            points.push((
+                "其他模型".to_string(),
+                other as f32,
+                cx.theme().muted_foreground,
+            ));
         }
         v_flex()
             .gap_2()
@@ -210,19 +222,31 @@ impl OverviewPage {
                     ),
                 )
             })
-            .child(v_flex().relative().min_w_0().child(legend)
-                .child(crate::app::components::scroll_rail("usage-legend-rail", &self.legend_scroll)))
-            .when(self.scope.shares.len() > colors.len(), |v| {
-                v.child(div().text_xs().text_color(cx.theme().muted_foreground)
-                    .child("灰色扇区合并其余模型，百分比按全部请求计算"))
+            .child(v_flex().relative().min_w_0().child(legend).child(
+                crate::app::components::scroll_rail("usage-legend-rail", &self.legend_scroll),
+            ))
+            .when(other > 0, |v| {
+                v.child(
+                    div()
+                        .id("usage-models-merged-note")
+                        .test_support()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("灰色扇区合并其余模型，百分比按全部请求计算"),
+                )
             })
             .when(!self.hidden_models.is_empty(), |v| {
-                v.child(Button::new("usage-restore-models").label("显示全部模型").compact().ghost()
-                    .on_click(cx.listener(|page, _, _, cx| {
-                        page.hidden_models.clear();
-                    page.legend_scroll.set_offset(Default::default());
-                        cx.notify();
-                    })))
+                v.child(
+                    Button::new("usage-restore-models")
+                        .label("显示全部模型")
+                        .compact()
+                        .ghost()
+                        .on_click(cx.listener(|page, _, _, cx| {
+                            page.hidden_models.clear();
+                            page.legend_scroll.set_offset(Default::default());
+                            cx.notify();
+                        })),
+                )
             })
             .into_any_element()
     }

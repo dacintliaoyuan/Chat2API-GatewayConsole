@@ -185,8 +185,12 @@ impl OverviewPage {
     ) -> Self {
         let base = services.base_url();
         let v1 = format!("{base}/v1");
-        let copy_base = cx.new(|cx| CopyButton::new("overview-address-base-copy", base, cx).named("复制网关地址"));
-        let copy_v1 = cx.new(|cx| CopyButton::new("overview-address-v1-copy", v1, cx).named("复制模型 API 地址"));
+        let copy_base = cx.new(|cx| {
+            CopyButton::new("overview-address-base-copy", base, cx).named("复制网关地址")
+        });
+        let copy_v1 = cx.new(|cx| {
+            CopyButton::new("overview-address-v1-copy", v1, cx).named("复制模型 API 地址")
+        });
         let access_modal = cx.new(|cx| {
             AccessModal::new(cx, services.clone(), Arc::new(HttpConnectivityProbe::new()))
         });
@@ -228,8 +232,7 @@ impl OverviewPage {
             maintenance_open: false,
             maintenance_confirm: None,
             copy_diagnostic: cx.new(|cx| {
-                CopyButton::new("copy-service-diagnostic", "", cx)
-                    .diagnostic("复制服务诊断信息")
+                CopyButton::new("copy-service-diagnostic", "", cx).diagnostic("复制服务诊断信息")
             }),
             manual_refresh: false,
             maintenance_result: None,
@@ -836,8 +839,7 @@ fn pulse_metric(
     id: &'static str,
     label: &'static str,
     value: String,
-    note: Option<String>,
-    dot_color: gpui_kit::Hsla,
+    highlight_color: gpui_kit::Hsla,
     mono: SharedString,
     cx: &mut App,
 ) -> impl IntoElement {
@@ -851,10 +853,15 @@ fn pulse_metric(
         .min_w(px(140.))
         .gap(px(4.))
         .rounded_md()
-        .when(changed, |cell| cell.bg(dot_color.opacity(0.09)))
+        .when(changed, |cell| cell.bg(highlight_color.opacity(0.09)))
         .px(px(8.))
         .py(px(4.))
-        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(label))
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
         .child(
             div()
                 .font_family(mono)
@@ -867,15 +874,6 @@ fn pulse_metric(
                 })
                 .child(value),
         )
-        .when_some(note, |item, note| {
-            item.child(
-                div()
-                    .id(format!("{id}-note"))
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(note),
-            )
-        })
 }
 
 fn metric_pill(
@@ -1158,16 +1156,10 @@ impl Render for OverviewPage {
         let auth_card = match &self.overview {
             Some(overview) => {
                 let mut value = overview.auth.value.clone();
-                let detail = if value == "failed" {
-                    value = "认证失败".to_string();
-                    "请在运行日志中查看 UM 登录记录".to_string()
-                } else {
-                    overview.auth.detail.clone()
-                };
                 if matches!(credentials, LoadOutcome::Missing) && value == "未知" {
                     value = "尚未登录".to_string();
                 }
-                (value, detail, overview.auth.tone)
+                (value, overview.auth.detail.clone(), overview.auth.tone)
             }
             None if matches!(credentials, LoadOutcome::Missing) => (
                 "尚未登录".to_string(),
@@ -1236,13 +1228,14 @@ impl Render for OverviewPage {
         let pinned_readout = self.pinned.and_then(|index| {
             usage_buckets
                 .get(index)
+                .filter(|bucket| usage_chart::has_sample(bucket, self.metric))
                 .map(|bucket| usage_chart::readout(bucket, self.metric, true))
         });
         let chart_readout = self
             .hovered
-            .filter(|index| Some(*index) != self.pinned)
+            .filter(|index| Some(*index) != self.pinned || pinned_readout.is_none())
             .and_then(|index| usage_buckets.get(index))
-            .map(|bucket| usage_chart::readout(bucket, self.metric, false))
+            .map(|bucket| usage_chart::bucket_label(bucket, self.metric, false))
             .or_else(|| {
                 pinned_readout
                     .is_none()
@@ -1365,6 +1358,14 @@ impl Render for OverviewPage {
             }),
         )
         .on_select(cx.listener(|this, index: &usize, _, cx| {
+            let valid = this
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.buckets.get(*index))
+                .is_some_and(|bucket| usage_chart::has_sample(bucket, this.metric));
+            if !valid {
+                return;
+            }
             this.pinned = (this.pinned != Some(*index)).then_some(*index);
             this.hovered = Some(*index);
             cx.notify();
@@ -1378,9 +1379,12 @@ impl Render for OverviewPage {
             }
             let delta = match event.keystroke.key.as_str() {
                 "escape" | "esc" => {
-                    this.pinned = None;
-                    this.hovered = None;
-                    cx.notify();
+                    if this.pinned.is_some() || this.hovered.is_some() {
+                        this.pinned = None;
+                        this.hovered = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                     return;
                 }
                 "left" | "arrowleft" => -1isize,
@@ -1391,6 +1395,7 @@ impl Render for OverviewPage {
             let next = (current + delta).clamp(0, usage.buckets.len() as isize - 1) as usize;
             this.pinned = Some(next);
             this.hovered = Some(next);
+            cx.stop_propagation();
             cx.notify();
         }));
 
@@ -1417,6 +1422,16 @@ impl Render for OverviewPage {
             .size_full()
             .min_w_0()
             .min_h_0()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "escape" | "esc")
+                    && this.pinned.is_some()
+                {
+                    this.pinned = None;
+                    this.hovered = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .children(fixed)
             .child(
                 gpui_kit::component::v_flex().relative().w_full().min_h_0().min_w_0().flex_1()
@@ -1527,7 +1542,6 @@ impl Render for OverviewPage {
                                                         "overview-pulse-inflight",
                                                         "在途并发",
                                                         pulse_inflight,
-                                                        None,
                                                         c_tokens,
                                                         mono.clone(),
                                                         cx,
@@ -1537,7 +1551,6 @@ impl Render for OverviewPage {
                                                         "overview-pulse-first-token",
                                                         "最近首字耗时",
                                                         pulse_first_token,
-                                                        None,
                                                         c_ttft,
                                                         mono.clone(),
                                                         cx,
@@ -1547,7 +1560,6 @@ impl Render for OverviewPage {
                                                         "overview-pulse-speed",
                                                         "整次平均输出速率",
                                                         pulse_speed,
-                                                        None,
                                                         c_speed,
                                                         mono.clone(),
                                                         cx,
@@ -1557,7 +1569,6 @@ impl Render for OverviewPage {
                                                         "overview-pulse-queue",
                                                         "排队等待",
                                                         queue,
-                                                        None,
                                                         muted,
                                                         mono.clone(),
                                                         cx,
@@ -1588,21 +1599,31 @@ impl Render for OverviewPage {
                                     )
                                 })
                                 .when(refresh_failed, |this| {
+                                    let full_failure = refresh_failure.clone();
+                                    let summary =
+                                        if crate::overview::is_connection_refused(&refresh_failure)
+                                        {
+                                            "网关连接中断，实时指标暂不可用".to_string()
+                                        } else {
+                                            refresh_failure
+                                        };
                                     this.child(
                                         div()
                                             .id("overview-refresh-status")
                                             .test_support()
-                                            .aria_label(refresh_failure.clone())
+                                            .aria_label(full_failure.clone())
                                             .text_sm()
                                             .text_color(cx.theme().danger)
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
-                                            .child(if refresh_failure.contains("10061") {
-                                                "网关连接中断，实时指标暂不可用".to_string()
-                                            } else {
-                                                refresh_failure
-                                            }),
+                                            .tooltip(move |w, cx| {
+                                                gpui_kit::component::tooltip::Tooltip::new(
+                                                    full_failure.clone(),
+                                                )
+                                                .build(w, cx)
+                                            })
+                                            .child(summary),
                                     )
                                 }),
                         )
@@ -1630,25 +1651,36 @@ impl Render for OverviewPage {
                                         .flex_wrap()
                                         .when_some(pinned_readout, |this, pinned| {
                                             this.child(
-                                                div()
-                                                    .id("overview-chart-pinned")
-                                                    .test_support()
-                                                    .aria_label(pinned.clone())
-                                                    .font_family(mono.clone())
-                                                    .text_xs()
-                                                    .text_color(cx.theme().primary)
-                                                    .child(pinned),
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .id("overview-chart-pinned")
+                                                            .test_support()
+                                                            .aria_label(pinned.clone())
+                                                            .font_family(mono.clone())
+                                                            .text_xs()
+                                                            .text_color(cx.theme().primary)
+                                                            .child(pinned),
+                                                    )
+                                                    .child(
+                                                        Button::new("usage-unpin")
+                                                            .compact()
+                                                            .ghost()
+                                                            .label("取消固定")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.pinned = None;
+                                                                    this.hovered = None;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    ),
                                             )
                                         })
-                                        .when(self.pinned.is_some(), |line| {
-                                    line.child(Button::new("usage-unpin").compact().ghost().label("取消固定")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.pinned = None;
-                                            this.hovered = None;
-                                            cx.notify();
-                                        })))
-                                })
-                                .when_some(chart_readout, |this, chart_readout| {
+                                        .when_some(chart_readout, |this, chart_readout| {
                                             this.child(
                                                 div()
                                                     .id("overview-chart-readout")

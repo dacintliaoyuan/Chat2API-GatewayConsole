@@ -14,7 +14,7 @@ pub mod theme;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -165,6 +165,7 @@ impl ConsoleApp {
             |this, _, event: &pages::overview::PageEvent, window, cx| match event {
                 pages::overview::PageEvent::AccountChanged => {
                     this.paused_login = None;
+                    this.dismissed_login_round = None;
                     this.login_generation = this.login_generation.wrapping_add(1);
                     this.auth_status = None;
                     this.signed_in = true;
@@ -174,6 +175,7 @@ impl ConsoleApp {
                 }
                 pages::overview::PageEvent::SignedOut => {
                     this.paused_login = None;
+                    this.dismissed_login_round = None;
                     this.login_generation = this.login_generation.wrapping_add(1);
                     this.auth_status = None;
                     this.signed_in = false;
@@ -213,7 +215,8 @@ impl ConsoleApp {
         app._subscriptions
             .push(evidence::connect(&models, window, cx));
 
-        app._subscriptions.push(cx.observe(&settings_page, |_, _, cx| cx.notify()));
+        app._subscriptions
+            .push(cx.observe(&settings_page, |_, _, cx| cx.notify()));
         let settings_events = cx.subscribe_in(
             &settings_page,
             window,
@@ -875,16 +878,24 @@ impl Render for ConsoleApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let collapsed = self.effective_collapsed(window);
         let forced = shell::effective_collapsed(false, window.viewport_size().width);
-        if collapsed { self.resizing_rail = false; }
-        let max_width = (f32::from(window.viewport_size().width) - 620.).clamp(180., 256.);
-        let rail_width = self.rail_width.min(max_width);
+        if collapsed {
+            self.resizing_rail = false;
+        }
+        let min_width = f32::from(theme::metric(cx, 160., 160.));
+        let min_max_width = f32::from(theme::metric(cx, 180., 180.));
+        let max_cap = f32::from(theme::metric(cx, 256., 256.));
+        let max_width =
+            (f32::from(window.viewport_size().width) - 620.).clamp(min_max_width, max_cap);
+        let rail_width = self.rail_width.clamp(min_width, max_width);
         let opacity = theme::progress(self.page_changed, 150, window, cx);
         let rail = theme::progress(self.rail_changed, 180, window, cx);
         let config = self.services.config_snapshot();
         let surface = theme::shell_surface(&config, cx);
         let weak = cx.entity().downgrade();
         let on_toggle = move |_window: &mut Window, cx: &mut App| {
-            if forced { return; }
+            if forced {
+                return;
+            }
             if let Some(this) = weak.upgrade() {
                 this.update(cx, |this, cx| this.toggle_sidebar_inner(cx));
             }
@@ -918,21 +929,35 @@ impl Render for ConsoleApp {
             .min_w_0()
             .min_h_0()
             .bg(surface)
-            .on_mouse_move(cx.listener(move |app, event: &gpui_kit::MouseMoveEvent, _, cx| {
-                if !app.resizing_rail { return; }
-                if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
-                    app.resizing_rail = false;
-                    return;
-                }
-                let width = f32::from(event.position.x).clamp(160., max_width);
-                if (app.rail_width - width).abs() >= 1. {
-                    app.rail_width = width;
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|app, _, _, _| {
-                app.resizing_rail = false;
-            }))
+            .when(self.resizing_rail, |root| {
+                root.cursor(gpui_kit::CursorStyle::ResizeLeftRight)
+            })
+            .on_mouse_move(
+                cx.listener(move |app, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                    if !app.resizing_rail {
+                        return;
+                    }
+                    if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
+                        app.resizing_rail = false;
+                        cx.notify();
+                        return;
+                    }
+                    let width = f32::from(event.position.x).clamp(min_width, max_width);
+                    if (app.rail_width - width).abs() >= 1. {
+                        app.rail_width = width;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|app, _, _, cx| {
+                    if app.resizing_rail {
+                        app.resizing_rail = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(shell::render_title_bar(
                 collapsed,
                 forced,
@@ -994,19 +1019,31 @@ impl Render for ConsoleApp {
                             .items_stretch()
                             .child(
                                 Sidebar::new(self.page, collapsed, surface)
-                                    .transition(rail).expanded_width(rail_width)
+                                    .transition(rail)
+                                    .expanded_width(rail_width)
                                     .on_select(on_select)
                                     .account(self.account_entry(collapsed, cx)),
                             )
                             .when(!collapsed, |row| {
-                                row.child(div().id("sidebar-resize").w(gpui_kit::px(5.))
-                                    .ml(gpui_kit::px(-5.)).h_full().flex_shrink_0()
-                                    .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
-                                    .hover(|s| s.bg(gpui_kit::rgb(0x498dcc).opacity(0.40)))
-                                    .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|app, _, _, cx| {
-                                        app.resizing_rail = true;
-                                        cx.stop_propagation();
-                                    }))
+                                row.child(
+                                    div()
+                                        .id("sidebar-resize")
+                                        .test_support()
+                                        .aria_label("调整侧栏宽度")
+                                        .w(gpui_kit::px(5.))
+                                        .ml(gpui_kit::px(-5.))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
+                                        .hover(|s| s.bg(cx.theme().primary.opacity(0.40)))
+                                        .on_mouse_down(
+                                            gpui_kit::MouseButton::Left,
+                                            cx.listener(|app, _, _, cx| {
+                                                app.resizing_rail = true;
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        ),
                                 )
                             })
                             .child(

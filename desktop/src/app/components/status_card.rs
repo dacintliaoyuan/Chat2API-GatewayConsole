@@ -81,7 +81,7 @@ impl RenderOnce for StatusCard {
         let badge_bg = theme::heat_tint(tone, cx.theme());
         let value = self.value.clone();
         let detail = self.detail.clone();
-        let summary = status_summary(&detail);
+        let summary = crate::overview::status_detail_summary(&detail);
 
         v_flex()
             .id(id.clone())
@@ -167,25 +167,21 @@ impl RenderOnce for StatusCard {
     }
 }
 
-fn status_summary(detail: &str) -> String {
-    if detail.contains("未找到网关二进制") {
-        "未找到网关程序，请检查安装目录".into()
-    } else if detail.contains("10061") || detail.contains("连接被拒绝") {
-        "网关连接被拒绝，请检查服务状态".into()
-    } else {
-        detail.lines().next().unwrap_or_default().to_owned()
-    }
-}
-
 #[cfg(test)]
 mod summary_tests {
-    use super::status_summary;
+    use crate::overview::status_detail_summary;
 
     #[test]
     fn installation_error_takes_priority() {
-        assert_eq!(status_summary("10061 · 未找到网关二进制"), "未找到网关程序，请检查安装目录");
-        assert_eq!(status_summary("连接被拒绝"), "网关连接被拒绝，请检查服务状态");
-        assert_eq!(status_summary("等待登录\n诊断信息"), "等待登录");
-        assert_eq!(status_summary(""), "");
+        assert_eq!(
+            status_detail_summary("10061 · 未找到网关二进制"),
+            "未找到网关程序，请检查安装目录"
+        );
+        assert_eq!(
+            status_detail_summary("连接被拒绝"),
+            "网关连接被拒绝，请检查服务状态"
+        );
+        assert_eq!(status_detail_summary("等待登录\n诊断信息"), "等待登录");
+        assert_eq!(status_detail_summary(""), "");
     }
 }

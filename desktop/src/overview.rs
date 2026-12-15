@@ -195,6 +195,17 @@ pub fn read_overview(probe: &dyn Probe, gateway_base: &str, supervision: Card) -
                 "未配置 UM 账号，可从「配置账号」登录".to_string(),
                 Tone::Warn,
             ),
+            Some("failed") => (
+                Card {
+                    label: "UM 认证",
+                    value: "认证失败".to_string(),
+                    detail: "请在运行日志中查看 UM 登录记录".to_string(),
+                    tone: Tone::Bad,
+                },
+                "认证失败".to_string(),
+                "请在运行日志中查看 UM 登录记录".to_string(),
+                Tone::Bad,
+            ),
             Some(other) => (
                 Card {
                     label: "UM 认证",
@@ -299,6 +310,23 @@ pub fn status_line(overview: &Overview) -> String {
         "本机网关 · 状态正常".to_string()
     } else {
         format!("刷新失败：{}", overview.failures.join("；"))
+    }
+}
+
+/// Whether a probe/gateway error string represents a refused local connection.
+pub fn is_connection_refused(detail: &str) -> bool {
+    detail.contains("10061") || detail.contains("连接被拒绝")
+}
+
+/// Compact one-line summary for a gateway/auth/upstream detail message while
+/// callers keep the full raw text available via tooltip and aria-label.
+pub fn status_detail_summary(detail: &str) -> String {
+    if detail.contains("未找到网关二进制") {
+        "未找到网关程序，请检查安装目录".into()
+    } else if is_connection_refused(detail) {
+        "网关连接被拒绝，请检查服务状态".into()
+    } else {
+        detail.lines().next().unwrap_or_default().to_owned()
     }
 }
 

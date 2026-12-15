@@ -1029,93 +1029,107 @@ impl Render for ModelsPage {
                 ),
             )
             .child(
-                gpui_kit::component::v_flex().relative().w_full().min_h_0().min_w_0().flex_1()
-                .child(
-                    div()
-                        .id("page-models-scroll")
-                        .test_support()
-                        .size_full()
-                        .min_h_0()
-                        .w_full()
-                        .overflow_y_scroll()
-                        .restrict_scroll_to_axis()
-                        .track_scroll(&self.page_scroll)
-                        .px_4()
-                        .py_2()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            ProbePanel::new(
-                                mode,
-                                model_count,
-                                status,
-                                if showing_speed {
-                                    Tone::Neutral
-                                } else {
-                                    probe_tone
-                                },
-                                if showing_speed {
-                                    speed.progress.clone()
-                                } else {
-                                    probe_progress
-                                },
-                                if showing_speed {
-                                    String::new()
-                                } else {
-                                    probe_budget
-                                },
-                                speed.running || probe_running,
-                                if speed.running {
-                                    speed.stopping
-                                } else {
-                                    probe_stop_requested
-                                },
-                                selection_count,
-                                history,
-                                history_expanded,
+                gpui_kit::component::v_flex()
+                    .relative()
+                    .w_full()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .id("page-models-scroll")
+                            .test_support()
+                            .size_full()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .restrict_scroll_to_axis()
+                            .track_scroll(&self.page_scroll)
+                            .px_4()
+                            .py_2()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                ProbePanel::new(
+                                    mode,
+                                    model_count,
+                                    status,
+                                    if showing_speed {
+                                        Tone::Neutral
+                                    } else {
+                                        probe_tone
+                                    },
+                                    if showing_speed {
+                                        speed.progress.clone()
+                                    } else {
+                                        probe_progress
+                                    },
+                                    if showing_speed {
+                                        String::new()
+                                    } else {
+                                        probe_budget
+                                    },
+                                    speed.running || probe_running,
+                                    if speed.running {
+                                        speed.stopping
+                                    } else {
+                                        probe_stop_requested
+                                    },
+                                    selection_count,
+                                    history,
+                                    history_expanded,
+                                )
+                                .on_start(on_start)
+                                .on_stop(on_stop)
+                                .on_select_all(on_select_all)
+                                .on_clear_selection(on_clear_selection)
+                                .on_toggle_history(on_toggle_history)
+                                .on_retry(on_retry)
+                                .on_speed(on_speed),
                             )
-                            .on_start(on_start)
-                            .on_stop(on_stop)
-                            .on_select_all(on_select_all)
-                            .on_clear_selection(on_clear_selection)
-                            .on_toggle_history(on_toggle_history)
-                            .on_retry(on_retry)
-                            .on_speed(on_speed),
-                        )
-                        .when(history_expanded, |list| {
-                            list.children(self.speed.samples.iter().rev().enumerate().filter_map(
-                                |(i, sample)| {
-                                    if sample.result == "成功" {
-                                        return None;
-                                    }
-                                    let id = sample.request_id.clone()?;
-                                    Some(
-                                        Button::new(format!("speed-evidence-{i}"))
-                                            .compact()
-                                            .label(format!(
-                                                "{} · {} · 查看请求 {}",
-                                                sample.model, sample.result, id
-                                            ))
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                cx.emit(crate::app::evidence::Target::Request(
-                                                    id.clone(),
-                                                ))
-                                            })),
-                                    )
+                            .when(history_expanded, |list| {
+                                list.children(
+                                    self.speed.samples.iter().rev().enumerate().filter_map(
+                                        |(i, sample)| {
+                                            if sample.result == "成功" {
+                                                return None;
+                                            }
+                                            let id = sample.request_id.clone()?;
+                                            Some(
+                                                Button::new(format!("speed-evidence-{i}"))
+                                                    .compact()
+                                                    .label(format!(
+                                                        "{} · {} · 查看请求 {}",
+                                                        sample.model, sample.result, id
+                                                    ))
+                                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                                        cx.emit(
+                                                            crate::app::evidence::Target::Request(
+                                                                id.clone(),
+                                                            ),
+                                                        )
+                                                    })),
+                                            )
+                                        },
+                                    ),
+                                )
+                            })
+                            .when(
+                                catalog_tone == Tone::Bad || catalog_tone == Tone::Warn,
+                                |list| {
+                                    list.child(warning("models-catalog-warning", catalog_status))
                                 },
-                            ))
-                        })
-                        .when(
-                            catalog_tone == Tone::Bad || catalog_tone == Tone::Warn,
-                            |list| list.child(warning("models-catalog-warning", catalog_status)),
-                        )
-                        .when_some(self.copy_error.clone(), |list, reason| {
-                            list.child(warning("models-copy-error", reason))
-                        })
-                        .child(catalog_table),
-                )
-                .child(crate::app::components::scroll_rail("page-models-scroll-rail", &self.page_scroll)),
+                            )
+                            .when_some(self.copy_error.clone(), |list, reason| {
+                                list.child(warning("models-copy-error", reason))
+                            })
+                            .child(catalog_table),
+                    )
+                    .child(crate::app::components::scroll_rail(
+                        "page-models-scroll-rail",
+                        &self.page_scroll,
+                    )),
             )
     }
 }
