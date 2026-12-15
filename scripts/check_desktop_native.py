@@ -1,0 +1,194 @@
+"""交互式 Windows 实机验收。只连接本轮在 7998 启动的网关和随机回环上游。"""
+
+import argparse
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
+import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import tempfile
+import threading
+
+ROOT = Path(__file__).resolve().parents[1]
+PROBE = ROOT / "scripts/desktop_tray_probe.ps1"
+HOST = "127.0.0.1"
+PORT = 7998
+
+
+def prepare(run, parent_env):
+    local = run / "Local"
+    roaming = run / "Roaming"
+    app = local / "Chat2API"
+    local.mkdir()
+    (app / "instance").mkdir(parents=True)
+    roaming.mkdir()
+    config = {"version": 2, "model_api_port": PORT, "intro_dismissed": True,
+              "auto_refresh": 0, "notifications": {"enabled": False}}
+    (app / "desktop.json").write_text(json.dumps(config), encoding="utf-8")
+    env = {k: v for k, v in parent_env.items() if not k.upper().startswith(("UM_", "CHAT2API_"))}
+    # 已由脚本启动本轮网关。若其退出，显式的不存在路径阻止查找任何其他网关。
+    env.update(LOCALAPPDATA=str(local), APPDATA=str(roaming),
+               UM_DESKTOP_GATEWAY_BIN=str(run / "no-fallback.exe"), CHAT2API_NO_BROWSER="1")
+    return env
+
+
+def gateway_args(run, port):
+    root = run / "Local/Chat2API/instance"
+    backend = f"http://{HOST}:{port}"
+    (root / "admin-control-token").write_text(secrets.token_hex(32), encoding="ascii")
+    (root / "token.json").write_text(json.dumps({
+        "url": backend, "token": secrets.token_hex(32),
+        "saved_at": datetime.now(timezone.utc).isoformat(),
+    }), encoding="utf-8")
+    args = ["--mode", "production", "--desktop-instance", "--role", "local", "--port", str(PORT),
+            "--upstream-base-url", backend, "--no-browser"]
+    files = {"usage-log": "usage.jsonl", "service-log": "gateway.log", "profile-dir": "profile",
+             "token-file": "token.json", "auth-state-file": "auth-state.json",
+             "control-token-file": "admin-control-token", "capture-dir": "capture"}
+    for option, name in files.items():
+        args.extend([f"--{option}", str(root / name)])
+    return args
+
+
+class Upstream(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        if self.path == "/api/config":
+            self.wfile.write(b'{"name":"local-test","status":true}')
+        else:
+            self.wfile.write(b'{"object":"list","data":[{"id":"fixture","name":"fixture"}]}')
+
+    def do_POST(self):
+        body = self.rfile.read(min(int(self.headers.get("Content-Length", "0")), 65536))
+        if not body or not json.loads(body).get("stream"):
+            self.send_error(400)
+            return
+        first = b'data: {"choices":[{"index":0,"delta":{"content":"first-token"}}]}\n\n'
+        last = (b'data: {"choices":[{"index":0,"delta":{"content":"last-token"},'
+                b'"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(first + last)))
+        self.end_headers()
+        self.wfile.write(first)
+        self.wfile.flush()
+        # 由托盘检查显式放行最后一段，避免只验证到一个已经结束的请求。
+        if self.server.release.wait(60):
+            self.wfile.write(last)
+
+
+def probe(action, run, app=None, gateway=None, fault_copy=False):
+    command = ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(PROBE),
+               "-Action", action, "-Run", str(run)]
+    if gateway is not None:
+        command += ["-GatewayId", str(gateway.pid)]
+    if app is not None:
+        command += ["-AppId", str(app.pid)]
+    if fault_copy:
+        command.append("-FaultCopy")
+    result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace",
+                            timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise RuntimeError(f"{action} 失败，退出码 {result.returncode}\n{result.stderr}{result.stdout}")
+
+
+@contextmanager
+def child(exe, args, env, run):
+    # 保留 CreateProcess 返回的原始句柄。异常清理也不会重新按名字或 PID 查找进程。
+    with (run / f"{exe.stem}.log").open("xb") as log:
+        proc = subprocess.Popen([str(exe), *args], cwd=run, env=env, stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW)
+        try:
+            yield proc
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=10)
+
+
+def check_stream(server, exercise):
+    conn = http.client.HTTPConnection(HOST, PORT, timeout=65)
+    try:
+        payload = {"stream": True, "model": "fixture",
+                   "messages": [{"role": "user", "content": "native smoke fixture"}]}
+        conn.request("POST", "/v1/chat/completions", json.dumps(payload),
+                     {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"合成流返回 HTTP {response.status}")
+        while True:
+            line = response.readline()
+            if not line or b"[DONE]" in line:
+                raise RuntimeError("合成流提前结束")
+            if b"first-token" in line:
+                break
+        exercise()
+        server.release.set()
+        body = response.read()
+        if b"last-token" not in body or b"[DONE]" not in body:
+            raise RuntimeError("收起和恢复后未收到完整的流式结尾")
+    finally:
+        server.release.set()
+        conn.close()
+
+
+def check(app_path, gateway_path, run, fault_copy):
+    probe("Preflight", run)
+    env = prepare(run, os.environ)
+    metadata = {"started": datetime.now(timezone.utc).isoformat(),
+                "kind": "fault-copy" if fault_copy else "ordinary"}
+    for src, name in [(app_path, "um-desktop.exe"), (gateway_path, "um-gateway-candidate.exe")]:
+        copy = Path(shutil.copyfile(src, run / name))
+        with copy.open("rb") as reader:
+            metadata[name] = hashlib.file_digest(reader, "sha256").hexdigest()
+    report = run / "evidence.json"
+    report.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    with ExitStack() as stack:
+        server = stack.enter_context(ThreadingHTTPServer((HOST, 0), Upstream))
+        server.release = threading.Event()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        stack.callback(server.shutdown)
+        args = gateway_args(run, server.server_port)
+        gateway = stack.enter_context(child(run / "um-gateway-candidate.exe", args, env, run))
+        probe("Ready", run, gateway=gateway)
+        app = stack.enter_context(child(run / "um-desktop.exe", [], env, run))
+        check_stream(server, lambda: probe("Exercise", run, app, gateway, fault_copy))
+        probe("Quit", run, app, gateway)
+        for proc in (app, gateway):
+            if proc.wait(timeout=15) != 0:
+                raise RuntimeError("实机验收进程异常退出")
+        metadata.update(app=app.pid, gateway=gateway.pid, stream="first-token → last-token → [DONE]")
+    probe("Finished", run)
+    metadata.update(finished=datetime.now(timezone.utc).isoformat(), passed=True)
+    report.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--app", type=Path, required=True)
+    parser.add_argument("--gateway", type=Path, required=True)
+    parser.add_argument("--fault-copy", action="store_true", help="仅限带有测试标志文件支持的隔离副本")
+    args = parser.parse_args()
+    if os.name != "nt":
+        parser.error("需要交互式 Windows 桌面")
+    parent = ROOT / "tmp/desktop-native"
+    parent.mkdir(exist_ok=True, parents=True)
+    run = Path(tempfile.mkdtemp(prefix="run-", dir=parent))
+    print(f"本轮隔离目录 {run}", flush=True)
+    check(args.app.resolve(strict=True), args.gateway.resolve(strict=True), run, args.fault_copy)
+    print("通过，测试窗口与网关都已退出。")
+
+
+if __name__ == "__main__":
+    main()
