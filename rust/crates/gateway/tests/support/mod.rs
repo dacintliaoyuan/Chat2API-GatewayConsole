@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -697,6 +697,10 @@ impl GatewayServerHandle {
     pub fn state(&self) -> std::sync::Arc<um_gateway::AppState> {
         self.inner.state()
     }
+
+    pub fn shutdown(&mut self) {
+        self.inner.shutdown();
+    }
 }
 
 impl Drop for GatewayServerHandle {
@@ -909,6 +913,13 @@ pub enum ChatAttempt {
         body: String,
         retry_after: Option<String>,
     },
+    SignaledHttpStatus {
+        status: u16,
+        body: String,
+        retry_after: Option<String>,
+        signal: ChatSignal,
+        hold: Duration,
+    },
     /// A status response carrying both retry headers.
     HttpStatusWithHeaders {
         status: u16,
@@ -931,6 +942,35 @@ pub enum ChatAttempt {
     },
 }
 
+#[derive(Clone, Debug)]
+pub struct ChatSignal {
+    state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl ChatSignal {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let (lock, changed) = &*self.state;
+        let ready = lock.lock().expect("chat signal");
+        let (ready, _) = changed
+            .wait_timeout_while(ready, timeout, |ready| !*ready)
+            .expect("chat signal wait");
+        *ready
+    }
+
+    fn signal(&self) {
+        let (lock, changed) = &*self.state;
+        let mut ready = lock.lock().expect("chat signal");
+        *ready = true;
+        changed.notify_all();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SeenChatRequest {
     pub path: String,
@@ -946,6 +986,7 @@ pub struct ChatStub {
     handle: Option<JoinHandle<()>>,
     attempts: Arc<Mutex<VecDeque<ChatAttempt>>>,
     seen: Arc<Mutex<Vec<SeenChatRequest>>>,
+    request_count: Arc<(Mutex<usize>, Condvar)>,
     closed: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
 }
@@ -960,11 +1001,13 @@ impl ChatStub {
         let shutdown = Arc::new(AtomicBool::new(false));
         let attempts = Arc::new(Mutex::new(VecDeque::new()));
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let request_count = Arc::new((Mutex::new(0), Condvar::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let connections = Arc::new(AtomicUsize::new(0));
         let worker_shutdown = Arc::clone(&shutdown);
         let worker_attempts = Arc::clone(&attempts);
         let worker_seen = Arc::clone(&seen);
+        let worker_request_count = Arc::clone(&request_count);
         let worker_closed = Arc::clone(&closed);
         let worker_connections = Arc::clone(&connections);
         let handle = thread::spawn(move || {
@@ -974,10 +1017,18 @@ impl ChatStub {
                         worker_connections.fetch_add(1, Ordering::SeqCst);
                         let attempts = Arc::clone(&worker_attempts);
                         let seen = Arc::clone(&worker_seen);
+                        let request_count = Arc::clone(&worker_request_count);
                         let closed = Arc::clone(&worker_closed);
                         let shutdown = Arc::clone(&worker_shutdown);
                         thread::spawn(move || {
-                            let _ = serve_chat(stream, &attempts, &seen, &closed, &shutdown);
+                            let _ = serve_chat(
+                                stream,
+                                &attempts,
+                                &seen,
+                                &request_count,
+                                &closed,
+                                &shutdown,
+                            );
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -993,6 +1044,7 @@ impl ChatStub {
             handle: Some(handle),
             attempts,
             seen,
+            request_count,
             closed,
             connections,
         }
@@ -1016,6 +1068,15 @@ impl ChatStub {
 
     pub fn attempts(&self) -> usize {
         self.seen.lock().expect("chat seen").len()
+    }
+
+    pub fn wait_for_attempts(&self, requested: usize, timeout: Duration) -> bool {
+        let (lock, changed) = &*self.request_count;
+        let count = lock.lock().expect("chat request count");
+        let (count, _) = changed
+            .wait_timeout_while(count, timeout, |count| *count < requested)
+            .expect("chat request count wait");
+        *count >= requested
     }
 
     pub fn seen(&self) -> Vec<SeenChatRequest> {
@@ -1049,6 +1110,7 @@ fn serve_chat(
     mut stream: TcpStream,
     attempts: &Mutex<VecDeque<ChatAttempt>>,
     seen: &Mutex<Vec<SeenChatRequest>>,
+    request_count: &(Mutex<usize>, Condvar),
     closed: &AtomicBool,
     shutdown: &AtomicBool,
 ) -> std::io::Result<()> {
@@ -1108,6 +1170,12 @@ fn serve_chat(
         anthropic_beta,
         body,
     });
+    {
+        let (lock, changed) = request_count;
+        let mut count = lock.lock().expect("chat request count");
+        *count += 1;
+        changed.notify_all();
+    }
     let attempt = attempts
         .lock()
         .expect("chat attempts")
@@ -1156,6 +1224,17 @@ fn serve_chat(
             retry_after,
         } => {
             write_status_response(&mut stream, status, &body, retry_after.as_deref(), None)?;
+        }
+        ChatAttempt::SignaledHttpStatus {
+            status,
+            body,
+            retry_after,
+            signal,
+            hold,
+        } => {
+            write_status_response(&mut stream, status, &body, retry_after.as_deref(), None)?;
+            signal.signal();
+            hold_until_peer_closes(&mut stream, hold, closed, shutdown);
         }
         ChatAttempt::HttpStatusWithHeaders {
             status,

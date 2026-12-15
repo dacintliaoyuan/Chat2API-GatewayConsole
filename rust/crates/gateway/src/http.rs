@@ -23,10 +23,19 @@ pub const HARD_BODY_CAP: u64 = 1024 * 1024 * 1024;
 
 /// Test for EOF without consuming any pipelined bytes.
 pub(crate) fn peer_disconnected(stream: &TcpStream, restore_timeout: Duration) -> bool {
-    if stream.set_read_timeout(Some(Duration::from_millis(1))).is_err() {
+    let disconnected = peek_disconnected(stream);
+    let _ = stream.set_read_timeout(Some(restore_timeout));
+    disconnected
+}
+
+fn peek_disconnected(stream: &TcpStream) -> bool {
+    if stream
+        .set_read_timeout(Some(Duration::from_millis(1)))
+        .is_err()
+    {
         return false;
     }
-    let disconnected = match stream.peek(&mut [0; 1]) {
+    match stream.peek(&mut [0; 1]) {
         Ok(0) => true,
         Ok(_) => false,
         Err(error) => matches!(
@@ -37,8 +46,14 @@ pub(crate) fn peer_disconnected(stream: &TcpStream, restore_timeout: Duration) -
                 | io::ErrorKind::BrokenPipe
                 | io::ErrorKind::NotConnected
         ),
-    };
-    let _ = stream.set_read_timeout(Some(restore_timeout));
+    }
+}
+
+/// Test for EOF without consuming bytes or changing the configured timeout.
+pub(crate) fn peer_disconnected_preserving_timeout(stream: &TcpStream) -> bool {
+    let previous = stream.read_timeout().ok().flatten();
+    let disconnected = peek_disconnected(stream);
+    let _ = stream.set_read_timeout(previous);
     disconnected
 }
 

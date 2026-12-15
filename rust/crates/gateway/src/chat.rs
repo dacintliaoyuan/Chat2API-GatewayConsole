@@ -58,6 +58,8 @@ pub enum ChatResult {
     /// The route wrote the response itself; `close` ends the connection and
     /// `failed` marks an in-band error as a final failure for the event log.
     Written { close: bool, failed: bool },
+    /// The client disconnected before the route could write a response.
+    ClientDisconnected,
 }
 
 impl ChatResult {
@@ -357,6 +359,9 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
             Err(PostError::Admission(result)) => {
                 stats.tries -= 1;
                 stats.physical_attempts -= 1;
+                if matches!(result, ChatResult::ClientDisconnected) {
+                    return finish_json_client_disconnected(context);
+                }
                 return result;
             }
             Err(PostError::Transport(failure)) => {
@@ -368,8 +373,20 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
                     context.deadline,
                     attempt_elapsed,
                 ) {
-                    if !retry::sleep_with_deadline(plan.delay, context.deadline) {
-                        return ChatResult::Response(last.deadline_error().response());
+                    match context.dispatch.wait_retry(plan.delay, context.deadline) {
+                        retry::WaitOutcome::Elapsed => {}
+                        retry::WaitOutcome::ClientDisconnected => {
+                            return finish_json_client_disconnected(context);
+                        }
+                        retry::WaitOutcome::Shutdown => {
+                            return ChatResult::Written {
+                                close: true,
+                                failed: false,
+                            };
+                        }
+                        retry::WaitOutcome::Deadline => {
+                            return ChatResult::Response(last.deadline_error().response());
+                        }
                     }
                     continue;
                 }
@@ -400,6 +417,15 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
                 &credential,
             ) {
                 StatusAction::Retry => continue,
+                StatusAction::ClientDisconnected => {
+                    return finish_json_client_disconnected(context);
+                }
+                StatusAction::Shutdown => {
+                    return ChatResult::Written {
+                        close: true,
+                        failed: false,
+                    };
+                }
                 StatusAction::Final { error, .. } => {
                     return ChatResult::Response(error.response());
                 }
@@ -486,6 +512,32 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
     }
 }
 
+fn finish_json_client_disconnected(context: &ChatContext<'_, '_>) -> ChatResult {
+    context.record(UsageRecord {
+        model: context.model,
+        stream: false,
+        started_at: context.started_at,
+        usage: None,
+        input_estimate: if context.dispatch.sent_any() {
+            context.input_estimate
+        } else {
+            0
+        },
+        output_estimate: 0,
+        status: "client_disconnected",
+        protocol: Some("chat"),
+        key_id: context.key_id,
+        request_id: crate::ledger::request_id(
+            context.request_id,
+            context.http_request_id,
+            context.state.config.desktop_instance,
+        ),
+        attribution: context.attribution,
+        first_token_ms: None,
+    });
+    ChatResult::ClientDisconnected
+}
+
 fn log_final_failure(context: &ChatContext<'_, '_>, stats: &AttemptStats, result: &ChatResult) {
     let Some(final_status) = result.final_failure_status() else {
         return;
@@ -568,6 +620,9 @@ fn forward_stream_inner(
             Err(PostError::Admission(result)) => {
                 stats.tries -= 1;
                 stats.physical_attempts -= 1;
+                if matches!(result, ChatResult::ClientDisconnected) {
+                    return finish_client_disconnected(context, recorded_final);
+                }
                 return result;
             }
             Err(PostError::Transport(failure)) => {
@@ -579,8 +634,20 @@ fn forward_stream_inner(
                     context.deadline,
                     attempt_elapsed,
                 ) {
-                    if !retry::sleep_with_deadline(plan.delay, context.deadline) {
-                        return ChatResult::Response(last.deadline_error().response());
+                    match context.dispatch.wait_retry(plan.delay, context.deadline) {
+                        retry::WaitOutcome::Elapsed => {}
+                        retry::WaitOutcome::ClientDisconnected => {
+                            return finish_client_disconnected(context, recorded_final);
+                        }
+                        retry::WaitOutcome::Shutdown => {
+                            return ChatResult::Written {
+                                close: true,
+                                failed: false,
+                            };
+                        }
+                        retry::WaitOutcome::Deadline => {
+                            return ChatResult::Response(last.deadline_error().response());
+                        }
                     }
                     continue;
                 }
@@ -610,6 +677,15 @@ fn forward_stream_inner(
                 &credential,
             ) {
                 StatusAction::Retry => continue,
+                StatusAction::ClientDisconnected => {
+                    return finish_client_disconnected(context, recorded_final);
+                }
+                StatusAction::Shutdown => {
+                    return ChatResult::Written {
+                        close: true,
+                        failed: false,
+                    };
+                }
                 StatusAction::Final { error, .. } => {
                     return ChatResult::Response(error.response());
                 }
@@ -677,8 +753,20 @@ fn forward_stream_inner(
                         first_token_ms: None,
                     });
                 }
-                if !retry::sleep_with_deadline(plan.delay, context.deadline) {
-                    return ChatResult::Response(last.deadline_error().response());
+                match context.dispatch.wait_retry(plan.delay, context.deadline) {
+                    retry::WaitOutcome::Elapsed => {}
+                    retry::WaitOutcome::ClientDisconnected => {
+                        return finish_client_disconnected(context, recorded_final);
+                    }
+                    retry::WaitOutcome::Shutdown => {
+                        return ChatResult::Written {
+                            close: true,
+                            failed: false,
+                        };
+                    }
+                    retry::WaitOutcome::Deadline => {
+                        return ChatResult::Response(last.deadline_error().response());
+                    }
                 }
                 continue;
             }
@@ -1093,7 +1181,13 @@ fn record_stream_usage(context: &ChatContext<'_, '_>, outcome: &StreamOutcome) {
         stream: true,
         started_at: context.started_at,
         usage: outcome.usage.as_ref(),
-        input_estimate: context.input_estimate,
+        input_estimate: if outcome.status == StreamStatus::ClientDisconnected
+            && !context.dispatch.sent_any()
+        {
+            0
+        } else {
+            context.input_estimate
+        },
         output_estimate: out_est,
         status: outcome.status.reason(),
         protocol: Some("chat"),
@@ -1106,6 +1200,30 @@ fn record_stream_usage(context: &ChatContext<'_, '_>, outcome: &StreamOutcome) {
         attribution: context.attribution,
         first_token_ms: outcome.output.first_ms,
     });
+}
+
+fn finish_client_disconnected(
+    context: &ChatContext<'_, '_>,
+    recorded_final: &mut bool,
+) -> ChatResult {
+    let outcome = StreamOutcome {
+        committed: false,
+        output: StreamOutputTiming::default(),
+        body_end: BodyEndEvidence::default(),
+        finish_reason_seen: false,
+        done_seen: false,
+        status: StreamStatus::ClientDisconnected,
+        usage: None,
+        completion_chars: 0,
+        reasoning_chars: 0,
+        data_lines: 0,
+        exception: None,
+        explicit_reason: None,
+        elapsed: context.started_at.elapsed(),
+    };
+    record_stream_usage(context, &outcome);
+    *recorded_final = true;
+    ChatResult::ClientDisconnected
 }
 
 fn stream_error_response(outcome: &StreamOutcome, request_id: &str) -> Response {

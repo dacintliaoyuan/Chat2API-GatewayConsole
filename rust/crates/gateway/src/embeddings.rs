@@ -67,21 +67,28 @@ pub(crate) fn handle_embeddings_with_dispatch(
         Err(error) => ChatResult::Response(error.response()),
     };
     let final_failure = result.final_failure_status();
+    let ledger_status = match &result {
+        ChatResult::ClientDisconnected => Some("client_disconnected".to_string()),
+        ChatResult::Written { .. } => None,
+        _ => Some(final_failure.clone().unwrap_or_else(|| "ok".to_string())),
+    };
     if let Some(model) = model {
-        dispatch.record_usage(UsageRecord {
-            model: &model,
-            stream: false,
-            started_at,
-            usage: usage.as_ref(),
-            input_estimate: 0,
-            output_estimate: 0,
-            status: final_failure.as_deref().unwrap_or("ok"),
-            protocol: Some("embeddings"),
-            key_id: None,
-            request_id: Some(&request.request_id),
-            attribution: "absent",
-            first_token_ms: None,
-        });
+        if let Some(status) = ledger_status.as_deref() {
+            dispatch.record_usage(UsageRecord {
+                model: &model,
+                stream: false,
+                started_at,
+                usage: usage.as_ref(),
+                input_estimate: 0,
+                output_estimate: 0,
+                status,
+                protocol: Some("embeddings"),
+                key_id: None,
+                request_id: Some(&request.request_id),
+                attribution: "absent",
+                first_token_ms: None,
+            });
+        }
     }
     if let Some(final_status) = final_failure {
         state.event_log.final_failure(FinalFailure {
@@ -133,6 +140,9 @@ fn handle_embeddings_inner(
             Err(PostError::Admission(result)) => {
                 stats.tries -= 1;
                 stats.physical_attempts -= 1;
+                if matches!(result, ChatResult::ClientDisconnected) {
+                    return result;
+                }
                 return result;
             }
             Err(PostError::Transport(failure)) => {
@@ -144,10 +154,21 @@ fn handle_embeddings_inner(
                     deadline,
                     attempt_elapsed,
                 ) {
-                    if retry::sleep_with_deadline(plan.delay, deadline) {
-                        continue;
+                    match dispatch.wait_retry(plan.delay, deadline) {
+                        retry::WaitOutcome::Elapsed => continue,
+                        retry::WaitOutcome::ClientDisconnected => {
+                            return ChatResult::ClientDisconnected;
+                        }
+                        retry::WaitOutcome::Shutdown => {
+                            return ChatResult::Written {
+                                close: true,
+                                failed: false,
+                            };
+                        }
+                        retry::WaitOutcome::Deadline => {
+                            return ChatResult::Response(last.deadline_error().response());
+                        }
                     }
-                    return ChatResult::Response(last.deadline_error().response());
                 }
                 state
                     .proxy
@@ -169,6 +190,15 @@ fn handle_embeddings_inner(
                 &credential,
             ) {
                 StatusAction::Retry => continue,
+                StatusAction::ClientDisconnected => {
+                    return ChatResult::ClientDisconnected;
+                }
+                StatusAction::Shutdown => {
+                    return ChatResult::Written {
+                        close: true,
+                        failed: false,
+                    };
+                }
                 StatusAction::Final { error, .. } => {
                     return ChatResult::Response(error.response());
                 }

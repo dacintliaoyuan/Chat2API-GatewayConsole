@@ -497,6 +497,10 @@ impl ReauthenticationService {
 pub enum StatusAction {
     /// The response was consumed and the request should be resent.
     Retry,
+    /// The client disconnected while waiting to resend.
+    ClientDisconnected,
+    /// The gateway stopped while waiting to resend.
+    Shutdown,
     /// The response was consumed and this is the final error.
     Final {
         error: GatewayError,
@@ -590,12 +594,19 @@ pub(crate) fn handle_non_success(
                 },
             };
         }
-        if !retry::sleep_with_deadline(plan.delay, deadline) {
-            return StatusAction::Final {
-                error: last.deadline_error(),
-                status: last.status(),
-                deadline_exceeded: true,
-            };
+        match dispatch.wait_retry(plan.delay, deadline) {
+            retry::WaitOutcome::Elapsed => {}
+            retry::WaitOutcome::ClientDisconnected => {
+                return StatusAction::ClientDisconnected
+            }
+            retry::WaitOutcome::Shutdown => return StatusAction::Shutdown,
+            retry::WaitOutcome::Deadline => {
+                return StatusAction::Final {
+                    error: last.deadline_error(),
+                    status: last.status(),
+                    deadline_exceeded: true,
+                };
+            }
         }
         return StatusAction::Retry;
     }

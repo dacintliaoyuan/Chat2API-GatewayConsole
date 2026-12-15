@@ -246,6 +246,32 @@ fn record_usage_with_first_token(
     });
 }
 
+fn finish_client_disconnected(context: &MessagesContext<'_, '_>) -> ChatResult {
+    context.dispatch.record_usage(UsageRecord {
+        model: context.model,
+        stream: context.client_stream,
+        started_at: context.started_at,
+        usage: None,
+        input_estimate: if context.dispatch.sent_any() {
+            context.input_estimate
+        } else {
+            0
+        },
+        output_estimate: 0,
+        status: "client_disconnected",
+        protocol: Some("messages"),
+        key_id: context.key_id,
+        request_id: crate::ledger::request_id(
+            context.request_id,
+            context.http_request_id,
+            context.state.config.desktop_instance,
+        ),
+        attribution: context.attribution,
+        first_token_ms: None,
+    });
+    ChatResult::ClientDisconnected
+}
+
 fn log_final_failure(context: &MessagesContext<'_, '_>, stats: &AttemptStats, result: &ChatResult) {
     let Some(final_status) = result.final_failure_status() else {
         return;
@@ -299,6 +325,9 @@ fn forward_json_inner(context: &MessagesContext<'_, '_>, stats: &mut AttemptStat
             Err(PostError::Admission(result)) => {
                 stats.tries -= 1;
                 stats.physical_attempts -= 1;
+                if matches!(result, ChatResult::ClientDisconnected) {
+                    return finish_client_disconnected(context);
+                }
                 return result;
             }
             Err(PostError::Transport(failure)) => {
@@ -310,11 +339,24 @@ fn forward_json_inner(context: &MessagesContext<'_, '_>, stats: &mut AttemptStat
                     context.deadline,
                     attempt_elapsed,
                 ) {
-                    if retry::sleep_with_deadline(plan.delay, context.deadline) {
-                        continue;
+                    match context.dispatch.wait_retry(plan.delay, context.deadline) {
+                        retry::WaitOutcome::Elapsed => continue,
+                        retry::WaitOutcome::ClientDisconnected => {
+                            return finish_client_disconnected(context);
+                        }
+                        retry::WaitOutcome::Shutdown => {
+                            return ChatResult::Written {
+                                close: true,
+                                failed: false,
+                            };
+                        }
+                        retry::WaitOutcome::Deadline => {
+                            record_usage(context, "request_deadline_exceeded", None, 0);
+                            return ChatResult::Response(
+                                last.deadline_error().anthropic_response(),
+                            );
+                        }
                     }
-                    record_usage(context, "request_deadline_exceeded", None, 0);
-                    return ChatResult::Response(last.deadline_error().anthropic_response());
                 }
                 record_usage(context, failure.name(), None, 0);
                 context
@@ -338,6 +380,15 @@ fn forward_json_inner(context: &MessagesContext<'_, '_>, stats: &mut AttemptStat
                 &credential,
             ) {
                 StatusAction::Retry => continue,
+                StatusAction::ClientDisconnected => {
+                    return finish_client_disconnected(context);
+                }
+                StatusAction::Shutdown => {
+                    return ChatResult::Written {
+                        close: true,
+                        failed: false,
+                    };
+                }
                 StatusAction::Final {
                     error,
                     status,
@@ -432,6 +483,9 @@ fn forward_stream_inner(
             Err(PostError::Admission(result)) => {
                 stats.tries -= 1;
                 stats.physical_attempts -= 1;
+                if matches!(result, ChatResult::ClientDisconnected) {
+                    return finish_client_disconnected(context);
+                }
                 return result;
             }
             Err(PostError::Transport(failure)) => {
@@ -443,11 +497,24 @@ fn forward_stream_inner(
                     context.deadline,
                     attempt_elapsed,
                 ) {
-                    if retry::sleep_with_deadline(plan.delay, context.deadline) {
-                        continue;
+                    match context.dispatch.wait_retry(plan.delay, context.deadline) {
+                        retry::WaitOutcome::Elapsed => continue,
+                        retry::WaitOutcome::ClientDisconnected => {
+                            return finish_client_disconnected(context);
+                        }
+                        retry::WaitOutcome::Shutdown => {
+                            return ChatResult::Written {
+                                close: true,
+                                failed: false,
+                            };
+                        }
+                        retry::WaitOutcome::Deadline => {
+                            record_usage(context, "request_deadline_exceeded", None, 0);
+                            return ChatResult::Response(
+                                last.deadline_error().anthropic_response(),
+                            );
+                        }
                     }
-                    record_usage(context, "request_deadline_exceeded", None, 0);
-                    return ChatResult::Response(last.deadline_error().anthropic_response());
                 }
                 record_usage(context, failure.name(), None, 0);
                 context
@@ -471,6 +538,15 @@ fn forward_stream_inner(
                 &credential,
             ) {
                 StatusAction::Retry => continue,
+                StatusAction::ClientDisconnected => {
+                    return finish_client_disconnected(context);
+                }
+                StatusAction::Shutdown => {
+                    return ChatResult::Written {
+                        close: true,
+                        failed: false,
+                    };
+                }
                 StatusAction::Final {
                     error,
                     status,
@@ -526,9 +602,23 @@ fn forward_stream_inner(
                 context.deadline,
                 outcome.elapsed,
             ) {
-                if !retry::sleep_with_deadline(plan.delay, context.deadline) {
-                    record_usage(context, "request_deadline_exceeded", None, 0);
-                    return ChatResult::Response(last.deadline_error().anthropic_response());
+                match context.dispatch.wait_retry(plan.delay, context.deadline) {
+                    retry::WaitOutcome::Elapsed => {}
+                    retry::WaitOutcome::ClientDisconnected => {
+                        return finish_client_disconnected(context);
+                    }
+                    retry::WaitOutcome::Shutdown => {
+                        return ChatResult::Written {
+                            close: true,
+                            failed: false,
+                        };
+                    }
+                    retry::WaitOutcome::Deadline => {
+                        record_usage(context, "request_deadline_exceeded", None, 0);
+                        return ChatResult::Response(
+                            last.deadline_error().anthropic_response(),
+                        );
+                    }
                 }
                 continue;
             }

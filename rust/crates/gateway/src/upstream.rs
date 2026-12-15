@@ -471,6 +471,9 @@ pub(crate) fn post_compat(
             // up. Drop the unsent connection and keep the original deadline.
             continue;
         }
+        if Instant::now() >= deadline {
+            return Err(UpstreamFailure::Timeout.into());
+        }
         upstream
             .write_all(&head)
             .and_then(|_| upstream.write_all(body))
