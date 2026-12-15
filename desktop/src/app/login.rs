@@ -780,6 +780,8 @@ impl Dialog {
                 .child(text)
         };
         div()
+            .id("login-layer")
+            .test_support()
             .absolute()
             .inset_0()
             .occlude()
@@ -854,15 +856,14 @@ impl Dialog {
                                     "登录 UM 账号"
                                 }))
                                 .child(
-                                    Button::new("login-close")
-                                        .ghost()
-                                        .compact()
-                                        .icon(IconName::Close)
-                                        .accessibility_label("关闭")
-                                        .tooltip("关闭")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.pause_login(window, cx)
-                                        })),
+                                    super::components::icon_button(
+                                        "login-close",
+                                        IconName::Close,
+                                        "关闭登录窗口",
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| this.pause_login(window, cx),
+                                    )),
                                 ),
                         )
                         .child(

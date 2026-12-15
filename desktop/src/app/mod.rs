@@ -936,74 +936,89 @@ impl Render for ConsoleApp {
                         ),
                 )
             })
-            .children(pages::SettingsPage::capture_banner(&self.settings, cx))
-            .children(self.login_banner(cx))
-            .when(!self.trail.is_empty(), |root| {
-                root.child(
-                    h_flex().px_3().child(
-                        gpui_kit::component::button::Button::new("evidence-back")
-                            .label("返回")
-                            .on_click(cx.listener(|app, _, _, cx| app.return_to_origin(cx))),
-                    ),
-                )
-            })
+            // A modal may block the page but must not cover the native controls
+            // or hide the only explanation when the tray cannot be restored.
             .child(
-                h_flex()
+                v_flex()
+                    .relative()
+                    .w_full()
                     .flex_1()
                     .min_h_0()
-                    .w_full()
-                    .items_stretch()
-                    .child(
-                        Sidebar::new(self.page, collapsed, surface)
-                            .transition(rail)
-                            .on_select(on_select)
-                            .account(self.account_entry(collapsed, cx)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .bg(surface)
-                            .opacity(opacity)
-                            .child(
-                                self.trail
-                                    .last()
-                                    .map(|v| v.view.clone())
-                                    .unwrap_or_else(|| self.pages[self.page.index()].clone()),
+                    .children(pages::SettingsPage::capture_banner(&self.settings, cx))
+                    .children(self.login_banner(cx))
+                    .when(!self.trail.is_empty(), |root| {
+                        root.child(
+                            h_flex().px_3().child(
+                                gpui_kit::component::button::Button::new("evidence-back")
+                                    .label("返回")
+                                    .on_click(
+                                        cx.listener(|app, _, _, cx| app.return_to_origin(cx)),
+                                    ),
                             ),
-                    ),
-            )
-            .child(self.status_bar(config.settings.auto_refresh, window, cx))
-            .children(self.status_popup(cx))
-            .when_some(self.login_result.as_ref(), |root, msg| {
-                root.child(
-                    h_flex()
-                        .gap_2()
-                        .px_3()
-                        .child(
-                            div()
-                                .id("login-result")
-                                .test_support()
-                                .aria_label(msg.clone())
-                                .text_sm()
-                                .child(msg.clone()),
                         )
-                        .child(
-                            gpui_kit::component::button::Button::new("login-result-close")
-                                .label("关闭")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.login_result = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            .when(self.account_menu, |root| {
-                root.child(self.render_account_menu(cx))
-            })
-            .when_some(self.login.as_ref(), |root, dialog| {
-                root.child(dialog.render(window, cx))
-            })
+                    })
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .items_stretch()
+                            .child(
+                                Sidebar::new(self.page, collapsed, surface)
+                                    .transition(rail)
+                                    .on_select(on_select)
+                                    .account(self.account_entry(collapsed, cx)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .bg(surface)
+                                    .opacity(opacity)
+                                    .child(
+                                        self.trail.last().map(|v| v.view.clone()).unwrap_or_else(
+                                            || self.pages[self.page.index()].clone(),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .child(self.status_bar(config.settings.auto_refresh, window, cx))
+                    .children(self.status_popup(cx))
+                    .when_some(self.login_result.as_ref(), |root, msg| {
+                        root.child(
+                            h_flex()
+                                .gap_2()
+                                .px_3()
+                                .child(
+                                    div()
+                                        .id("login-result")
+                                        .test_support()
+                                        .aria_label(msg.clone())
+                                        .text_sm()
+                                        .child(msg.clone()),
+                                )
+                                .child(
+                                    components::icon_button(
+                                        "login-result-close",
+                                        gpui_kit::component::IconName::Close,
+                                        "关闭登录提示",
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.login_result = None;
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        )
+                    })
+                    .when(self.account_menu, |root| {
+                        root.child(self.render_account_menu(cx))
+                    })
+                    .when_some(self.login.as_ref(), |root, dialog| {
+                        root.child(dialog.render(window, cx))
+                    }),
+            )
     }
 }

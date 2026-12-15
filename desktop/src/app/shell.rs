@@ -5,12 +5,8 @@ use std::rc::Rc;
 
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::{
-    button::{Button, ButtonVariants as _},
-    tooltip::Tooltip,
-    Icon, IconName, TitleBar,
-};
 use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{tooltip::Tooltip, Icon, IconName, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -47,7 +43,7 @@ pub fn render_title_bar(
     } else {
         "收起侧栏"
     };
-    TitleBar::new()
+    let title = TitleBar::new()
         .window_controls(!cfg!(windows))
         .bg(surface)
         .child(
@@ -78,19 +74,31 @@ pub fn render_title_bar(
                         .child("AI 网关控制台"),
                 )
                 .child(
-                    Button::new("sidebar-toggle")
-                        .ghost()
-                        .compact()
-                        .icon(if collapsed {
-                            IconName::PanelLeftOpen
-                        } else {
-                            IconName::PanelLeftClose
-                        })
-                        .accessibility_label(label)
-                        .tooltip(label)
+                    div().occlude().child(
+                        super::components::icon_button(
+                            "sidebar-toggle",
+                            if collapsed {
+                                IconName::PanelLeftOpen
+                            } else {
+                                IconName::PanelLeftClose
+                            },
+                            label,
+                        )
                         .on_click(move |_, window, cx| on_toggle(window, cx)),
+                    ),
                 ),
-        )
+        );
+    // GPUI chooses the first matching window control. TitleBar registers its
+    // entire child region as Drag, so the native caption buttons must be
+    // siblings. Mask just the toggle's bounds from the drag hit test above.
+    h_flex()
+        .id("shell-title-bar")
+        .test_support()
+        .flex_shrink_0()
+        .w_full()
+        .h(gpui_kit::component::TITLE_BAR_HEIGHT)
+        .bg(surface)
+        .child(div().flex_1().min_w_0().child(title))
         .when(cfg!(windows), |bar| {
             bar.child(window_buttons(maximized, cx))
         })
@@ -148,6 +156,9 @@ fn window_buttons(maximized: bool, cx: &App) -> impl IntoElement {
     });
     h_flex()
         .id("window-controls")
+        .test_support()
+        .border_b_1()
+        .border_color(cx.theme().title_bar_border)
         .h_full()
         .flex_shrink_0()
         .children(buttons)

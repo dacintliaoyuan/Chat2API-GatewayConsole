@@ -718,6 +718,38 @@ fn losing_the_tray_never_leaves_a_hidden_console(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn login_never_covers_window_buttons_or_the_tray_failure_notice(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("login-tray");
+    let (mut w, _, _) = open_window(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        size(px(540.), px(420.)),
+    );
+    w.update(|win, cx| {
+        win.activate_window();
+        win.render_frame(cx);
+        win.click("sidebar-account", cx);
+        win.render_frame(cx);
+        win.click("login-toggle", cx);
+        assert_eq!(win.find("login-password").label(), Some("UM 密码，已显示"));
+    });
+    assert!(!w.simulate_close());
+    w.update(|win, cx| {
+        win.render_frame(cx);
+        let controls = win.find("shell-title-bar").bounds();
+        let overlay = win.find("login-layer").bounds();
+        let notice = win.find("tray-fallback-quit").bounds();
+        assert!(
+            overlay.top() >= controls.bottom() && overlay.top() >= notice.bottom(),
+            "{overlay:?} {controls:?} {notice:?}"
+        );
+        assert_eq!(win.find("login-password").label(), Some("UM 密码，已隐藏"));
+        assert!(win.find("login-submit").visible());
+    });
+}
+
+#[gpui_kit::test]
 fn password_eye_is_inline_and_hides_on_blur_submit_and_resume(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("password-eye");
