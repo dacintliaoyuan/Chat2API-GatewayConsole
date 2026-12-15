@@ -303,6 +303,179 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn overview_toolbar_keeps_direct_actions_and_moves_secondary_ones_in_and_out(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-more");
+    let (mut w, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(json!({"state":"valid"}), json!({}), json!({})))),
+    );
+    render(&mut w);
+    let handle = w.update(|win, _| {
+        assert!(win.try_find("overview-more").is_none());
+        assert!(win.find("overview-maintenance-toggle-button").visible());
+        assert!(win.find("overview-access-config-button").visible());
+        assert_eq!(
+            win.find("copy-service-diagnostic-button").disabled(),
+            Some(true)
+        );
+        win.window_handle()
+    });
+    read(cx, &page);
+    render(&mut w);
+    w.cx.simulate_window_resize(handle, size(px(484.), px(430.)));
+    render(&mut w);
+    w.update(|win, _| {
+        for id in [
+            "overview-address-base-copy-button",
+            "overview-address-v1-copy-button",
+            "copy-service-diagnostic-button",
+            "overview-refresh-button",
+            "overview-more",
+        ] {
+            let b = win.find(id).bounds();
+            assert!(
+                b.right() <= px(484.) && b.bottom() <= px(210.),
+                "{id} {b:?}"
+            );
+        }
+        assert_eq!(win.find("overview-more").label(), Some("更多操作"));
+        assert_eq!(
+            win.find("overview-refresh-button").label(),
+            Some("刷新总览")
+        );
+        assert!(win.try_find("overview-maintenance-toggle-button").is_none());
+        assert!(win.try_find("overview-access-config-button").is_none());
+    });
+    click(&mut w, "overview-more");
+    render(&mut w);
+    assert!(visible(&mut w, "overview-access-config-button"));
+    click(&mut w, "overview-maintenance-toggle-button");
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert!(visible(&mut w, "overview-maintenance-menu"));
+    press(&mut w, "escape");
+    w.cx.run_until_parked();
+    render(&mut w);
+    click(&mut w, "overview-more");
+    render(&mut w);
+    click(&mut w, "overview-access-config-button");
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert!(visible(&mut w, "access-modal"));
+    click(&mut w, "access-modal-close-button");
+    w.cx.run_until_parked();
+    w.cx.simulate_window_resize(handle, size(px(1200.), px(900.)));
+    render(&mut w);
+    w.update(|win, _| {
+        assert!(win.try_find("overview-more").is_none());
+        assert!(win.find("overview-access-config-button").visible());
+        assert!(win.find("overview-maintenance-toggle-button").visible());
+    });
+}
+
+#[gpui_kit::test]
+fn keyboard_hints_reach_the_more_menu_and_enter_opens_it(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-more-keys");
+    let (mut w, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(json!({"state":"valid"}), json!({}), json!({})))),
+    );
+    read(cx, &page);
+    let handle = w.update(|win, _| win.window_handle());
+    w.cx.simulate_window_resize(handle, size(px(540.), px(650.)));
+    w.update(|win, cx| {
+        win.activate_window();
+        win.render_frame(cx);
+        win.render_frame(cx);
+    });
+    for id in [
+        "overview-address-base-copy-button-hint",
+        "overview-address-v1-copy-button-hint",
+        "copy-service-diagnostic-button-hint",
+        "overview-refresh-button-hint",
+        "overview-more-hint",
+    ] {
+        press(&mut w, "tab");
+        w.cx.run_until_parked();
+        render(&mut w);
+        assert!(
+            w.update(|win, _| win.try_find(id).is_some()),
+            "焦点缺少 {id}"
+        );
+    }
+    press(&mut w, "enter");
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert!(visible(&mut w, "overview-access-config-button"));
+    press(&mut w, "escape");
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert!(w.update(|win, _| win.try_find("overview-access-config-button").is_none()));
+}
+
+#[gpui_kit::test]
+fn overview_short_address_copies_the_complete_endpoint_and_diagnostics_follow_refresh(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-copy");
+    let (mut w, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(json!({"state":"valid"}), json!({}), json!({})))),
+    );
+    read(cx, &page);
+    render(&mut w);
+    w.update(|win, cx| {
+        let v1 = win.find("overview-address-v1");
+        assert_eq!(v1.label(), Some("http://127.0.0.1:7999/v1"));
+        assert!(v1.bounds().size.width < win.find("overview-address-base").bounds().size.width);
+        assert!(cx.is_test());
+        win.click("overview-address-v1-copy-button", cx);
+    });
+    render(&mut w);
+    assert_eq!(
+        w.update(|_, cx| cx.read_from_clipboard().and_then(|v| v.text()))
+            .as_deref(),
+        Some("http://127.0.0.1:7999/v1")
+    );
+    assert_eq!(
+        label(&mut w, "overview-address-v1-copy").as_deref(),
+        Some("已复制")
+    );
+    click(&mut w, "copy-service-diagnostic-button");
+    render(&mut w);
+    let diagnostic = w
+        .update(|_, cx| cx.read_from_clipboard().and_then(|v| v.text()))
+        .unwrap();
+    assert!(diagnostic.contains("服务状态") && diagnostic.contains("UM 登录 已登录"));
+    assert_eq!(
+        label(&mut w, "copy-service-diagnostic").as_deref(),
+        Some("已复制")
+    );
+    w.update(|win, cx| {
+        win.click("overview-refresh-button", cx);
+        win.render_frame(cx);
+        assert_eq!(
+            win.find("overview-refresh-button").label(),
+            Some("正在刷新总览")
+        );
+    });
+    w.cx.run_until_parked();
+    render(&mut w);
+    assert_eq!(
+        label(&mut w, "overview-refresh-button").as_deref(),
+        Some("刷新总览")
+    );
+}
+
+#[gpui_kit::test]
 fn the_maintenance_menu_confirms_destructive_actions_and_opens_records(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-maintenance");

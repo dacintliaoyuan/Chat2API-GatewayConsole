@@ -19,5 +19,6 @@ pub mod usage_chart;
 
 pub use action::DesktopIcons;
 pub(crate) use action::{
-    export_button, export_job, filter_button, icon_button, refresh_button, search_input,
+    export_button, export_job, filter_button, icon_button, info_button, refresh_button,
+    search_input,
 };

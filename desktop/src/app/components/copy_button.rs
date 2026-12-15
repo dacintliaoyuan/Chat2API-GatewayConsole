@@ -112,6 +112,7 @@ impl Render for CopyButton {
                     },
                     label,
                 )
+                .disabled(self.text.is_empty())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.complete(clipboard::write_in_app(&this.text, cx), cx);
                 })),

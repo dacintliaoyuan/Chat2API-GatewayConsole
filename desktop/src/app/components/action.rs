@@ -33,6 +33,16 @@ pub(crate) fn icon_button(
     IconButton { id, name, button }
 }
 
+impl gpui_kit::base::Selectable for IconButton {
+    fn selected(mut self, selected: bool) -> Self {
+        self.button = self.button.selected(selected);
+        self
+    }
+    fn is_selected(&self) -> bool {
+        self.button.is_selected()
+    }
+}
+
 impl IconButton {
     pub(crate) fn disabled(mut self, disabled: bool) -> Self {
         self.button = self.button.disabled(disabled);
@@ -91,6 +101,28 @@ impl RenderOnce for IconButton {
                 )
             })
     }
+}
+
+/// Long explanations never replace visible warnings or failure messages.
+pub(crate) fn info_button(
+    id: &'static str,
+    title: &'static str,
+    explanation: impl Into<SharedString>,
+) -> impl IntoElement {
+    let explanation = explanation.into();
+    gpui_kit::component::popover::Popover::new(format!("{id}-info"))
+        .p_2()
+        .trigger(icon_button(id, IconName::Info, title))
+        .content(move |_, window, _| {
+            div()
+                .id(format!("{id}-text"))
+                .test_support()
+                .aria_label(explanation.clone())
+                .max_w((window.viewport_size().width - px(56.)).min(px(324.)))
+                .text_sm()
+                .whitespace_normal()
+                .child(explanation.clone())
+        })
 }
 
 /// Hand refresh runs with the real read, never with a cosmetic timer.

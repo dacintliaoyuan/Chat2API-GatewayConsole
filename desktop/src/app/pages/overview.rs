@@ -11,6 +11,7 @@ use std::time::Duration;
 
 mod analytics;
 mod protection;
+mod toolbar;
 pub(crate) use protection::Operation;
 
 use gpui_kit::base::StyledExt as _;
@@ -28,7 +29,6 @@ use serde_json::Value;
 use crate::account::{AuthAdmin, HttpAuthAdmin, LoadOutcome};
 use crate::app::components::{
     access_modal::{AccessModal, HttpConnectivityProbe},
-    address_chip::AddressChip,
     copy_button::CopyButton,
     page_header::PageHeader,
     section_card::SectionCard,
@@ -160,7 +160,8 @@ pub struct OverviewPage {
     protection: Option<protection::Protection>,
     maintenance_open: bool,
     maintenance_confirm: Option<i32>,
-    diagnostic_notice: Option<String>,
+    copy_diagnostic: Entity<CopyButton>,
+    manual_refresh: bool,
     maintenance_result: Option<String>,
     records_open: bool,
     records: Option<RecordsView>,
@@ -224,7 +225,11 @@ impl OverviewPage {
             protection: None,
             maintenance_open: false,
             maintenance_confirm: None,
-            diagnostic_notice: None,
+            copy_diagnostic: cx.new(|cx| {
+                CopyButton::new("copy-service-diagnostic", "", cx)
+                    .diagnostic("复制服务诊断信息")
+            }),
+            manual_refresh: false,
             maintenance_result: None,
             records_open: false,
             records: None,
@@ -383,6 +388,9 @@ impl OverviewPage {
             return;
         }
         self.last_refresh = Some(read.now);
+        self.copy_diagnostic.update(cx, |copy, cx| {
+            copy.set_text(toolbar::diagnostic(&read.overview), cx);
+        });
         self.overview = Some(read.overview);
         self.health = read.health;
         self.changed_usage = self
@@ -399,6 +407,8 @@ impl OverviewPage {
         if self.pending {
             self.pending = false;
             self.begin_read(self.now, cx);
+        } else {
+            self.manual_refresh = false;
         }
         cx.notify();
     }
@@ -1136,7 +1146,6 @@ fn issue_row(
 
 impl Render for OverviewPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let base = self.services.base_url();
         let narrow = window.viewport_size().width < crate::app::theme::metric(cx, 800., 800.);
         let loading = !self.loaded_once;
         let credentials = self
@@ -1257,88 +1266,7 @@ impl Render for OverviewPage {
         let mono = cx.theme().mono_font_family.clone();
         let muted = cx.theme().muted_foreground;
 
-        let maintenance_button = div()
-            .id("overview-maintenance")
-            .test_support()
-            .aria_label("维护")
-            .child(
-                Button::new("overview-maintenance-toggle-button")
-                    .compact()
-                    .label("维护")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.toggle_maintenance(window, cx)),
-                    ),
-            );
-
-        let report = self.overview.as_ref().map(|v| {
-            format!(
-                "桌面版 {}\n服务状态 {}\nUM 登录 {}\n上游状态 {}",
-                env!("CARGO_PKG_VERSION"),
-                crate::logs::diagnostic_text(&v.gateway.value),
-                crate::logs::diagnostic_text(&v.auth.value),
-                crate::logs::diagnostic_text(&v.upstream.value)
-            )
-        });
-        let header_actions = h_flex()
-            .child(
-                Button::new("copy-service-diagnostic")
-                    .compact()
-                    .label("复制诊断")
-                    .on_click(cx.listener(move |page, _, _, cx| {
-                        page.diagnostic_notice = Some(match &report {
-                            Some(text) => crate::clipboard::write_in_app(text, cx)
-                                .map(|_| "已复制服务诊断".into())
-                                .unwrap_or_else(|e| format!("复制失败：{e}")),
-                            None => "当前尚无服务读数".into(),
-                        });
-                        cx.notify();
-                    })),
-            )
-            .when_some(self.diagnostic_notice.clone(), |bar, msg| {
-                bar.child(div().text_xs().child(msg))
-            })
-            .items_center()
-            .gap(px(6.))
-            .min_w_0()
-            .flex_wrap()
-            .child(AddressChip::new(
-                "overview-address-base",
-                base.clone(),
-                self.copy_base.clone(),
-            ))
-            .child(AddressChip::new(
-                "overview-address-v1",
-                format!("{base}/v1"),
-                self.copy_v1.clone(),
-            ))
-            .child(
-                div()
-                    .id("overview-access-config")
-                    .test_support()
-                    .aria_label("接入配置")
-                    .child(
-                        Button::new("overview-access-config-button")
-                            .compact()
-                            .label("接入配置")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let modal = this.access_modal.clone();
-                                modal.update(cx, |modal, cx| modal.open(window, cx));
-                            })),
-                    ),
-            )
-            .child(maintenance_button)
-            .child(
-                div()
-                    .id("overview-refresh")
-                    .test_support()
-                    .aria_label("刷新")
-                    .child(
-                        Button::new("overview-refresh-button")
-                            .compact()
-                            .label("刷新")
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx))),
-                    ),
-            );
+        let header_actions = self.toolbar(window, cx);
 
         let restart_action = if gateway_tone == Tone::Bad {
             Some(restart_controls(&self.restart, cx))

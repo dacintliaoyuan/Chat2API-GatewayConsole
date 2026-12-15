@@ -83,16 +83,14 @@ pub fn write_text(_text: &str) -> Result<(), String> {
 /// real error; non-Windows hosts (such as Linux CI running `#[gpui_kit::test]`)
 /// use GPUI's native platform/test clipboard instead of failing unconditionally.
 pub fn write_in_app(text: &str, cx: &mut gpui_kit::App) -> Result<(), String> {
+    // GPUI's test platform owns an in-memory clipboard. A window test should
+    // never replace the Windows user's clipboard, even when built on Windows.
     #[cfg(windows)]
-    {
-        let _ = cx;
-        write_text(text)
+    if !cx.is_test() {
+        return write_text(text);
     }
-    #[cfg(not(windows))]
-    {
-        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.to_string()));
-        Ok(())
-    }
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.to_string()));
+    Ok(())
 }
 
 #[cfg(test)]

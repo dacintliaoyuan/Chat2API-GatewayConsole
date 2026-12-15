@@ -322,9 +322,9 @@ pub fn table_header(
                 .justify_end()
                 .w(metric(cx, 136., 136.))
                 .child(header("floor", "实测下界", Column::Verified))
-                .child(super::icon_button(
+                .child(super::info_button(
                     "models-context-help",
-                    IconName::Info,
+                    "实测下界说明",
                     "实测下界仅表示已验证的 Token 数，目录声明不代表调用成功。",
                 )),
         )
