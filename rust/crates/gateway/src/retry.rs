@@ -422,6 +422,39 @@ pub fn stop_retrying(headers: &HashMap<String, String>) -> bool {
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("false"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitOutcome {
+    Elapsed,
+    ClientDisconnected,
+    Shutdown,
+    Deadline,
+}
+
+pub(crate) fn wait_with_deadline(
+    delay: Duration,
+    deadline: Instant,
+    mut interrupted: impl FnMut() -> Option<WaitOutcome>,
+) -> WaitOutcome {
+    let wait_deadline = deadline.min(Instant::now() + delay);
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return WaitOutcome::Deadline;
+        }
+        if let Some(outcome) = interrupted() {
+            return outcome;
+        }
+        if now >= wait_deadline {
+            return WaitOutcome::Elapsed;
+        }
+        std::thread::sleep(
+            wait_deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(25)),
+        );
+    }
+}
+
 /// Sleep at most until the request deadline; `false` means the budget is gone.
 pub fn sleep_with_deadline(delay: Duration, deadline: Instant) -> bool {
     if delay.is_zero() {

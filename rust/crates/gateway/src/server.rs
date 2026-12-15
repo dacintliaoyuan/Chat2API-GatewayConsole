@@ -575,17 +575,16 @@ pub(crate) struct ModelDispatch<'a> {
     request: &'a Request,
     client: Option<TcpStream>,
     permit: std::cell::RefCell<Option<crate::upstream_recovery::Permit<'a>>>,
+    attempts: std::cell::Cell<u32>,
     sent: std::cell::Cell<bool>,
     waiting: std::cell::Cell<Duration>,
 }
 
 impl<'a> ModelDispatch<'a> {
     pub(crate) fn new(state: &'a AppState, request: &'a Request, stream: &TcpStream) -> Self {
-        let client = (state.proxy.recovery.is_some() || state.config.desktop_limits.is_some()).then_some(()).and_then(|_| {
-            (request.method == "POST" && is_model_path(request.path()))
-                .then(|| stream.try_clone().ok())
-                .flatten()
-        });
+        let client = (request.method == "POST" && is_model_path(request.path()))
+            .then(|| stream.try_clone().ok())
+            .flatten();
         Self {
             state,
             request,
@@ -603,6 +602,7 @@ impl<'a> ModelDispatch<'a> {
             }).and_then(|store| store.begin_current_request(request, crate::capture::now_ms())),
             client,
             permit: std::cell::RefCell::new(None),
+            attempts: std::cell::Cell::new(0),
             sent: std::cell::Cell::new(false),
             waiting: std::cell::Cell::new(Duration::ZERO),
         }
@@ -633,7 +633,14 @@ impl<'a> ModelDispatch<'a> {
                 return Ok(());
             }
             Err(AdmissionError::Cancelled) => {
-                return Err(ChatResult::Written { close: true, failed: false });
+                return Err(if self.client_cancelled() {
+                    ChatResult::ClientDisconnected
+                } else {
+                    ChatResult::Written {
+                        close: true,
+                        failed: false,
+                    }
+                });
             }
             Err(AdmissionError::Timeout) => GatewayError::new(
                 503, "UM did not recover before the request deadline", "upstream_recovery_timeout",
@@ -677,6 +684,29 @@ impl<'a> ModelDispatch<'a> {
         started_at.elapsed().saturating_sub(self.waiting.replace(Duration::ZERO))
     }
 
+    pub(crate) fn wait_retry(
+        &self,
+        delay: Duration,
+        deadline: Instant,
+    ) -> crate::retry::WaitOutcome {
+        if self.client.is_none() {
+            return if crate::retry::sleep_with_deadline(delay, deadline) {
+                crate::retry::WaitOutcome::Elapsed
+            } else {
+                crate::retry::WaitOutcome::Deadline
+            };
+        }
+        crate::retry::wait_with_deadline(delay, deadline, || {
+            if self.state.shutdown_request.load(Ordering::SeqCst) {
+                Some(crate::retry::WaitOutcome::Shutdown)
+            } else if self.client_cancelled() {
+                Some(crate::retry::WaitOutcome::ClientDisconnected)
+            } else {
+                None
+            }
+        })
+    }
+
     pub(crate) fn upstream_credential(&self) -> crate::readonly::UpstreamCredential {
         self.state.proxy.upstream_credential()
     }
@@ -689,6 +719,17 @@ impl<'a> ModelDispatch<'a> {
         if self.trace.is_some() && self.state.shutdown_request.load(Ordering::SeqCst) {
             return Err(ChatResult::Written { close: true, failed: false });
         }
+        if self.attempts.get() > 1 {
+            if self.state.shutdown_request.load(Ordering::SeqCst) {
+                return Err(ChatResult::Written {
+                    close: true,
+                    failed: false,
+                });
+            }
+            if self.client_cancelled() {
+                return Err(ChatResult::ClientDisconnected);
+            }
+        }
         let Some(recovery) = &self.state.proxy.recovery else {
             return Ok(true);
         };
@@ -697,7 +738,14 @@ impl<'a> ModelDispatch<'a> {
         }
         let permit = self.permit.borrow();
         if permit.is_some() && self.cancelled() {
-            return Err(ChatResult::Written { close: true, failed: false });
+            return Err(if self.client_cancelled() {
+                ChatResult::ClientDisconnected
+            } else {
+                ChatResult::Written {
+                    close: true,
+                    failed: false,
+                }
+            });
         }
         let allowed = recovery.can_send(permit.as_ref());
         self.sent.set(allowed);
@@ -705,10 +753,17 @@ impl<'a> ModelDispatch<'a> {
     }
 
     fn cancelled(&self) -> bool {
-        self.state.shutdown_request.load(Ordering::SeqCst)
-            || self.client.as_ref().is_some_and(|stream| {
-                crate::http::peer_disconnected(stream, IDLE_CONNECTION_TIMEOUT)
-            })
+        self.state.shutdown_request.load(Ordering::SeqCst) || self.client_cancelled()
+    }
+
+    pub(crate) fn client_cancelled(&self) -> bool {
+        self.client.as_ref().is_some_and(|stream| {
+            crate::http::peer_disconnected_preserving_timeout(stream)
+        })
+    }
+
+    pub(crate) fn sent_any(&self) -> bool {
+        self.first_sent.get().is_some()
     }
 
     fn complete(&self, delivered: bool) {
@@ -722,6 +777,7 @@ impl<'a> ModelDispatch<'a> {
 enum RouteOutcome {
     Response(Response),
     Written { close: bool },
+    ClientDisconnected,
 }
 
 fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAddr) {
@@ -856,6 +912,10 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAdd
             RouteOutcome::Written { close } => {
                 model_dispatch.finish_capture(CaptureState::Complete);
                 (close, true)
+            }
+            RouteOutcome::ClientDisconnected => {
+                model_dispatch.finish_capture(CaptureState::Interrupted);
+                (true, false)
             }
         };
         model_dispatch.complete(write_ok);
@@ -1051,6 +1111,7 @@ fn dispatch_inner(
             match result {
                 ChatResult::Response(response) => RouteOutcome::Response(response),
                 ChatResult::Written { close, .. } => RouteOutcome::Written { close },
+                ChatResult::ClientDisconnected => RouteOutcome::ClientDisconnected,
             },
             None,
         );
@@ -1074,6 +1135,7 @@ fn dispatch_inner(
             match result {
                 ChatResult::Response(response) => RouteOutcome::Response(response),
                 ChatResult::Written { close, .. } => RouteOutcome::Written { close },
+                ChatResult::ClientDisconnected => RouteOutcome::ClientDisconnected,
             },
             None,
         );
@@ -1091,6 +1153,7 @@ fn dispatch_inner(
             match result {
                 ChatResult::Response(response) => RouteOutcome::Response(response),
                 ChatResult::Written { close, .. } => RouteOutcome::Written { close },
+                ChatResult::ClientDisconnected => RouteOutcome::ClientDisconnected,
             },
             None,
         );
@@ -1108,6 +1171,7 @@ fn dispatch_inner(
             match result {
                 ChatResult::Response(response) => RouteOutcome::Response(response),
                 ChatResult::Written { close, .. } => RouteOutcome::Written { close },
+                ChatResult::ClientDisconnected => RouteOutcome::ClientDisconnected,
             },
             None,
         );
@@ -2242,4 +2306,113 @@ pub fn body_bytes(request: &Request) -> Option<&[u8]> {
 /// Test seam: the share-config auth mode.
 pub fn auth_mode(config: &GatewayConfig) -> AuthMode {
     config.auth_mode
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Shutdown};
+
+    fn test_state() -> Arc<AppState> {
+        let mut config = GatewayConfig::default();
+        config.upstream_base_url = "http://127.0.0.1:9".to_string();
+        let proxy = Arc::new(ProxyState::new(&config).expect("proxy state"));
+        Arc::new(AppState {
+            config: config.clone(),
+            ledger: Arc::clone(&proxy.ledger),
+            event_log: Arc::clone(&proxy.event_log),
+            proxy,
+            gate: None,
+            control_token: None,
+            local_api_key: config.local_api_key.clone(),
+            require_local_api_key: false,
+            reauth: Arc::new(ReauthenticationService::new(
+                Arc::new(MissingLoginProvider),
+                ReauthLimits::from_config(&config),
+            )),
+            login: None,
+            watch: Arc::new(WatchStatus::new()),
+            shutdown_request: Arc::new(AtomicBool::new(false)),
+            capture: None,
+            desktop_drain: None,
+        })
+    }
+
+    fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
+        let addr = listener.local_addr().expect("listener address");
+        let peer = thread::spawn(move || TcpStream::connect(addr).expect("client stream"));
+        let (stream, _) = listener.accept().expect("gateway stream");
+        (stream, peer.join().expect("client thread"))
+    }
+
+    fn request() -> Request {
+        Request {
+            method: "POST".to_string(),
+            target: "/v1/chat/completions".to_string(),
+            headers: Headers::default(),
+            body: BodyRead::Complete(b"{}".to_vec()),
+            peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            request_id: "retry-authorization".to_string(),
+        }
+    }
+
+    #[test]
+    fn retry_send_authorization_checks_cancellation_before_fast_paths() {
+        let state = test_state();
+        let (stream, peer) = loopback_pair();
+        let request = request();
+        let dispatch = ModelDispatch::new(&state, &request, &stream);
+        dispatch.begin_attempt();
+        dispatch.begin_attempt();
+        dispatch.sent.set(true);
+        peer.shutdown(Shutdown::Both).expect("close client");
+        drop(peer);
+
+        assert!(matches!(
+            dispatch.authorize_send(),
+            Err(ChatResult::ClientDisconnected)
+        ));
+    }
+
+    #[test]
+    fn retry_send_authorization_allows_a_connected_client() {
+        let state = test_state();
+        let (stream, _peer) = loopback_pair();
+        let request = request();
+        let dispatch = ModelDispatch::new(&state, &request, &stream);
+        dispatch.begin_attempt();
+        dispatch.begin_attempt();
+        dispatch.sent.set(true);
+        assert!(
+            !dispatch.sent_any(),
+            "an attempt count or permit is not an upstream send"
+        );
+
+        assert!(matches!(dispatch.authorize_send(), Ok(true)));
+    }
+
+    #[test]
+    fn observed_disconnect_survives_wait_and_blocks_the_send_permit() {
+        let state = test_state();
+        let (stream, peer) = loopback_pair();
+        let request = request();
+        let dispatch = ModelDispatch::new(&state, &request, &stream);
+        dispatch.begin_attempt();
+        dispatch.begin_attempt();
+        dispatch.first_sent.set(Some(Instant::now()));
+        assert_eq!(
+            dispatch.wait_retry(Duration::ZERO, Instant::now() + Duration::from_secs(1)),
+            crate::retry::WaitOutcome::Elapsed
+        );
+        peer.shutdown(Shutdown::Both).expect("close client");
+        drop(peer);
+
+        assert!(dispatch.sent_any());
+        assert_eq!(dispatch.attempts.get(), 2);
+        assert!(matches!(
+            dispatch.authorize_send(),
+            Err(ChatResult::ClientDisconnected)
+        ));
+    }
 }
