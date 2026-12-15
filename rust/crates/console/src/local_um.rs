@@ -1085,28 +1085,22 @@ struct RequestAnalytics<'a> {
 
 fn requests_summary(analytics: &RequestAnalytics<'_>) -> Value {
     let logical = &analytics.logical;
-    let token_events = analytics
-        .logical
-        .iter()
-        .chain(analytics.retries.iter())
-        .copied()
-        .collect::<Vec<_>>();
     let durations:Vec<_>=logical.iter().filter_map(|e|e.duration_ms.filter(|ms|*ms>0)).collect();
     let average=(!durations.is_empty()).then(||(durations.iter().map(|v|*v as f64).sum::<f64>()/durations.len() as f64).round() as i64);
-    let input = sum_readings(
-        &token_events
-            .iter()
-            .map(|event| token_reading(event, "input"))
-            .collect::<Vec<_>>(),
-    );
-    let output = sum_readings(
-        &token_events
-            .iter()
-            .map(|event| token_reading(event, "output"))
-            .collect::<Vec<_>>(),
-    );
+    let token_sum = |side: &str| {
+        sum_readings(
+            &analytics
+                .logical
+                .iter()
+                .chain(analytics.retries.iter())
+                .map(|event| token_reading(event, side))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let input = token_sum("input");
+    let output = token_sum("output");
     let total = sum_readings(&[input.clone(), output.clone()]);
-    let (recorded, failed, counts) = requests_reading(&logical);
+    let (recorded, failed, counts) = requests_reading(logical);
     json!({
         "tokens": {
             "total": total.to_json(),
@@ -1129,35 +1123,36 @@ fn requests_summary(analytics: &RequestAnalytics<'_>) -> Value {
 /// Per-model output speed, output tokens and first-token latency over the whole
 /// filtered set.
 fn model_speeds(analytics: &RequestAnalytics<'_>) -> Value {
-    let mut grouped: BTreeMap<String, (Vec<&Event>, Vec<&Event>)> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, RequestModelUsage<'_>> = BTreeMap::new();
     for event in &analytics.logical {
         let group = grouped.entry(event.model.clone()).or_default();
-        group.0.push(event);
-        group.1.push(event);
+        group.logical.push(event);
+        group.events.push(event);
     }
     for retry in &analytics.retries {
         if let Some(group) = grouped.get_mut(&retry.model) {
-            group.1.push(retry);
+            group.events.push(retry);
         }
     }
     let mut rows = Vec::new();
-    for (model, (logical, token_events)) in grouped {
+    for (model, usage) in grouped {
         let output = sum_readings(
-            &token_events
+            &usage
+                .events
                 .iter()
                 .map(|event| token_reading(event, "output"))
                 .collect::<Vec<_>>(),
         );
-        let speed = speed_payload(&logical, "该模型没有请求")
+        let speed = speed_payload(&usage.logical, "该模型没有请求")
             .get("value")
             .cloned()
             .unwrap_or(Value::Null);
         rows.push(json!({
             "model": model,
-            "requests": Reading::exact_int(logical.len() as i64).to_json(),
+            "requests": Reading::exact_int(usage.logical.len() as i64).to_json(),
             "output": output.to_json(),
             "speed": speed,
-            "firstTokenMs": first_token_reading(&logical).to_json(),
+            "firstTokenMs": first_token_reading(&usage.logical).to_json(),
         }));
     }
     rows.sort_by(|left, right| {
@@ -1181,6 +1176,18 @@ struct RequestBucketUsage<'a> {
     events: Vec<&'a Event>,
     logical: Vec<&'a Event>,
     models: BTreeMap<String, RequestModelUsage<'a>>,
+}
+
+fn request_bucket_index(
+    event: &Event,
+    start: f64,
+    end: f64,
+    step: f64,
+) -> Option<usize> {
+    event
+        .ms
+        .filter(|at| start <= *at && *at < end)
+        .map(|at| ((at - start) / step) as usize)
 }
 
 /// Time buckets for the request chart: hourly for today/24h, daily otherwise.
@@ -1222,11 +1229,7 @@ fn request_buckets(
     let mut models = BTreeSet::new();
     for event in &analytics.logical {
         models.insert(event.model.clone());
-        if let Some(index) = event
-            .ms
-            .filter(|at| start <= *at && *at < end)
-            .map(|at| ((at - start) / step) as usize)
-        {
+        if let Some(index) = request_bucket_index(event, start, end, step) {
             if let Some(group) = groups.get_mut(index) {
                 group.events.push(event);
                 group.logical.push(event);
@@ -1237,11 +1240,7 @@ fn request_buckets(
         }
     }
     for retry in &analytics.retries {
-        if let Some(index) = retry
-            .ms
-            .filter(|at| start <= *at && *at < end)
-            .map(|at| ((at - start) / step) as usize)
-        {
+        if let Some(index) = request_bucket_index(retry, start, end, step) {
             if let Some(group) = groups.get_mut(index) {
                 group.events.push(retry);
                 if models.contains(&retry.model) {
