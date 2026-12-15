@@ -13,7 +13,7 @@ use chrono::{DateTime, Duration, FixedOffset, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use um_console::local_um::{
     desktop_requests, desktop_trend, um_logs, um_maintenance, um_request_logs, um_requests,
-    um_today, um_trend,
+    um_today, um_trend, scoped_requests, scoped_trend, RequestSource,
 };
 use um_console::operations::OperationsReader;
 
@@ -100,6 +100,22 @@ fn ledger_on(
     path
 }
 
+fn write_ledger_rows(
+    temp: &um_test_harness::TempDataDir,
+    rows: &[Value],
+) -> std::path::PathBuf {
+    let path = temp.path().join("usage-chat2api.jsonl");
+    fs::write(
+        &path,
+        rows.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .expect("write ledger");
+    path
+}
+
 #[test]
 fn today_reads_logical_requests_and_keeps_retry_consumption() {
     let temp = temp();
@@ -150,6 +166,449 @@ fn today_reads_logical_requests_and_keeps_retry_consumption() {
     assert_eq!(payload["coverage"]["logical_records"], json!(2));
     assert_eq!(payload["coverage"]["retry_records"], json!(1));
     assert_eq!(payload["timezone"], json!("Asia/Shanghai"));
+}
+
+#[test]
+fn attached_retry_cost_matches_today_row_summary_and_bucket() {
+    let temp = temp();
+    let ledger = ledger(&temp);
+    let rows = fs::read_to_string(&ledger).expect("read ledger");
+    fs::write(
+        &ledger,
+        rows.lines().take(2).collect::<Vec<_>>().join("\n"),
+    )
+    .expect("write two-row ledger");
+
+    let today = um_today(&ledger, now());
+    let console =
+        um_requests(&ledger, "today", None, "all", "", None, 60, now()).expect("console page");
+    let desktop =
+        desktop_requests(&ledger, "today", None, "all", "", None, 60, now()).expect("desktop page");
+    let row = &desktop["page"]["rows"][0];
+    let bucket = desktop["buckets"]
+        .as_array()
+        .expect("buckets")
+        .iter()
+        .find(|bucket| bucket["requests"]["value"] == json!(1))
+        .expect("logical request bucket");
+    let totals = json!({
+        "today": today["today"]["tokens"]["total"]["value"],
+        "row": row["input"]["value"].as_i64().expect("row input")
+            + row["output"]["value"].as_i64().expect("row output"),
+        "summary": desktop["summary"]["tokens"]["total"]["value"],
+        "bucket": bucket["tokens"]["value"],
+    });
+
+    assert_eq!(console["page"], desktop["page"]);
+    assert_eq!(row["retries"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        today["today"]["requests"]["recorded"],
+        json!({"kind": "exact", "value": 1})
+    );
+    assert_eq!(
+        desktop["summary"]["requests"]["recorded"],
+        json!({"kind": "exact", "value": 1})
+    );
+    assert_eq!(
+        bucket["requests"],
+        json!({"kind": "exact", "value": 1})
+    );
+    assert_eq!(
+        totals,
+        json!({"today": 125, "row": 125, "summary": 125, "bucket": 125})
+    );
+}
+
+#[test]
+fn retry_cost_follows_filters_and_covers_the_whole_page() {
+    let temp = temp();
+    let request_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let request_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let ledger = write_ledger_rows(
+        &temp,
+        &[
+            json!({
+                "time": "2026-11-17T10:00:00+08:00",
+                "model": "m1",
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "status": "ok",
+                "request_id": request_a,
+                "usage_source": "upstream",
+                "request_source": "daily",
+            }),
+            json!({
+                "time": "2026-11-17T10:00:05+08:00",
+                "model": "m1",
+                "input_tokens": 5,
+                "output_tokens": 0,
+                "status": "upstream_transient_retried",
+                "request_id": request_a,
+                "usage_source": "upstream",
+                "request_source": "daily",
+            }),
+            json!({
+                "time": "2026-11-17T10:10:00+08:00",
+                "model": "m2",
+                "input_tokens": 40,
+                "output_tokens": 4,
+                "status": "ok",
+                "request_id": request_b,
+                "usage_source": "upstream",
+                "request_source": "speed_test",
+            }),
+            json!({
+                "time": "2026-11-17T10:10:05+08:00",
+                "model": "m2",
+                "input_tokens": 7,
+                "output_tokens": 0,
+                "status": "upstream_transient_retried",
+                "request_id": request_b,
+                "usage_source": "upstream",
+                "request_source": "speed_test",
+            }),
+        ],
+    );
+
+    let all = desktop_requests(&ledger, "today", None, "all", "", None, 1, now())
+        .expect("all requests");
+    assert_eq!(all["page"]["rows"].as_array().map(Vec::len), Some(1));
+    assert!(all["page"]["earlier"].is_string());
+    assert_eq!(
+        all["summary"]["tokens"]["total"],
+        json!({"kind": "exact", "value": 176})
+    );
+    assert_eq!(
+        all["summary"]["requests"]["recorded"],
+        json!({"kind": "exact", "value": 2})
+    );
+    assert_eq!(all["splitModels"], json!(["m1", "m2"]));
+    let bucket = all["buckets"]
+        .as_array()
+        .expect("buckets")
+        .iter()
+        .find(|bucket| bucket["requests"]["value"] == json!(2))
+        .expect("whole-range bucket");
+    assert_eq!(
+        bucket["tokens"],
+        json!({"kind": "exact", "value": 176})
+    );
+
+    let filtered = desktop_requests(
+        &ledger,
+        "today",
+        Some("m1"),
+        "success",
+        "",
+        None,
+        1,
+        now(),
+    )
+    .expect("filtered requests");
+    assert_eq!(
+        filtered["summary"]["tokens"]["total"],
+        json!({"kind": "exact", "value": 125})
+    );
+    assert_eq!(
+        filtered["summary"]["requests"]["recorded"],
+        json!({"kind": "exact", "value": 1})
+    );
+    assert_eq!(
+        filtered["modelSpeeds"][0]["output"],
+        json!({"kind": "exact", "value": 20})
+    );
+
+    let retried = scoped_requests(
+        &ledger,
+        "today",
+        Some("m1"),
+        "retried",
+        "",
+        None,
+        1,
+        now(),
+        RequestSource::All,
+    )
+    .expect("retried requests");
+    assert_eq!(
+        retried["summary"]["tokens"]["total"],
+        json!({"kind": "exact", "value": 125})
+    );
+    assert_eq!(
+        retried["summary"]["requests"]["recorded"],
+        json!({"kind": "exact", "value": 1})
+    );
+
+    let daily = scoped_requests(
+        &ledger,
+        "today",
+        None,
+        "all",
+        "",
+        None,
+        1,
+        now(),
+        RequestSource::Daily,
+    )
+    .expect("daily requests");
+    assert_eq!(
+        daily["summary"]["tokens"]["total"],
+        json!({"kind": "exact", "value": 125})
+    );
+    assert_eq!(
+        daily["summary"]["requests"]["recorded"],
+        json!({"kind": "exact", "value": 1})
+    );
+
+    let tests = scoped_requests(
+        &ledger,
+        "today",
+        None,
+        "all",
+        "",
+        None,
+        1,
+        now(),
+        RequestSource::Test,
+    )
+    .expect("test requests");
+    assert_eq!(
+        tests["summary"]["tokens"]["total"],
+        json!({"kind": "exact", "value": 51})
+    );
+    assert_eq!(
+        tests["summary"]["requests"]["recorded"],
+        json!({"kind": "exact", "value": 1})
+    );
+
+    let daily_trend =
+        scoped_trend(&ledger, "today", now(), RequestSource::Daily).expect("daily trend");
+    assert_eq!(
+        daily_trend["total"]["tokens"],
+        json!({"kind": "exact", "value": 125})
+    );
+    assert_eq!(
+        daily_trend["total"]["requests"],
+        json!({"kind": "exact", "value": 1})
+    );
+    let test_trend =
+        scoped_trend(&ledger, "today", now(), RequestSource::Test).expect("test trend");
+    assert_eq!(
+        test_trend["total"]["tokens"],
+        json!({"kind": "exact", "value": 51})
+    );
+    assert_eq!(
+        test_trend["total"]["requests"],
+        json!({"kind": "exact", "value": 1})
+    );
+}
+
+#[test]
+fn retries_attach_in_reverse_order_and_include_every_attempt_once() {
+    let temp = temp();
+    let request_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let ledger = write_ledger_rows(
+        &temp,
+        &[
+            json!({
+                "time": "2026-11-17T10:00:05+08:00",
+                "model": "m1",
+                "input_tokens": 5,
+                "output_tokens": 0,
+                "status": "upstream_transient_retried",
+                "request_id": request_id,
+                "usage_source": "upstream",
+            }),
+            json!({
+                "time": "2026-11-17T10:00:00+08:00",
+                "model": "m1",
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "status": "ok",
+                "request_id": request_id,
+                "usage_source": "upstream",
+            }),
+            json!({
+                "time": "2026-11-17T10:00:07+08:00",
+                "model": "m1",
+                "input_tokens": 7,
+                "output_tokens": 0,
+                "status": "upstream_transient_retried",
+                "request_id": request_id,
+                "usage_source": "upstream",
+            }),
+        ],
+    );
+
+    let console =
+        um_requests(&ledger, "today", None, "all", "", None, 60, now()).expect("console page");
+    let desktop =
+        desktop_requests(&ledger, "today", None, "all", "", None, 60, now()).expect("desktop page");
+    let today = um_today(&ledger, now());
+    let trend = desktop_trend(&ledger, "today", now()).expect("desktop trend");
+    let row = &desktop["page"]["rows"][0];
+    let bucket = desktop["buckets"]
+        .as_array()
+        .expect("buckets")
+        .iter()
+        .find(|bucket| bucket["requests"]["value"] == json!(1))
+        .expect("request bucket");
+    let totals = json!({
+        "console": console["page"]["rows"][0]["input"]["value"].as_i64().expect("console input")
+            + console["page"]["rows"][0]["output"]["value"].as_i64().expect("console output"),
+        "row": row["input"]["value"].as_i64().expect("row input")
+            + row["output"]["value"].as_i64().expect("row output"),
+        "today": today["today"]["tokens"]["total"]["value"],
+        "summary": desktop["summary"]["tokens"]["total"]["value"],
+        "bucket": bucket["tokens"]["value"],
+        "trend": trend["total"]["tokens"]["value"],
+    });
+
+    assert_eq!(row["retries"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        desktop["summary"]["requests"]["recorded"],
+        json!({"kind": "exact", "value": 1})
+    );
+    assert_eq!(
+        desktop["page"]["coverage"]["unattached_retries"],
+        json!(0)
+    );
+    assert_eq!(
+        totals,
+        json!({
+            "console": 132,
+            "row": 132,
+            "today": 132,
+            "summary": 132,
+            "bucket": 132,
+            "trend": 132,
+        })
+    );
+}
+
+#[test]
+fn retry_unknown_tokens_stay_unknown_while_explicit_zero_stays_exact() {
+    let temp = temp();
+    let request_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let request_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let ledger = write_ledger_rows(
+        &temp,
+        &[
+            json!({
+                "time": "2026-11-17T10:00:00+08:00",
+                "model": "m1",
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "status": "ok",
+                "request_id": request_a,
+                "usage_source": "upstream",
+            }),
+            json!({
+                "time": "2026-11-17T10:00:05+08:00",
+                "model": "m1",
+                "input_tokens": 5,
+                "status": "upstream_transient_retried",
+                "request_id": request_a,
+                "usage_source": "upstream",
+            }),
+            json!({
+                "time": "2026-11-17T10:00:07+08:00",
+                "model": "m1",
+                "output_tokens": 7,
+                "status": "upstream_transient_retried",
+                "request_id": request_a,
+                "usage_source": "upstream",
+            }),
+            json!({
+                "time": "2026-11-17T10:20:00+08:00",
+                "model": "mzero",
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "status": "ok",
+                "request_id": request_b,
+                "usage_source": "upstream",
+            }),
+        ],
+    );
+
+    let unknown = desktop_requests(
+        &ledger,
+        "today",
+        Some("m1"),
+        "success",
+        "",
+        None,
+        60,
+        now(),
+    )
+    .expect("unknown requests");
+    let bucket = unknown["buckets"]
+        .as_array()
+        .expect("buckets")
+        .iter()
+        .find(|bucket| bucket["requests"]["value"] == json!(1))
+        .expect("unknown bucket");
+    assert_eq!(
+        unknown["summary"]["tokens"]["input"]["kind"],
+        json!("atLeast")
+    );
+    assert_eq!(unknown["summary"]["tokens"]["input"]["value"], json!(105));
+    assert_eq!(
+        unknown["summary"]["tokens"]["output"]["kind"],
+        json!("atLeast")
+    );
+    assert_eq!(unknown["summary"]["tokens"]["output"]["value"], json!(27));
+    assert_eq!(
+        unknown["summary"]["tokens"]["total"]["kind"],
+        json!("atLeast")
+    );
+    assert_eq!(unknown["summary"]["tokens"]["total"]["value"], json!(132));
+    assert_eq!(
+        bucket["tokens"]["kind"],
+        unknown["summary"]["tokens"]["total"]["kind"]
+    );
+    assert_eq!(
+        bucket["tokens"]["value"],
+        unknown["summary"]["tokens"]["total"]["value"]
+    );
+    assert_eq!(
+        unknown["summary"]["requests"]["recorded"],
+        json!({"kind": "exact", "value": 1})
+    );
+
+    let zero = desktop_requests(
+        &ledger,
+        "today",
+        Some("mzero"),
+        "success",
+        "",
+        None,
+        60,
+        now(),
+    )
+    .expect("zero requests");
+    assert_eq!(
+        zero["summary"]["tokens"]["total"],
+        json!({"kind": "exact", "value": 0})
+    );
+    assert_eq!(
+        zero["summary"]["requests"]["recorded"],
+        json!({"kind": "exact", "value": 1})
+    );
+    assert_eq!(
+        zero["modelSpeeds"][0]["output"],
+        json!({"kind": "exact", "value": 0})
+    );
+    let zero_bucket = zero["buckets"]
+        .as_array()
+        .expect("zero buckets")
+        .iter()
+        .find(|bucket| bucket["requests"]["value"] == json!(1))
+        .expect("zero bucket");
+    assert_eq!(
+        zero_bucket["tokens"],
+        json!({"kind": "exact", "value": 0})
+    );
 }
 
 #[test]

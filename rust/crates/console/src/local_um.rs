@@ -1077,23 +1077,31 @@ fn cache_hit_rate_reading(events: &[&Event]) -> Reading {
 
 /// One summary block over every request matching the current filters, not just
 /// the visible page.
-fn requests_summary(filtered: &[&Event]) -> Value {
-    let durations:Vec<_>=filtered.iter().filter_map(|e|e.duration_ms.filter(|ms|*ms>0)).collect();
+fn requests_summary(filtered: &[(&Event, Vec<&Event>)]) -> Value {
+    let logical = filtered
+        .iter()
+        .map(|(event, _)| *event)
+        .collect::<Vec<_>>();
+    let token_events = filtered
+        .iter()
+        .flat_map(|(event, retries)| std::iter::once(*event).chain(retries.iter().copied()))
+        .collect::<Vec<_>>();
+    let durations:Vec<_>=logical.iter().filter_map(|e|e.duration_ms.filter(|ms|*ms>0)).collect();
     let average=(!durations.is_empty()).then(||(durations.iter().map(|v|*v as f64).sum::<f64>()/durations.len() as f64).round() as i64);
     let input = sum_readings(
-        &filtered
+        &token_events
             .iter()
             .map(|event| token_reading(event, "input"))
             .collect::<Vec<_>>(),
     );
     let output = sum_readings(
-        &filtered
+        &token_events
             .iter()
             .map(|event| token_reading(event, "output"))
             .collect::<Vec<_>>(),
     );
     let total = sum_readings(&[input.clone(), output.clone()]);
-    let (recorded, failed, counts) = requests_reading(filtered);
+    let (recorded, failed, counts) = requests_reading(&logical);
     json!({
         "tokens": {
             "total": total.to_json(),
@@ -1106,43 +1114,41 @@ fn requests_summary(filtered: &[&Event]) -> Value {
             "counts": counts,
         },
         "averageDurationMs":average,"durationSamples":durations.len(),
-        "cache": {"hitRate": cache_hit_rate_reading(filtered).to_json(),
-            "read":sum_readings(&filtered.iter().map(|e| cache_reading(e)).collect::<Vec<_>>()).to_json()},
-        "speed": speed_payload(filtered, "所选时间没有请求"),
-        "firstTokenMs": first_token_reading(filtered).to_json(),
+        "cache": {"hitRate": cache_hit_rate_reading(&logical).to_json(),
+            "read":sum_readings(&logical.iter().map(|e| cache_reading(e)).collect::<Vec<_>>()).to_json()},
+        "speed": speed_payload(&logical, "所选时间没有请求"),
+        "firstTokenMs": first_token_reading(&logical).to_json(),
     })
 }
 
 /// Per-model output speed, output tokens and first-token latency over the whole
 /// filtered set.
-fn model_speeds(filtered: &[&Event]) -> Value {
-    let mut names: BTreeSet<String> = BTreeSet::new();
-    for event in filtered {
-        names.insert(event.model.clone());
+fn model_speeds(filtered: &[(&Event, Vec<&Event>)]) -> Value {
+    let mut grouped: BTreeMap<String, (Vec<&Event>, Vec<&Event>)> = BTreeMap::new();
+    for (event, retries) in filtered {
+        let group = grouped.entry(event.model.clone()).or_default();
+        group.0.push(*event);
+        group.1.push(*event);
+        group.1.extend(retries.iter().copied());
     }
     let mut rows = Vec::new();
-    for model in names {
-        let events: Vec<&Event> = filtered
-            .iter()
-            .copied()
-            .filter(|event| event.model == model)
-            .collect();
+    for (model, (logical, token_events)) in grouped {
         let output = sum_readings(
-            &events
+            &token_events
                 .iter()
                 .map(|event| token_reading(event, "output"))
                 .collect::<Vec<_>>(),
         );
-        let speed = speed_payload(&events, "该模型没有请求")
+        let speed = speed_payload(&logical, "该模型没有请求")
             .get("value")
             .cloned()
             .unwrap_or(Value::Null);
         rows.push(json!({
             "model": model,
-            "requests": Reading::exact_int(events.len() as i64).to_json(),
+            "requests": Reading::exact_int(logical.len() as i64).to_json(),
             "output": output.to_json(),
             "speed": speed,
-            "firstTokenMs": first_token_reading(&events).to_json(),
+            "firstTokenMs": first_token_reading(&logical).to_json(),
         }));
     }
     rows.sort_by(|left, right| {
@@ -1155,11 +1161,23 @@ fn model_speeds(filtered: &[&Event]) -> Value {
     Value::Array(rows)
 }
 
+#[derive(Clone, Default)]
+struct RequestModelUsage<'a> {
+    events: Vec<&'a Event>,
+    logical: Vec<&'a Event>,
+}
+
+#[derive(Clone, Default)]
+struct RequestBucketUsage<'a> {
+    logical: Vec<&'a Event>,
+    models: BTreeMap<String, RequestModelUsage<'a>>,
+}
+
 /// Time buckets for the request chart: hourly for today/24h, daily otherwise.
 /// `all` starts at the earliest matching day so the bucket count stays
 /// proportional to the ledger.
 fn request_buckets(
-    filtered: &[&Event],
+    filtered: &[(&Event, Vec<&Event>)],
     window: &str,
     now_ms: f64,
 ) -> (Vec<Value>, Vec<String>) {
@@ -1174,7 +1192,13 @@ fn request_buckets(
             .first()
             .and_then(|day| day_start_ms(day))
             .unwrap_or(now_ms);
-        let earliest = filtered.iter().filter_map(|event| event.ms).reduce(f64::min);
+        let earliest = filtered
+            .iter()
+            .flat_map(|(event, retries)| {
+                std::iter::once(*event).chain(retries.iter().copied())
+            })
+            .filter_map(|event| event.ms)
+            .reduce(f64::min);
         earliest
             .and_then(|ms| beijing_day(Some(ms)))
             .and_then(|day| day_start_ms(&day))
@@ -1184,18 +1208,40 @@ fn request_buckets(
         start
     };
     let count = (((end - start) / step).ceil() as usize).max(1);
-    let mut groups: Vec<Vec<&Event>> = vec![Vec::new(); count];
-    for event in filtered {
-        if let Some(at) = event.ms.filter(|at| start <= *at && *at < end) {
-            let index = ((at - start) / step) as usize;
+    let mut groups = vec![RequestBucketUsage::default(); count];
+    for (event, retries) in filtered {
+        if let Some(index) = event
+            .ms
+            .filter(|at| start <= *at && *at < end)
+            .map(|at| ((at - start) / step) as usize)
+        {
             if let Some(group) = groups.get_mut(index) {
-                group.push(event);
+                group.logical.push(*event);
+                let model = group.models.entry(event.model.clone()).or_default();
+                model.logical.push(*event);
+                model.events.push(*event);
+            }
+        }
+        for retry in retries {
+            if let Some(index) = retry
+                .ms
+                .filter(|at| start <= *at && *at < end)
+                .map(|at| ((at - start) / step) as usize)
+            {
+                if let Some(group) = groups.get_mut(index) {
+                    group
+                        .models
+                        .entry(event.model.clone())
+                        .or_default()
+                        .events
+                        .push(*retry);
+                }
             }
         }
     }
     let mut models: BTreeSet<String> = BTreeSet::new();
-    for event in filtered {
-        models.insert(event.model.clone());
+    for group in &groups {
+        models.extend(group.models.keys().cloned());
     }
     let mut buckets = Vec::with_capacity(count);
     for (index, group) in groups.iter().enumerate() {
@@ -1206,32 +1252,29 @@ fn request_buckets(
             beijing_day(Some(start + index as f64 * step)).unwrap_or_default()
         };
         let mut by_model = Vec::new();
-        for model in &models {
-            let events: Vec<&Event> = group
-                .iter()
-                .copied()
-                .filter(|event| event.model == *model)
-                .collect();
-            if events.is_empty() {
-                continue;
-            }
+        for (model, usage) in &group.models {
             by_model.push(json!({
                 "model": model,
                 "tokens": sum_readings(
-                    &events.iter().map(|event| total_reading(event)).collect::<Vec<_>>()
+                    &usage.events.iter().map(|event| total_reading(event)).collect::<Vec<_>>()
                 ).to_json(),
-                "requests": Reading::exact_int(events.len() as i64).to_json(),
-                "speed": speed_payload(&events, "该时段没有请求")
+                "requests": Reading::exact_int(usage.logical.len() as i64).to_json(),
+                "speed": speed_payload(&usage.logical, "该时段没有请求")
                     .get("value").cloned().unwrap_or(Value::Null),
             }));
         }
+        let events = group
+            .models
+            .values()
+            .flat_map(|usage| usage.events.iter().copied())
+            .collect::<Vec<_>>();
         buckets.push(json!({
             "label": label,
             "tokens": sum_readings(
-                &group.iter().map(|event| total_reading(event)).collect::<Vec<_>>()
+                &events.iter().map(|event| total_reading(event)).collect::<Vec<_>>()
             ).to_json(),
-            "requests": Reading::exact_int(group.len() as i64).to_json(),
-            "speed": speed_payload(group, "该时段没有请求")
+            "requests": Reading::exact_int(group.logical.len() as i64).to_json(),
+            "speed": speed_payload(&group.logical, "该时段没有请求")
                 .get("value").cloned().unwrap_or(Value::Null),
             "models": by_model,
         }));
@@ -2310,7 +2353,7 @@ fn read_request_page(
         })
         .count();
     let mut rows = Vec::new();
-    let mut filtered: Vec<&Event> = Vec::new();
+    let mut filtered: Vec<(&Event, Vec<&Event>)> = Vec::new();
     for (index, event) in logical.iter().enumerate() {
         let (row_result, row_note, _http) = result_of(event);
         if model.is_some_and(|model| event.model != model) {
@@ -2344,7 +2387,12 @@ fn read_request_page(
         }
         let key = keys.get(&index).cloned().unwrap_or_default();
         if desktop_analytics {
-            filtered.push(*event);
+            let analytics_retries = attached
+                .iter()
+                .copied()
+                .filter(|retry| retry.ms.is_some_and(|ms| start <= ms && ms < end))
+                .collect();
+            filtered.push((*event, analytics_retries));
         }
         rows.push(request_row(event, key, &attached));
     }
