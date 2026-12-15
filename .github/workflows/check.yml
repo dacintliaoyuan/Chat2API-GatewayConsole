@@ -122,3 +122,35 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pwsh -NoProfile -File tests/local-release.Tests.ps1
           exit $LASTEXITCODE
+
+  windows-desktop:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Windows GPUI tests and acceptance matrix
+        shell: pwsh
+        run: |
+          ./scripts/check-desktop-178-acceptance.ps1 -Mode Full -CargoTargetDir "$env:RUNNER_TEMP/desktop-cargo"
+
+      - name: Build isolated gateway
+        shell: pwsh
+        run: |
+          cargo build --locked --manifest-path rust/Cargo.toml -p um-gateway --bin um-gateway-candidate --target-dir "$env:RUNNER_TEMP/desktop-cargo"
+
+      # The process tests share loopback ports. Run them serially in the same job.
+      - name: Desktop gateway process and streaming tests
+        shell: pwsh
+        run: |
+          $env:UM_DESKTOP_REAL_GATEWAY = "$env:RUNNER_TEMP/desktop-cargo/debug/um-gateway-candidate.exe"
+          ./scripts/check-desktop-178-acceptance.ps1 -Mode Gateway -CargoTargetDir "$env:RUNNER_TEMP/desktop-cargo"
