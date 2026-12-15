@@ -68,6 +68,10 @@ impl Upstream {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // Windows can inherit nonblocking mode from the listener.
+                        // Only accept polls for shutdown. Let the two-second read
+                        // timeout cover headers and bodies arriving in pieces.
+                        stream.set_nonblocking(false).expect("blocking fixture I/O");
                         read_request(&mut stream);
                         let head = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -98,6 +102,40 @@ impl Drop for Upstream {
             let _ = handle.join();
         }
     }
+}
+
+#[test]
+fn upstream_waits_for_request_bytes_after_accepting_a_connection() {
+    use std::io::ErrorKind;
+
+    let upstream = Upstream::start(json!({"ok":true}));
+    let mut client = TcpStream::connect(upstream.addr).expect("connect to fixture");
+    // The listener polls every 10 ms. Keep the request incomplete across
+    // several polls to expose an early close before the next packet arrives.
+    client
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    for part in [
+        b"".as_slice(),
+        b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n",
+    ] {
+        client.write_all(part).unwrap();
+        let read = client.read(&mut [0u8; 1]);
+        assert!(
+            matches!(&read, Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)),
+            "fixture must wait for the complete request, got {read:?}"
+        );
+    }
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    client.write_all(b"{}").unwrap();
+    let mut response = String::new();
+    client
+        .read_to_string(&mut response)
+        .expect("fixture response");
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(response.ends_with(r#"{"ok":true}"#));
 }
 
 fn read_request(stream: &mut TcpStream) {
