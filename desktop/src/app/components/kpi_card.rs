@@ -46,7 +46,6 @@ impl KpiCard {
 
 impl RenderOnce for KpiCard {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let changed = theme::highlight(self.id.clone(), &self.card.value, _window, cx);
         let danger = tone(&self.card) == KpiTone::Danger;
         let mono = cx.theme().mono_font_family.clone();
         let detail = self.card.detail;
@@ -62,15 +61,13 @@ impl RenderOnce for KpiCard {
             .w_full()
             .rounded_md()
             .gap(px(2.))
-            .when(changed && !danger, |card| card.bg(cx.theme().accent))
-            .when(danger, |card| {
-                card.bg(theme::heat_tint(Tone::Bad, cx.theme()))
+            .bg(if danger {
+                theme::heat_tint(Tone::Bad, cx.theme())
+            } else {
+                cx.theme().background.opacity(0.45)
             })
             .px_2()
             .py_1()
-            .when(!changed && !danger, |card| {
-                card.bg(cx.theme().background.opacity(0.45))
-            })
             .child(
                 div()
                     .text_xs()
