@@ -2272,6 +2272,25 @@ fn temporary_capture_is_opt_in_and_not_part_of_saved_settings(cx: &mut TestAppCo
     w.cx.run_until_parked();
     render(&mut w);
     assert!(label(&mut w, "capture-state").unwrap().contains("未开启"));
+    w.update(|window, _| {
+        let center = window
+            .find("capture-15")
+            .bounds()
+            .scale(window.scale_factor())
+            .center();
+        let fills = window
+            .painted_quads()
+            .iter()
+            .filter(|q| q.bounds.contains(&center))
+            .filter_map(|q| q.background.as_solid())
+            .collect::<Vec<_>>();
+        assert!(
+            fills
+                .iter()
+                .any(|p| p.s < 0.001 && p.a > 0.08 && p.a < 0.14),
+            "the selected segment has a neutral background: {fills:?}"
+        );
+    });
     click(&mut w, "capture-5");
     render(&mut w);
     click(&mut w, "capture-toggle");
