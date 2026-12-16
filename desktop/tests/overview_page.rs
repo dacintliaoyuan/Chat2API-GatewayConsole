@@ -2172,6 +2172,63 @@ impl AuthAdmin for ReplacedDuringVerification {
     }
 }
 
+fn maintenance_while_restarting(cx: &mut TestAppContext, action: &'static str) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-maintenance-during-restart");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut sources = sources(Ok(health(
+        json!({"state": "valid"}),
+        json!({"state": "idle"}),
+        json!({"rounds": 0}),
+    )));
+    sources.auth = Arc::new(CountingAuth {
+        calls: Arc::clone(&calls),
+    });
+    let (mut window, page) = open_page_with_records(
+        cx,
+        Arc::clone(&services),
+        sources,
+        Arc::new(ScriptedRecordsReader::new(Vec::new())),
+    );
+    read(cx, &page);
+    render(&mut window);
+    click(&mut window, "overview-maintenance-toggle-button");
+    render(&mut window);
+
+    // start_or_attach has advanced the revision, but the previous Running
+    // status is still visible until the same-port replacement is ready.
+    let replacing = services.supervisor.lock().expect("supervisor");
+    let previous = services.gateway.lock().expect("running").clone();
+    bump_status_revision(&services.base_url());
+    click(&mut window, action);
+    *services.gateway.lock().expect("replacement") = previous;
+    drop(replacing);
+    window.cx.run_until_parked();
+    render(&mut window);
+    let status = label(&mut window, "overview-maintenance-result").unwrap_or_default();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "{status}");
+    assert!(status.contains("未确认运行"), "{status}");
+
+    // A new, explicit action after publication may use the replacement.
+    click(&mut window, action);
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(calls.load(Ordering::SeqCst) > 0);
+}
+
+#[gpui_kit::test]
+fn maintenance_while_restarting_cannot_verify_an_unpublished_instance(cx: &mut TestAppContext) {
+    maintenance_while_restarting(cx, "overview-maintenance-action-0-button");
+}
+
+#[gpui_kit::test]
+fn maintenance_while_restarting_cannot_use_old_status_to_log_in(cx: &mut TestAppContext) {
+    maintenance_while_restarting(cx, "overview-maintenance-action-1-button");
+}
+
 fn maintenance_across_replacement(
     cx: &mut TestAppContext,
     replacement: Replacement,

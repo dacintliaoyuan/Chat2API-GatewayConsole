@@ -167,6 +167,13 @@ impl ReadSnapshot {
             && self.status_revision == crate::gateway::status_revision(&self.base_url)
     }
 
+    fn for_maintenance(services: &Services) -> Option<Self> {
+        // A restart advances the revision before it publishes Running. Never
+        // pair that new revision with the previous status or wait on the UI.
+        let _owner = services.supervisor.try_lock().ok()?;
+        Self::current(services).filter(|s| s.gateway_status.confirms_running_at(&s.base_url))
+    }
+
     fn current(services: &Services) -> Option<Self> {
         for _ in 0..3 {
             let base_url = services.base_url();
@@ -908,9 +915,7 @@ impl OverviewPage {
         let services = Arc::clone(&self.services);
         let auth = Arc::clone(&self.sources.auth);
         let original = if matches!(action, Action::Verify | Action::Login) {
-            let Some(snapshot) = ReadSnapshot::current(&services)
-                .filter(|s| s.gateway_status.confirms_running_at(&s.base_url))
-            else {
+            let Some(snapshot) = ReadSnapshot::for_maintenance(&services) else {
                 self.maintenance.finish(
                     request,
                     action_result(action, Err("本机网关未确认运行，未发送请求".into())).status,
