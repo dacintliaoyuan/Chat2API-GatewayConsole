@@ -333,23 +333,8 @@ fn nav_item(
     let handler = on_select.clone();
     let label = page.label();
     let selected_bg = theme::nav_selected_surface(cx.theme());
-    let pressed = cx
-        .theme()
-        .primary
-        .opacity(if selected { 0.18 } else { 0.10 });
+    let (hover_bg, pressed) = theme::nav_interaction_surfaces(cx.theme(), selected);
     let indicator = theme::nav_indicator_color(cx.theme());
-    let hover_bg = if selected {
-        cx.theme().primary.opacity(0.14)
-    } else if cx.theme().is_dark() {
-        gpui_kit::white().opacity(0.05)
-    } else {
-        gpui_kit::black().opacity(0.04)
-    };
-    let icon_color = if selected {
-        cx.theme().primary
-    } else {
-        cx.theme().muted_foreground
-    };
     let text_color = if selected {
         cx.theme().foreground
     } else {
@@ -398,12 +383,7 @@ fn nav_item(
                     gpui_kit::transparent_black()
                 }),
         )
-        .child(
-            Icon::from(page.icon())
-                .size(px(17.))
-                .text_color(icon_color)
-                .flex_shrink_0(),
-        )
+        .child(Icon::from(page.icon()).size(px(17.)).flex_shrink_0())
         // Equal space on either side of the icon in rail mode.
         .when(collapsed, |row| row.child(div().w(px(3.)).flex_shrink_0()))
         .when(!collapsed, |this| {
