@@ -1520,6 +1520,43 @@ fn trend_bucket(events: &[&Event], logical: &[&Event]) -> Value {
     })
 }
 
+fn trend_model_name(model: &str) -> &str {
+    if model.trim().is_empty() {
+        "unknown"
+    } else {
+        model
+    }
+}
+
+fn trend_models(events: &[&Event]) -> Vec<Value> {
+    let mut grouped: BTreeMap<&str, Vec<&Event>> = BTreeMap::new();
+    for event in events {
+        grouped
+            .entry(trend_model_name(&event.model))
+            .or_default()
+            .push(*event);
+    }
+    grouped
+        .into_iter()
+        .map(|(model, model_events)| {
+            let tokens = sum_readings(
+                &model_events
+                    .iter()
+                    .map(|event| total_reading(event))
+                    .collect::<Vec<_>>(),
+            );
+            let requests = Reading::exact_int(
+                model_events.iter().filter(|event| !is_retry(event)).count() as i64,
+            );
+            json!({
+                "model": model,
+                "tokens": tokens.to_json(),
+                "requests": requests.to_json(),
+            })
+        })
+        .collect()
+}
+
 fn merge_buckets(buckets: &[Value]) -> Value {
     let mut tokens = Vec::new();
     let mut requests = Vec::new();
@@ -1723,11 +1760,12 @@ pub fn scoped_trend(ledger:&Path,range:&str,now_ms:f64,source:RequestSource)->Re
         };
         let mut bucket = if matches!(status, "missing" | "unavailable") {
             let missing = Reading::missing(&note).to_json();
-            json!({ "tokens": missing, "requests": missing })
+            json!({ "tokens": missing, "requests": missing, "models": [] })
         } else {
             json!({
                 "tokens": sum_readings(&events.iter().map(|event| total_reading(event)).collect::<Vec<_>>()).to_json(),
                 "requests": Reading::exact_int(events.iter().filter(|event| !is_retry(event)).count() as i64).to_json(),
+                "models": if events.is_empty() { Vec::new() } else { trend_models(events) },
             })
         };
         bucket["label"] = json!(label);
@@ -1737,6 +1775,11 @@ pub fn scoped_trend(ledger:&Path,range:&str,now_ms:f64,source:RequestSource)->Re
     if status == "partial" {
         for bucket in &mut buckets {
             mark_trend_bucket(bucket, &note);
+            if let Some(models) = bucket.get_mut("models").and_then(Value::as_array_mut) {
+                for model in models {
+                    mark_trend_bucket(model, &note);
+                }
+            }
         }
         mark_trend_bucket(&mut total, &note);
     }

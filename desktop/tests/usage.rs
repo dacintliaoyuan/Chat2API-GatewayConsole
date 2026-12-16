@@ -8,9 +8,9 @@ use um_desktop::tail::read_tail;
 use um_desktop::usage::{
     export_request_rows_with_cancel, export_requests_csv, export_requests_csv_with_cancel,
     export_usage_csv, keep_previous_on_failure, read_request_logs, read_requests,
-    read_scoped_requests, read_usage, request_detail, write_export_with_cancel, Coverage,
-    ExportCancel, ExportError, Range, RequestFilters, RequestLogs, RequestLogsState, RequestNav,
-    RequestReadOutcome, RequestRow, RequestSource, RequestSummary,
+    read_scoped_requests, read_usage, request_detail, scoped_usage, write_export_with_cancel,
+    Coverage, ExportCancel, ExportError, ModelUsage, Range, RequestFilters, RequestLogs,
+    RequestLogsState, RequestNav, RequestReadOutcome, RequestRow, RequestSource, RequestSummary,
 };
 
 const REQUEST: &str = "f314e7d8c7526367baec95ac155b6406";
@@ -198,6 +198,521 @@ fn one_real_ledger_supplies_calendar_buckets_and_logical_request_counts() {
     assert_eq!(week.token_total, "43 亿");
     assert_eq!(week.request_total, "2");
     assert_eq!(read_usage(&ledger, Range::Month, now).buckets.len(), 30);
+}
+
+#[test]
+fn usage_by_model_is_sparse_per_bucket_and_keeps_retry_tokens_without_extra_requests() {
+    let tmp = common::TempDir::new("usage-by-model");
+    let ledger = tmp.path().join("usage.jsonl");
+    let mut legacy = row("2026-11-20T10:00:00+08:00", "ok", 30, 0);
+    legacy["model"] = json!("beta");
+    legacy.as_object_mut().unwrap().remove("output_tokens");
+    let mut missing = failed_row("2026-11-20T10:05:00+08:00", "gamma", OTHER_REQUEST);
+    missing["model"] = json!("gamma");
+    write_rows(
+        &ledger,
+        &[
+            row("2026-11-20T09:00:00+08:00", "ok", 100, 20),
+            row(
+                "2026-11-20T09:05:00+08:00",
+                "upstream_transient_retried",
+                5,
+                0,
+            ),
+            legacy,
+            missing,
+        ],
+    );
+    let now = time("2026-11-20T19:00:00+08:00");
+    let today = read_usage(&ledger, Range::Today, now);
+
+    assert_eq!(today.coverage, Coverage::Complete);
+    assert_eq!(today.buckets.len(), 24);
+    assert_eq!(today.by_model.len(), today.buckets.len());
+    assert!(today.by_model[0].is_empty());
+    assert_eq!(today.by_model[9].len(), 1);
+    assert_eq!(today.by_model[9][0].model, "fixture-model");
+    assert_eq!(today.by_model[9][0].tokens, "125");
+    assert_eq!(today.by_model[9][0].token_count, Some(125));
+    assert_eq!(today.by_model[9][0].requests, "1");
+    assert_eq!(today.by_model[9][0].request_count, Some(1));
+    assert_eq!(today.by_model[10].len(), 2);
+    assert_eq!(today.by_model[10][0].model, "beta");
+    assert_eq!(today.by_model[10][0].tokens, "≥ 30");
+    assert_eq!(today.by_model[10][0].token_count, Some(30));
+    assert_eq!(today.by_model[10][0].requests, "1");
+    assert_eq!(today.by_model[10][0].request_count, Some(1));
+    assert_eq!(today.by_model[10][1].model, "gamma");
+    assert_eq!(today.by_model[10][1].tokens, "—");
+    assert_eq!(today.by_model[10][1].token_count, None);
+    assert_eq!(today.by_model[10][1].requests, "1");
+    assert_eq!(today.by_model[10][1].request_count, Some(1));
+    assert!(today.by_model[11].is_empty());
+    assert_eq!(today.by_model.iter().map(Vec::len).sum::<usize>(), 3);
+    assert!(today.by_model.iter().all(|models| {
+        let mut names = models
+            .iter()
+            .map(|model| model.model.as_str())
+            .collect::<Vec<_>>();
+        names.sort();
+        let len = names.len();
+        names.dedup();
+        names.len() == len
+    }));
+    for index in [9, 10] {
+        let bucket = &today.buckets[index];
+        let models = &today.by_model[index];
+        assert_eq!(
+            models
+                .iter()
+                .filter_map(|model| model.token_count)
+                .sum::<i64>(),
+            bucket.token_count.unwrap()
+        );
+        assert_eq!(
+            models
+                .iter()
+                .filter_map(|model| model.request_count)
+                .sum::<i64>(),
+            bucket.request_count.unwrap()
+        );
+    }
+    assert_eq!(today.token_total, "≥ 155");
+    assert_eq!(today.request_total, "3");
+}
+
+#[test]
+fn usage_by_model_groups_unknown_models_and_preserves_estimated_readings() {
+    let tmp = common::TempDir::new("usage-by-model-unknown");
+    let ledger = tmp.path().join("usage.jsonl");
+    let mut estimated = ledger_row(
+        "2026-11-20T12:00:00+08:00",
+        "ok",
+        "alpha",
+        false,
+        "chat",
+        3,
+        7,
+        REQUEST,
+    );
+    estimated["estimated"] = json!(true);
+    let mut missing_model = ledger_row(
+        "2026-11-20T12:05:00+08:00",
+        "ok",
+        "",
+        false,
+        "chat",
+        4,
+        6,
+        OTHER_REQUEST,
+    );
+    missing_model.as_object_mut().unwrap().remove("model");
+    let mut empty_model = ledger_row(
+        "2026-11-20T12:10:00+08:00",
+        "ok",
+        "",
+        false,
+        "chat",
+        1,
+        1,
+        "33333333333333333333333333333333",
+    );
+    empty_model["model"] = json!("");
+    write_rows(&ledger, &[estimated, missing_model, empty_model]);
+
+    let today = read_usage(&ledger, Range::Today, time("2026-11-20T19:00:00+08:00"));
+
+    assert_eq!(today.by_model.len(), today.buckets.len());
+    assert!(today.by_model[0].is_empty());
+    assert_eq!(today.by_model[12].len(), 2);
+    let alpha = &today.by_model[12][0];
+    let unknown = &today.by_model[12][1];
+    let _: &ModelUsage = alpha;
+    assert_eq!(alpha.model, "alpha");
+    assert_eq!(alpha.tokens, "约 10");
+    assert_eq!(alpha.token_count, Some(10));
+    assert_eq!(alpha.requests, "1");
+    assert_eq!(alpha.request_count, Some(1));
+    assert_eq!(unknown.model, "unknown");
+    assert_eq!(unknown.tokens, "12");
+    assert_eq!(unknown.token_count, Some(12));
+    assert_eq!(unknown.requests, "2");
+    assert_eq!(unknown.request_count, Some(2));
+    assert_eq!(today.buckets[12].tokens, "约 22");
+    assert_eq!(today.buckets[12].request_count, Some(3));
+}
+
+#[test]
+fn usage_by_model_marks_partial_ledger_readings_as_lower_bounds() {
+    let tmp = common::TempDir::new("usage-by-model-partial");
+    let ledger = tmp.path().join("usage.jsonl");
+    let rows = [
+        ledger_row(
+            "2026-11-20T09:00:00+08:00",
+            "ok",
+            "alpha",
+            false,
+            "chat",
+            100,
+            20,
+            REQUEST,
+        ),
+        ledger_row(
+            "2026-11-20T09:10:00+08:00",
+            "ok",
+            "beta",
+            false,
+            "chat",
+            30,
+            5,
+            OTHER_REQUEST,
+        ),
+    ];
+    let mut content = rows
+        .iter()
+        .map(|row| format!("{row}\n"))
+        .collect::<String>();
+    content.push_str("{bad JSON\n");
+    std::fs::write(&ledger, content).unwrap();
+
+    let today = read_usage(&ledger, Range::Today, time("2026-11-20T19:00:00+08:00"));
+
+    assert_eq!(today.coverage, Coverage::Partial);
+    assert_eq!(today.by_model.len(), today.buckets.len());
+    assert!(today.by_model[0].is_empty());
+    assert_eq!(today.by_model[9].len(), 2);
+    assert_eq!(today.by_model[9][0].model, "alpha");
+    assert_eq!(today.by_model[9][0].tokens, "≥ 120");
+    assert_eq!(today.by_model[9][0].token_count, Some(120));
+    assert_eq!(today.by_model[9][0].requests, "≥ 1");
+    assert_eq!(today.by_model[9][0].request_count, Some(1));
+    assert_eq!(today.by_model[9][1].model, "beta");
+    assert_eq!(today.by_model[9][1].tokens, "≥ 35");
+    assert_eq!(today.by_model[9][1].token_count, Some(35));
+    assert_eq!(today.by_model[9][1].requests, "≥ 1");
+    assert_eq!(today.by_model[9][1].request_count, Some(1));
+    assert!(today.by_model[10].is_empty());
+    assert_eq!(today.buckets[9].tokens, "≥ 155");
+    assert_eq!(today.buckets[9].request_count, Some(2));
+    assert_eq!(today.token_total, "≥ 155");
+    assert_eq!(today.request_total, "≥ 2");
+}
+
+#[test]
+fn usage_by_model_respects_request_source_and_retention_filters() {
+    let tmp = common::TempDir::new("usage-by-model-source");
+    let ledger = tmp.path().join("usage.jsonl");
+    let mut daily = ledger_row(
+        "2026-11-20T09:00:00+08:00",
+        "ok",
+        "daily-model",
+        false,
+        "chat",
+        10,
+        5,
+        "10000000000000000000000000000001",
+    );
+    daily["request_source"] = json!("daily");
+    let mut speed = ledger_row(
+        "2026-11-20T09:05:00+08:00",
+        "ok",
+        "speed-model",
+        false,
+        "chat",
+        20,
+        5,
+        "10000000000000000000000000000002",
+    );
+    speed["request_source"] = json!("speed_test");
+    let mut probe = ledger_row(
+        "2026-11-20T09:10:00+08:00",
+        "ok",
+        "probe-model",
+        false,
+        "chat",
+        30,
+        5,
+        "10000000000000000000000000000003",
+    );
+    probe["request_source"] = json!("context_probe");
+    let legacy = ledger_row(
+        "2026-11-20T09:15:00+08:00",
+        "ok",
+        "legacy-model",
+        false,
+        "chat",
+        40,
+        5,
+        "10000000000000000000000000000004",
+    );
+    let mut hidden = ledger_row(
+        "2026-11-20T09:20:00+08:00",
+        "ok",
+        "hidden-model",
+        false,
+        "chat",
+        50,
+        5,
+        "10000000000000000000000000000005",
+    );
+    hidden["request_source"] = json!("daily");
+    hidden["desktop_retained"] = json!("requests");
+    let mut visible = ledger_row(
+        "2026-11-20T09:25:00+08:00",
+        "ok",
+        "visible-model",
+        false,
+        "chat",
+        60,
+        5,
+        "10000000000000000000000000000006",
+    );
+    visible["request_source"] = json!("daily");
+    visible["desktop_retained"] = json!("usage");
+    write_rows(&ledger, &[daily, speed, probe, legacy, hidden, visible]);
+
+    let now = time("2026-11-20T19:00:00+08:00");
+    let all = scoped_usage(&ledger, Range::Today, now, RequestSource::All);
+    assert_eq!(all.coverage, Coverage::Complete);
+    assert_eq!(all.scanned, 5);
+    assert_eq!(all.by_model[9].len(), 5);
+    assert_eq!(
+        all.by_model[9]
+            .iter()
+            .map(|model| (model.model.as_str(), model.token_count, model.request_count))
+            .collect::<Vec<_>>(),
+        vec![
+            ("daily-model", Some(15), Some(1)),
+            ("legacy-model", Some(45), Some(1)),
+            ("probe-model", Some(35), Some(1)),
+            ("speed-model", Some(25), Some(1)),
+            ("visible-model", Some(65), Some(1)),
+        ]
+    );
+    assert_eq!(all.token_total, "185");
+    assert_eq!(all.request_total, "5");
+
+    let daily = scoped_usage(&ledger, Range::Today, now, RequestSource::Daily);
+    assert_eq!(daily.scanned, 2);
+    assert_eq!(daily.by_model[9].len(), 2);
+    assert_eq!(
+        daily.by_model[9]
+            .iter()
+            .map(|model| (model.model.as_str(), model.token_count, model.request_count))
+            .collect::<Vec<_>>(),
+        vec![
+            ("daily-model", Some(15), Some(1)),
+            ("visible-model", Some(65), Some(1))
+        ]
+    );
+    assert_eq!(daily.token_total, "80");
+    assert_eq!(daily.request_total, "2");
+
+    let test = scoped_usage(&ledger, Range::Today, now, RequestSource::Test);
+    assert_eq!(test.scanned, 2);
+    assert_eq!(test.by_model[9].len(), 2);
+    assert_eq!(
+        test.by_model[9]
+            .iter()
+            .map(|model| (model.model.as_str(), model.token_count, model.request_count))
+            .collect::<Vec<_>>(),
+        vec![
+            ("probe-model", Some(35), Some(1)),
+            ("speed-model", Some(25), Some(1))
+        ]
+    );
+    assert_eq!(test.token_total, "60");
+    assert_eq!(test.request_total, "2");
+}
+
+#[test]
+fn usage_by_model_follows_beijing_calendar_and_rolling_windows() {
+    let tmp = common::TempDir::new("usage-by-model-windows");
+    let ledger = tmp.path().join("usage.jsonl");
+    write_rows(
+        &ledger,
+        &[
+            ledger_row(
+                "2026-11-16T15:59:59.999Z",
+                "ok",
+                "before",
+                false,
+                "chat",
+                20,
+                3,
+                "10000000000000000000000000000001",
+            ),
+            ledger_row(
+                "2026-11-16T16:00:00Z",
+                "ok",
+                "midnight",
+                false,
+                "chat",
+                10,
+                2,
+                "10000000000000000000000000000002",
+            ),
+            ledger_row(
+                "2026-11-17T10:00:00+08:00",
+                "ok",
+                "morning",
+                false,
+                "chat",
+                30,
+                4,
+                "10000000000000000000000000000003",
+            ),
+        ],
+    );
+    let now = time("2026-11-17T12:00:00+08:00");
+
+    let today = read_usage(&ledger, Range::Today, now);
+    assert_eq!(today.by_model.len(), today.buckets.len());
+    assert_eq!(today.buckets.len(), 24);
+    assert_eq!(today.buckets[0].label, "00:00");
+    assert_eq!(today.by_model[0].len(), 1);
+    assert_eq!(today.by_model[0][0].model, "midnight");
+    assert_eq!(today.by_model[0][0].token_count, Some(12));
+    assert_eq!(today.by_model[0][0].request_count, Some(1));
+    assert!(today.by_model[9].is_empty());
+    assert_eq!(today.by_model[10].len(), 1);
+    assert_eq!(today.by_model[10][0].model, "morning");
+    assert_eq!(today.by_model[10][0].token_count, Some(34));
+    assert!(today.by_model[23].is_empty());
+    assert_eq!(today.token_total, "46");
+    assert_eq!(today.request_total, "2");
+
+    let yesterday = read_usage(&ledger, Range::Yesterday, now);
+    assert_eq!(yesterday.by_model.len(), yesterday.buckets.len());
+    assert_eq!(yesterday.buckets.len(), 24);
+    assert!(yesterday.by_model[0].is_empty());
+    assert_eq!(yesterday.by_model[23].len(), 1);
+    assert_eq!(yesterday.by_model[23][0].model, "before");
+    assert_eq!(yesterday.by_model[23][0].token_count, Some(23));
+    assert_eq!(yesterday.by_model[23][0].request_count, Some(1));
+    assert_eq!(yesterday.token_total, "23");
+    assert_eq!(yesterday.request_total, "1");
+
+    let rolling = read_usage(&ledger, Range::Day, now);
+    assert_eq!(rolling.by_model.len(), rolling.buckets.len());
+    assert_eq!(rolling.buckets.len(), 24);
+    assert_eq!(rolling.buckets[11].label, "23:00");
+    assert_eq!(rolling.by_model[11][0].model, "before");
+    assert_eq!(rolling.by_model[11][0].token_count, Some(23));
+    assert_eq!(rolling.by_model[12][0].model, "midnight");
+    assert_eq!(rolling.by_model[12][0].token_count, Some(12));
+    assert_eq!(rolling.by_model[22][0].model, "morning");
+    assert_eq!(rolling.by_model[22][0].token_count, Some(34));
+    assert!(rolling.by_model[0].is_empty());
+    assert_eq!(rolling.token_total, "69");
+    assert_eq!(rolling.request_total, "3");
+
+    let week = read_usage(&ledger, Range::Week, now);
+    assert_eq!(week.by_model.len(), week.buckets.len());
+    assert_eq!(week.buckets.len(), 7);
+    assert_eq!(week.buckets[5].label, "2026-11-16");
+    assert_eq!(week.by_model[5].len(), 1);
+    assert_eq!(week.by_model[5][0].model, "before");
+    assert_eq!(week.by_model[5][0].token_count, Some(23));
+    assert_eq!(week.by_model[6].len(), 2);
+    assert_eq!(week.by_model[6][0].model, "midnight");
+    assert_eq!(week.by_model[6][1].model, "morning");
+    assert!(week.by_model[0].is_empty());
+    assert_eq!(week.token_total, "69");
+    assert_eq!(week.request_total, "3");
+
+    let all = read_usage(&ledger, Range::All, now);
+    assert_eq!(all.by_model.len(), all.buckets.len());
+    assert_eq!(all.buckets.len(), 2);
+    assert_eq!(all.buckets[0].label, "2026-11-16");
+    assert_eq!(all.by_model[0].len(), 1);
+    assert_eq!(all.by_model[0][0].model, "before");
+    assert_eq!(all.by_model[0][0].token_count, Some(23));
+    assert_eq!(all.buckets[1].label, "2026-11-17");
+    assert_eq!(all.by_model[1].len(), 2);
+    assert_eq!(all.by_model[1][0].model, "midnight");
+    assert_eq!(all.by_model[1][1].model, "morning");
+    assert_eq!(all.token_total, "69");
+    assert_eq!(all.request_total, "3");
+}
+
+#[test]
+fn usage_failure_keeps_previous_by_model_and_export_stays_unchanged() {
+    let tmp = common::TempDir::new("usage-by-model-failure-export");
+    let ledger = tmp.path().join("usage.jsonl");
+    write_rows(
+        &ledger,
+        &[
+            ledger_row(
+                "2026-11-20T09:00:00+08:00",
+                "ok",
+                "alpha",
+                false,
+                "chat",
+                100,
+                20,
+                REQUEST,
+            ),
+            ledger_row(
+                "2026-11-20T10:00:00+08:00",
+                "ok",
+                "beta",
+                false,
+                "chat",
+                30,
+                5,
+                OTHER_REQUEST,
+            ),
+        ],
+    );
+    let now = time("2026-11-20T19:00:00+08:00");
+    let previous = read_usage(&ledger, Range::Today, now);
+    assert_eq!(previous.coverage, Coverage::Complete);
+    assert_eq!(previous.by_model[9].len(), 1);
+    assert_eq!(previous.by_model[9][0].model, "alpha");
+    assert_eq!(previous.by_model[10].len(), 1);
+    assert_eq!(previous.by_model[10][0].model, "beta");
+
+    let failed = read_usage(tmp.path(), Range::Today, now);
+    assert_eq!(failed.coverage, Coverage::Unavailable);
+    assert_eq!(failed.buckets.len(), 24);
+    assert_eq!(failed.by_model.len(), failed.buckets.len());
+    assert!(failed.by_model.iter().all(Vec::is_empty));
+    assert_eq!(failed.token_total, "—");
+    let kept = keep_previous_on_failure(&previous, failed);
+    assert_eq!(kept.buckets, previous.buckets);
+    assert_eq!(kept.by_model, previous.by_model);
+    assert_eq!(kept.by_model.len(), kept.buckets.len());
+    assert_eq!(kept.token_total, previous.token_total);
+    assert_eq!(kept.request_total, previous.request_total);
+    assert_eq!(kept.coverage, Coverage::Unavailable);
+    assert!(kept.message.starts_with("刷新失败："), "{}", kept.message);
+
+    let missing = read_usage(&tmp.path().join("missing.jsonl"), Range::Today, now);
+    assert_eq!(missing.coverage, Coverage::Empty);
+    assert_eq!(missing.by_model.len(), missing.buckets.len());
+    assert!(missing.by_model.iter().all(Vec::is_empty));
+    assert_eq!(missing.token_total, "—");
+
+    let empty_ledger = tmp.path().join("empty.jsonl");
+    std::fs::write(&empty_ledger, "").unwrap();
+    let empty = read_usage(&empty_ledger, Range::Today, now);
+    assert_eq!(empty.coverage, Coverage::Empty);
+    assert_eq!(empty.by_model.len(), empty.buckets.len());
+    assert!(empty.by_model.iter().all(Vec::is_empty));
+    assert_eq!(empty.token_total, "0");
+    assert_ne!(empty.message, missing.message);
+
+    let out = tmp.path().join("usage.csv");
+    let message = export_usage_csv(&ledger, Range::Today, now, &out).expect("export usage");
+    assert!(message.contains("已导出今天的"), "{message}");
+    let csv = std::fs::read_to_string(&out).unwrap();
+    assert!(csv.starts_with("时间,Token,请求数\n"), "{csv}");
+    assert_eq!(csv.lines().count(), 25, "{csv}");
+    assert!(csv.lines().any(|line| line == "09:00,120,1"), "{csv}");
+    assert!(csv.lines().any(|line| line == "10:00,35,1"), "{csv}");
+    assert!(!csv.contains("alpha"), "{csv}");
+    assert!(!csv.contains("beta"), "{csv}");
 }
 
 #[test]
