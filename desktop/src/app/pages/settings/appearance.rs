@@ -217,6 +217,10 @@ impl SettingsPage {
         cx: &mut Context<Self>,
     ) {
         let result = self.services.save_config(cfg);
+        if result.is_ok() {
+            // This saves the picture settings too, even when only the theme changed.
+            self.picture.clear_save_error();
+        }
         theme::apply_appearance(cfg, window, cx);
         self.preference_status = Some(save_message(message, result));
         cx.emit(SettingsEvent::AppearanceChanged);

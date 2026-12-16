@@ -2576,6 +2576,7 @@ fn look_clear_picture_reports_save_failure_and_applies_in_memory(cx: &mut TestAp
         .unwrap();
     let mut cfg = DesktopConfig::default();
     cfg.settings.look.image = Some(pic.clone());
+    cfg.settings.look.accent_rgb = Some(0x28405a);
     let svc = services(&dir, Some(config_path.clone()), cfg, LoadOutcome::Missing);
     let (mut window, _) = open_sized_page(cx, svc.clone(), isolated_sources(), 1240., 2800.);
     render(&mut window);
@@ -2601,6 +2602,26 @@ fn look_clear_picture_reports_save_failure_and_applies_in_memory(cx: &mut TestAp
     assert!(!message.contains("创建配置目录失败"), "{message}");
     assert!(!config_path.exists());
     assert_eq!(std::fs::read_to_string(&blocker).unwrap(), "fixture");
+
+    assert!(shown(&mut window, "look-image-save-retry"));
+    click(&mut window, "look-image-save-retry");
+    render(&mut window);
+    assert!(shown(&mut window, "look-image-error"));
+    assert!(!config_path.exists());
+
+    // Reset writes the entire configuration, including the cleared image.
+    std::fs::remove_file(&blocker).unwrap();
+    std::fs::create_dir(&blocker).unwrap();
+    click(&mut window, "look-reset");
+    render(&mut window);
+    let saved = match load_config(&config_path) {
+        ConfigLoadOutcome::Loaded(saved) => saved,
+        other => panic!("{other:?}"),
+    };
+    assert!(saved.settings.look.image.is_none());
+    assert!(saved.settings.look.accent_rgb.is_none());
+    assert!(!shown(&mut window, "look-image-error"));
+    assert!(!shown(&mut window, "look-image-save-retry"));
 }
 
 #[gpui_kit::test]
@@ -2636,6 +2657,10 @@ fn look_picture_save_success_clears_only_the_save_error(cx: &mut TestAppContext)
     let save_error = label(&mut window, "look-image-error").unwrap_or_default();
     assert!(save_error.contains("未能保存"), "{save_error}");
 
+    // Retry the same slider value once the configuration directory is writable.
+    set_look_opacity(&mut window, 0.7);
+    assert!(shown(&mut window, "look-image-error"));
+    assert!(!config_path.exists());
     std::fs::remove_file(&blocker).unwrap();
     std::fs::create_dir(&blocker).unwrap();
     set_look_opacity(&mut window, 0.7);

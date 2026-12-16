@@ -27,6 +27,10 @@ pub(super) struct Picture {
 }
 
 impl Picture {
+    pub(super) fn clear_save_error(&mut self) {
+        self.save_error = None;
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.loading = false;
@@ -81,7 +85,9 @@ impl SettingsPage {
                     SliderEvent::Release(v) => {
                         page.picture.preview = None;
                         let level = v.start().round().clamp(0., 100.) as u8;
-                        if level != cfg.settings.look.image_opacity {
+                        if level != cfg.settings.look.image_opacity
+                            || page.picture.save_error.is_some()
+                        {
                             cfg.settings.look.image_opacity = level;
                             page.persist_picture(&cfg, cx);
                             cx.notify();
@@ -138,14 +144,28 @@ impl SettingsPage {
     }
 
     fn persist_picture(&mut self, cfg: &DesktopConfig, cx: &mut Context<Self>) {
+        self.save_picture(cfg);
+        cx.emit(SettingsEvent::BackgroundChanged);
+    }
+
+    fn retry_picture_save(&mut self, cx: &mut Context<Self>) {
+        if self.picture.save_error.is_some()
+            && self.picture.preview.is_none()
+            && !self.picture.loading
+        {
+            self.save_picture(&self.services.config_snapshot());
+            cx.notify();
+        }
+    }
+
+    fn save_picture(&mut self, cfg: &DesktopConfig) {
         match self.services.save_config(cfg) {
-            Ok(()) => self.picture.save_error = None,
+            Ok(()) => self.picture.clear_save_error(),
             Err(_) => {
                 self.picture.save_error =
                     Some("本次更改已生效，但未能保存。请检查配置目录权限。".into())
             }
         }
-        cx.emit(SettingsEvent::BackgroundChanged);
     }
 
     fn choose_picture(&mut self, cx: &mut Context<Self>) {
@@ -348,6 +368,16 @@ impl SettingsPage {
                         cx.notify();
                     })),
             )
+            .when(pic.save_error.is_some(), |row| {
+                row.child(
+                    Button::new("look-image-save-retry")
+                        .compact()
+                        .ghost()
+                        .label("重新保存")
+                        .disabled(busy)
+                        .on_click(cx.listener(|page, _, _, cx| page.retry_picture_save(cx))),
+                )
+            })
             .when(active || busy, |row| {
                 row.child(
                     Button::new("look-image-clear")
@@ -440,28 +470,42 @@ impl SettingsPage {
             })
             .when(active && !paused, |area| {
                 area.when_some(pic.slider.as_ref(), |area, slider| {
-                    let control = h_flex()
-                        .w(px(244.))
-                        .max_w_full()
-                        .min_w_0()
-                        .gap_3()
-                        .items_center()
-                        .child(
-                            div().min_w_0().flex_1().child(
-                                Slider::new(slider)
-                                    .horizontal()
-                                    .disabled(busy)
-                                    .accessibility_label("背景图片强度"),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .w(px(46.))
-                                .text_right()
-                                .child(format!("{opacity}%")),
-                        );
+                    let control =
+                        h_flex()
+                            .w(px(244.))
+                            .max_w_full()
+                            .min_w_0()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id("look-image-opacity-track")
+                                    .min_w_0()
+                                    .flex_1()
+                                    // A click on the stationary thumb emits no SliderEvent.
+                                    .when(
+                                        pic.save_error.is_some() && pic.preview.is_none() && !busy,
+                                        |track| {
+                                            track.on_click(cx.listener(|page, _, _, cx| {
+                                                page.retry_picture_save(cx)
+                                            }))
+                                        },
+                                    )
+                                    .child(
+                                        Slider::new(slider)
+                                            .horizontal()
+                                            .disabled(busy)
+                                            .accessibility_label("背景图片强度"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .w(px(46.))
+                                    .text_right()
+                                    .child(format!("{opacity}%")),
+                            );
                     area.child(setting_row_card(
                         "look-image-opacity",
                         IconName::Eye,
