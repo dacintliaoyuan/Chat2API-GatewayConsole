@@ -91,7 +91,12 @@ impl RenderOnce for Drawer {
                     .inset_0()
                     .bg(gpui_kit::black().opacity(0.28 * t))
                     .when(self.exit.is_none(), |s| {
-                        s.on_click(move |event, window, cx| on_overlay_close(event, window, cx))
+                        // Block hit testing before the underlying table can select a row.
+                        // Once dismissed, the next click belongs to the page.
+                        s.occlude().on_click(move |event, window, cx| {
+                            cx.stop_propagation();
+                            on_overlay_close(event, window, cx);
+                        })
                     }),
             )
             .child(
