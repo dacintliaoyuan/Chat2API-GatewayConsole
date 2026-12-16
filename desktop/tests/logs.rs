@@ -31,12 +31,93 @@ fn gateway_control_and_api_headers_stay_out_of_display_and_diagnostics() {
         ] {
             let entry = parse_log_line(&line);
             assert!(!entry.text.contains("TEST-"), "display: {key}");
-            assert!(!diagnostic_text(&line).contains("TEST-"), "copy: {key}");
+            for text in [&line, &entry.text] {
+                let diagnostic = diagnostic_text(text);
+                assert!(!diagnostic.contains("TEST-"), "copy: {key}");
+                assert!(
+                    diagnostic.contains("input_tokens") && diagnostic.contains("123"),
+                    "copy keeps safe counts: {key}: {diagnostic}"
+                );
+            }
             assert!(entry.text.contains("input_tokens") && entry.text.contains("123"));
         }
     }
     let counts = "x-admin-control-count=1 control_token_age_ms=8 input_tokens=123";
     assert_eq!(sanitize_text(counts), counts);
+}
+
+#[test]
+fn diagnostic_keeps_whole_line_hidden_for_mixed_or_unrecognized_sensitive_text() {
+    let counts = "input_tokens=123";
+    for line in [
+        format!("X-Api-Key=TEST-local password=TEST-PASS {counts}"),
+        format!("X-Api-Key=TEST-local Authorization: Bearer TEST-AUTH {counts}"),
+        format!("X-Api-Key=TEST-local cookie=TEST-COOKIE {counts}"),
+        format!("X-Api-Key=TEST-local prompt=TEST-PROMPT {counts}"),
+        format!("X-Api-Key=TEST-local content=TEST-CONTENT {counts}"),
+        format!("X-Api-Key=TEST-local body=TEST-BODY {counts}"),
+        format!("X-Api-Key=TEST-local api_key=TEST-KEY {counts}"),
+        format!("X-Api-Key=TEST-local access_token=TEST-TOKEN {counts}"),
+        format!("X-Api-Key=TEST-local my_token=TEST-OTHER {counts}"),
+        format!("X-Api-Key=TEST-local my-x-api-key=TEST-UNKNOWN {counts}"),
+        format!("X-Api-Key=TEST-local user@example.com {counts}"),
+        format!("X-Api-Key is set TEST-UNKNOWN {counts}"),
+        format!("control_token=TEST-local password=TEST-PASS {counts}"),
+        format!("control_token=TEST-local my_token=TEST-OTHER {counts}"),
+        format!("control_token=TEST-local user@example.com {counts}"),
+        format!("{{\"X-Api-Key\":\"TEST-local\",\"password\":\"TEST-PASS\",\"input_tokens\":123}}"),
+        format!(
+            "{{\"X-Api-Key\":\"TEST-local\",\"note\":\"X-Api-Key is set\",\"input_tokens\":123}}"
+        ),
+        format!("{{\"my-control_token\":\"TEST-local\",\"input_tokens\":123}}"),
+    ] {
+        let diagnostic = diagnostic_text(&line);
+        assert!(!diagnostic.contains("TEST-"), "{diagnostic}");
+        assert!(!diagnostic.contains("123"), "{diagnostic}");
+    }
+}
+
+#[test]
+fn json_string_inline_and_serialized_key_secrets_do_not_leak() {
+    for raw in [
+        r#"{"note":"password=first,TEST-COMMA","safe":"KEEP-ME"}"#,
+        r#"{"note":"password={first}TEST","safe":"KEEP-ME"}"#,
+    ] {
+        let redacted = sanitize_text(raw);
+        assert!(!redacted.contains("TEST"), "{redacted}");
+        assert!(redacted.contains("\"safe\":\"KEEP-ME\""), "{redacted}");
+        assert_eq!(diagnostic_text(raw), "[敏感字段已隐藏]");
+    }
+
+    let serialized_key = r#"{"{\"password\":\"TEST-KEY\"}":"safe"}"#;
+    let redacted = sanitize_text(serialized_key);
+    assert!(!redacted.contains("TEST-"), "{redacted}");
+    assert!(redacted.contains("\"safe\""), "{redacted}");
+    assert_eq!(diagnostic_text(serialized_key), "[敏感字段已隐藏]");
+
+    let safe_text = r#"{"note":"normal text with safe=KEEP-ME","safe":"KEEP-ME"}"#;
+    assert_eq!(sanitize_text(safe_text), safe_text);
+    assert_eq!(diagnostic_text(safe_text), safe_text);
+}
+
+#[test]
+fn deep_serialized_secrets_and_long_safe_lines_stay_bounded() {
+    let mut nested = r#"{"password":"TEST-DEEP"}"#.to_string();
+    for _ in 0..8 {
+        nested = serde_json::to_string(&nested).unwrap();
+    }
+    let line = json!({"note": nested, "input_tokens": 123}).to_string();
+    let redacted = sanitize_text(&line);
+    assert!(!redacted.contains("TEST-DEEP"), "{redacted}");
+    assert!(redacted.contains("\"input_tokens\":123"), "{redacted}");
+    assert_eq!(diagnostic_text(&line), "[敏感字段已隐藏]");
+
+    let long_safe = format!(
+        "{{\"note\":\"{}\",\"safe\":\"KEEP-ME\",\"input_tokens\":123}}",
+        "normal-text ".repeat(8000)
+    );
+    assert_eq!(sanitize_text(&long_safe), long_safe);
+    assert_eq!(diagnostic_text(&long_safe), long_safe);
 }
 
 #[test]

@@ -114,7 +114,12 @@ fn redact_secrets(text: &str) -> String {
 
 fn redact_secrets_with_depth(text: &str, depth: usize) -> String {
     let json_redacted = redact_json_secret_values(text, depth);
-    redact_inline_secrets(&json_redacted)
+    redact_inline_secrets_mode(&json_redacted, false)
+}
+
+fn redact_json_string_content(text: &str, depth: usize) -> String {
+    let json_redacted = redact_json_secret_values(text, depth);
+    redact_inline_secrets_mode(&json_redacted, true)
 }
 
 fn redact_json_secret_values(text: &str, depth: usize) -> String {
@@ -156,8 +161,8 @@ fn redact_json_secret_values(text: &str, depth: usize) -> String {
                 cursor = value_end;
                 continue;
             }
-        } else if let Some(redacted) = redact_serialized_json_string(&text[cursor..key_end], depth)
-        {
+        }
+        if let Some(redacted) = redact_json_string_token(&text[cursor..key_end], depth) {
             let output = out.get_or_insert_with(|| String::with_capacity(text.len()));
             output.push_str(&text[copied_until..cursor]);
             output.push_str(&redacted);
@@ -174,8 +179,8 @@ fn redact_json_secret_values(text: &str, depth: usize) -> String {
     }
 }
 
-fn redact_serialized_json_string(token: &str, depth: usize) -> Option<String> {
-    if !token.contains('\\') || !serialized_string_may_contain_secret(token) {
+fn redact_json_string_token(token: &str, depth: usize) -> Option<String> {
+    if !serialized_string_may_contain_secret(token) {
         return None;
     }
     let Ok(decoded) = serde_json::from_str::<String>(token) else {
@@ -185,13 +190,17 @@ fn redact_serialized_json_string(token: &str, depth: usize) -> Option<String> {
         return serialized_string_may_contain_secret(&decoded)
             .then(|| "\"[redacted]\"".to_string());
     }
-    let redacted = redact_secrets_with_depth(&decoded, depth + 1);
+    let redacted = redact_json_string_content(&decoded, depth + 1);
     if redacted == decoded {
         return None;
     }
     serde_json::to_string(&redacted)
         .ok()
         .or_else(|| Some("\"[redacted]\"".to_string()))
+}
+
+fn is_management_secret_key(key: &str) -> bool {
+    matches!(key, "x-admin-control" | "control_token" | "x-api-key")
 }
 
 fn serialized_string_may_contain_secret(text: &str) -> bool {
@@ -286,21 +295,26 @@ fn json_container_end(bytes: &[u8], start: usize, close: u8) -> usize {
     bytes.len()
 }
 
-fn redact_inline_secrets(text: &str) -> String {
+fn redact_inline_secrets_mode(text: &str, in_json_string: bool) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     while cursor < bytes.len() {
-        if let Some((value_start, value_end)) = secret_key_value(bytes, cursor) {
-            out.push_str(&text[cursor..value_start]);
+        if let Some(secret) = secret_key_match(bytes, cursor, in_json_string) {
+            out.push_str(&text[cursor..secret.value_start]);
             out.push_str("[redacted]");
-            cursor = value_end;
+            cursor = secret.value_end;
             continue;
         }
         if starts_with_ignore_case(bytes, cursor, b"bearer") && is_word_boundary(bytes, cursor, 6) {
             out.push_str(&text[cursor..cursor + 6]);
             let value_start = skip_spaces(bytes, cursor + 6);
             out.push_str(&text[cursor + 6..value_start]);
+            if text[value_start..].starts_with("[redacted]") {
+                out.push_str("[redacted]");
+                cursor = value_start + "[redacted]".len();
+                continue;
+            }
             let value_end = authorization_scheme_value_end(bytes, cursor);
             if value_end > value_start {
                 out.push_str("[redacted]");
@@ -310,8 +324,14 @@ fn redact_inline_secrets(text: &str) -> String {
         }
         if starts_with_ignore_case(bytes, cursor, b"sk-") && is_prefix_boundary(bytes, cursor) {
             out.push_str(&text[cursor..cursor + 3]);
-            let value_end = value_end(bytes, cursor + 3);
-            if value_end > cursor + 3 {
+            let value_start = cursor + 3;
+            if text[value_start..].starts_with("[redacted]") {
+                out.push_str("[redacted]");
+                cursor = value_start + "[redacted]".len();
+                continue;
+            }
+            let value_end = value_end(bytes, value_start);
+            if value_end > value_start {
                 out.push_str("[redacted]");
             }
             cursor = value_end;
@@ -324,7 +344,13 @@ fn redact_inline_secrets(text: &str) -> String {
     out
 }
 
-fn secret_key_value(bytes: &[u8], cursor: usize) -> Option<(usize, usize)> {
+struct InlineSecret {
+    key: &'static str,
+    value_start: usize,
+    value_end: usize,
+}
+
+fn secret_key_match(bytes: &[u8], cursor: usize, in_json_string: bool) -> Option<InlineSecret> {
     for key in SECRET_KEYS {
         let key_bytes = key.as_bytes();
         if !starts_with_ignore_case(bytes, cursor, key_bytes)
@@ -340,10 +366,12 @@ fn secret_key_value(bytes: &[u8], cursor: usize) -> Option<(usize, usize)> {
             continue;
         }
         let value_start = skip_spaces(bytes, separator + 1);
-        let value_end = if value_start < bytes.len()
-            && (bytes[value_start] == b'"' || bytes[value_start] == b'\'')
-        {
+        let value_end = if value_start >= bytes.len() {
+            value_start
+        } else if bytes[value_start] == b'"' || bytes[value_start] == b'\'' {
             quoted_value_end(bytes, value_start)
+        } else if in_json_string {
+            bytes.len()
         } else if bytes
             .get(value_start)
             .is_some_and(|byte| matches!(byte, b'{' | b'['))
@@ -363,7 +391,11 @@ fn secret_key_value(bytes: &[u8], cursor: usize) -> Option<(usize, usize)> {
             value_end(bytes, value_start)
         };
         if value_end > value_start {
-            return Some((value_start, value_end));
+            return Some(InlineSecret {
+                key,
+                value_start,
+                value_end,
+            });
         }
     }
     None
@@ -492,45 +524,196 @@ pub fn logs_status(view: &LogsView) -> (String, Tone) {
     }
 }
 
+const DIAGNOSTIC_HIDE_KEYS: &[&str] = &[
+    "account",
+    "username",
+    "user_name",
+    "email",
+    "cookie",
+    "authorization",
+    "password",
+    "passwd",
+    "bearer ",
+    "secret",
+    "token=",
+    "token\"",
+    "api_key",
+    "apikey",
+    "api-key",
+    "sk-",
+    "prompt",
+    "body",
+    "content",
+    "messages",
+    "completion",
+    "payload",
+    "tool_calls",
+    "arguments",
+    "response_text",
+    "request_text",
+    "access_token",
+    "refresh_token",
+];
+
+fn contains_diagnostic_secret(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    DIAGNOSTIC_HIDE_KEYS.iter().any(|key| lower.contains(key))
+}
+
+enum TokenDiagnostic {
+    Safe,
+    Redacted,
+    Unsafe,
+}
+
+fn diagnostic_residual(text: &str) -> Option<String> {
+    let json_residual = diagnostic_json_residual(text, 0)?;
+    diagnostic_inline_residual(&json_residual, false)
+}
+
+fn diagnostic_json_residual(text: &str, depth: usize) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut cursor = 0usize;
+    let mut copied_until = 0usize;
+    let mut out: Option<String> = None;
+    while cursor < bytes.len() {
+        if bytes[cursor] != b'"' {
+            let ch = text[cursor..].chars().next().expect("valid utf-8 boundary");
+            cursor += ch.len_utf8();
+            continue;
+        }
+        let Some(key_end) = json_string_end(bytes, cursor) else {
+            if serialized_string_may_contain_secret(&text[cursor..]) {
+                return None;
+            }
+            break;
+        };
+        let colon = skip_json_whitespace(bytes, key_end);
+        if bytes.get(colon) == Some(&b':') {
+            if let Some(key) = json_secret_key(&text[cursor..key_end]) {
+                let value_start = skip_json_whitespace(bytes, colon + 1);
+                if value_start >= bytes.len() {
+                    break;
+                }
+                let value_end = json_secret_value_end(bytes, value_start, key);
+                if value_end <= value_start {
+                    cursor = key_end;
+                    continue;
+                }
+                if is_management_secret_key(key) {
+                    let output = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                    output.push_str(&text[copied_until..cursor]);
+                    output.push_str("[redacted]");
+                    copied_until = value_end;
+                    cursor = value_end;
+                    continue;
+                }
+                cursor = value_end;
+                continue;
+            }
+        }
+        match diagnostic_json_string_token(&text[cursor..key_end], depth) {
+            TokenDiagnostic::Safe => {}
+            TokenDiagnostic::Redacted => {
+                let output = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                output.push_str(&text[copied_until..cursor]);
+                output.push_str("[redacted]");
+                copied_until = key_end;
+            }
+            TokenDiagnostic::Unsafe => return None,
+        }
+        cursor = key_end;
+    }
+    match out {
+        Some(mut output) => {
+            output.push_str(&text[copied_until..]);
+            Some(output)
+        }
+        None => Some(text.to_string()),
+    }
+}
+
+fn diagnostic_json_string_token(token: &str, depth: usize) -> TokenDiagnostic {
+    if !serialized_string_may_contain_secret(token) {
+        return TokenDiagnostic::Safe;
+    }
+    if depth >= MAX_SERIALIZED_SECRET_DEPTH {
+        return TokenDiagnostic::Unsafe;
+    }
+    let Ok(decoded) = serde_json::from_str::<String>(token) else {
+        return TokenDiagnostic::Unsafe;
+    };
+    let Some(residual) = diagnostic_json_string_content(&decoded, depth + 1) else {
+        return TokenDiagnostic::Unsafe;
+    };
+    if residual == decoded {
+        return TokenDiagnostic::Safe;
+    }
+    if contains_diagnostic_secret(&residual) || residual.contains('@') {
+        return TokenDiagnostic::Unsafe;
+    }
+    TokenDiagnostic::Redacted
+}
+
+fn diagnostic_json_string_content(text: &str, depth: usize) -> Option<String> {
+    let json_residual = diagnostic_json_residual(text, depth)?;
+    diagnostic_inline_residual(&json_residual, true)
+}
+
+fn diagnostic_inline_residual(text: &str, in_json_string: bool) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut cursor = 0usize;
+    let mut copied_until = 0usize;
+    let mut out: Option<String> = None;
+    while cursor < bytes.len() {
+        if let Some(secret) = secret_key_match(bytes, cursor, in_json_string) {
+            if is_management_secret_key(secret.key) && is_management_boundary(bytes, cursor) {
+                let output = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                output.push_str(&text[copied_until..cursor]);
+                output.push_str("[redacted]");
+                copied_until = secret.value_end;
+            }
+            cursor = secret.value_end;
+            continue;
+        }
+        if starts_with_ignore_case(bytes, cursor, b"bearer") && is_word_boundary(bytes, cursor, 6) {
+            let value_start = skip_spaces(bytes, cursor + 6);
+            let value_end = authorization_scheme_value_end(bytes, cursor);
+            cursor = value_end.max(value_start);
+            continue;
+        }
+        if starts_with_ignore_case(bytes, cursor, b"sk-") && is_prefix_boundary(bytes, cursor) {
+            cursor = value_end(bytes, cursor + 3);
+            continue;
+        }
+        let ch = text[cursor..].chars().next().expect("valid utf-8 boundary");
+        cursor += ch.len_utf8();
+    }
+    match out {
+        Some(mut output) => {
+            output.push_str(&text[copied_until..]);
+            Some(output)
+        }
+        None => Some(text.to_string()),
+    }
+}
+
+fn is_management_boundary(bytes: &[u8], cursor: usize) -> bool {
+    cursor == 0 || (!is_word_byte(bytes[cursor - 1]) && bytes[cursor - 1] != b'-')
+}
+
 /// Copy/export cannot carry raw request bodies or authentication data.
 pub fn diagnostic_text(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    for key in [
-        "account",
-        "username",
-        "user_name",
-        "email",
-        "cookie",
-        "authorization",
-        "password",
-        "passwd",
-        "bearer ",
-        "secret",
-        "token=",
-        "token\"",
-        "api_key",
-        "apikey",
-        "api-key",
-        "sk-",
-        "prompt",
-        "body",
-        "content",
-        "messages",
-        "completion",
-        "payload",
-        "tool_calls",
-        "arguments",
-        "response_text",
-        "request_text",
-        "access_token",
-        "refresh_token",
-    ] {
-        if lower.contains(key) {
-            return "[敏感字段已隐藏]".into();
+    match diagnostic_residual(text) {
+        Some(residual) => {
+            if contains_diagnostic_secret(&residual) {
+                return "[敏感字段已隐藏]".into();
+            }
+            if text.contains('@') {
+                return "[账号已隐藏]".into();
+            }
+            sanitize_text(text)
         }
+        None => "[敏感字段已隐藏]".into(),
     }
-    if text.contains('@') {
-        return "[账号已隐藏]".into();
-    }
-    sanitize_text(text)
 }
