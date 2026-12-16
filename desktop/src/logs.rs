@@ -105,6 +105,129 @@ const SECRET_KEYS: &[&str] = &[
 ];
 
 fn redact_secrets(text: &str) -> String {
+    let json_redacted = redact_json_secret_values(text);
+    redact_inline_secrets(&json_redacted)
+}
+
+fn redact_json_secret_values(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut cursor = 0usize;
+    let mut copied_until = 0usize;
+    let mut out: Option<String> = None;
+    while cursor < bytes.len() {
+        if bytes[cursor] != b'"' {
+            let ch = text[cursor..].chars().next().expect("valid utf-8 boundary");
+            cursor += ch.len_utf8();
+            continue;
+        }
+        let Some(key_end) = json_string_end(bytes, cursor) else {
+            break;
+        };
+        let colon = skip_spaces(bytes, key_end);
+        if bytes.get(colon) != Some(&b':') || !json_key_is_secret(&text[cursor..key_end]) {
+            cursor = key_end;
+            continue;
+        }
+        let value_start = skip_spaces(bytes, colon + 1);
+        if value_start >= bytes.len() {
+            break;
+        }
+        let value_end = json_value_end(bytes, value_start);
+        if value_end <= value_start {
+            cursor = key_end;
+            continue;
+        }
+        let output = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        output.push_str(&text[copied_until..value_start]);
+        output.push_str("\"[redacted]\"");
+        copied_until = value_end;
+        cursor = value_end;
+    }
+    match out {
+        Some(mut output) => {
+            output.push_str(&text[copied_until..]);
+            output
+        }
+        None => text.to_string(),
+    }
+}
+
+fn json_key_is_secret(token: &str) -> bool {
+    let raw = token
+        .strip_prefix('"')
+        .and_then(|token| token.strip_suffix('"'))
+        .unwrap_or(token);
+    let decoded = raw
+        .contains('\\')
+        .then(|| serde_json::from_str::<String>(token).ok())
+        .flatten();
+    let key = decoded.as_deref().unwrap_or(raw);
+    SECRET_KEYS
+        .iter()
+        .any(|secret| key.eq_ignore_ascii_case(secret))
+}
+
+fn json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut cursor = start + 1;
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'\\' => {
+                cursor += 1;
+                if cursor < bytes.len() {
+                    cursor += 1;
+                }
+            }
+            b'"' => return Some(cursor + 1),
+            _ => cursor += 1,
+        }
+    }
+    None
+}
+
+fn json_string_end_or_len(bytes: &[u8], start: usize) -> usize {
+    json_string_end(bytes, start).unwrap_or(bytes.len())
+}
+
+fn json_value_end(bytes: &[u8], start: usize) -> usize {
+    match bytes[start] {
+        b'"' => json_string_end_or_len(bytes, start),
+        b'{' => json_container_end(bytes, start, b'}'),
+        b'[' => json_container_end(bytes, start, b']'),
+        _ => value_end(bytes, start),
+    }
+}
+
+fn json_container_end(bytes: &[u8], start: usize, close: u8) -> usize {
+    let mut expected = vec![close];
+    let mut cursor = start + 1;
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'"' => cursor = json_string_end_or_len(bytes, cursor),
+            b'{' => {
+                expected.push(b'}');
+                cursor += 1;
+            }
+            b'[' => {
+                expected.push(b']');
+                cursor += 1;
+            }
+            byte @ (b'}' | b']') if expected.last() == Some(&byte) => {
+                expected.pop();
+                cursor += 1;
+                if expected.is_empty() {
+                    return cursor;
+                }
+            }
+            _ => cursor += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn redact_inline_secrets(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
@@ -158,12 +281,22 @@ fn secret_key_value(bytes: &[u8], cursor: usize) -> Option<(usize, usize)> {
             continue;
         }
         let value_start = skip_spaces(bytes, separator + 1);
-        let value_end = if *key == "authorization" {
-            authorization_value_end(bytes, value_start)
-        } else if value_start < bytes.len()
+        let value_end = if value_start < bytes.len()
             && (bytes[value_start] == b'"' || bytes[value_start] == b'\'')
         {
             quoted_value_end(bytes, value_start)
+        } else if *key == "authorization" {
+            authorization_value_end(bytes, value_start)
+        } else if bytes
+            .get(value_start)
+            .is_some_and(|byte| matches!(byte, b'{' | b'['))
+        {
+            let close = if bytes[value_start] == b'{' {
+                b'}'
+            } else {
+                b']'
+            };
+            json_container_end(bytes, value_start, close)
         } else {
             value_end(bytes, value_start)
         };
@@ -187,10 +320,19 @@ fn authorization_value_end(bytes: &[u8], start: usize) -> usize {
 fn quoted_value_end(bytes: &[u8], start: usize) -> usize {
     let quote = bytes[start];
     let mut end = start + 1;
-    while end < bytes.len() && bytes[end] != quote {
-        end += 1;
+    while end < bytes.len() {
+        if bytes[end] == b'\\' {
+            end += 1;
+            if end < bytes.len() {
+                end += 1;
+            }
+        } else if bytes[end] == quote {
+            return end + 1;
+        } else {
+            end += 1;
+        }
     }
-    end
+    bytes.len()
 }
 
 fn value_end(bytes: &[u8], start: usize) -> usize {

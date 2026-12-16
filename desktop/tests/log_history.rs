@@ -146,6 +146,55 @@ fn the_history_payload_parses_rows_sources_and_the_earlier_cursor() {
 }
 
 #[test]
+fn history_rows_redact_complex_json_without_dropping_safe_fields() {
+    const REQUEST_ID: &str = "f314e7d8c7526367baec95ac155b6406";
+    let line = json!({
+        "time": "2026-11-20T10:00:00+08:00",
+        "level": "warn",
+        "event": "upstream_retry",
+        "request_id": REQUEST_ID,
+        "input_tokens": 123,
+        "output_tokens": 45,
+        "safe": "KEEP-ME",
+        "password": "first\"TEST-QUOTE",
+        "authorization": "first,TEST-COMMA",
+        "secret": {"nested": "TEST-SUB"},
+        "api_key": ["TEST-ARR", "TEST-ARR2"]
+    })
+    .to_string();
+    let payload = json!({
+        "status": "ok",
+        "error": null,
+        "lines": [
+            {
+                "key": "10",
+                "at": 1000,
+                "level": "warn",
+                "source": "chat2api",
+                "text": line,
+                "requestId": REQUEST_ID
+            }
+        ],
+        "sources": ["chat2api"],
+        "earlier": null
+    });
+    let view = parse_history_payload(&payload).expect("history");
+    let row = &view.rows[0];
+    for text in [&row.text, &row.detail] {
+        assert!(!text.contains("TEST-"), "{text}");
+        for safe in [
+            REQUEST_ID,
+            "KEEP-ME",
+            "input_tokens\":123",
+            "output_tokens\":45",
+        ] {
+            assert!(text.contains(safe), "missing {safe}: {text}");
+        }
+        assert!(text.contains("[redacted]"), "{text}");
+    }
+}
+
+#[test]
 fn an_empty_history_page_is_a_legal_empty_state_not_no_more_history() {
     let payload = json!({
         "status": "ok",

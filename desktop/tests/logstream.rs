@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::Path;
 
 use chrono::{Local, TimeZone};
+use serde_json::json;
 use um_desktop::logstream::{
     format_log_time, plan_log_page, read_history, LevelFilter, LiveLog, LogReadError, LogStream,
     LOG_ROW_HEIGHT,
@@ -314,7 +315,10 @@ fn sensitive_values_and_control_characters_are_removed_from_display_text() {
     assert!(!text.contains('\u{1b}'), "raw escape byte leaked in {text}");
     assert!(text.contains("\\u{001b}"), "{text}");
     let detail = &stream.lines()[0].detail;
-    assert!(!detail.contains('\u{1b}'), "raw escape byte leaked in {detail}");
+    assert!(
+        !detail.contains('\u{1b}'),
+        "raw escape byte leaked in {detail}"
+    );
     assert!(detail.contains("\\u{001b}"), "{detail}");
     assert_eq!(
         std::fs::read_to_string(&path).unwrap().trim_end(),
@@ -340,7 +344,11 @@ fn same_day_lines_show_only_the_time_and_cross_day_lines_show_the_date() {
 
     let same_day = format_log_time(Some(local_at(2026, 11, 21, 9, 5, 7)), now);
     assert_eq!(same_day.label, "09:05:07");
-    assert!(same_day.precise.starts_with("2026-11-21 09:05:07"), "{}", same_day.precise);
+    assert!(
+        same_day.precise.starts_with("2026-11-21 09:05:07"),
+        "{}",
+        same_day.precise
+    );
 
     let previous_day = format_log_time(Some(local_at(2026, 11, 20, 23, 59, 59)), now);
     assert_eq!(previous_day.label, "11-20 23:59:59");
@@ -448,7 +456,13 @@ fn paused_follow_keeps_the_same_row_when_the_front_is_trimmed() {
 fn paused_filtered_follow_keeps_the_same_row_when_the_front_is_trimmed() {
     let dir = TempDir::new("logstream-paused-filtered-trim");
     let path = dir.path().join("service.log");
-    for (level, index) in [("info", 1), ("error", 2), ("error", 3), ("error", 4), ("info", 5)] {
+    for (level, index) in [
+        ("info", 1),
+        ("error", 2),
+        ("error", 3),
+        ("error", 4),
+        ("info", 5),
+    ] {
         append(
             &path,
             &format!("{{\"level\":\"{level}\",\"event\":\"line-{index}\"}}\n"),
@@ -489,7 +503,10 @@ fn a_filter_change_rebuilds_only_matching_rows_and_clears_the_new_count() {
     let path = dir.path().join("service.log");
     for index in 1..=10 {
         append(&path, &format!("info-{index}\n"));
-        append(&path, &format!("{{\"level\":\"error\",\"event\":\"error-{index}\"}}\n"));
+        append(
+            &path,
+            &format!("{{\"level\":\"error\",\"event\":\"error-{index}\"}}\n"),
+        );
     }
     let mut stream = LogStream::open(&path).expect("open log");
     let previous: Vec<_> = stream.lines().iter().cloned().collect();
@@ -524,7 +541,9 @@ fn a_recovered_file_backfills_without_duplicating_the_kept_window() {
     append(&path, "a\n");
     let mut stream = LogStream::open(&path).expect("open log");
     std::fs::rename(&path, path.with_extension("log.1")).expect("rotate old log");
-    let error = stream.poll().expect_err("a vanished log has no window to read");
+    let error = stream
+        .poll()
+        .expect_err("a vanished log has no window to read");
     assert_eq!(error, LogReadError::Missing);
     assert_eq!(texts(&stream), vec!["a"]);
 
@@ -604,7 +623,8 @@ fn history_filter_pages_do_not_repeat_matching_lines() {
     let mut seen = HashSet::new();
     let mut pages = 0;
     loop {
-        let page = read_history(&path, before, since, LevelFilter::Error, "").expect("history page");
+        let page =
+            read_history(&path, before, since, LevelFilter::Error, "").expect("history page");
         for line in &page.lines {
             assert_eq!(line.entry.level, "error");
             assert!(
@@ -649,7 +669,11 @@ fn history_excludes_lines_outside_the_period_and_undated_lines() {
     let since = (now - chrono::Duration::days(30)).timestamp_millis();
     let page = read_history(&path, None, since, LevelFilter::All, "").expect("history page");
     assert_eq!(page.lines.len(), 1);
-    assert!(page.lines[0].entry.text.contains("today"), "{}", page.lines[0].entry.text);
+    assert!(
+        page.lines[0].entry.text.contains("today"),
+        "{}",
+        page.lines[0].entry.text
+    );
 }
 
 #[test]
@@ -673,7 +697,10 @@ fn expanded_detail_keeps_the_full_sanitized_text_for_copy() {
     let stream = LogStream::open(&path).expect("open log");
     let line = &stream.lines()[0];
 
-    assert!(line.entry.text.contains("request_summary req-1 chat final=502 tries=3"));
+    assert!(line
+        .entry
+        .text
+        .contains("request_summary req-1 chat final=502 tries=3"));
     assert!(
         line.detail.contains("\"request_id\":\"req-1\""),
         "the expanded text must keep the whole record: {}",
@@ -681,9 +708,56 @@ fn expanded_detail_keeps_the_full_sanitized_text_for_copy() {
     );
     assert!(line.detail.len() > line.entry.text.len());
     for secret in ["abc123", "secret"] {
-        assert!(!line.detail.contains(secret), "{secret} leaked in {}", line.detail);
+        assert!(
+            !line.detail.contains(secret),
+            "{secret} leaked in {}",
+            line.detail
+        );
     }
     assert!(line.detail.contains("[redacted]"), "{}", line.detail);
+}
+
+#[test]
+fn complex_json_values_are_redacted_in_stream_text_and_detail() {
+    const REQUEST_ID: &str = "f314e7d8c7526367baec95ac155b6406";
+
+    let dir = TempDir::new("logstream-json-secrets");
+    let path = dir.path().join("service.log");
+    let raw = json!({
+        "time": "2026-11-20T10:00:00+08:00",
+        "level": "warn",
+        "event": "upstream_retry",
+        "request_id": REQUEST_ID,
+        "input_tokens": 123,
+        "output_tokens": 45,
+        "safe": "KEEP-ME",
+        "password": "first\"TEST-QUOTE",
+        "authorization": "first,TEST-COMMA",
+        "secret": {"nested": "TEST-SUB"},
+        "api_key": ["TEST-ARR", "TEST-ARR2"]
+    })
+    .to_string();
+    append(&path, &format!("{raw}\n"));
+
+    let stream = LogStream::open(&path).expect("open log");
+    let line = &stream.lines()[0];
+    for text in [&line.entry.text, &line.detail] {
+        assert!(!text.contains("TEST-"), "{text}");
+        for safe in [
+            REQUEST_ID,
+            "KEEP-ME",
+            "input_tokens\":123",
+            "output_tokens\":45",
+        ] {
+            assert!(text.contains(safe), "missing {safe}: {text}");
+        }
+        assert!(text.contains("[redacted]"), "{text}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{raw}\n"),
+        "redaction must never rewrite the service log"
+    );
 }
 
 #[cfg(windows)]
