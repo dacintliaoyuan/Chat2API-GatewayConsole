@@ -2167,8 +2167,12 @@ fn forward_stream_with_inner(
                 output: state.output,
             });
         }
+        // Only completed/incomplete events carry normalized usage in the
+        // response payload. Other endings can still have real upstream usage.
+        if !matches!(state.status.as_str(), "ok" | "incomplete") {
+            state.usage = translator.usage;
+        }
         if state.status == "client_disconnected" {
-            state.usage = translator.usage.clone();
             record_stream_usage(
                 context,
                 &state.status,
@@ -3581,8 +3585,10 @@ fn python_json_dumps(value: &Value) -> String {
 mod tests {
     use super::*;
     use crate::chat::stream_test_support::*;
-    use std::io::Write;
-    use std::net::Shutdown;
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener};
+    use std::sync::{mpsc, Arc};
+    use std::thread;
 
     fn test_context<'a, 'dispatch>(
         state: &'a AppState,
@@ -3630,6 +3636,180 @@ mod tests {
                 }
             }
         })
+    }
+
+    fn streaming_test_state(upstream_base_url: &str, ledger: &std::path::Path) -> Arc<AppState> {
+        let mut config = crate::config::GatewayConfig::default();
+        config.upstream_base_url = upstream_base_url.to_string();
+        config.usage_log = Some(ledger.to_path_buf());
+        config.request_total = Duration::from_secs(5);
+        config.first_byte_timeout = Duration::from_secs(2);
+        config.socket_silence_timeout = Duration::from_secs(2);
+        config.max_fast_retries = 0;
+        config.max_slow_retries = 0;
+        config.max_physical_attempts = 1;
+        let proxy = Arc::new(crate::readonly::ProxyState::new(&config).expect("proxy state"));
+        Arc::new(AppState {
+            config: config.clone(),
+            ledger: Arc::clone(&proxy.ledger),
+            event_log: Arc::clone(&proxy.event_log),
+            proxy,
+            gate: None,
+            control_token: None,
+            local_api_key: config.local_api_key.clone(),
+            require_local_api_key: false,
+            reauth: Arc::new(crate::reauth::ReauthenticationService::new(
+                Arc::new(crate::reauth::MissingLoginProvider),
+                crate::reauth::ReauthLimits::from_config(&config),
+            )),
+            login: None,
+            watch: Arc::new(crate::watch::WatchStatus::new()),
+            shutdown_request: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            capture: None,
+            desktop_drain: None,
+        })
+    }
+
+    fn spawn_failure_upstream(
+        first: Vec<u8>,
+        failure: Vec<u8>,
+    ) -> (String, mpsc::Sender<()>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("upstream listener");
+        let addr = listener.local_addr().expect("upstream address");
+        let (release_tx, release_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let (mut upstream, peer) = listener.accept().expect("upstream accept");
+            upstream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("upstream read timeout");
+            let request = crate::http::read_request(&mut upstream, peer.ip())
+                .expect("read the full request")
+                .expect("gateway closed before the request");
+            assert_eq!(request.method, "POST");
+            upstream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                      Connection: close\r\n\r\n",
+                )
+                .expect("write response head");
+            upstream.write_all(&first).expect("write observed usage");
+            upstream.flush().expect("flush observed usage");
+            release_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("release upstream failure");
+            upstream.write_all(&failure).expect("write upstream error");
+            upstream.flush().expect("flush upstream error");
+        });
+        (format!("http://{addr}"), release_tx, handle)
+    }
+
+    #[test]
+    fn failed_response_delivery_settles_observed_upstream_usage() {
+        for via_messages in [false, true] {
+            let tmp = um_test_harness::TempDataDir::new("um-responses-delivery-").unwrap();
+            let ledger = tmp.path().join("usage.jsonl");
+            let first = if via_messages {
+                let mut first = Vec::new();
+                first.extend_from_slice(
+                    b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":7,\"output_tokens\":0}}}\n\n",
+                );
+                first.extend_from_slice(
+                    b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                );
+                first.extend_from_slice(
+                    b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+                );
+                first.extend_from_slice(
+                    b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n",
+                );
+                first
+            } else {
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n"
+                    .to_vec()
+            };
+            let failure = if via_messages {
+                b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded\",\"message\":\"boom\"}}\n\n"
+                    .to_vec()
+            } else {
+                b"data: {\"error\":{\"message\":\"boom\"}}\n\n".to_vec()
+            };
+            let (upstream, release, upstream_handle) = spawn_failure_upstream(first, failure);
+            let state = streaming_test_state(&upstream, &ledger);
+            let (mut stream, mut peer) = loopback_pair();
+            let gateway_writer = stream.try_clone().expect("clone gateway stream");
+            let (done_tx, done_rx) = mpsc::channel();
+            let controller = thread::spawn(move || {
+                peer.set_read_timeout(Some(Duration::from_secs(2)))
+                    .expect("client read timeout");
+                let mut raw = Vec::new();
+                let mut buffer = [0u8; 256];
+                while !raw
+                    .windows(b"response.output_text.delta".len())
+                    .any(|window| window == b"response.output_text.delta")
+                {
+                    let read = peer.read(&mut buffer).expect("read gateway stream");
+                    assert_ne!(read, 0, "gateway closed before observed delta");
+                    raw.extend_from_slice(&buffer[..read]);
+                }
+                gateway_writer
+                    .shutdown(Shutdown::Write)
+                    .expect("force failure frame write error");
+                release.send(()).expect("release upstream failure");
+                done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("wait for gateway settlement");
+                let mut rest = Vec::new();
+                peer.read_to_end(&mut rest).expect("read through EOF");
+                raw.extend_from_slice(&rest);
+                assert!(
+                    !raw.windows(b"response.failed".len())
+                        .any(|window| window == b"response.failed"),
+                    "the failed response frame must not be delivered"
+                );
+            });
+            let request = test_request("/v1/responses");
+            let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+            let context = test_context(&state, &dispatch);
+            let result = forward_stream_with(
+                &context,
+                &mut stream,
+                Map::new(),
+                if via_messages {
+                    "/api/v1/messages"
+                } else {
+                    "/api/chat/completions"
+                },
+                if via_messages {
+                    vec![("Anthropic-Version".to_string(), "2023-06-01".to_string())]
+                } else {
+                    Vec::new()
+                },
+                via_messages,
+            );
+            assert!(matches!(
+                result,
+                ChatResult::Written {
+                    close: true,
+                    failed: true
+                }
+            ));
+            assert!(dispatch.delivery_failed());
+            done_tx.send(()).expect("release client");
+            controller.join().expect("client controller");
+            upstream_handle.join().expect("upstream");
+            let rows: Vec<Value> = std::fs::read_to_string(&ledger)
+                .expect("read usage ledger")
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("valid ledger event"))
+                .collect();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["status"], json!("upstream_stream_error"));
+            assert_eq!(rows[0]["usage_source"], json!("upstream"));
+            assert_eq!(rows[0]["estimated"], json!(false));
+            let (input_tokens, output_tokens) = if via_messages { (7, 2) } else { (11, 7) };
+            assert_eq!(rows[0]["input_tokens"], json!(input_tokens));
+            assert_eq!(rows[0]["output_tokens"], json!(output_tokens));
+        }
     }
 
     #[test]

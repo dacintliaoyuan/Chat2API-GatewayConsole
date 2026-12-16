@@ -14,8 +14,9 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use support::{
-    parse_raw_response, sse_payloads, start_chat_gateway, wait_jsonl, ChatAttempt, ChatChunk,
-    ChatSignal, ChatStub, ClientRequest, StreamingClient, TempDir, SHARE_SECRET,
+    assert_upstream_usage, parse_raw_response, read_jsonl, sse_payloads, start_chat_gateway,
+    wait_jsonl, ChatAttempt, ChatChunk, ChatSignal, ChatStub, ClientRequest, StreamingClient,
+    TempDir, SHARE_SECRET,
 };
 
 fn event(name: &str, payload: Value) -> Vec<u8> {
@@ -561,6 +562,76 @@ fn a_post_commit_error_chunk_yields_a_failed_response() {
     assert_eq!(rows[0]["status"], json!("upstream_stream_error"));
 }
 
+fn tracked_gateway(stub: &ChatStub, temp: &TempDir) -> (support::Gateway, std::path::PathBuf) {
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway = start_chat_gateway(stub, temp, true, |config| {
+        config.usage_log = Some(ledger.clone());
+        config.request_total = Duration::from_secs(5);
+        config.first_byte_timeout = Duration::from_secs(2);
+        config.socket_silence_timeout = Duration::from_secs(2);
+        config.max_fast_retries = 0;
+        config.max_slow_retries = 0;
+        config.max_physical_attempts = 1;
+    });
+    (gateway, ledger)
+}
+
+#[test]
+fn a_post_commit_chat_error_settles_observed_upstream_usage() {
+    let temp = TempDir::new("um-rust-responses-chat-error-usage-");
+    let stub = ChatStub::start();
+    stub.push(ChatAttempt::Sse {
+        chunks: vec![
+            ChatChunk::now(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n"
+                    .to_vec(),
+            ),
+            ChatChunk::now(b"data: {\"error\":{\"message\":\"boom\"}}\n\n".to_vec()),
+        ],
+        hold: Duration::ZERO,
+    });
+    let (gateway, ledger) = tracked_gateway(&stub, &temp);
+    let raw = start_stream(&gateway);
+    let (status, _, body) = parse_raw_response(&raw);
+    assert_eq!(status, 200);
+    let events = event_payloads(&body);
+    assert_eq!(
+        events.last().map(|(name, _)| name.as_str()),
+        Some("response.failed")
+    );
+    let rows = read_jsonl(&ledger);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], json!("upstream_stream_error"));
+    assert_upstream_usage(&rows[0], 11, 7);
+}
+
+#[test]
+fn a_pre_commit_chat_error_settles_observed_upstream_usage() {
+    let temp = TempDir::new("um-rust-responses-chat-precommit-usage-");
+    let stub = ChatStub::start();
+    stub.push(ChatAttempt::Sse {
+        chunks: vec![
+            ChatChunk::now(
+                b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n"
+                    .to_vec(),
+            ),
+            ChatChunk::now(b"data: {\"error\":{\"message\":\"boom\"}}\n\n".to_vec()),
+        ],
+        hold: Duration::ZERO,
+    });
+    let (gateway, ledger) = tracked_gateway(&stub, &temp);
+    let response = support::client_request(gateway.addr, &request()).expect("pre-commit error");
+    assert_eq!(response.status, 502);
+    assert_eq!(
+        response.json()["error"]["detail"]["reason"],
+        json!("upstream_stream_error")
+    );
+    let rows = read_jsonl(&ledger);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], json!("upstream_stream_error"));
+    assert_upstream_usage(&rows[0], 11, 7);
+}
+
 #[test]
 fn an_error_chunk_before_the_200_is_502() {
     let temp = TempDir::new("um-rust-responses-error-chunk-precommit-");
@@ -923,6 +994,73 @@ fn a_post_commit_error_event_yields_a_failed_response() {
         .iter()
         .any(|name| name == "response.completed"));
     assert_eq!(stub.attempts(), 1, "a committed stream is never retried");
+}
+
+#[test]
+fn a_post_commit_messages_error_settles_observed_upstream_usage() {
+    let temp = TempDir::new("um-rust-responses-messages-error-usage-");
+    let stub = ChatStub::start();
+    let mut chunks: Vec<ChatChunk> = anthropic_events()
+        .into_iter()
+        .take(9)
+        .map(ChatChunk::now)
+        .collect();
+    chunks.push(ChatChunk::now(event(
+        "error",
+        json!({"type": "error", "error": {"type": "overloaded", "message": "overloaded"}}),
+    )));
+    stub.push(ChatAttempt::Sse {
+        chunks,
+        hold: Duration::ZERO,
+    });
+    let (gateway, ledger) = tracked_gateway(&stub, &temp);
+    let mut client = StreamingClient::send(gateway.addr, &image_request()).expect("stream request");
+    let raw = client.read_all(Duration::from_secs(5)).expect("read SSE");
+    let (status, _, body) = parse_raw_response(&raw);
+    assert_eq!(status, 200);
+    let events = event_payloads(&body);
+    assert_eq!(
+        events.last().map(|(name, _)| name.as_str()),
+        Some("response.failed")
+    );
+    let rows = read_jsonl(&ledger);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], json!("upstream_stream_error"));
+    assert_upstream_usage(&rows[0], 7, 2);
+}
+
+#[test]
+fn a_pre_commit_messages_error_settles_observed_upstream_usage() {
+    let temp = TempDir::new("um-rust-responses-messages-precommit-usage-");
+    let stub = ChatStub::start();
+    stub.push(ChatAttempt::Sse {
+        chunks: vec![
+            ChatChunk::now(anthropic_events()[0].clone()),
+            ChatChunk::now(event(
+                "message_delta",
+                json!({"type": "message_delta",
+                       "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                       "usage": {"output_tokens": 2}}),
+            )),
+            ChatChunk::now(event(
+                "error",
+                json!({"type": "error", "error": {"type": "overloaded", "message": "overloaded"}}),
+            )),
+        ],
+        hold: Duration::ZERO,
+    });
+    let (gateway, ledger) = tracked_gateway(&stub, &temp);
+    let response =
+        support::client_request(gateway.addr, &image_request()).expect("pre-commit error");
+    assert_eq!(response.status, 502);
+    assert_eq!(
+        response.json()["error"]["detail"]["reason"],
+        json!("upstream_stream_error")
+    );
+    let rows = read_jsonl(&ledger);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], json!("upstream_stream_error"));
+    assert_upstream_usage(&rows[0], 7, 2);
 }
 
 #[test]
