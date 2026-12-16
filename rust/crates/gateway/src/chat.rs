@@ -223,6 +223,13 @@ impl ChatContext<'_, '_> {
     }
 }
 
+fn finish_unwritten_chat_shutdown(context: &ChatContext<'_, '_>) -> Option<ChatResult> {
+    context
+        .dispatch
+        .shutdown_requested()
+        .then(|| context.dispatch.unwritten_chat_shutdown_result())
+}
+
 fn post_chat_attempt(
     context: &ChatContext<'_, '_>,
     body: &Map<String, Value>,
@@ -338,6 +345,9 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
     let mut auth_wait_budget = AuthWaitBudget::new(context.state.config.auth_wait_budget());
     let limits = RetryLimits::from_config(&context.state.config);
     loop {
+        if let Some(result) = finish_unwritten_chat_shutdown(context) {
+            return result;
+        }
         if Instant::now() >= context.deadline {
             return ChatResult::Response(last.deadline_error().response());
         }
@@ -360,12 +370,18 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
             Err(PostError::Admission(result)) => {
                 stats.tries -= 1;
                 stats.physical_attempts -= 1;
+                if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                    return result;
+                }
                 if matches!(result, ChatResult::ClientDisconnected) {
                     return finish_json_client_disconnected(context);
                 }
                 return result;
             }
             Err(PostError::Transport(failure)) => {
+                if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                    return result;
+                }
                 context.state.proxy.observe_business_failure(None);
                 last.record_transport(failure);
                 if let Some(plan) = retry_state.plan(
@@ -380,12 +396,12 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
                             return finish_json_client_disconnected(context);
                         }
                         retry::WaitOutcome::Shutdown => {
-                            return ChatResult::Written {
-                                close: true,
-                                failed: false,
-                            };
+                            return context.dispatch.unwritten_chat_shutdown_result();
                         }
                         retry::WaitOutcome::Deadline => {
+                            if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                                return result;
+                            }
                             return ChatResult::Response(last.deadline_error().response());
                         }
                     }
@@ -406,7 +422,10 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
             continue;
         }
         if status != 200 {
-            match reauth::handle_non_success(
+            if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                return result;
+            }
+            let action = reauth::handle_non_success(
                 context.state,
                 context.dispatch,
                 &mut retry_state,
@@ -416,18 +435,25 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
                 context.deadline,
                 &mut auth_wait_budget,
                 &credential,
-            ) {
+            );
+            if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                return result;
+            }
+            match action {
                 StatusAction::Retry => continue,
                 StatusAction::ClientDisconnected => {
+                    if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                        return result;
+                    }
                     return finish_json_client_disconnected(context);
                 }
                 StatusAction::Shutdown => {
-                    return ChatResult::Written {
-                        close: true,
-                        failed: false,
-                    };
+                    return context.dispatch.unwritten_chat_shutdown_result();
                 }
                 StatusAction::Final { error, .. } => {
+                    if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                        return result;
+                    }
                     return ChatResult::Response(error.response());
                 }
             }
@@ -599,6 +625,9 @@ fn forward_stream_inner(
     let mut compat_retry_used = false;
     let mut upstream_body = context.upstream_body.clone();
     loop {
+        if let Some(result) = finish_unwritten_chat_shutdown(context) {
+            return result;
+        }
         if Instant::now() >= context.deadline {
             return ChatResult::Response(last.deadline_error().response());
         }
@@ -621,12 +650,18 @@ fn forward_stream_inner(
             Err(PostError::Admission(result)) => {
                 stats.tries -= 1;
                 stats.physical_attempts -= 1;
+                if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                    return result;
+                }
                 if matches!(result, ChatResult::ClientDisconnected) {
                     return finish_client_disconnected(context, recorded_final);
                 }
                 return result;
             }
             Err(PostError::Transport(failure)) => {
+                if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                    return result;
+                }
                 context.state.proxy.observe_business_failure(None);
                 last.record_transport(failure);
                 if let Some(plan) = retry_state.plan(
@@ -641,12 +676,12 @@ fn forward_stream_inner(
                             return finish_client_disconnected(context, recorded_final);
                         }
                         retry::WaitOutcome::Shutdown => {
-                            return ChatResult::Written {
-                                close: true,
-                                failed: false,
-                            };
+                            return context.dispatch.unwritten_chat_shutdown_result();
                         }
                         retry::WaitOutcome::Deadline => {
+                            if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                                return result;
+                            }
                             return ChatResult::Response(last.deadline_error().response());
                         }
                     }
@@ -666,7 +701,10 @@ fn forward_stream_inner(
             continue;
         }
         if response.status != 200 {
-            match reauth::handle_non_success(
+            if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                return result;
+            }
+            let action = reauth::handle_non_success(
                 context.state,
                 context.dispatch,
                 &mut retry_state,
@@ -676,18 +714,25 @@ fn forward_stream_inner(
                 context.deadline,
                 &mut auth_wait_budget,
                 &credential,
-            ) {
+            );
+            if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                return result;
+            }
+            match action {
                 StatusAction::Retry => continue,
                 StatusAction::ClientDisconnected => {
+                    if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                        return result;
+                    }
                     return finish_client_disconnected(context, recorded_final);
                 }
                 StatusAction::Shutdown => {
-                    return ChatResult::Written {
-                        close: true,
-                        failed: false,
-                    };
+                    return context.dispatch.unwritten_chat_shutdown_result();
                 }
                 StatusAction::Final { error, .. } => {
+                    if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                        return result;
+                    }
                     return ChatResult::Response(error.response());
                 }
             }
@@ -760,12 +805,12 @@ fn forward_stream_inner(
                         return finish_client_disconnected(context, recorded_final);
                     }
                     retry::WaitOutcome::Shutdown => {
-                        return ChatResult::Written {
-                            close: true,
-                            failed: false,
-                        };
+                        return context.dispatch.unwritten_chat_shutdown_result();
                     }
                     retry::WaitOutcome::Deadline => {
+                        if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                            return result;
+                        }
                         return ChatResult::Response(last.deadline_error().response());
                     }
                 }

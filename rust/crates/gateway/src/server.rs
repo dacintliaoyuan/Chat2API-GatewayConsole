@@ -637,11 +637,15 @@ impl<'a> ModelDispatch<'a> {
                 return Ok(());
             }
             Err(AdmissionError::Cancelled) => {
-                return Err(if self.client_cancelled() {
-                    ChatResult::ClientDisconnected
-                } else {
-                    self.unwritten_chat_shutdown_result()
-                });
+                return Err(
+                    if self.client_cancelled()
+                        && !(is_chat_path(self.request.path()) && self.shutdown_requested())
+                    {
+                        ChatResult::ClientDisconnected
+                    } else {
+                        self.unwritten_chat_shutdown_result()
+                    },
+                );
             }
             Err(AdmissionError::Timeout) => GatewayError::new(
                 503, "UM did not recover before the request deadline", "upstream_recovery_timeout",
@@ -696,7 +700,11 @@ impl<'a> ModelDispatch<'a> {
         }
     }
 
-    fn unwritten_chat_shutdown_result(&self) -> ChatResult {
+    pub(crate) fn shutdown_requested(&self) -> bool {
+        self.state.shutdown_request.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn unwritten_chat_shutdown_result(&self) -> ChatResult {
         self.mark_chat_shutdown_unwritten();
         ChatResult::Written {
             close: true,
@@ -730,23 +738,21 @@ impl<'a> ModelDispatch<'a> {
         delay: Duration,
         deadline: Instant,
     ) -> crate::retry::WaitOutcome {
-        if self.client.is_none() {
-            return if crate::retry::sleep_with_deadline(delay, deadline) {
-                crate::retry::WaitOutcome::Elapsed
-            } else {
-                crate::retry::WaitOutcome::Deadline
-            };
-        }
-        crate::retry::wait_with_deadline(delay, deadline, || {
+        let outcome = crate::retry::wait_with_deadline(delay, deadline, || {
             if self.state.shutdown_request.load(Ordering::SeqCst) {
                 self.mark_chat_shutdown_unwritten();
                 Some(crate::retry::WaitOutcome::Shutdown)
-            } else if self.client_cancelled() {
+            } else if self.client.is_some() && self.client_cancelled() {
                 Some(crate::retry::WaitOutcome::ClientDisconnected)
             } else {
                 None
             }
-        })
+        });
+        if outcome == crate::retry::WaitOutcome::Deadline && self.shutdown_requested() {
+            self.mark_chat_shutdown_unwritten();
+            return crate::retry::WaitOutcome::Shutdown;
+        }
+        outcome
     }
 
     pub(crate) fn upstream_credential(&self) -> crate::readonly::UpstreamCredential {
@@ -758,11 +764,14 @@ impl<'a> ModelDispatch<'a> {
     }
 
     pub(crate) fn authorize_send(&self) -> Result<bool, ChatResult> {
-        if self.trace.is_some() && self.state.shutdown_request.load(Ordering::SeqCst) {
+        if is_chat_path(self.request.path()) && self.shutdown_requested() {
+            return Err(self.unwritten_chat_shutdown_result());
+        }
+        if self.trace.is_some() && self.shutdown_requested() {
             return Err(self.unwritten_chat_shutdown_result());
         }
         if self.attempts.get() > 1 {
-            if self.state.shutdown_request.load(Ordering::SeqCst) {
+            if self.shutdown_requested() {
                 return Err(self.unwritten_chat_shutdown_result());
             }
             if self.client_cancelled() {
@@ -777,11 +786,15 @@ impl<'a> ModelDispatch<'a> {
         }
         let permit = self.permit.borrow();
         if permit.is_some() && self.cancelled() {
-            return Err(if self.client_cancelled() {
-                ChatResult::ClientDisconnected
-            } else {
-                self.unwritten_chat_shutdown_result()
-            });
+            return Err(
+                if self.client_cancelled()
+                    && !(is_chat_path(self.request.path()) && self.shutdown_requested())
+                {
+                    ChatResult::ClientDisconnected
+                } else {
+                    self.unwritten_chat_shutdown_result()
+                },
+            );
         }
         let allowed = recovery.can_send(permit.as_ref());
         self.sent.set(allowed);
@@ -3148,6 +3161,77 @@ mod tests {
         let record = capture_record(&store, owner, &non_chat.request_id);
         assert_eq!(record.state, "complete");
         let _ = std::fs::remove_dir_all(&capture_dir);
+    }
+
+    #[test]
+    fn shutdown_before_non_desktop_chat_first_send_is_unwritten_while_non_chat_is_unchanged() {
+        let state = test_state();
+        assert!(!state.config.desktop_instance);
+        assert!(state.proxy.recovery.is_none());
+        let (mut stream, mut peer) = loopback_pair();
+        let chat = chat_request(true);
+        let dispatch = ModelDispatch::new(&state, &chat, &stream);
+        assert!(dispatch.trace.is_none());
+        state.shutdown_request.store(true, Ordering::SeqCst);
+
+        assert!(matches!(
+            dispatch.authorize_send(),
+            Err(ChatResult::Written {
+                close: true,
+                failed: false
+            })
+        ));
+        let (close, write_ok) = settle_route(
+            &state,
+            chat.path(),
+            &mut stream,
+            &dispatch,
+            RouteOutcome::Written { close: true },
+            None,
+        );
+        assert!(close);
+        assert!(!write_ok, "unwritten Chat shutdown must not count as written");
+        assert_peer_open(&mut peer);
+        drop(dispatch);
+        drop(stream);
+        assert!(read_peer_eof(&mut peer).is_empty());
+
+        let (stream, _peer) = loopback_pair();
+        let mut non_chat = request();
+        non_chat.target = "/v1/messages".to_string();
+        let dispatch = ModelDispatch::new(&state, &non_chat, &stream);
+        assert!(
+            matches!(dispatch.authorize_send(), Ok(true)),
+            "non-chat first send must keep its existing behavior"
+        );
+    }
+
+    #[test]
+    fn wait_retry_observes_shutdown_without_client_and_at_deadline() {
+        let state = test_state();
+        let (stream, _peer) = loopback_pair();
+        let mut request = request();
+        request.method = "GET".to_string();
+        let dispatch = ModelDispatch::new(&state, &request, &stream);
+        assert!(dispatch.client.is_none());
+        state.shutdown_request.store(true, Ordering::SeqCst);
+
+        let started = Instant::now();
+        assert_eq!(
+            dispatch.wait_retry(
+                Duration::from_secs(1),
+                Instant::now() + Duration::from_secs(2)
+            ),
+            crate::retry::WaitOutcome::Shutdown
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(
+            dispatch.wait_retry(
+                Duration::ZERO,
+                Instant::now() - Duration::from_millis(1)
+            ),
+            crate::retry::WaitOutcome::Shutdown
+        );
     }
 
     #[test]
