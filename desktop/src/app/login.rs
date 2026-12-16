@@ -738,7 +738,8 @@ impl ConsoleApp {
         } else {
             name.clone()
         };
-        let height = if self.signed_in && !collapsed {
+        // 登录状态异步返回时，保持上方设置和帮助的点击位置不变。
+        let height = if !collapsed {
             px(44.).max(cx.theme().font_size * 2.65)
         } else {
             px(44.)

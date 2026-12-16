@@ -2,9 +2,9 @@
 
 #[path = "common/account_dialog.rs"]
 mod account_dialog;
+mod common;
 #[path = "common/import_live.rs"]
 mod import_live;
-mod common;
 
 use std::sync::{Arc, Mutex};
 
@@ -575,6 +575,30 @@ fn enlarged_narrow_overview_scrolls_past_the_toolbar_even_with_an_alert(cx: &mut
             window.find("status-refresh-caption").label(),
             Some("自动刷新已关闭")
         );
+    });
+}
+
+#[gpui_kit::test]
+fn authentication_does_not_move_settings_at_large_zoom(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("stable-navigation");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let mut config = svc.config_snapshot();
+    config.settings.zoom = um_desktop::config::Zoom::new(150).unwrap();
+    svc.store_config(&config);
+    let (mut w, app, _) = open_window(cx, svc, size(px(1060.), px(720.)));
+    let prior = w.update(|w, cx| {
+        w.render_frame(cx);
+        w.find("nav-settings").bounds()
+    });
+    let auth =
+        um_desktop::account::AuthStatus::parse(&serde_json::json!({"state":"valid"})).unwrap();
+    app.update(cx, |app, cx| app.handle_auth_notification(&auth, false, cx));
+    w.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("sidebar-account-status").visible());
+        assert_eq!(w.find("nav-settings").bounds(), prior);
     });
 }
 

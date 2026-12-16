@@ -52,6 +52,8 @@ impl RenderOnce for KpiCard {
         let detail = self.card.detail;
         let value = self.card.value;
         let hint = format!("{} · {}\n{}", self.card.label, value, detail);
+        // 保留完整的读数供提示使用，屏幕上按数字和单位分别排版。
+        let (number, unit) = value.split_once(' ').unwrap_or((&value, ""));
         v_flex()
             .id(self.id)
             .test_support()
@@ -66,7 +68,7 @@ impl RenderOnce for KpiCard {
             .when(danger, |card| {
                 card.bg(theme::heat_tint(Tone::Bad, cx.theme()))
             })
-            .px_2()
+            .px_1()
             .py_1()
             .when(!changed && !danger, |card| {
                 card.bg(cx.theme().background.opacity(0.45))
@@ -91,7 +93,84 @@ impl RenderOnce for KpiCard {
                     } else {
                         theme::metric(cx, 18., 16.)
                     })
-                    .child(value),
+                    .flex()
+                    .items_end()
+                    .flex_wrap()
+                    .gap_x(px(3.))
+                    .child(number.to_owned())
+                    .when(!unit.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .font_family(cx.theme().font_family.clone())
+                                .font_medium()
+                                .text_xs()
+                                .pb(px(2.))
+                                .whitespace_nowrap()
+                                .child(unit.to_owned()),
+                        )
+                    }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{DesktopConfig, Zoom};
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{size, AppContext, Context, Render, TestAppContext, VisualTestContext};
+
+    struct Metrics;
+
+    impl Render for Metrics {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            v_flex().children(
+                [
+                    ("short", "82", 124.),
+                    ("count", "9876.54 万", 124.),
+                    ("latency", "864001 ms", 124.),
+                    ("speed", "1234.5 Token/秒", 189.),
+                    ("missing", "—", 124.),
+                ]
+                .map(|(id, value, width)| {
+                    div().w(px(width)).child(KpiCard::new(
+                        id,
+                        MetricCard {
+                            label: "请求总数".into(),
+                            detail: "精确值 98,765,432".into(),
+                            value: value.into(),
+                            detail_tone: 0,
+                        },
+                    ))
+                }),
+            )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn enlarged_metrics_keep_units_with_values_in_a_narrow_window(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let build = |window: &mut Window, cx: &mut Context<Root>| {
+            let mut config = DesktopConfig::default();
+            config.settings.zoom = Zoom::new(150).unwrap();
+            theme::apply_metrics(&config, window, cx);
+            Root::new(cx.new(|_| Metrics), window, cx)
+        };
+        let window = cx.open_window(size(px(540.), px(740.)), build);
+        let mut w = VisualTestContext::from_window(window.into(), cx);
+        w.update(|w, cx| {
+            w.render_frame(cx);
+            let max = w.find("short").bounds().size.height;
+            for id in ["count", "latency", "speed", "missing"] {
+                let cell = w.find(id);
+                assert!(
+                    cell.bounds().size.height <= max,
+                    "{id}: {:?} > {max:?}",
+                    cell.bounds()
+                );
+                assert_eq!(cell.description(), Some("精确值 98,765,432"));
+            }
+        });
     }
 }
