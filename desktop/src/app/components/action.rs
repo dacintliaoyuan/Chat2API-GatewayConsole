@@ -57,6 +57,12 @@ impl gpui_kit::base::Selectable for IconButton {
 }
 
 impl IconButton {
+    fn animates(&self, motion: bool) -> bool {
+        // A page may also disable all actions while its own read is active.
+        // Keep progress visible while the underlying button rejects input.
+        motion && (self.refreshing || !self.disabled)
+    }
+
     pub(crate) fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self.button = self.button.disabled(disabled || self.refreshing);
@@ -82,7 +88,7 @@ impl RenderOnce for IconButton {
         let feedback = window.use_keyed_state(format!("{}-motion", self.id), cx, |_, _| {
             motion::Feedback::default()
         });
-        let animate = !self.disabled && crate::app::theme::motion_enabled(cx);
+        let animate = self.animates(crate::app::theme::motion_enabled(cx));
         let glyph = feedback.update(cx, |state, _| {
             state.icon(self.glyph, self.refreshing, animate, window)
         });
@@ -335,4 +341,23 @@ pub(crate) fn search_input(
                 ),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[gpui_kit::test]
+    fn disabled_busy_refresh_keeps_progress_but_never_enables_hover(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            let busy = refresh_button("busy-refresh", "保留设置", true, cx).disabled(true);
+            assert!(busy.refreshing && busy.disabled);
+            assert!(busy.animates(true));
+            assert!(!busy.animates(false));
+            let idle = refresh_button("idle-refresh", "保留设置", false, cx).disabled(true);
+            assert!(!idle.animates(true));
+        });
+    }
 }
