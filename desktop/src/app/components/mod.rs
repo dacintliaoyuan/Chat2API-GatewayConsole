@@ -13,8 +13,10 @@ pub mod page_header;
 pub(crate) mod picker;
 pub mod probe_panel;
 pub mod section_card;
+pub(crate) mod segmented;
 pub mod status_card;
 pub mod status_dot;
+pub(crate) mod switch;
 pub mod usage_chart;
 
 pub use action::DesktopIcons;
