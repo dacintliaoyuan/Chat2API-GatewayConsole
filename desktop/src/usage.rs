@@ -264,6 +264,7 @@ pub struct RequestSummary {
     pub token_output: String,
     pub request_total: String,
     pub request_failed: String,
+    pub request_failed_count: Option<i64>,
     pub cache_hit_rate: String,
     pub speed: String,
     pub speed_note: String,
@@ -289,6 +290,7 @@ impl Default for RequestSummary {
             token_output: "—".into(),
             request_total: "—".into(),
             request_failed: "—".into(),
+            request_failed_count: None,
             cache_hit_rate: "—".into(),
             speed: "—".into(),
             speed_note: String::new(),
@@ -351,8 +353,7 @@ impl RequestSummary {
             format!("{} Token/秒", self.speed)
         };
         // The failure count is the one metric that reads as bad when it is real.
-        let failures = self.request_failed.trim();
-        let failed = failures != "0" && failures != "—" && !failures.is_empty();
+        let failed = self.request_failed_count.is_some_and(|count| count > 0);
         // The value already carries Token/秒; a note that repeats it would print
         // the unit twice, so only the qualifier stays in the detail line.
         let speed_note = self.speed_note.as_str();
@@ -1675,6 +1676,7 @@ fn request_summary(value: &Value, models: &Value) -> RequestSummary {
         token_output: amount_display(&value["tokens"]["output"]),
         request_total: amount_display(&value["requests"]["recorded"]),
         request_failed: amount_display(&value["requests"]["failed"]),
+        request_failed_count: amount(&value["requests"]["failed"]),
         cache_hit_rate: percent_display(&value["cache"]["hitRate"]),
         speed: float_display(&value["speed"]["value"]),
         speed_note: text(&value["speed"]["coverage"]["note"], ""),

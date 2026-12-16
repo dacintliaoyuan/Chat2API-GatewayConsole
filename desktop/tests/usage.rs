@@ -1015,6 +1015,86 @@ fn request_metric_cards_include_first_token_and_keep_missing_as_a_dash() {
 }
 
 #[test]
+fn partial_ledger_failed_lower_bound_zero_stays_muted() {
+    let tmp = common::TempDir::new("usage-partial-failed-lower-bound");
+    let ledger = tmp.path().join("usage.jsonl");
+    let mut unknown_status = row("2026-11-20T10:00:00+08:00", "ok", 10, 2);
+    unknown_status["status"] = Value::Null;
+    std::fs::write(&ledger, format!("{unknown_status}\n{{broken\n")).unwrap();
+
+    let now = time("2026-11-20T19:00:00+08:00");
+    let page = read_requests(&ledger, Range::Today, None, 0, "", None, now);
+    assert_eq!(page.coverage, Coverage::Partial);
+    assert_eq!(page.summary.request_failed, "≥ 0");
+
+    let cards = page.summary.cards();
+    assert_eq!(cards[1].value, "1");
+    assert_eq!(cards[1].detail, "失败 ≥ 0 · 共 1");
+    assert_eq!(
+        cards[1].detail_tone, 0,
+        "a zero lower bound is not a real failure"
+    );
+
+    let diagnostics = page.summary.diagnostics();
+    assert_eq!(diagnostics[1].value, "≥ 0");
+    assert_eq!(
+        diagnostics[1].detail_tone, 0,
+        "diagnostics must keep the same raw-value tone"
+    );
+}
+
+#[test]
+fn failed_count_tone_uses_raw_numeric_value_and_preserves_display() {
+    let cases = [
+        (None, "—", 0),
+        (Some(0), "0", 0),
+        (Some(0), "约 0", 0),
+        (Some(0), "≥ 0", 0),
+        (Some(1), "1", 2),
+        (Some(3), "约 3", 2),
+        (Some(1), "≥ 1", 2),
+        (Some(12_000), "1.2 万", 2),
+        (Some(120_000_000), "1.2 亿", 2),
+    ];
+    for (raw, display, expected_tone) in cases {
+        let summary = RequestSummary {
+            request_failed: display.into(),
+            request_failed_count: raw,
+            ..RequestSummary::default()
+        };
+        let cards = summary.cards();
+        assert_eq!(cards[1].detail, format!("失败 {display}"));
+        assert_eq!(
+            cards[1].detail_tone, expected_tone,
+            "cards: {display} / {raw:?}"
+        );
+
+        let diagnostics = summary.diagnostics();
+        assert_eq!(diagnostics[1].value, display);
+        assert_eq!(
+            diagnostics[1].detail_tone, expected_tone,
+            "diagnostics: {display} / {raw:?}"
+        );
+    }
+
+    let large = RequestSummary {
+        request_total: "123 万".into(),
+        request_total_exact: Some(1_234_567),
+        request_failed: "1.2 万".into(),
+        request_failed_count: Some(12_000),
+        ..RequestSummary::default()
+    };
+    let cards = large.cards();
+    assert_eq!(cards[1].value, "123 万");
+    assert_eq!(cards[1].detail, "失败 1.2 万 · 共 1,234,567");
+    assert_eq!(cards[1].detail_tone, 2);
+    let diagnostics = large.diagnostics();
+    assert_eq!(diagnostics[1].value, "1.2 万");
+    assert_eq!(diagnostics[1].detail, "失败 1.2 万 · 共 1,234,567");
+    assert_eq!(diagnostics[1].detail_tone, 2);
+}
+
+#[test]
 fn the_output_speed_card_keeps_the_unit_out_of_its_detail_line() {
     let summary = RequestSummary {
         speed: "38.6".into(),
@@ -2959,6 +3039,7 @@ fn request_metric_cards_keep_exact_totals_in_the_detail() {
         token_total_exact: Some(4_300_000_000),
         request_total: "123 万".into(),
         request_failed: "3".into(),
+        request_failed_count: Some(3),
         request_total_exact: Some(1_234_567),
         ..RequestSummary::default()
     };

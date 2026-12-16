@@ -1124,6 +1124,35 @@ fn kpis_mark_failures_in_the_error_tone_and_the_chart_collapses(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn partial_ledger_failed_lower_bound_keeps_kpi_muted(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-page-partial-failed");
+    let data = sources(&dir);
+    let now = noon_ms();
+    let mut unknown_status = ledger_row(&beijing(now, 1), "alpha", "ok", REQUEST_A);
+    unknown_status["status"] = Value::Null;
+    std::fs::create_dir_all(data.ledger.parent().unwrap()).unwrap();
+    std::fs::write(&data.ledger, format!("{unknown_status}\n{{broken\n")).unwrap();
+
+    let (mut window, page, _) = open_page(cx, services(&dir), data);
+    refresh(&mut window, &page);
+    window.update(|window, cx| {
+        let cards = page.read(cx).kpi_cards();
+        assert_eq!(cards[1].label, "失败请求");
+        assert_eq!(cards[1].value, "≥ 0");
+        assert_eq!(cards[1].detail, "失败 ≥ 0 · 共 1");
+        assert_eq!(
+            cards[1].detail_tone, 0,
+            "a zero lower bound must keep the neutral card tone"
+        );
+        assert_eq!(
+            window.find("requests-kpi-failed").description(),
+            Some("失败 ≥ 0 · 共 1")
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn auto_refresh_off_stops_refreshing_and_re_enabling_resumes(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("requests-refresh-off");
