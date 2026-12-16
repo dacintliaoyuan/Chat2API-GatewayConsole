@@ -1565,20 +1565,18 @@ pub(crate) fn write_failed_stream_error_for_test(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod stream_test_support {
     use super::*;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::net::{Shutdown, TcpListener};
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use std::thread;
 
-    fn test_state() -> Arc<AppState> {
+    pub(crate) fn test_state() -> Arc<AppState> {
         let mut config = crate::config::GatewayConfig::default();
         config.upstream_base_url = "http://127.0.0.1:9".to_string();
-        let proxy = Arc::new(
-            crate::readonly::ProxyState::new(&config).expect("proxy state"),
-        );
+        let proxy = Arc::new(crate::readonly::ProxyState::new(&config).expect("proxy state"));
         Arc::new(AppState {
             config: config.clone(),
             ledger: Arc::clone(&proxy.ledger),
@@ -1600,10 +1598,10 @@ mod tests {
         })
     }
 
-    fn test_request() -> Request {
+    pub(crate) fn test_request(path: &str) -> Request {
         Request {
             method: "POST".to_string(),
-            target: "/v1/chat/completions".to_string(),
+            target: path.to_string(),
             headers: crate::http::Headers::default(),
             body: crate::http::BodyRead::Complete(b"{}".to_vec()),
             peer_ip: "127.0.0.1".parse().expect("peer ip"),
@@ -1611,15 +1609,20 @@ mod tests {
         }
     }
 
-    fn loopback_pair() -> (TcpStream, TcpStream) {
+    pub(crate) fn loopback_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let addr = listener.local_addr().expect("listener address");
-        let peer = thread::spawn(move || TcpStream::connect(addr).expect("client stream"));
+        let peer = TcpStream::connect(addr).expect("client stream");
         let (stream, _) = listener.accept().expect("gateway stream");
-        (stream, peer.join().expect("client thread"))
+        (stream, peer)
     }
 
-    fn half_close_peer(stream: &TcpStream, peer: &TcpStream) {
+    pub(crate) fn half_close_with_unread_bytes(stream: &TcpStream, mut peer: &TcpStream) {
+        peer.write_all(b"unread").expect("write unread bytes");
+        half_close_peer(stream, peer);
+    }
+
+    pub(crate) fn half_close_peer(stream: &TcpStream, peer: &TcpStream) {
         peer.shutdown(Shutdown::Write).expect("half-close client");
         let deadline = Instant::now() + Duration::from_secs(1);
         while !crate::http::peer_disconnected_nonblocking_preserving_timeout(stream) {
@@ -1631,7 +1634,7 @@ mod tests {
         }
     }
 
-    fn assert_no_peer_bytes(peer: &mut TcpStream) {
+    pub(crate) fn assert_no_peer_bytes(peer: &mut TcpStream) {
         peer.set_nonblocking(true).expect("nonblocking peer");
         let mut buffer = [0u8; 256];
         match peer.read(&mut buffer) {
@@ -1644,6 +1647,29 @@ mod tests {
             Err(error) => panic!("unexpected peer read error: {error}"),
         }
     }
+
+    pub(crate) fn read_peer_available(peer: &mut TcpStream) -> Vec<u8> {
+        // A single TCP read may contain only the chunk length. Wait for the
+        // end of the event before simulating a disconnect after delivery.
+        peer.set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("peer read timeout");
+        let mut raw = Vec::new();
+        let mut buffer = [0u8; 512];
+        while !raw.windows(2).any(|bytes| bytes == b"\n\n") {
+            let n = peer.read(&mut buffer).expect("read delivered event");
+            assert_ne!(n, 0, "unexpected EOF before the delivered event");
+            raw.extend_from_slice(&buffer[..n]);
+        }
+        raw
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stream_test_support::*;
+    use super::*;
+    use std::io::Read;
+    use std::net::{Shutdown, TcpListener};
 
     fn test_context<'a, 'dispatch>(
         state: &'a AppState,
@@ -1748,7 +1774,7 @@ mod tests {
     fn done_before_blank_separator_is_cancelled_after_client_half_close() {
         let state = test_state();
         let (mut stream, mut peer) = loopback_pair();
-        let request = test_request();
+        let request = test_request("/v1/chat/completions");
         let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
         let context = test_context(&state, &dispatch);
         half_close_peer(&stream, &peer);
@@ -1770,7 +1796,7 @@ mod tests {
     fn normal_content_is_not_written_after_client_half_close() {
         let state = test_state();
         let (mut stream, mut peer) = loopback_pair();
-        let request = test_request();
+        let request = test_request("/v1/chat/completions");
         let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
         let context = test_context(&state, &dispatch);
         half_close_peer(&stream, &peer);
@@ -1795,7 +1821,7 @@ mod tests {
     fn buffered_done_at_upstream_end_is_cancelled_after_client_half_close() {
         let state = test_state();
         let (mut stream, mut peer) = loopback_pair();
-        let request = test_request();
+        let request = test_request("/v1/chat/completions");
         let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
         let context = test_context(&state, &dispatch);
         half_close_peer(&stream, &peer);
@@ -1814,7 +1840,7 @@ mod tests {
     fn upstream_end_without_done_is_cancelled_after_client_half_close() {
         let state = test_state();
         let (mut stream, mut peer) = loopback_pair();
-        let request = test_request();
+        let request = test_request("/v1/chat/completions");
         let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
         let context = test_context(&state, &dispatch);
         half_close_peer(&stream, &peer);
@@ -1830,7 +1856,7 @@ mod tests {
     fn explicit_upstream_error_is_not_masked_by_client_half_close() {
         let state = test_state();
         let (mut stream, mut peer) = loopback_pair();
-        let request = test_request();
+        let request = test_request("/v1/chat/completions");
         let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
         let context = test_context(&state, &dispatch);
         half_close_peer(&stream, &peer);
@@ -1851,7 +1877,7 @@ mod tests {
     fn explicit_upstream_error_is_not_masked_by_shutdown() {
         let state = test_state();
         let (mut stream, _peer) = loopback_pair();
-        let request = test_request();
+        let request = test_request("/v1/chat/completions");
         let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
         let context = test_context(&state, &dispatch);
         state.shutdown_request.store(true, Ordering::SeqCst);
@@ -1875,7 +1901,7 @@ mod tests {
     fn buffered_explicit_upstream_error_is_not_masked_by_shutdown() {
         let state = test_state();
         let (mut stream, _peer) = loopback_pair();
-        let request = test_request();
+        let request = test_request("/v1/chat/completions");
         let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
         let context = test_context(&state, &dispatch);
         state.shutdown_request.store(true, Ordering::SeqCst);
@@ -1896,7 +1922,7 @@ mod tests {
     fn explicit_stream_error_outcome_is_not_overridden_by_shutdown() {
         let state = test_state();
         let (stream, _peer) = loopback_pair();
-        let request = test_request();
+        let request = test_request("/v1/chat/completions");
         let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
         let context = test_context(&state, &dispatch);
         state.shutdown_request.store(true, Ordering::SeqCst);
@@ -1922,7 +1948,7 @@ mod tests {
     fn shutdown_still_precedes_an_unwritten_substantive_event() {
         let state = test_state();
         let (mut stream, mut peer) = loopback_pair();
-        let request = test_request();
+        let request = test_request("/v1/chat/completions");
         let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
         let context = test_context(&state, &dispatch);
         state.shutdown_request.store(true, Ordering::SeqCst);
@@ -1945,7 +1971,7 @@ mod tests {
     fn delivered_done_stays_ok_when_client_closes_after_receiving_it() {
         let state = test_state();
         let (mut stream, mut peer) = loopback_pair();
-        let request = test_request();
+        let request = test_request("/v1/chat/completions");
         let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
         let context = test_context(&state, &dispatch);
         let mut sse = SseState::new();

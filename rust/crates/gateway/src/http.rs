@@ -604,10 +604,16 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
+        // The kernel can round a requested timeout up to its next clock tick.
+        // Compare the restored setting to the value this socket actually accepts.
+        stream
+            .set_read_timeout(Some(Duration::from_millis(654)))
+            .unwrap();
+        let restore_timeout = stream.read_timeout().unwrap().expect("configured timeout");
         stream
             .set_read_timeout(Some(Duration::from_millis(111)))
             .unwrap();
-        let restore_timeout = Duration::from_millis(654);
+        assert_ne!(stream.read_timeout().unwrap(), Some(restore_timeout));
 
         client.write_all(b"unread").unwrap();
         crate::tls::wait_tcp_readable(&stream, Duration::from_secs(1)).unwrap();

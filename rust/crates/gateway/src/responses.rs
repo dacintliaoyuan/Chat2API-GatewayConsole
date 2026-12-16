@@ -2391,32 +2391,22 @@ fn handle_responses_stream_event(
             .get("delta")
             .and_then(Value::as_str)
             .is_some_and(|delta| !delta.is_empty());
-    let event = encode_sse_event(name, payload);
-    if name == "response.failed" {
-        if state.committed {
-            if !peer_disconnected_nonblocking_preserving_timeout(stream) {
-                if write_chunk(stream, &event).is_err() {
-                    state.status = "client_disconnected".to_string();
-                    context.dispatch.capture_write_failed();
-                    return false;
-                }
-                context.dispatch.capture_stream_event(&event);
-                if has_output {
-                    state.output.observe(context.started_at);
-                }
-                state.failure_written = true;
-            }
-            state.terminal |= terminal;
-            return true;
-        }
+    let upstream_error = name == "response.failed";
+    if upstream_error && !state.committed {
         state.failure = Some(ResponsesStreamFailure::from_payload(payload));
         state.terminal = true;
         return false;
     }
     if peer_disconnected_nonblocking_preserving_timeout(stream) {
+        if upstream_error {
+            // Retain the observed error without claiming its frame was sent.
+            state.terminal = true;
+            return true;
+        }
         state.status = "client_disconnected".to_string();
         return false;
     }
+    let event = encode_sse_event(name, payload);
     if state.committed {
         if write_chunk(stream, &event).is_err() {
             state.status = "client_disconnected".to_string();
@@ -2427,6 +2417,7 @@ fn handle_responses_stream_event(
         if has_output {
             state.output.observe(context.started_at);
         }
+        state.failure_written |= upstream_error;
         state.terminal |= terminal;
         return true;
     }
@@ -3564,101 +3555,9 @@ fn python_json_dumps(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
-    use std::net::{Shutdown, TcpListener};
-    use std::sync::Arc;
-    use std::thread;
-
-    fn test_state() -> Arc<AppState> {
-        let mut config = crate::config::GatewayConfig::default();
-        config.upstream_base_url = "http://127.0.0.1:9".to_string();
-        let proxy = Arc::new(
-            crate::readonly::ProxyState::new(&config).expect("proxy state"),
-        );
-        Arc::new(AppState {
-            config: config.clone(),
-            ledger: Arc::clone(&proxy.ledger),
-            event_log: Arc::clone(&proxy.event_log),
-            proxy,
-            gate: None,
-            control_token: None,
-            local_api_key: config.local_api_key.clone(),
-            require_local_api_key: false,
-            reauth: Arc::new(crate::reauth::ReauthenticationService::new(
-                Arc::new(crate::reauth::MissingLoginProvider),
-                crate::reauth::ReauthLimits::from_config(&config),
-            )),
-            login: None,
-            watch: Arc::new(crate::watch::WatchStatus::new()),
-            shutdown_request: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            capture: None,
-            desktop_drain: None,
-        })
-    }
-
-    fn test_request() -> Request {
-        Request {
-            method: "POST".to_string(),
-            target: "/v1/responses".to_string(),
-            headers: crate::http::Headers::default(),
-            body: crate::http::BodyRead::Complete(b"{}".to_vec()),
-            peer_ip: "127.0.0.1".parse().expect("peer ip"),
-            request_id: "request-id".to_string(),
-        }
-    }
-
-    fn loopback_pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
-        let addr = listener.local_addr().expect("listener address");
-        let peer = thread::spawn(move || TcpStream::connect(addr).expect("client stream"));
-        let (stream, _) = listener.accept().expect("gateway stream");
-        (stream, peer.join().expect("client thread"))
-    }
-
-    fn half_close_with_unread_bytes(stream: &TcpStream, peer: &TcpStream) {
-        let mut peer = peer.try_clone().expect("clone peer");
-        peer.write_all(b"unread").expect("write unread bytes");
-        peer.shutdown(Shutdown::Write).expect("half-close client");
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !peer_disconnected_nonblocking_preserving_timeout(stream) {
-            assert!(
-                Instant::now() < deadline,
-                "client half-close was not observed before the deadline"
-            );
-            thread::yield_now();
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    fn assert_no_peer_bytes(peer: &mut TcpStream) {
-        peer.set_nonblocking(true).expect("nonblocking peer");
-        let mut buffer = [0u8; 256];
-        match peer.read(&mut buffer) {
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Ok(0) => panic!("unexpected peer EOF"),
-            Ok(read) => panic!(
-                "unexpected bytes after client cancellation: {}",
-                String::from_utf8_lossy(&buffer[..read])
-            ),
-            Err(error) => panic!("unexpected peer read error: {error}"),
-        }
-    }
-
-    fn read_peer_available(peer: &mut TcpStream) -> Vec<u8> {
-        peer.set_read_timeout(Some(Duration::from_millis(100)))
-            .expect("peer read timeout");
-        let mut raw = Vec::new();
-        let mut buffer = [0u8; 512];
-        match peer.read(&mut buffer) {
-            Ok(0) => {}
-            Ok(read) => raw.extend_from_slice(&buffer[..read]),
-            Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock
-                    || error.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(error) => panic!("unexpected peer read error: {error}"),
-        }
-        raw
-    }
+    use crate::chat::stream_test_support::*;
+    use std::io::Write;
+    use std::net::Shutdown;
 
     fn test_context<'a, 'dispatch>(
         state: &'a AppState,
@@ -3712,7 +3611,7 @@ mod tests {
     fn response_completed_is_not_written_after_unread_half_close() {
         let state = test_state();
         let (mut stream, mut peer) = loopback_pair();
-        let request = test_request();
+        let request = test_request("/v1/responses");
         let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
         let context = test_context(&state, &dispatch);
         half_close_with_unread_bytes(&stream, &peer);
@@ -3735,7 +3634,7 @@ mod tests {
     fn response_completed_before_commit_is_not_committed_after_unread_half_close() {
         let state = test_state();
         let (mut stream, mut peer) = loopback_pair();
-        let request = test_request();
+        let request = test_request("/v1/responses");
         let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
         let context = test_context(&state, &dispatch);
         half_close_with_unread_bytes(&stream, &peer);
@@ -3758,7 +3657,7 @@ mod tests {
     fn response_failed_is_not_written_after_unread_half_close() {
         let state = test_state();
         let (mut stream, mut peer) = loopback_pair();
-        let request = test_request();
+        let request = test_request("/v1/responses");
         let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
         let context = test_context(&state, &dispatch);
         half_close_with_unread_bytes(&stream, &peer);
@@ -3783,7 +3682,7 @@ mod tests {
     fn response_output_delta_is_not_written_after_unread_half_close() {
         let state = test_state();
         let (mut stream, mut peer) = loopback_pair();
-        let request = test_request();
+        let request = test_request("/v1/responses");
         let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
         let context = test_context(&state, &dispatch);
         half_close_with_unread_bytes(&stream, &peer);
@@ -3813,7 +3712,7 @@ mod tests {
     fn delivered_response_completed_stays_ok_when_client_closes_after_receiving_it() {
         let state = test_state();
         let (mut stream, mut peer) = loopback_pair();
-        let request = test_request();
+        let request = test_request("/v1/responses");
         let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
         let context = test_context(&state, &dispatch);
         let mut responses = ResponsesStreamState::new(Vec::new());
@@ -3844,7 +3743,7 @@ mod tests {
     fn delivered_response_failed_stays_upstream_error_when_client_closes_after_receiving_it() {
         let state = test_state();
         let (mut stream, mut peer) = loopback_pair();
-        let request = test_request();
+        let request = test_request("/v1/responses");
         let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
         let context = test_context(&state, &dispatch);
         let mut responses = ResponsesStreamState::new(Vec::new());
