@@ -121,6 +121,8 @@ jobs:
           pwsh -NoProfile -File tests/console-runtime.Tests.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pwsh -NoProfile -File tests/local-release.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File tests/desktop-tray-menu.Tests.ps1
           exit $LASTEXITCODE
 
   windows-desktop:
