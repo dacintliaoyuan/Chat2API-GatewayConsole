@@ -289,6 +289,78 @@ fn single_quoted_management_values_stay_masked_when_copied_from_display() {
 }
 
 #[test]
+fn nested_management_values_keep_their_parent_and_sibling_fields() {
+    for value in [
+        r#"{"a":"TEST-local"}"#,
+        r#"["TEST-local"]"#,
+        "123",
+        "false",
+        "null",
+    ] {
+        for raw in [
+            format!(r#"{{"outer":{{"x-api-key":{value}}},"safe":"KEEP-ME","input_tokens":123}}"#),
+            format!(r#"{{"outer":[[{{"x-api-key":{value}}},"KEEP-ME"]],"input_tokens":123}}"#),
+        ] {
+            let display = sanitize_text(&raw);
+            for text in [
+                display.clone(),
+                diagnostic_text(&raw),
+                diagnostic_text(&display),
+            ] {
+                assert!(!text.contains("TEST-"), "{raw} -> {text}");
+                assert!(text.contains("KEEP-ME"), "{raw} -> {text}");
+                let row: serde_json::Value =
+                    serde_json::from_str(&text).expect("valid redacted JSON");
+                assert_eq!(row["input_tokens"], 123);
+                let key = if row["outer"].is_array() {
+                    &row["outer"][0][0]["x-api-key"]
+                } else {
+                    &row["outer"]["x-api-key"]
+                };
+                assert_eq!(key, "[redacted]", "{raw} -> {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn management_values_in_serialized_logs_hide_attached_tails() {
+    for raw in [
+        r#"{"note":"{\"x-api-key\":\"TEST-local\"}TEST-TAIL","input_tokens":123}"#,
+        r#"{"note":"{\"control_token\":[\"TEST-local\"]} TEST-TAIL","input_tokens":123}"#,
+    ] {
+        let display = sanitize_text(raw);
+        for text in [&display, &diagnostic_text(raw), &diagnostic_text(&display)] {
+            assert!(!text.contains("TEST-"), "{raw} -> {text}");
+            assert!(
+                text.contains("input_tokens") && text.contains("123"),
+                "{raw} -> {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn single_quoted_management_keys_support_unicode_escapes_and_adjacent_text() {
+    for prefix in ["", "中文", "前缀：", "info9"] {
+        for key in ["x-api-key", r"x-api\u002dkey", r"control\u005ftoken"] {
+            let raw = format!(
+                r#"{{{prefix}'{key}':'TEST-local " TEST-tail','safe':'KEEP-ME','input_tokens':123}}"#
+            );
+            let display = sanitize_text(&raw);
+            for text in [&display, &diagnostic_text(&raw), &diagnostic_text(&display)] {
+                assert!(!text.contains("TEST-"), "{raw} -> {text}");
+                assert!(text.contains("KEEP-ME"), "{raw} -> {text}");
+                assert!(
+                    text.contains("input_tokens") && text.contains("123"),
+                    "{raw} -> {text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn isolated_closers_after_quoted_management_keys_do_not_leak_tails() {
     for key in [
         "x-api-key",
