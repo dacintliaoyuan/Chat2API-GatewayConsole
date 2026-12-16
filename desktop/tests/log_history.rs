@@ -89,6 +89,18 @@ fn serve_once(
     std::sync::mpsc::Receiver<String>,
     std::thread::JoinHandle<()>,
 ) {
+    serve_with_length(status, body, body.len())
+}
+
+fn serve_with_length(
+    status: &str,
+    body: &str,
+    length: usize,
+) -> (
+    std::net::SocketAddr,
+    std::sync::mpsc::Receiver<String>,
+    std::thread::JoinHandle<()>,
+) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc::channel;
@@ -137,7 +149,7 @@ fn serve_once(
             .expect("send request");
         let response = format!(
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
+            length
         );
         stream
             .write_all(response.as_bytes())
@@ -242,36 +254,24 @@ fn an_invalid_json_history_error_omits_url_query_and_response_body() {
 }
 
 #[test]
-fn a_refused_history_connection_omits_url_and_query() {
-    use std::net::TcpListener;
-
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve loopback port");
-    let address = listener.local_addr().unwrap();
-    drop(listener);
-    let base = format!("http://{address}");
-    let token = um_desktop::gateway::ControlToken::parse(&"ef".repeat(32)).expect("token");
-    let query = marker_query(
-        "api_key=fixture-refused-source-secret",
-        "fixture-refused-keyword-secret",
-    );
+fn history_body_cut_short_omits_the_query_and_the_response_fragment() {
+    let body = r#"{"secret":"fixture-truncated-response-secret"}"#;
+    let (address, request, server) = serve_with_length("200 OK", body, body.len() + 32);
+    let query = marker_query("api_key=fixture-truncated-source", "fixture-local-keyword");
     let error = HttpHistoryClient::with_timeout(std::time::Duration::from_secs(2))
-        .read_history(&base, &token, &query)
-        .expect_err("refused connection must fail");
-
-    assert!(error.contains("请求失败"), "{error}");
-    assert!(error.contains("连接被拒绝"), "{error}");
-    assert!(!error.contains("HTTP"), "{error}");
-    assert!(!error.contains("JSON"), "{error}");
-    for leaked in [
-        base.as_str(),
-        "127.0.0.1",
-        "/admin/um/logs",
-        "source=",
-        "api_key",
-        "fixture-refused-source-secret",
-        "fixture-refused-keyword-secret",
-    ] {
-        assert!(!error.contains(leaked), "{leaked} leaked in {error}");
+        .read_history(
+            &format!("http://{address}"),
+            &um_desktop::gateway::ControlToken::parse(&"ef".repeat(32)).unwrap(),
+            &query,
+        )
+        .expect_err("an incomplete body must fail even after a valid JSON prefix");
+    server.join().unwrap();
+    let sent = request.recv().unwrap();
+    assert!(sent.contains("source=api_key%3Dfixture-truncated-source"));
+    assert!(!sent.contains("fixture-local-keyword"));
+    assert!(error.contains("响应未完整接收"), "{error}");
+    for marker in ["127.0.0.1", "source=", "fixture-", "无效 JSON"] {
+        assert!(!error.contains(marker), "{error}");
     }
 }
 

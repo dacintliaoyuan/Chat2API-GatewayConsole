@@ -206,21 +206,39 @@ impl HistoryClient for HttpHistoryClient {
             .set("X-Admin-Control", token.expose())
             .call()
             .map_err(history_error)?;
-        response
-            .into_json::<Value>()
-            .map_err(|_| "历史日志请求失败：响应为无效 JSON".to_string())
+        // Keep the I/O cause separate from syntax errors. Neither the
+        // upstream body nor the parser's excerpt belongs in a status label.
+        serde_json::from_reader(response.into_reader()).map_err(|error| {
+            let reason = match error.io_error_kind() {
+                Some(std::io::ErrorKind::TimedOut) => "读取响应超时",
+                Some(_) => "响应未完整接收",
+                None => "响应为无效 JSON",
+            };
+            format!("{HISTORY_REQUEST_FAILED}{reason}")
+        })
     }
 }
 
+const HISTORY_REQUEST_FAILED: &str = "历史日志请求失败：";
+
 fn history_error(error: ureq::Error) -> String {
+    use std::error::Error;
+    use std::io::ErrorKind;
     let reason = match error {
-        ureq::Error::Status(code, _response) => format!("本机网关返回 HTTP {code}"),
-        ureq::Error::Transport(error) => match error.kind() {
-            ureq::ErrorKind::ConnectionFailed => "无法连接本机网关（连接被拒绝）".to_string(),
+        ureq::Error::Status(code, _) => format!("本机网关返回 HTTP {code}"),
+        // ureq groups multiple causes under ConnectionFailed, including
+        // timeouts. Only label a refusal when the OS actually reported one.
+        ureq::Error::Transport(error) => match error
+            .source()
+            .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+            .map(std::io::Error::kind)
+        {
+            Some(ErrorKind::ConnectionRefused) => "无法连接本机网关（连接被拒绝）".to_string(),
+            Some(ErrorKind::TimedOut) => "连接本机网关超时".to_string(),
             _ => "无法连接本机网关".to_string(),
         },
     };
-    format!("历史日志请求失败：{reason}")
+    format!("{HISTORY_REQUEST_FAILED}{reason}")
 }
 
 /// One visible history row. `level` and `source` are already the labels the page
@@ -436,7 +454,11 @@ pub fn history_failure(reason: String, previous: Option<&HistoryView>) -> Histor
         None => (Vec::new(), Vec::new(), None),
     };
     HistoryView {
-        status: format!("历史日志读取失败：{reason}"),
+        status: if reason.starts_with(HISTORY_REQUEST_FAILED) {
+            reason
+        } else {
+            format!("历史日志读取失败：{reason}")
+        },
         tone: Tone::Bad,
         rows,
         sources,
@@ -456,4 +478,69 @@ fn percent_encode(value: &str) -> String {
         }
     }
     encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    // Intercept the real request before any socket is opened. Dropping a
+    // temporary listener and reconnecting would race other local programs.
+    fn history_transport_error(kind: ErrorKind) -> (String, String) {
+        let base = "http://127.0.0.1:0".to_owned();
+        let token = ControlToken::parse(&"ef".repeat(32)).expect("token");
+        let query = HistoryQuery {
+            range: HistoryRange::All,
+            levels: LevelSelection::default(),
+            source: "api_key=fixture-refused-source-secret".into(),
+            keyword: "fixture-refused-keyword-secret".into(),
+            cursor: None,
+            limit: 100,
+        };
+        let agent = ureq::AgentBuilder::new()
+            .middleware(move |req: ureq::Request, _: ureq::MiddlewareNext<'_>| {
+                assert!(req
+                    .url()
+                    .contains("source=api_key%3Dfixture-refused-source-secret"));
+                assert!(!req.url().contains("fixture-refused-keyword-secret"));
+                Err(Error::new(kind, req.url().to_owned()).into())
+            })
+            .build();
+        let error = HttpHistoryClient { agent }
+            .read_history(&base, &token, &query)
+            .expect_err("transport error must fail");
+        (base, error)
+    }
+
+    #[test]
+    fn a_refused_history_connection_omits_url_and_query() {
+        let (base, error) = history_transport_error(ErrorKind::ConnectionRefused);
+        assert!(error.contains("请求失败"), "{error}");
+        assert!(error.contains("连接被拒绝"), "{error}");
+        assert!(!error.contains("HTTP"), "{error}");
+        assert!(!error.contains("JSON"), "{error}");
+        for leaked in [
+            base.as_str(),
+            "127.0.0.1",
+            "/admin/um/logs",
+            "source=",
+            "api_key",
+            "fixture-refused-source-secret",
+            "fixture-refused-keyword-secret",
+        ] {
+            assert!(!error.contains(leaked), "{leaked} leaked in {error}");
+        }
+    }
+
+    #[test]
+    fn a_history_timeout_is_not_reported_as_a_refusal_or_invalid_json() {
+        let (_, error) = history_transport_error(ErrorKind::TimedOut);
+        assert!(error.contains("超时"), "{error}");
+        for private in ["连接被拒绝", "JSON", "127.0.0.1", "fixture-refused"] {
+            assert!(!error.contains(private), "{error}");
+        }
+        let status = history_failure(error.clone(), None).status;
+        assert_eq!(status, error);
+    }
 }
