@@ -44,6 +44,14 @@ impl KpiCard {
     }
 }
 
+fn reading_parts(value: &str) -> (&str, &str) {
+    // A leading estimate or lower-bound marker belongs to the number.
+    match value.rsplit_once(' ') {
+        Some((number, unit @ ("ms" | "Token/秒" | "万" | "亿"))) => (number, unit),
+        _ => (value, ""),
+    }
+}
+
 impl RenderOnce for KpiCard {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let changed = theme::highlight(self.id.clone(), &self.card.value, _window, cx);
@@ -53,7 +61,7 @@ impl RenderOnce for KpiCard {
         let value = self.card.value;
         let hint = format!("{} · {}\n{}", self.card.label, value, detail);
         // 保留完整的读数供提示使用，屏幕上按数字和单位分别排版。
-        let (number, unit) = value.split_once(' ').unwrap_or((&value, ""));
+        let (number, unit) = reading_parts(&value);
         v_flex()
             .id(self.id)
             .test_support()
@@ -121,6 +129,21 @@ mod tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{size, AppContext, Context, Render, TestAppContext, VisualTestContext};
 
+    #[test]
+    fn only_a_trailing_unit_leaves_the_number_and_its_qualifier() {
+        for (input, number, unit) in [
+            ("约 1,234", "约 1,234", ""),
+            ("≥ 1 万", "≥ 1", "万"),
+            ("约 2.1 亿", "约 2.1", "亿"),
+            ("≥ 36.2 Token/秒", "≥ 36.2", "Token/秒"),
+            ("1,234 ms", "1,234", "ms"),
+            ("0", "0", ""),
+            ("—", "—", ""),
+        ] {
+            assert_eq!(reading_parts(input), (number, unit));
+        }
+    }
+
     struct Metrics;
 
     impl Render for Metrics {
@@ -131,6 +154,8 @@ mod tests {
                     ("count", "9876.54 万", 124.),
                     ("latency", "864001 ms", 124.),
                     ("speed", "1234.5 Token/秒", 189.),
+                    ("estimate", "约 1,234", 124.),
+                    ("partial", "≥ 1 万", 124.),
                     ("missing", "—", 124.),
                 ]
                 .map(|(id, value, width)| {
@@ -162,7 +187,9 @@ mod tests {
         w.update(|w, cx| {
             w.render_frame(cx);
             let max = w.find("short").bounds().size.height;
-            for id in ["count", "latency", "speed", "missing"] {
+            for id in [
+                "count", "latency", "speed", "estimate", "partial", "missing",
+            ] {
                 let cell = w.find(id);
                 assert!(
                     cell.bounds().size.height <= max,
