@@ -2134,6 +2134,120 @@ fn maintenance_records_from_before_a_same_port_restart_keep_the_newer_state(
     assert_eq!(requests[1].0, "http://127.0.0.1:7999");
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Replacement {
+    SwitchPort,
+    RestartDuringVerify,
+    RestartDuringLogin,
+}
+
+struct ReplacedDuringVerification {
+    services: Arc<Services>,
+    replacement: Replacement,
+    login_attempts: AtomicUsize,
+}
+
+impl AuthAdmin for ReplacedDuringVerification {
+    fn read_status(&self, _: &str, _: &ControlToken) -> Result<AuthStatus, String> {
+        Err("模拟状态不可用".into())
+    }
+
+    fn verify(&self, base: &str, _: &ControlToken) -> Result<VerifyReport, String> {
+        if self.replacement == Replacement::RestartDuringVerify {
+            bump_status_revision(base);
+        } else if self.replacement == Replacement::SwitchPort {
+            let mut gateway = self.services.gateway.lock().expect("gateway");
+            gateway.port = 7998;
+            gateway.base_url = self.services.paths.base_url(7998);
+        }
+        VerifyReport::parse(&json!({"verify": "needs_login", "checked_epoch": 1}))
+    }
+
+    fn start_visible_login(&self, base: &str, _: &ControlToken) -> Result<AuthStatus, String> {
+        self.login_attempts.fetch_add(1, Ordering::SeqCst);
+        if self.replacement == Replacement::RestartDuringLogin {
+            bump_status_revision(base);
+        }
+        Err("原实例登录未完成".into())
+    }
+}
+
+fn maintenance_across_replacement(
+    cx: &mut TestAppContext,
+    replacement: Replacement,
+    action: &'static str,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-verification-replacement");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    let auth = Arc::new(ReplacedDuringVerification {
+        services: Arc::clone(&services),
+        replacement,
+        login_attempts: AtomicUsize::new(0),
+    });
+    let mut sources = sources(Ok(health(
+        json!({"state": "valid"}),
+        json!({"state": "idle"}),
+        json!({"rounds": 0}),
+    )));
+    sources.auth = auth.clone();
+    let (mut window, page) = open_page_with_records(
+        cx,
+        services,
+        sources,
+        Arc::new(ScriptedRecordsReader::new(Vec::new())),
+    );
+    read(cx, &page);
+    render(&mut window);
+    click(&mut window, "overview-maintenance-toggle-button");
+    render(&mut window);
+    click(&mut window, action);
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        auth.login_attempts.load(Ordering::SeqCst),
+        usize::from(replacement == Replacement::RestartDuringLogin)
+    );
+    let status = label(&mut window, "overview-maintenance-result").unwrap_or_default();
+    assert!(
+        status.contains("网关") && status.contains("已变化"),
+        "{status}"
+    );
+    assert!(
+        !status.contains("已完成") && !status.contains("正在执行"),
+        "{status}"
+    );
+}
+
+#[gpui_kit::test]
+fn maintenance_verify_drops_result_after_port_change(cx: &mut TestAppContext) {
+    maintenance_across_replacement(
+        cx,
+        Replacement::SwitchPort,
+        "overview-maintenance-action-0-button",
+    );
+}
+
+#[gpui_kit::test]
+fn maintenance_login_never_acts_on_verification_from_replaced_instance(cx: &mut TestAppContext) {
+    maintenance_across_replacement(
+        cx,
+        Replacement::RestartDuringVerify,
+        "overview-maintenance-action-1-button",
+    );
+}
+
+#[gpui_kit::test]
+fn maintenance_login_discards_result_from_replaced_instance(cx: &mut TestAppContext) {
+    maintenance_across_replacement(
+        cx,
+        Replacement::RestartDuringLogin,
+        "overview-maintenance-action-1-button",
+    );
+}
+
 #[gpui_kit::test]
 fn mismatched_running_status_never_reads_login_rounds_or_runs_maintenance_login(
     cx: &mut TestAppContext,

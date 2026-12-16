@@ -8,6 +8,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
-use crate::account::{AuthAdmin, HttpAuthAdmin, LoadOutcome};
+use crate::account::{AuthAdmin, AuthStatus, HttpAuthAdmin, LoadOutcome, VerifyReport};
 use crate::app::components::{
     access_modal::{AccessModal, HttpConnectivityProbe},
     copy_button::CopyButton,
@@ -41,6 +42,7 @@ use crate::app::components::{
 use crate::app::services::Services;
 use crate::app::RequestPreset;
 use crate::config::{RequestResult, TimeRange};
+use crate::gateway::ControlToken;
 use crate::gateway::{GatewayState, StopReason};
 use crate::maintenance::{action_result, read_records, Action, MenuState, RecordsView};
 use crate::overview::{
@@ -158,6 +160,13 @@ struct ReadSnapshot {
 }
 
 impl ReadSnapshot {
+    fn same_instance(&self, services: &Services) -> bool {
+        self.base_url == services.base_url()
+            && self.gateway_status.confirms_running_at(&self.base_url)
+            && *services.gateway.lock().unwrap_or_else(|p| p.into_inner()) == self.gateway_status
+            && self.status_revision == crate::gateway::status_revision(&self.base_url)
+    }
+
     fn current(services: &Services) -> Option<Self> {
         for _ in 0..3 {
             let base_url = services.base_url();
@@ -191,6 +200,58 @@ impl ReadSnapshot {
             }
         }
         None
+    }
+}
+
+#[derive(Default)]
+struct MaintenanceStatus {
+    sequence: Arc<AtomicU64>,
+    message: Option<String>,
+}
+
+impl MaintenanceStatus {
+    fn begin(&mut self, action: Action) -> u64 {
+        self.message = Some(format!("{}：正在执行…", action.label()));
+        self.sequence.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    }
+
+    fn finish(&mut self, request: u64, message: String) {
+        if self.sequence.load(Ordering::SeqCst) == request {
+            self.message = Some(message);
+        }
+    }
+}
+
+// 按需登录可能从核验继续到登录或重读状态，每次调用都要确认原实例和操作仍有效。
+struct MaintenanceAuth<'a> {
+    inner: &'a dyn AuthAdmin,
+    current: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl MaintenanceAuth<'_> {
+    fn check(&self) -> Result<(), String> {
+        if (self.current)() {
+            Ok(())
+        } else {
+            Err("本机网关或维护操作已变化".into())
+        }
+    }
+}
+
+impl AuthAdmin for MaintenanceAuth<'_> {
+    fn read_status(&self, base: &str, token: &ControlToken) -> Result<AuthStatus, String> {
+        self.check()?;
+        self.inner.read_status(base, token)
+    }
+
+    fn verify(&self, base: &str, token: &ControlToken) -> Result<VerifyReport, String> {
+        self.check()?;
+        self.inner.verify(base, token)
+    }
+
+    fn start_visible_login(&self, base: &str, token: &ControlToken) -> Result<AuthStatus, String> {
+        self.check()?;
+        self.inner.start_visible_login(base, token)
     }
 }
 
@@ -241,7 +302,7 @@ pub struct OverviewPage {
     maintenance_confirm: Option<i32>,
     copy_diagnostic: Entity<CopyButton>,
     manual_refresh: bool,
-    maintenance_result: Option<String>,
+    maintenance: MaintenanceStatus,
     records_open: bool,
     records: Option<RecordsView>,
     records_reader: Arc<dyn MaintenanceRecordsReader>,
@@ -331,7 +392,7 @@ impl OverviewPage {
                 CopyButton::new("copy-service-diagnostic", "", cx).diagnostic("复制服务诊断信息")
             }),
             manual_refresh: false,
-            maintenance_result: None,
+            maintenance: MaintenanceStatus::default(),
             records_open: false,
             records: None,
             records_reader,
@@ -773,7 +834,7 @@ impl OverviewPage {
                         }
                     }),
             );
-            if let Some(result) = page.maintenance_result.clone() {
+            if let Some(result) = page.maintenance.message.clone() {
                 body = body.child(
                     div()
                         .id("overview-maintenance-result")
@@ -842,64 +903,70 @@ impl OverviewPage {
 
     fn execute_maintenance(&mut self, action: Action, cx: &mut Context<Self>) {
         self.maintenance_confirm = None;
-        self.maintenance_result = Some(format!("{}：正在执行…", action.label()));
+        let request = self.maintenance.begin(action);
+        let sequence = Arc::clone(&self.maintenance.sequence);
         let services = Arc::clone(&self.services);
         let auth = Arc::clone(&self.sources.auth);
-        let base = services.base_url();
+        let original = if matches!(action, Action::Verify | Action::Login) {
+            let Some(snapshot) = ReadSnapshot::current(&services)
+                .filter(|s| s.gateway_status.confirms_running_at(&s.base_url))
+            else {
+                self.maintenance.finish(
+                    request,
+                    action_result(action, Err("本机网关未确认运行，未发送请求".into())).status,
+                );
+                cx.notify();
+                return;
+            };
+            Some(snapshot)
+        } else {
+            None
+        };
         cx.spawn(async move |this, cx| {
+            let target = original.clone();
             let outcome = cx
                 .background_spawn(async move {
                     match action {
-                        Action::Verify => {
-                            if !confirms_running_at_current(&services, &base) {
-                                return Err("本机网关未确认运行，未发送核验请求".to_string());
-                            }
-                            let token = match services.control_token() {
-                                Ok(token) => token,
-                                Err(error) => return Err(error),
+                        Action::Verify | Action::Login => {
+                            let Some(snapshot) = target else {
+                                return Err("本机网关未确认运行，未发送请求".to_string());
                             };
-                            if !confirms_running_at_current(&services, &base) {
-                                return Err("本机网关未确认运行，未发送核验请求".to_string());
-                            }
-                            auth.verify(&base, &token).map(|report| {
-                                report
-                                    .reason_label()
-                                    .unwrap_or_else(|| "核验完成".to_string())
-                            })
-                        }
-                        Action::Login => {
-                            if !confirms_running_at_current(&services, &base) {
-                                return Err("本机网关未确认运行，未发送登录请求".to_string());
-                            }
-                            let token = match services.control_token() {
-                                Ok(token) => token,
-                                Err(error) => return Err(error),
+                            let base = &snapshot.base_url;
+                            let current = || {
+                                sequence.load(Ordering::SeqCst) == request
+                                    && snapshot.same_instance(&services)
                             };
-                            if !confirms_running_at_current(&services, &base) {
-                                return Err("本机网关未确认运行，未发送登录请求".to_string());
+                            let guarded = MaintenanceAuth {
+                                inner: &*auth,
+                                current: &current,
+                            };
+                            guarded.check()?;
+                            let token = services.control_token()?;
+                            if action == Action::Verify {
+                                return guarded.verify(base, &token).map(|report| {
+                                    report
+                                        .reason_label()
+                                        .unwrap_or_else(|| "核验完成".to_string())
+                                });
                             }
-                            let status = auth.read_status(&base, &token).ok();
-                            if !confirms_running_at_current(&services, &base) {
-                                return Err("本机网关状态已变化，未继续登录请求".to_string());
-                            }
-                            if let Some(current) = status
+                            let status = guarded.read_status(base, &token).ok();
+                            if let Some(active) = status
                                 .as_ref()
                                 .filter(|s| s.state == crate::account::AuthState::LoggingIn)
                             {
-                                Ok(current.label.clone())
+                                return Ok(active.label.clone());
+                            }
+                            let login = crate::account::on_demand_login(
+                                &guarded,
+                                base,
+                                &token,
+                                status.as_ref(),
+                            );
+                            let (message, tone) = crate::account::on_demand_message(&login);
+                            if tone == Tone::Bad {
+                                Err(message)
                             } else {
-                                let outcome = crate::account::on_demand_login(
-                                    &*auth,
-                                    &base,
-                                    &token,
-                                    status.as_ref(),
-                                );
-                                let (message, tone) = crate::account::on_demand_message(&outcome);
-                                if tone == Tone::Bad {
-                                    Err(message)
-                                } else {
-                                    Ok(message)
-                                }
+                                Ok(message)
                             }
                         }
                         Action::Stop | Action::Restart => Err("请使用在途请求保护操作".into()),
@@ -929,7 +996,15 @@ impl OverviewPage {
                 })
                 .await;
             this.update(cx, |page, cx| {
-                page.maintenance_result = Some(action_result(action, outcome).status);
+                let message = if original
+                    .as_ref()
+                    .is_some_and(|s| !s.same_instance(&page.services))
+                {
+                    "本机网关已变化，已忽略上一次操作的结果".to_string()
+                } else {
+                    action_result(action, outcome).status
+                };
+                page.maintenance.finish(request, message);
                 if action == Action::Start {
                     page.refresh_now(cx);
                 }
@@ -1029,15 +1104,6 @@ impl OverviewPage {
     }
 }
 
-fn confirms_running_at_current(services: &Services, base_url: &str) -> bool {
-    services.base_url() == base_url
-        && services
-            .gateway
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .confirms_running_at(base_url)
-}
-
 fn confirms_current_gateway(services: &Services, snapshot: &ReadSnapshot) -> bool {
     snapshot
         .gateway_status
@@ -1116,6 +1182,25 @@ mod tests {
             port: 7999,
             base_url: "http://127.0.0.1:7999".to_string(),
             supervision_log: PathBuf::from("desktop.log"),
+        }
+    }
+
+    #[test]
+    fn old_maintenance_results_keep_newer_pending_success_and_failure() {
+        for newer in [
+            None,
+            Some(Ok("新操作完成".to_string())),
+            Some(Err("新操作失败".to_string())),
+        ] {
+            let mut status = MaintenanceStatus::default();
+            let stale = status.begin(Action::Verify);
+            let latest = status.begin(Action::Login);
+            if let Some(outcome) = newer {
+                status.finish(latest, action_result(Action::Login, outcome).status);
+            }
+            let expected = status.message.clone();
+            status.finish(stale, "旧操作的结果".into());
+            assert_eq!(status.message, expected);
         }
     }
 
