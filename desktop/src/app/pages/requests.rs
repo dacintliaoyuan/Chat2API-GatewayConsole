@@ -354,7 +354,7 @@ fn table_wheel_handoff(
     pointer: Point<Pixels>,
     delta: Point<Pixels>,
 ) -> Option<Point<Pixels>> {
-    if delta.y == px(0.) || delta.x.abs() > delta.y.abs() {
+    if delta.x.abs() >= delta.y.abs() {
         return None;
     }
     if !inner_bounds.contains(&pointer) {
@@ -1343,7 +1343,7 @@ impl RequestsPage {
         section.into_any_element()
     }
 
-    fn table_card(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn table_card(&self, covered: bool, cx: &mut Context<Self>) -> AnyElement {
         let rows = self.sources.nav.rows();
         let status_text = format!("本页 {} 条", rows.len());
         let state_label = match self.query {
@@ -1417,7 +1417,6 @@ impl RequestsPage {
         } else if let Some(table) = &self.table {
             let outer = self.scroll_handle.clone();
             let table_for_canvas = table.clone();
-            let covered = self.detail.is_some();
             card = card.child(
                 div()
                     .id("requests-table")
@@ -1908,6 +1907,19 @@ mod tests {
                 outer,
                 outer_max,
                 inside,
+                point(px(30.), px(-30.)),
+            ),
+            None,
+            "正好斜向时不是竖向为主"
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                at_bottom,
+                inner_max,
+                outer,
+                outer_max,
+                inside,
                 point(px(-80.), px(-20.)),
             ),
             None
@@ -2023,7 +2035,9 @@ impl Render for RequestsPage {
         let narrow = window.viewport_size().width < crate::app::theme::metric(cx, 840., 840.);
         let kpis = self.kpi_row(narrow);
         let analysis = self.analysis_card(narrow, cx);
-        let table = self.table_card(cx);
+        // The rendered drawer owns the wheel until its final frame, including exit.
+        let drawer = self.drawer(window, cx);
+        let table = self.table_card(drawer.is_some(), cx);
         let notice = self.notice.clone();
 
         let body = v_flex()
@@ -2084,7 +2098,7 @@ impl Render for RequestsPage {
                             &self.scroll_handle,
                         )),
                 );
-        if let Some(drawer) = self.drawer(window, cx) {
+        if let Some(drawer) = drawer {
             root = root.child(drawer);
         }
         root

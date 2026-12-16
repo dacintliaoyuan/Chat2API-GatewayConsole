@@ -602,6 +602,31 @@ fn request_table_does_not_hijack_wheel_under_the_detail_drawer(cx: &mut TestAppC
     );
     assert_eq!(table_top(&mut window), outer_top, "遮罩下不能滚动页面");
     assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+
+    click(&mut window, "requests-drawer-close");
+    render(&mut window);
+    assert!(window.update(|w, _| w.find("requests-drawer-leaving").visible()));
+    scroll_at(
+        &mut window,
+        shade,
+        ScrollDelta::Pixels(point(px(0.), px(-40.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        outer_top,
+        "抽屉退场时遮罩仍可见，不能把滚轮转给外层"
+    );
+    assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+
+    window.cx.update(|cx| cx.set_reduce_motion(true));
+    render(&mut window);
+    assert!(window.update(|w, _| w.try_find("requests-drawer-leaving").is_none()));
+    scroll_at(
+        &mut window,
+        shade,
+        ScrollDelta::Pixels(point(px(0.), px(-40.))),
+    );
+    assert!(table_top(&mut window) < outer_top, "退场结束应立即恢复转交");
 }
 
 #[gpui_kit::test]
