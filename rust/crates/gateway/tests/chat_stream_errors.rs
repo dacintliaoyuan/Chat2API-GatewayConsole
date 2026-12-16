@@ -177,6 +177,7 @@ fn a_delivered_post_commit_error_preserves_upstream_usage_and_truncated_capture(
     });
     let capture_dir = temp.path().join("capture");
     let ledger = temp.path().join("usage.jsonl");
+    let service_log = temp.path().join("service.log");
     let gateway =
         start_desktop_capture_gateway(&stub, &temp, capture_dir, ledger.clone(), |config| {
             config.first_byte_timeout = Duration::from_secs(2);
@@ -184,6 +185,7 @@ fn a_delivered_post_commit_error_preserves_upstream_usage_and_truncated_capture(
             config.request_total = Duration::from_secs(5);
             config.max_fast_retries = 0;
             config.max_slow_retries = 0;
+            config.service_log = Some(service_log.clone());
         });
     start_desktop_capture(&gateway, OWNER);
 
@@ -191,7 +193,7 @@ fn a_delivered_post_commit_error_preserves_upstream_usage_and_truncated_capture(
     let raw = client
         .read_all(Duration::from_secs(5))
         .expect("gateway closes after the delivered error event");
-    let (status, _, body) = parse_raw_response(&raw);
+    let (status, headers, body) = parse_raw_response(&raw);
     assert_eq!(status, 200);
     assert!(body.starts_with(&content), "content was forwarded");
     assert_eq!(
@@ -229,6 +231,21 @@ fn a_delivered_post_commit_error_preserves_upstream_usage_and_truncated_capture(
         record.response_body.contains("partial"),
         "the capture keeps the upstream content it observed"
     );
+
+    let request_id = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-request-id"))
+        .map(|(_, value)| value.as_str())
+        .expect("gateway request ID");
+    let summaries = fs::read_to_string(&service_log)
+        .expect("service log")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("JSON service event"))
+        .filter(|row| row["event"] == "request_summary")
+        .collect::<Vec<_>>();
+    assert_eq!(summaries.len(), 1, "exactly one final-failure summary");
+    assert_eq!(summaries[0]["request_id"], request_id);
+    assert_eq!(summaries[0]["final"], "stream_error");
 }
 
 #[test]

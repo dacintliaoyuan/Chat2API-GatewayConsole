@@ -65,22 +65,22 @@ pub(crate) fn peer_disconnected_preserving_timeout(stream: &TcpStream) -> bool {
 /// Test for a confirmed disconnect without waiting or consuming input.
 pub(crate) fn peer_disconnected_nonblocking_preserving_timeout(stream: &TcpStream) -> bool {
     confirmed_peer_disconnect(
-        crate::tls::wait_tcp_readable(stream, Duration::ZERO),
+        crate::tls::poll_tcp_readiness(stream, Duration::ZERO),
         || peer_disconnected_preserving_timeout(stream),
     )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PollReadiness {
-    Ready,
+enum PollReadiness<T> {
+    Ready(T),
     NoData,
     Interrupted,
     Failed,
 }
 
-fn poll_readiness(result: io::Result<()>) -> PollReadiness {
+fn poll_readiness<T>(result: io::Result<T>) -> PollReadiness<T> {
     match result {
-        Ok(()) => PollReadiness::Ready,
+        Ok(readiness) => PollReadiness::Ready(readiness),
         Err(error)
             if matches!(
                 error.kind(),
@@ -95,16 +95,19 @@ fn poll_readiness(result: io::Result<()>) -> PollReadiness {
 }
 
 fn confirmed_peer_disconnect(
-    poll_result: io::Result<()>,
+    poll_result: io::Result<crate::tls::TcpReadiness>,
     bounded_peek: impl FnOnce() -> bool,
 ) -> bool {
     match poll_readiness(poll_result) {
         PollReadiness::NoData => false,
+        PollReadiness::Ready(readiness) if readiness.peer_half_closed => true,
         // A ready event may expire or report a socket fault. An interrupted
         // poll is transient, and other poll failures carry no socket state. None
         // is cancellation evidence, so one existing bounded peek confirms the
         // state without consuming input or waiting long.
-        PollReadiness::Ready | PollReadiness::Interrupted | PollReadiness::Failed => bounded_peek(),
+        PollReadiness::Ready(_) | PollReadiness::Interrupted | PollReadiness::Failed => {
+            bounded_peek()
+        }
     }
 }
 
@@ -502,8 +505,12 @@ mod tests {
             assert!(!peeked, "normal no-data poll results must not peek");
         }
 
-        assert!(confirmed_peer_disconnect(Ok(()), || true));
-        assert!(!confirmed_peer_disconnect(Ok(()), || false));
+        let readiness = |peer_half_closed| crate::tls::TcpReadiness { peer_half_closed };
+        assert!(confirmed_peer_disconnect(Ok(readiness(true)), || panic!(
+            "half-close evidence must confirm without peeking"
+        )));
+        assert!(confirmed_peer_disconnect(Ok(readiness(false)), || true));
+        assert!(!confirmed_peer_disconnect(Ok(readiness(false)), || false));
         assert!(confirmed_peer_disconnect(
             Err(io::Error::from(io::ErrorKind::Interrupted)),
             || true
@@ -559,6 +566,35 @@ mod tests {
         crate::tls::wait_tcp_readable(&stream, Duration::from_secs(1)).unwrap();
         assert!(peer_disconnected_nonblocking_preserving_timeout(&stream));
         assert_eq!(stream.read_timeout().unwrap(), Some(configured));
+    }
+
+    #[test]
+    fn nonblocking_peer_check_detects_half_close_after_unread_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(321)))
+            .unwrap();
+        let configured = stream.read_timeout().unwrap().expect("non-zero timeout");
+
+        client.write_all(b"next").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        crate::tls::wait_tcp_readable(&stream, Duration::from_secs(1)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !peer_disconnected_nonblocking_preserving_timeout(&stream) {
+            assert!(
+                Instant::now() < deadline,
+                "half-close was not observed before the deadline"
+            );
+            thread::yield_now();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(stream.read_timeout().unwrap(), Some(configured));
+
+        let mut bytes = [0u8; 4];
+        stream.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"next");
     }
 
     #[test]

@@ -1455,6 +1455,11 @@ impl StreamingClient {
         self.stream.shutdown(Shutdown::Write)
     }
 
+    pub fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.stream.write_all(bytes)?;
+        self.stream.flush()
+    }
+
     pub fn abort(self) -> std::io::Result<()> {
         set_abortive_close(&self.stream)
     }

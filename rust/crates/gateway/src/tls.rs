@@ -81,8 +81,20 @@ impl UpstreamIo for TlsStream {
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn wait_tcp_readable(stream: &TcpStream, timeout: Duration) -> io::Result<()> {
+    poll_tcp_readiness(stream, timeout).map(|_| ())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TcpReadiness {
+    pub(crate) peer_half_closed: bool,
+}
+
+#[cfg(windows)]
+pub(crate) fn poll_tcp_readiness(
+    stream: &TcpStream,
+    timeout: Duration,
+) -> io::Result<TcpReadiness> {
     use std::os::windows::io::AsRawSocket;
 
     #[repr(C)]
@@ -117,19 +129,29 @@ pub(crate) fn wait_tcp_readable(stream: &TcpStream, timeout: Duration) -> io::Re
     if ready == 0 {
         return Err(io::Error::from(io::ErrorKind::TimedOut));
     }
-    if poll.revents & (POLLRDNORM | POLLERR | POLLHUP | POLLNVAL) == 0 {
+    let readable = poll.revents & POLLRDNORM != 0;
+    let peer_half_closed = poll.revents & POLLHUP != 0;
+    let socket_error = poll.revents & (POLLERR | POLLNVAL) != 0;
+    if !readable && !peer_half_closed && !socket_error {
         return Err(io::Error::from(io::ErrorKind::WouldBlock));
     }
-    Ok(())
+    Ok(TcpReadiness { peer_half_closed })
 }
 
 #[cfg(unix)]
-pub(crate) fn wait_tcp_readable(stream: &TcpStream, timeout: Duration) -> io::Result<()> {
+pub(crate) fn poll_tcp_readiness(
+    stream: &TcpStream,
+    timeout: Duration,
+) -> io::Result<TcpReadiness> {
     use std::os::unix::io::AsRawFd;
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let events = libc::POLLIN | libc::POLLRDHUP;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let events = libc::POLLIN;
     let mut poll = libc::pollfd {
         fd: stream.as_raw_fd(),
-        events: libc::POLLIN,
+        events,
         revents: 0,
     };
     let milliseconds = poll_timeout_milliseconds(timeout);
@@ -142,7 +164,16 @@ pub(crate) fn wait_tcp_readable(stream: &TcpStream, timeout: Duration) -> io::Re
     if ready == 0 {
         return Err(io::Error::from(io::ErrorKind::TimedOut));
     }
-    Ok(())
+    let readable = poll.revents & libc::POLLIN != 0;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let peer_half_closed = poll.revents & (libc::POLLHUP | libc::POLLRDHUP) != 0;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let peer_half_closed = poll.revents & libc::POLLHUP != 0;
+    let socket_error = poll.revents & (libc::POLLERR | libc::POLLNVAL) != 0;
+    if !readable && !peer_half_closed && !socket_error {
+        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+    }
+    Ok(TcpReadiness { peer_half_closed })
 }
 
 fn poll_timeout_milliseconds(timeout: Duration) -> i32 {
@@ -169,10 +200,7 @@ mod tests {
     fn poll_timeout_preserves_zero_and_rounds_positive_submilliseconds() {
         assert_eq!(poll_timeout_milliseconds(Duration::ZERO), 0);
         assert_eq!(poll_timeout_milliseconds(Duration::from_nanos(1)), 1);
-        assert_eq!(
-            poll_timeout_milliseconds(Duration::from_micros(999)),
-            1
-        );
+        assert_eq!(poll_timeout_milliseconds(Duration::from_micros(999)), 1);
         assert_eq!(poll_timeout_milliseconds(Duration::from_millis(17)), 17);
     }
 

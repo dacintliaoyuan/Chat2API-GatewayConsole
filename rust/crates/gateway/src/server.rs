@@ -577,6 +577,7 @@ pub(crate) struct ModelDispatch<'a> {
     permit: std::cell::RefCell<Option<crate::upstream_recovery::Permit<'a>>>,
     attempts: std::cell::Cell<u32>,
     sent: std::cell::Cell<bool>,
+    delivery_failed: std::cell::Cell<bool>,
     waiting: std::cell::Cell<Duration>,
 }
 
@@ -604,6 +605,7 @@ impl<'a> ModelDispatch<'a> {
             permit: std::cell::RefCell::new(None),
             attempts: std::cell::Cell::new(0),
             sent: std::cell::Cell::new(false),
+            delivery_failed: std::cell::Cell::new(false),
             waiting: std::cell::Cell::new(Duration::ZERO),
         }
     }
@@ -678,6 +680,15 @@ impl<'a> ModelDispatch<'a> {
         if let Some(capture) = &self.capture {
             capture.write_failed();
         }
+    }
+
+    pub(crate) fn mark_delivery_failed(&self) {
+        self.delivery_failed.set(true);
+        self.capture_write_failed();
+    }
+
+    pub(crate) fn delivery_failed(&self) -> bool {
+        self.delivery_failed.get()
     }
 
     pub(crate) fn attempt_elapsed(&self, started_at: Instant) -> Duration {
@@ -911,9 +922,14 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAdd
                 (close, written)
             }
             RouteOutcome::Written { close } => {
-                model_dispatch.finish_capture(CaptureState::Complete);
-                shutdown_chat_write = close && is_chat_path(&path);
-                (close, true)
+                let delivery_failed = model_dispatch.delivery_failed();
+                model_dispatch.finish_capture(if delivery_failed {
+                    CaptureState::Interrupted
+                } else {
+                    CaptureState::Complete
+                });
+                shutdown_chat_write = close && is_chat_path(&path) && !delivery_failed;
+                (close, !delivery_failed)
             }
             RouteOutcome::ClientDisconnected => {
                 model_dispatch.finish_capture(CaptureState::Interrupted);
@@ -2398,6 +2414,20 @@ mod tests {
         );
 
         assert!(matches!(dispatch.authorize_send(), Ok(true)));
+    }
+
+    #[test]
+    fn delivery_failure_is_recorded_without_capture() {
+        let state = test_state();
+        let (stream, _peer) = loopback_pair();
+        let request = request();
+        let dispatch = ModelDispatch::new(&state, &request, &stream);
+        assert!(dispatch.capture.is_none());
+        assert!(!dispatch.delivery_failed());
+
+        dispatch.mark_delivery_failed();
+
+        assert!(dispatch.delivery_failed());
     }
 
     #[test]

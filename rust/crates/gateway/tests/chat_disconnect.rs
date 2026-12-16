@@ -366,6 +366,43 @@ fn a_post_commit_disconnect_closes_the_upstream() {
 }
 
 #[test]
+fn a_post_commit_disconnect_with_unread_bytes_closes_the_upstream() {
+    let temp = TempDir::new("um-rust-chat-disconnect-unread-");
+    let stub = ChatStub::start();
+    let content = content_event();
+    stub.push(ChatAttempt::Sse {
+        chunks: vec![ChatChunk::now(content.clone())],
+        hold: Duration::from_secs(10),
+    });
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway = start_stream_gateway(&stub, &temp, ledger.clone(), |config| {
+        config.request_total = Duration::from_secs(5);
+        config.first_byte_timeout = Duration::from_secs(2);
+        config.socket_silence_timeout = Duration::from_secs(10);
+        config.max_fast_retries = 0;
+        config.max_slow_retries = 0;
+    });
+    let mut client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
+    let raw = client
+        .read_until(b"\"content\":\"OK\"", Duration::from_secs(2))
+        .expect("read content");
+    let (status, _, body) = parse_raw_response(&raw);
+    assert_eq!(status, 200);
+    assert!(body.starts_with(&content));
+    client
+        .write_all(b"extra request bytes")
+        .expect("write bytes after the request body");
+    client.shutdown_write().expect("half-close client");
+
+    wait_until(Duration::from_secs(2), || stub.closed());
+    assert_eq!(stub.attempts(), 1, "a disconnect must not retry");
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1, "exactly one ledger row");
+    assert_eq!(rows[0]["status"], json!("client_disconnected"));
+    assert_eq!(rows[0]["protocol"], json!("chat"));
+}
+
+#[test]
 fn a_silent_desktop_disconnect_interrupts_capture_and_wakes_the_reader() {
     const OWNER: &str = "cccccccccccccccccccccccccccccccc";
 

@@ -781,12 +781,11 @@ fn forward_stream_inner(
             );
         }
         let result = if outcome.committed && !outcome.status.is_success() {
-            write_stream_error(
+            write_stream_error_result(
                 stream,
-                outcome.status,
                 &outcome,
                 context.http_request_id,
-                context,
+                || context.dispatch.mark_delivery_failed(),
             )
         } else {
             ChatResult::Written {
@@ -1253,34 +1252,18 @@ fn stream_error_response(outcome: &StreamOutcome, request_id: &str) -> Response 
         .response()
 }
 
-fn write_stream_error(
-    stream: &mut TcpStream,
-    status: StreamStatus,
-    outcome: &StreamOutcome,
-    request_id: &str,
-    context: &ChatContext<'_, '_>,
-) -> ChatResult {
-    write_stream_error_result(stream, status, outcome, request_id, || {
-        context.dispatch.capture_write_failed();
-    })
-}
-
 fn write_stream_error_result(
     stream: &mut TcpStream,
-    status: StreamStatus,
     outcome: &StreamOutcome,
     request_id: &str,
-    on_write_failed: impl FnOnce(),
+    on_delivery_failed: impl FnOnce(),
 ) -> ChatResult {
-    match write_stream_error_event(stream, status, outcome, request_id) {
-        Ok(()) => ChatResult::Written {
-            close: true,
-            failed: true,
-        },
-        Err(_) => {
-            on_write_failed();
-            ChatResult::ClientDisconnected
-        }
+    if write_stream_error_event(stream, outcome.status, outcome, request_id).is_err() {
+        on_delivery_failed();
+    }
+    ChatResult::Written {
+        close: true,
+        failed: true,
     }
 }
 
@@ -1460,25 +1443,32 @@ mod tests {
     }
 
     #[test]
-    fn error_event_write_failure_maps_committed_stream_to_client_disconnect() {
+    fn error_event_write_failure_marks_delivery_but_keeps_business_result() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
         stream.shutdown(Shutdown::Write).unwrap();
 
         let outcome = failed_stream_outcome();
-        let mut capture_write_failed = false;
-        let result =
-            write_stream_error_result(&mut stream, outcome.status, &outcome, "request-id", || {
-                capture_write_failed = true
-            });
+        let mut delivery_failed = false;
+        let result = write_stream_error_result(
+            &mut stream,
+            &outcome,
+            "request-id",
+            || delivery_failed = true,
+        );
         assert!(matches!(
             result,
-            ChatResult::ClientDisconnected
+            ChatResult::Written {
+                close: true,
+                failed: true
+            }
         ));
-        assert!(
-            capture_write_failed,
-            "a failed delivery must interrupt capture"
+        assert!(delivery_failed, "the actual write result must mark delivery");
+        assert_eq!(
+            result.final_failure_status().as_deref(),
+            Some("stream_error"),
+            "transport failure must not overwrite the upstream business failure"
         );
         assert_eq!(
             outcome.status,
@@ -1492,12 +1482,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
-        let status = StreamStatus::UpstreamEofWithoutDone;
         let outcome = failed_stream_outcome();
-        let mut capture_write_failed = false;
-        let result = write_stream_error_result(&mut stream, status, &outcome, "request-id", || {
-            capture_write_failed = true
-        });
+        let mut delivery_failed = false;
+        let result = write_stream_error_result(
+            &mut stream,
+            &outcome,
+            "request-id",
+            || delivery_failed = true,
+        );
         stream.shutdown(Shutdown::Write).unwrap();
         let mut raw = Vec::new();
         client.read_to_end(&mut raw).unwrap();
@@ -1513,6 +1505,15 @@ mod tests {
                 failed: true
             }
         ));
-        assert!(!capture_write_failed);
+        assert!(!delivery_failed, "a delivered error is not a write failure");
+        assert_eq!(
+            result.final_failure_status().as_deref(),
+            Some("stream_error")
+        );
+    }
+
+    #[test]
+    fn ordinary_client_disconnect_has_no_summary_status() {
+        assert_eq!(ChatResult::ClientDisconnected.final_failure_status(), None);
     }
 }
