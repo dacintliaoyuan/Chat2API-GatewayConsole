@@ -1057,30 +1057,24 @@ impl LogsPage {
     }
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
+        let mut tabs = crate::app::components::segmented::Segmented::new("logs-tab-strip");
+        for tab in LogsTab::ALL {
+            let id = format!("logs-tab-{}", tab.key());
+            let label = format!("{}子标签", tab.label());
+            let button = Button::new(id.clone())
+                .label(tab.label())
+                .compact()
+                .accessibility_label(label.clone())
+                .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)));
+            tabs = tabs.item(format!("{id}-control"), label, self.tab == tab, button);
+        }
+        div()
             .id("logs-tabs")
             .test_support()
             .aria_label("运行日志子标签")
-            .flex_wrap()
-            .gap_1()
-            .children(LogsTab::ALL.map(|tab| {
-                let selected = self.tab == tab;
-                let button = Button::new(format!("logs-tab-{}", tab.key()))
-                    .label(tab.label())
-                    .compact()
-                    .accessibility_label(format!("{}子标签", tab.label()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)));
-                let button = if selected {
-                    button.primary()
-                } else {
-                    button.ghost()
-                };
-                control(
-                    format!("logs-tab-{}", tab.key()),
-                    format!("{}子标签", tab.label()),
-                    button,
-                )
-            }))
+            .min_w_0()
+            .max_w_full()
+            .child(tabs)
     }
 
     fn filter_changed(&mut self, cx: &mut Context<Self>) {

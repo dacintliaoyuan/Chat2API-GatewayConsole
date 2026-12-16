@@ -569,6 +569,7 @@ fn login_rounds_load_empty_and_retry_with_reasons(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_three_sub_tabs_switch_and_the_title_has_no_address_chip(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
     let dir = TempDir::new("logs-tabs");
     let services = services(&dir);
     let (mut window, page) = open_logs_window(
@@ -586,6 +587,23 @@ fn the_three_sub_tabs_switch_and_the_title_has_no_address_chip(cx: &mut TestAppC
     assert_eq!(with_page(cx, &page, |page| page.tab()), LogsTab::Live);
     window.update(|window, _cx| {
         assert!(window.find("page-logs-live").visible());
+        let center = window
+            .find("logs-tab-live-control")
+            .bounds()
+            .scale(window.scale_factor())
+            .center();
+        let fills = window
+            .painted_quads()
+            .iter()
+            .filter(|q| q.bounds.contains(&center))
+            .filter_map(|q| q.background.as_solid())
+            .collect::<Vec<_>>();
+        assert!(
+            fills
+                .iter()
+                .any(|p| p.s < 0.001 && p.a > 0.08 && p.a < 0.14),
+            "the selected segment has a neutral background: {fills:?}"
+        );
         assert!(
             window.try_find("logs-address").is_none(),
             "the run-log page must not show the overview address chip"
