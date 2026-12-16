@@ -81,24 +81,47 @@ pub fn nav_indicator_color(theme: &Theme) -> Hsla {
     theme.primary
 }
 
-/// Eight-slot model share palette anchored on the active theme's five chart
-/// slots, with three light/dark-adapted extensions kept in this single module.
-pub fn chart_palette(theme: &Theme) -> [Hsla; 8] {
-    let extra = if theme.is_dark() {
-        [hex(0xa799ee), hex(0x2dd4bf), hex(0xe58a62)]
-    } else {
-        [hex(0x7d6bd1), hex(0x0f8a85), hex(0xc26840)]
+/// The model ordinal is independent of volume rank and legend visibility.
+/// On dark panels, constrain the bright greens and yellows in particular.
+/// The grouped remainder always uses the request chart's violet.
+pub(crate) fn model_color(theme: &Theme, index: Option<usize>) -> Hsla {
+    let Some(index) = index else {
+        return theme.chart_2;
     };
-    [
-        theme.chart_1,
-        theme.chart_2,
-        theme.chart_3,
-        theme.chart_4,
-        theme.chart_5,
-        extra[0],
-        extra[1],
-        extra[2],
-    ]
+    const DARK: [u32; 10] = [
+        0x5280d2, 0x42a581, 0xd67858, 0x9c6acd, 0xd95988, 0x3aa6b2, 0xcb9040, 0x657fd8, 0xc169ad,
+        0x83a64e,
+    ];
+    const HUES: [f32; 10] = [222., 162., 22., 277., 334., 190., 37., 240., 303., 95.];
+    if theme.is_dark() {
+        if index < DARK.len() {
+            return hex(DARK[index]);
+        }
+        // Changing hue at fixed HSL lightness can turn a muted tone into
+        // luminous yellow. Interpolate adjacent, measured swatches instead.
+        const WHEEL: [usize; 10] = [2, 6, 9, 1, 5, 0, 7, 3, 8, 4];
+        let pos = (index as f32 * 0.381966).fract() * WHEEL.len() as f32;
+        let slot = pos.floor() as usize;
+        let tone = |n: usize| gpui_kit::Rgba::from(hex(DARK[WHEEL[n % WHEEL.len()]]));
+        return tone(slot).blend(tone(slot + 1).opacity(pos.fract())).into();
+    }
+    let mut color = {
+        let hue = HUES[index % HUES.len()];
+        gpui_kit::hsla(
+            hue / 360.,
+            0.86,
+            if (40. ..=195.).contains(&hue) {
+                0.34
+            } else {
+                0.49
+            },
+            1.,
+        )
+    };
+    if index >= HUES.len() {
+        color.h = (color.h + (index / HUES.len()) as f32 * 0.381966).fract();
+    }
+    color
 }
 
 /// The saved appearance choices the shell consumes.
@@ -253,7 +276,7 @@ pub fn apply_palette(cx: &mut App) {
 
             // Multi-metric Argus chart series (cobalt, violet, emerald, amber, crimson)
             theme.chart_1 = hex(0x4da3ff);
-            theme.chart_2 = hex(0x9c7cff);
+            theme.chart_2 = hex(0x8e75c5);
             theme.chart_3 = hex(0x34d399);
             theme.chart_4 = hex(0xf59e0b);
             theme.chart_5 = hex(0xf87171);

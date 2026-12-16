@@ -1,17 +1,20 @@
 use super::*;
-use gpui_kit::component::chart::PieChart;
+use crate::app::components::segmented::Segmented;
 
 impl OverviewPage {
     fn reset_scope_view(&mut self, cx: &mut Context<Self>) {
         self.pinned = None;
         self.hovered = None;
         self.hidden_models.clear();
+        self.expand_models = false;
+        self.projection = None;
+        self.spotlight = None;
         self.legend_scroll.set_offset(Default::default());
         self.refresh_at(self.now, cx);
     }
 
     pub(super) fn usage_filters(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut ranges = h_flex().gap_1().flex_wrap();
+        let mut ranges = Segmented::new("usage-ranges");
         for (key, title, range) in [
             ("today", "今天", TimeRange::Today),
             ("yesterday", "昨天", TimeRange::Yesterday),
@@ -28,15 +31,16 @@ impl OverviewPage {
                     page.scope_error = page.services.save_config(&config).err();
                     page.reset_scope_view(cx);
                 }));
-            ranges = ranges.child(if self.range == Range::from_index(range.index()) {
-                button.primary()
-            } else {
-                button.ghost()
-            });
+            ranges = ranges.item(
+                format!("usage-range-cell-{key}"),
+                title,
+                self.range == Range::from_index(range.index()),
+                button,
+            );
         }
-        let mut sources = h_flex().gap_1().flex_wrap();
+        let mut sources = Segmented::new("usage-sources");
         for (scope, key, title) in RequestSource::CHOICES {
-            let btn = Button::new(format!("usage-source-{key}"))
+            let button = Button::new(format!("usage-source-{key}"))
                 .compact()
                 .label(title)
                 .on_click(cx.listener(move |page, _, _, cx| {
@@ -44,11 +48,12 @@ impl OverviewPage {
                     page.source = scope;
                     page.reset_scope_view(cx);
                 }));
-            sources = sources.child(if self.source == scope {
-                btn.primary()
-            } else {
-                btn.ghost()
-            });
+            sources = sources.item(
+                format!("usage-source-cell-{key}"),
+                title,
+                self.source == scope,
+                button,
+            );
         }
         h_flex()
             .w_full()
@@ -57,6 +62,57 @@ impl OverviewPage {
             .justify_between()
             .child(sources)
             .child(ranges)
+            .into_any_element()
+    }
+
+    pub(super) fn chart_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut metrics = Segmented::new("overview-chart-metrics");
+        for (key, metric) in [
+            ("tokens", ChartMetric::Tokens),
+            ("requests", ChartMetric::Requests),
+        ] {
+            let id = format!("overview-chart-metric-{key}");
+            let button = Button::new(format!("{id}-button"))
+                .compact()
+                .label(metric.label())
+                .on_click(cx.listener(move |page, _, _, cx| {
+                    page.metric = metric;
+                    page.spotlight = None;
+                    page.legend_scroll.set_offset(Default::default());
+                    page.projection = None;
+                    if page.pinned.is_some_and(|i| {
+                        !page
+                            .usage
+                            .as_ref()
+                            .and_then(|u| u.buckets.get(i))
+                            .is_some_and(|b| usage_chart::has_sample(b, metric))
+                    }) {
+                        page.pinned = None;
+                    }
+                    cx.notify();
+                }));
+            metrics = metrics.item(id, metric.label(), self.metric == metric, button);
+        }
+        let mut modes = Segmented::new("overview-chart-modes");
+        for (key, mode) in [("line", ChartMode::Line), ("bar", ChartMode::Bar)] {
+            let id = format!("overview-chart-mode-{key}");
+            let button = Button::new(format!("{id}-button"))
+                .compact()
+                .label(mode.label())
+                .on_click(cx.listener(move |page, _, _, cx| {
+                    page.mode = mode;
+                    page.spotlight = None;
+                    cx.notify();
+                }));
+            modes = modes.item(id, mode.label(), self.mode == mode, button);
+        }
+        h_flex()
+            .min_w_0()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .child(metrics)
+            .child(modes)
             .into_any_element()
     }
 
@@ -131,123 +187,278 @@ impl OverviewPage {
             })
             .into_any_element()
     }
-    pub(super) fn model_share(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
-        let colors = crate::app::theme::chart_palette(cx.theme());
-        let row_height = crate::app::theme::metric(cx, 24., 22.);
+    pub(super) fn model_legend(
+        &self,
+        models: &usage_chart::Projection,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if models.series.is_empty() {
+            return div().into_any_element();
+        }
+        let height = crate::app::theme::metric(cx, 44., 39.);
+        let (hover, press) = crate::app::theme::nav_interaction_surfaces(cx.theme(), false);
         let mut legend = v_flex()
             .id("usage-models")
             .test_support()
-            .max_h(row_height * 5.)
-            .pr_3()
+            .track_scroll(&self.legend_scroll)
             .overflow_y_scroll()
-            .track_scroll(&self.legend_scroll);
-        let mut points = Vec::new();
-        let mut other = 0u64;
-        let total = self.scope.shares.iter().map(|(_, n)| *n).sum::<u64>();
-        for (i, (model, n)) in self.scope.shares.iter().enumerate() {
-            let visible = !self.hidden_models.contains(model);
-            let grouped = i >= colors.len();
-            let color = if grouped {
-                cx.theme().muted_foreground
+            .when(models.series.len() > 6, |list| list.pr(px(10.)))
+            .max_h(height * 6. + px(16.))
+            .w_full()
+            .min_w_0()
+            .gap_y(px(2.));
+        let largest = models
+            .series
+            .iter()
+            .filter_map(|line| line.volume())
+            .max()
+            .unwrap_or_default()
+            .max(1);
+        for (i, line) in models.series.iter().enumerate() {
+            let members = line.members.clone();
+            let show = line.hidden;
+            let color = line.color(cx);
+            let value = line.total();
+            let label = if show {
+                format!("显示 {}", line.name)
             } else {
-                colors[i]
+                format!("隐藏 {} · {value}", line.name)
             };
-            if visible {
-                if grouped {
-                    other = other.saturating_add(*n);
-                } else {
-                    points.push((model.clone(), *n as f32, color));
-                }
-            }
-            let label = format!(
-                "{model} · {n} 次 · {:.1}%",
-                *n as f64 * 100. / total.max(1) as f64
-            );
-            let name = model.clone();
-            let caption = label.clone();
+            let ratio =
+                (line.volume().unwrap_or_default().max(0) as f64 / largest as f64).min(1.) as f32;
+            let content = v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .w_full()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(9.))
+                                .rounded(px(2.))
+                                .when(show, |d| d.border_1().border_color(color))
+                                .when(!show, |d| d.bg(color)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .truncate()
+                                .child(line.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .child(if show { "已隐藏".into() } else { value }),
+                        ),
+                )
+                .child(
+                    div().w_full().pl(px(17.)).child(
+                        div()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(cx.theme().secondary_hover.opacity(0.65))
+                            .when(!show && ratio > 0., |rail| {
+                                rail.child(
+                                    div()
+                                        .h_full()
+                                        .rounded_full()
+                                        .w(gpui_kit::relative(ratio))
+                                        .bg(color),
+                                )
+                            }),
+                    ),
+                );
+            let row = Button::new(format!("usage-share-button-{i}"))
+                .custom(
+                    gpui_kit::component::button::ButtonCustomVariant::new(cx)
+                        .foreground(cx.theme().foreground)
+                        .hover_foreground(cx.theme().foreground)
+                        .hover(hover)
+                        .active(press),
+                )
+                .compact()
+                .w_full()
+                .h(height)
+                .px_2()
+                .border_1()
+                .border_color(cx.theme().transparent)
+                .accessibility_label(label.clone())
+                .child(content)
+                .on_hover(cx.listener(move |page, inside: &bool, _, cx| {
+                    if show {
+                        return;
+                    }
+                    if *inside || page.spotlight == Some(i) {
+                        page.spotlight = inside.then_some(i);
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |page, _, _, cx| {
+                    for member in &members {
+                        if show {
+                            page.hidden_models.remove(member);
+                        } else {
+                            page.hidden_models.insert(member.clone());
+                        }
+                    }
+                    page.spotlight = None;
+                    page.projection = None;
+                    cx.notify();
+                }));
+            let tip = label.clone();
             legend = legend.child(
-                h_flex()
+                div()
                     .id(format!("usage-share-{i}"))
                     .test_support()
+                    .aria_label(label)
                     .flex_none()
-                    .h(row_height)
-                    .aria_label(label.clone())
-                    .cursor_pointer()
-                    .gap_1()
-                    .child(div().size(px(8.)).rounded_full().bg(if visible {
-                        color
-                    } else {
-                        cx.theme().border
-                    }))
-                    .tooltip(move |w, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(w, cx)
+                    .w_full()
+                    .min_w_0()
+                    .h(height)
+                    .when(show, |d| d.opacity(0.62))
+                    .when(line.name.chars().count() > 24, |d| {
+                        d.tooltip(move |w, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                        })
                     })
-                    .child(div().text_xs().min_w_0().truncate().child(caption))
-                    .on_click(cx.listener(move |page, _, _, cx| {
-                        if !page.hidden_models.remove(&name) {
-                            page.hidden_models.insert(name.clone());
-                        }
-                        cx.notify();
-                    })),
+                    .child(row),
             );
         }
-        if other > 0 {
-            points.push((
-                "其他模型".to_string(),
-                other as f32,
-                cx.theme().muted_foreground,
-            ));
-        }
-        v_flex()
-            .gap_2()
-            .min_w_0()
-            .w(gpui_kit::relative(if narrow { 1. } else { 0.30 }))
-            .child(div().text_sm().font_semibold().child("模型占比 · 按请求数"))
-            .when(points.is_empty(), |v| {
-                v.child(if total == 0 {
-                    "暂无请求"
-                } else {
-                    "已隐藏全部模型"
-                })
-            })
-            .when(!points.is_empty(), |v| {
-                v.child(
-                    div().h(px(136.)).w_full().child(
-                        PieChart::new(points)
-                            .value(|v| v.1)
-                            .color(|v| v.2)
-                            .tooltip_name(|v| v.0.clone().into())
-                            .inner_radius_ratio(0.68)
-                            .appear(false),
-                    ),
-                )
-            })
-            .child(v_flex().relative().min_w_0().child(legend).child(
-                crate::app::components::scroll_rail("usage-legend-rail", &self.legend_scroll),
-            ))
-            .when(other > 0, |v| {
-                v.child(
+        let mut actions = h_flex().w_full().flex_wrap().gap_2();
+        if models.remainder > 0 {
+            let expand = models.folded;
+            if expand && models.series.last().is_some_and(|s| !s.hidden) {
+                actions = actions.child(
                     div()
                         .id("usage-models-merged-note")
                         .test_support()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("灰色扇区合并其余模型，百分比按全部请求计算"),
+                        .child(format!(
+                            "其他含 {} 个模型",
+                            models.series.last().map_or(0, |s| s
+                                .members
+                                .iter()
+                                .filter(|n| !self.hidden_models.contains(*n))
+                                .count())
+                        )),
+                );
+            }
+            actions = actions.child(
+                Button::new(if expand {
+                    "usage-models-expand"
+                } else {
+                    "usage-models-collapse"
+                })
+                .compact()
+                .ghost()
+                .label(if expand {
+                    "展开全部"
+                } else {
+                    "只显示前五"
+                })
+                .on_click(cx.listener(move |page, _, _, cx| {
+                    page.expand_models = expand;
+                    page.projection = None;
+                    page.spotlight = None;
+                    page.legend_scroll.set_offset(Default::default());
+                    cx.notify();
+                })),
+            );
+        }
+        if !self.hidden_models.is_empty() {
+            let all = models.visible().next().is_none();
+            actions = actions
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(if all {
+                            "已隐藏全部模型"
+                        } else {
+                            "总量包含已隐藏的模型"
+                        }),
                 )
-            })
-            .when(!self.hidden_models.is_empty(), |v| {
-                v.child(
+                .child(
                     Button::new("usage-restore-models")
-                        .label("显示全部模型")
-                        .compact()
                         .ghost()
+                        .compact()
+                        .label("全部显示")
                         .on_click(cx.listener(|page, _, _, cx| {
                             page.hidden_models.clear();
+                            page.projection = None;
+                            page.spotlight = None;
                             page.legend_scroll.set_offset(Default::default());
                             cx.notify();
                         })),
-                )
-            })
+                );
+        }
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .child(div().relative().w_full().child(legend).child(
+                crate::app::components::scroll_rail("usage-legend-rail", &self.legend_scroll),
+            ))
+            .when(
+                models.remainder > 0 || !self.hidden_models.is_empty(),
+                |v| v.child(actions),
+            )
             .into_any_element()
+    }
+
+    pub(super) fn pinned_models(
+        &self,
+        models: &usage_chart::Projection,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let index = self.pinned?;
+        let mut labels = Vec::new();
+        let mut list = h_flex()
+            .id("usage-pinned-models")
+            .test_support()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .gap_2()
+            .text_xs();
+        for (line, value) in models.values_at(index) {
+            let label = format!("{} {value}", line.name);
+            labels.push(label.clone());
+            list = list.child(
+                h_flex()
+                    .id(format!("pinned-series-{}", labels.len()))
+                    .max_w_full()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(8.))
+                            .rounded_full()
+                            .bg(line.color(cx)),
+                    )
+                    .child(div().min_w_0().truncate().child(line.name.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(value),
+                    )
+                    .tooltip(move |w, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(w, cx)
+                    }),
+            );
+        }
+        (!labels.is_empty()).then(|| list.aria_label(labels.join(" · ")).into_any_element())
     }
 }

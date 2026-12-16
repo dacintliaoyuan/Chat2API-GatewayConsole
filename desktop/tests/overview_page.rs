@@ -723,6 +723,12 @@ fn pinned_usage_keeps_the_exact_count_and_compares_a_different_hour(cx: &mut Tes
     render(&mut window);
     let value = label(&mut window, "overview-chart-readout").unwrap();
     assert!(value.contains("13,830"), "{value}");
+    window.update(|w, _| {
+        let tip = w.find("usage-tooltip").bounds();
+        let viewport = w.viewport_size();
+        assert!(tip.size.height > px(0.) && tip.left() >= px(0.) && tip.right() <= viewport.width);
+        assert!(tip.top() >= px(0.) && tip.bottom() <= viewport.height);
+    });
     click(&mut window, peak);
     render(&mut window);
     let pinned = label(&mut window, "overview-chart-pinned").unwrap();
@@ -1561,9 +1567,7 @@ fn chart_arrows_never_pin_a_day_without_samples(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn model_share_hides_merged_note_when_tail_models_are_hidden_and_restores_all(
-    cx: &mut TestAppContext,
-) {
+fn model_trend_folds_five_series_and_restores_hidden_models(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-model-merge");
     let mut rows = Vec::new();
@@ -1596,6 +1600,16 @@ fn model_share_hides_merged_note_when_tail_models_are_hidden_and_restores_all(
     assert!(visible(&mut window, "usage-models-merged-note"));
     window.update(|w, _| assert!(w.try_find("usage-restore-models").is_none()));
 
+    assert!(visible(&mut window, "usage-share-4"));
+    assert!(label(&mut window, "usage-share-5")
+        .unwrap()
+        .contains("其他"));
+    window.update(|w, _| assert!(w.try_find("usage-share-6").is_none()));
+    click(&mut window, "usage-models-expand");
+    render(&mut window);
+    assert!(label(&mut window, "usage-share-5")
+        .unwrap()
+        .contains("model-06"));
     window.update(|w, cx| {
         w.scroll(
             "usage-models",
@@ -1604,14 +1618,20 @@ fn model_share_hides_merged_note_when_tail_models_are_hidden_and_restores_all(
         );
     });
     render(&mut window);
+    for id in ["usage-share-5", "usage-share-6", "usage-share-7"] {
+        click(&mut window, id);
+        render(&mut window);
+    }
     click(&mut window, "usage-share-8");
     render(&mut window);
     click(&mut window, "usage-share-9");
     render(&mut window);
+    click(&mut window, "usage-models-collapse");
+    render(&mut window);
     window.update(|w, _| {
         assert!(
             w.try_find("usage-models-merged-note").is_none(),
-            "其余模型全部隐藏后不应继续提示灰色合并扇区"
+            "其余模型全部隐藏后不应继续提示已绘制其他模型"
         );
     });
     assert!(visible(&mut window, "usage-restore-models"));
@@ -1620,4 +1640,142 @@ fn model_share_hides_merged_note_when_tail_models_are_hidden_and_restores_all(
     render(&mut window);
     assert!(visible(&mut window, "usage-models-merged-note"));
     window.update(|w, _| assert!(w.try_find("usage-restore-models").is_none()));
+}
+
+#[gpui_kit::test]
+fn model_trend_keeps_one_identity_and_exact_values_across_modes(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("overview-model-lines");
+    let mut rows = vec![];
+    for (n, name) in ["amber", "violet", "amber"].iter().enumerate() {
+        let mut row = ledger_row(&beijing(noon_ms()), "ok", name, &format!("{:032x}", n + 1));
+        row["request_source"] = json!("daily");
+        rows.push(row);
+    }
+    write_ledger(&dir, &rows);
+    let (mut window, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+    click(&mut window, "overview-chart-metric-requests-button");
+    render(&mut window);
+    assert!(label(&mut window, "usage-share-0")
+        .unwrap()
+        .contains("amber"));
+    click(&mut window, "overview-chart-interval-12");
+    render(&mut window);
+    let readings = label(&mut window, "usage-pinned-models").unwrap();
+    assert!(
+        readings.contains("amber 2") && readings.contains("violet 1"),
+        "{readings}"
+    );
+    // Hover is a temporary emphasis. It must never toggle a model, move
+    // the axis, change a pin or steal the other series' colour on re-entry.
+    let dot_alpha = |window: &mut VisualTestContext, id: &'static str| {
+        window.update(|w, _| {
+            let b = w.find(id).bounds().scale(w.scale_factor());
+            w.painted_quads()
+                .iter()
+                .find_map(|q| {
+                    let solid = q.background.as_solid()?;
+                    (b.contains(&q.bounds.center()) && q.bounds.size == b.size && solid.s > 0.2)
+                        .then_some(solid.a)
+                })
+                .expect("each data point has a visible model colour")
+        })
+    };
+    let alpha = |w: &mut VisualTestContext| {
+        (
+            dot_alpha(w, "overview-chart-dot-12-0"),
+            dot_alpha(w, "overview-chart-dot-12-1"),
+        )
+    };
+    let base = alpha(&mut window);
+    let scale = label(&mut window, "overview-chart-scale");
+    window.update(|w, cx| w.hover("usage-share-0", cx));
+    render(&mut window);
+    let first = alpha(&mut window);
+    assert!(
+        first.0 == base.0 && first.1 < base.1 * 0.5,
+        "{first:?} {base:?}"
+    );
+    window.update(|w, cx| w.hover("usage-share-1", cx));
+    render(&mut window);
+    let second = alpha(&mut window);
+    assert!(
+        second.1 == base.1 && second.0 < base.0 * 0.5,
+        "{second:?} {base:?}"
+    );
+    assert_eq!(label(&mut window, "overview-chart-scale"), scale);
+    assert_eq!(
+        label(&mut window, "usage-pinned-models"),
+        Some(readings.clone())
+    );
+    window.update(|w, cx| w.hover("overview-chart-mode-bar-button", cx));
+    render(&mut window);
+    assert_eq!(alpha(&mut window), base);
+    click(&mut window, "overview-chart-mode-bar-button");
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "usage-pinned-models"),
+        Some(readings.clone())
+    );
+    let (a, b) = window.update(|w, _| {
+        (
+            w.find("overview-chart-slice-12-0").bounds(),
+            w.find("overview-chart-slice-12-1").bounds(),
+        )
+    });
+    assert_eq!(a.left(), b.left());
+    assert!((a.top() - b.bottom()).abs() <= px(1.));
+    assert!((a.size.height - b.size.height * 2.).abs() <= px(2.));
+    let slice_alpha = |window: &mut VisualTestContext, id: &'static str| {
+        window.update(|w, _| {
+            let b = w.find(id).bounds().scale(w.scale_factor());
+            w.painted_quads()
+                .iter()
+                .find_map(|q| {
+                    let solid = q.background.as_solid()?;
+                    (b.contains(&q.bounds.center())
+                        && solid.s > 0.2
+                        && q.bounds.size.width == b.size.width)
+                        .then_some(solid.a)
+                })
+                .expect("each stack segment has its own translucent model colour")
+        })
+    };
+    let pinned_alpha = slice_alpha(&mut window, "overview-chart-slice-12-0");
+    assert!((0.78..0.90).contains(&pinned_alpha), "{pinned_alpha}");
+    click(&mut window, "overview-chart-bucket-12");
+    window.update(|w, cx| w.hover("overview-chart-mode-line-button", cx));
+    render(&mut window);
+    let resting = slice_alpha(&mut window, "overview-chart-slice-12-0");
+    assert!((0.64..0.72).contains(&resting), "{resting}");
+    window.update(|w, cx| w.hover("usage-share-1", cx));
+    render(&mut window);
+    assert!(slice_alpha(&mut window, "overview-chart-slice-12-0") < 0.25);
+    assert!(slice_alpha(&mut window, "overview-chart-slice-12-1") > resting);
+    click(&mut window, "overview-chart-bucket-12");
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "usage-pinned-models"),
+        Some(readings.clone())
+    );
+    click(&mut window, "usage-share-0");
+    render(&mut window);
+    window.update(|w, _| assert!(w.try_find("overview-chart-slice-12-0").is_none()));
+    assert!(label(&mut window, "usage-pinned-models")
+        .unwrap()
+        .contains("violet 1"));
+    click(&mut window, "usage-restore-models");
+    render(&mut window);
+    assert_eq!(label(&mut window, "usage-pinned-models"), Some(readings));
 }

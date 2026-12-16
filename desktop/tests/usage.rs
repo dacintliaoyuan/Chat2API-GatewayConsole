@@ -239,6 +239,14 @@ fn usage_by_model_is_sparse_per_bucket_and_keeps_retry_tokens_without_extra_requ
     assert_eq!(today.by_model[10].len(), 2);
     assert_eq!(today.by_model[10][0].model, "beta");
     assert_eq!(today.by_model[10][0].tokens, "≥ 30");
+    assert_eq!(
+        today.by_model[10][0].token_kind,
+        um_desktop::usage::AmountKind::AtLeast
+    );
+    assert_eq!(
+        today.by_model[10][0].request_kind,
+        um_desktop::usage::AmountKind::Reported
+    );
     assert_eq!(today.by_model[10][0].token_count, Some(30));
     assert_eq!(today.by_model[10][0].requests, "1");
     assert_eq!(today.by_model[10][0].request_count, Some(1));
