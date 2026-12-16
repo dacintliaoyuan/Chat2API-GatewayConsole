@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use serde_json::{json, Map, Value};
 
 use crate::config::{
-    self, AutoRefresh, DesktopConfig, LogLevels, LogRange, RequestResult, Settings, ThemeMode,
-    TimeRange, Zoom,
+    self, AutoRefresh, BackgroundTint, DarkStyle, DesktopConfig, LogLevels, LogRange, Material,
+    RequestResult, Settings, ThemeMode, TimeRange, Zoom,
 };
 
 pub const FORMAT: &str = "chat2api.desktop-settings";
@@ -36,6 +36,7 @@ const SETTINGS_FIELDS: &[&str] = &[
     "reduced_motion",
     "reduce_transparency",
     "accent",
+    "look",
     "notifications",
     "gateway_limits",
     "retention",
@@ -89,6 +90,7 @@ impl ApplyError {
 }
 
 pub fn export_json(config: &DesktopConfig) -> Result<String, String> {
+    config.settings.look.validate()?;
     let document = json!({
         "format": FORMAT,
         "version": VERSION,
@@ -122,8 +124,7 @@ pub fn export_to_with_cancel(
 }
 
 pub fn preview_file(path: &Path, current: &DesktopConfig) -> Result<Preview, String> {
-    let file =
-        std::fs::File::open(path).map_err(|error| format!("读取设置导入失败：{error}"))?;
+    let file = std::fs::File::open(path).map_err(|error| format!("读取设置导入失败：{error}"))?;
     let size = file
         .metadata()
         .map_err(|error| format!("读取设置导入失败：{error}"))?
@@ -299,6 +300,7 @@ where
 
 fn exported_settings(config: &DesktopConfig) -> Value {
     let settings = &config.settings;
+    let look = &settings.look;
     json!({
         "model_api_port": config.model_api_port,
         "theme": config.theme.key(),
@@ -314,6 +316,13 @@ fn exported_settings(config: &DesktopConfig) -> Value {
         "reduced_motion": settings.reduced_motion.key(),
         "reduce_transparency": settings.reduce_transparency,
         "accent": settings.accent.key(),
+        "look": {
+            "dark": look.dark.key(),
+            "material": look.material.key(),
+            "tint": look.tint.storage(),
+            "accent_rgb": look.accent_rgb.map(config::format_rgb),
+            "image_opacity": look.image_opacity,
+        },
         "notifications": notification_values(settings),
         "gateway_limits": settings.gateway_limits,
         "auto_recovery": !settings.disable_recovery,
@@ -400,6 +409,9 @@ fn parse_settings(
         settings.accent = config::AccentMode::parse(string(value, "settings.accent")?)
             .ok_or_else(|| "settings.accent 取值无效".to_string())?;
     }
+    if let Some(value) = body.get("look") {
+        parse_look(value, settings)?;
+    }
     if let Some(value) = body.get("notifications") {
         parse_notifications(value, settings)?;
     }
@@ -452,6 +464,47 @@ fn parse_notifications(value: &Value, settings: &mut Settings) -> Result<(), Str
     Ok(())
 }
 
+fn parse_look(value: &Value, settings: &mut Settings) -> Result<(), String> {
+    let values = value
+        .as_object()
+        .ok_or_else(|| "settings.look 必须是对象".to_string())?;
+    const LOOK_FIELDS: &[&str] = &["dark", "material", "tint", "accent_rgb", "image_opacity"];
+    reject_unknown(values, LOOK_FIELDS, "settings.look")?;
+    if let Some(value) = values.get("dark") {
+        settings.look.dark = DarkStyle::parse(string(value, "settings.look.dark")?)
+            .ok_or_else(|| "settings.look.dark 取值无效".to_string())?;
+    }
+    if let Some(value) = values.get("material") {
+        settings.look.material = Material::parse(string(value, "settings.look.material")?)
+            .ok_or_else(|| "settings.look.material 取值无效".to_string())?;
+    }
+    if let Some(value) = values.get("tint") {
+        settings.look.tint = BackgroundTint::parse(string(value, "settings.look.tint")?)
+            .ok_or_else(|| "settings.look.tint 取值无效".to_string())?;
+    }
+    if let Some(value) = values.get("accent_rgb") {
+        settings.look.accent_rgb = match value {
+            Value::Null => None,
+            Value::String(text) => Some(
+                config::parse_rgb(text)
+                    .ok_or_else(|| "settings.look.accent_rgb 必须是 #RRGGBB 或 null".to_string())?,
+            ),
+            _ => {
+                return Err("settings.look.accent_rgb 必须是 #RRGGBB 或 null".to_string());
+            }
+        };
+    }
+    if let Some(value) = values.get("image_opacity") {
+        let opacity = value
+            .as_u64()
+            .and_then(|value| u8::try_from(value).ok())
+            .filter(|opacity| *opacity <= 100)
+            .ok_or_else(|| "settings.look.image_opacity 必须是 0-100 的整数".to_string())?;
+        settings.look.image_opacity = opacity;
+    }
+    Ok(())
+}
+
 fn parse_time_range(value: &Value, field: &str) -> Result<TimeRange, String> {
     TimeRange::parse(string(value, field)?).ok_or_else(|| format!("{field} 取值无效"))
 }
@@ -473,7 +526,10 @@ fn reject_unknown(
     allowed: &[&str],
     context: &str,
 ) -> Result<(), String> {
-    if object.keys().any(|field| !allowed.contains(&field.as_str())) {
+    if object
+        .keys()
+        .any(|field| !allowed.contains(&field.as_str()))
+    {
         return Err(format!("{context} 包含不支持的字段"));
     }
     Ok(())
@@ -577,6 +633,31 @@ fn differences(current: &DesktopConfig, candidate: &DesktopConfig) -> Vec<Change
         "强调色",
         format_accent(current.settings.accent),
         format_accent(candidate.settings.accent),
+    );
+    push(
+        "深色风格",
+        format_dark_style(current.settings.look.dark),
+        format_dark_style(candidate.settings.look.dark),
+    );
+    push(
+        "窗口材质",
+        format_material(current.settings.look.material),
+        format_material(candidate.settings.look.material),
+    );
+    push(
+        "背景色调",
+        format_tint(current.settings.look.tint),
+        format_tint(candidate.settings.look.tint),
+    );
+    push(
+        "强调色值",
+        format_accent_rgb(current.settings.look.accent_rgb),
+        format_accent_rgb(candidate.settings.look.accent_rgb),
+    );
+    push(
+        "图片透明度",
+        format!("{}%", current.settings.look.image_opacity),
+        format!("{}%", candidate.settings.look.image_opacity),
     );
     for (index, (key, label, _)) in config::NOTICES.iter().enumerate() {
         push(
@@ -694,6 +775,40 @@ fn format_accent(value: config::AccentMode) -> String {
         config::AccentMode::System => "跟随 Windows",
     }
     .to_string()
+}
+
+fn format_dark_style(value: DarkStyle) -> String {
+    match value {
+        DarkStyle::Gray => "深灰",
+        DarkStyle::Black => "纯黑",
+    }
+    .to_string()
+}
+
+fn format_material(value: Material) -> String {
+    match value {
+        Material::Mica => "Mica 云母",
+        Material::MicaAlt => "Mica Alt",
+        Material::Acrylic => "亚克力",
+        Material::Solid => "纯色",
+    }
+    .to_string()
+}
+
+fn format_tint(value: BackgroundTint) -> String {
+    match value {
+        BackgroundTint::Default => "默认".to_string(),
+        BackgroundTint::Accent => "强调色".to_string(),
+        BackgroundTint::Paper => "纸色".to_string(),
+        BackgroundTint::White => "白色".to_string(),
+        BackgroundTint::Color(rgb) => config::format_rgb(rgb),
+    }
+}
+
+fn format_accent_rgb(value: Option<u32>) -> String {
+    value
+        .map(config::format_rgb)
+        .unwrap_or_else(|| "默认".to_string())
 }
 
 fn format_time_range(value: TimeRange) -> String {

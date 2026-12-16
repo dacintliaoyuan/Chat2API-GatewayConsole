@@ -5,8 +5,8 @@ use serde_json::Value;
 use std::cell::Cell;
 use std::path::PathBuf;
 use um_desktop::config::{
-    self, AccentMode, AutoRefresh, DesktopConfig, LogLevels, LogRange, MotionPreference,
-    RequestResult, Settings, SidebarMode, ThemeMode, TimeRange,
+    self, AccentMode, AutoRefresh, BackgroundTint, DarkStyle, DesktopConfig, LogLevels, LogRange,
+    Look, Material, MotionPreference, RequestResult, Settings, SidebarMode, ThemeMode, TimeRange,
 };
 
 const LOCAL_ONLY: &[&str] = &[
@@ -422,4 +422,190 @@ fn rejects_invalid_retention_and_never_echoes_untrusted_fields_or_values() {
             "导入错误回显了原始字段或值"
         );
     }
+}
+
+#[test]
+fn look_migration_exports_non_path_fields_and_preserves_local_image() {
+    use um_desktop::config_migration::{export_json, preview_text};
+
+    let exported = DesktopConfig {
+        settings: Settings {
+            look: Look {
+                dark: DarkStyle::Black,
+                material: Material::MicaAlt,
+                tint: BackgroundTint::Color(0x123ABC),
+                accent_rgb: Some(0xABCDEF),
+                image: Some(PathBuf::from("C:/Users/fixture/exported-private.png")),
+                image_opacity: 64,
+            },
+            ..Settings::default()
+        },
+        ..DesktopConfig::default()
+    };
+    let local = DesktopConfig {
+        settings: Settings {
+            look: Look {
+                image: Some(PathBuf::from("D:/local-private/background.png")),
+                ..Look::default()
+            },
+            ..Settings::default()
+        },
+        ..DesktopConfig::default()
+    };
+
+    let text = export_json(&exported).expect("export look");
+    assert!(!text.contains("exported-private.png"), "{text}");
+    assert!(!text.contains("private.png"), "{text}");
+    let document: Value = serde_json::from_str(&text).expect("json");
+    let look = document["settings"]["look"]
+        .as_object()
+        .expect("settings.look object");
+    assert_eq!(look["dark"], "black");
+    assert_eq!(look["material"], "mica_alt");
+    assert_eq!(look["tint"], "#123ABC");
+    assert_eq!(look["accent_rgb"], "#ABCDEF");
+    assert_eq!(look["image_opacity"], 64);
+    assert!(!look.contains_key("image"), "迁移导出不得包含本地图片路径");
+
+    let preview = preview_text(&text, &local).expect("preview look");
+    assert_eq!(preview.candidate.settings.look.dark, DarkStyle::Black);
+    assert_eq!(preview.candidate.settings.look.material, Material::MicaAlt);
+    assert_eq!(
+        preview.candidate.settings.look.tint,
+        BackgroundTint::Color(0x123ABC)
+    );
+    assert_eq!(preview.candidate.settings.look.accent_rgb, Some(0xABCDEF));
+    assert_eq!(
+        preview.candidate.settings.look.image,
+        local.settings.look.image
+    );
+    assert_eq!(preview.candidate.settings.look.image_opacity, 64);
+    for field in ["深色风格", "窗口材质", "背景色调", "强调色值", "图片透明度"]
+    {
+        assert!(
+            preview.changes.iter().any(|change| change.field == field),
+            "缺少 {field} 差异：{:?}",
+            preview.changes
+        );
+    }
+}
+
+#[test]
+fn look_migration_rejects_invalid_and_path_fields_without_echoing_values() {
+    use serde_json::json;
+    use um_desktop::config_migration::{preview_text, FORMAT, VERSION};
+
+    for settings in [
+        json!({"look": {"image": "fixture-private-data"}}),
+        json!({"look": {"dark": "fixture-private-data"}}),
+        json!({"look": {"material": "fixture-private-data"}}),
+        json!({"look": {"tint": "fixture-private-data"}}),
+        json!({"look": {"tint": "#12345"}}),
+        json!({"look": {"accent_rgb": "fixture-private-data"}}),
+        json!({"look": {"accent_rgb": 123}}),
+        json!({"look": {"image_opacity": 101}}),
+        json!({"look": {"image_opacity": "fixture-private-data"}}),
+        json!({"look": {"fixture-private-data": true}}),
+        json!({"look": []}),
+        json!({"look": "fixture-private-data"}),
+    ] {
+        let document = json!({"format": FORMAT, "version": VERSION, "settings": settings});
+        let error = preview_text(&document.to_string(), &DesktopConfig::default()).unwrap_err();
+        assert!(
+            !error.contains("fixture-private-data"),
+            "导入错误回显了原始字段或值：{error}"
+        );
+    }
+}
+
+#[test]
+fn partial_look_import_keeps_local_image_and_rollback_restores_original_look() {
+    use um_desktop::config_migration::{apply, export_json, preview_text, rollback};
+
+    let original = DesktopConfig {
+        settings: Settings {
+            look: Look {
+                dark: DarkStyle::Gray,
+                material: Material::Mica,
+                tint: BackgroundTint::Paper,
+                accent_rgb: Some(0x445566),
+                image: Some(PathBuf::from("C:/Users/fixture/private-original.png")),
+                image_opacity: 27,
+            },
+            ..Settings::default()
+        },
+        ..DesktopConfig::default()
+    };
+    let document = serde_json::json!({
+        "format": um_desktop::config_migration::FORMAT,
+        "version": um_desktop::config_migration::VERSION,
+        "settings": {
+            "look": {
+                "dark": "black",
+                "material": "solid",
+                "tint": "#123456",
+                "accent_rgb": null,
+                "image_opacity": 80
+            }
+        }
+    });
+    let preview = preview_text(&document.to_string(), &original).expect("preview partial look");
+    assert_eq!(preview.candidate.settings.look.dark, DarkStyle::Black);
+    assert_eq!(preview.candidate.settings.look.material, Material::Solid);
+    assert_eq!(
+        preview.candidate.settings.look.tint,
+        BackgroundTint::Color(0x123456)
+    );
+    assert_eq!(preview.candidate.settings.look.accent_rgb, None);
+    assert_eq!(
+        preview.candidate.settings.look.image,
+        original.settings.look.image
+    );
+    assert_eq!(preview.candidate.settings.look.image_opacity, 80);
+
+    let exported = DesktopConfig {
+        settings: Settings {
+            look: Look {
+                dark: DarkStyle::Black,
+                material: Material::Acrylic,
+                tint: BackgroundTint::White,
+                accent_rgb: Some(0xABCDEF),
+                image: Some(PathBuf::from("C:/Users/fixture/private-exported.png")),
+                image_opacity: 64,
+            },
+            ..Settings::default()
+        },
+        ..DesktopConfig::default()
+    };
+    let text = export_json(&exported).expect("export look");
+    let full_preview = preview_text(&text, &original).expect("preview full look");
+    assert_eq!(
+        full_preview.candidate.settings.look.image,
+        original.settings.look.image
+    );
+
+    let applied = apply(
+        &full_preview,
+        &original,
+        |_| Ok(()),
+        |_, _| panic!("端口未变化"),
+    )
+    .expect("apply look");
+    assert_eq!(
+        applied.current.settings.look.image,
+        original.settings.look.image
+    );
+    let mut saved = Vec::new();
+    let restored = rollback(
+        &applied,
+        &applied.current,
+        |config| {
+            saved.push(config.clone());
+            Ok(())
+        },
+        |_, _| panic!("端口未变化"),
+    )
+    .expect("rollback look");
+    assert_eq!(saved, vec![original.clone()]);
+    assert_eq!(restored, original);
 }
