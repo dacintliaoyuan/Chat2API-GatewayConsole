@@ -138,6 +138,9 @@ Python 的既有 `HTTPError 404` 资源清理警告仍在。最终两轮日志�
 | 总览与请求趋势 | `77dc880` | `35dc304` | 降低深色主题中的图线亮度。总览按模型填色，柱体平时 68% 不透明，高亮时 84%。刷新时按模型名保持高亮，分项过多可滚动。 |
 | 请求详情 | `a9dc1b4` | `8bafb07` | 抽屉关闭动画结束前阻止底层长表接收滚轮，正常关闭后恢复列表与页面之间的滚动交接。 |
 | 启动与重启 | `18736f9` | `744ced6` | 网关还未确认运行时，核验和登录不会用上一次运行的状态发出请求。保留已加载的本机记录和重试入口。 |
+| 网关归属应答 | `5c55897` | `a657b5d` | 本机桌面模式只对合法挑战返回可验证的应答，普通健康检查保持兼容。桌面端的正式核验仍待接入。 |
+| 日志来源 | `93c32fa` | `4fcf2e1` | 菜单、已选标签和提示隐藏敏感内容，查询使用原始来源键。读取错误保留故障类型并隐藏查询地址。 |
+| 设置与外观 | `694150b` | `3e4f6b2` | 统一设置行布局。支持主题、强调色预设和自定义颜色、背景材质、色调、图片与重置。 |
 
 - 在 `s3-fin` 票枝根目录运行 `cargo test --locked --offline -j 2 --manifest-path rust/Cargo.toml -p um-gateway --lib` 并在同一命令中逐项附加 `--test <目标>`，末尾加 `-- --test-threads=1`。目标为 `chat_aliases`、`chat_budgets`、`chat_commit_gate`、`chat_completion`、`chat_disconnect`、`chat_forwarding`、`chat_ledger`、`chat_reasoning_commit`、`chat_retry`、`chat_stream_errors`、`client_errors`、`retry_cancel_matrix`、`stream_silent_disconnect`、`upstream_recovery_wait`、`messages_stream`、`responses_stream`。17 组通过 223 项，忽略 1 项。原有 `readonly.rs` 未使用导入警告仍在。命令和输出保留在 `tmp/um2api-phase3/resume1214/finReg56.log`。未用真实 UM，未重跑原生停机全过程。
 - 图标票在该票枝根目录按上面的桌面全套命令通过 653 项，忽略 4 项，记录为 `icon55bAll.log`。本次仅记录票枝结果，尚未在最终集成程序上验收。
@@ -150,6 +153,14 @@ Python 的既有 `HTTPError 404` 资源清理警告仍在。最终两轮日志�
 合入重启票时，总览刷新和测试辅助函数有重叠。保留按模型名定位、清除过期请求的重试计数，以及根据窗口高度或维护记录构建页面的测试入口。诊断复制按钮已删除，检查改为确认按钮缺席并核对屏幕上的诊断已脱敏。先在隔离副本运行总览和外壳两组测试，通过 103 项。随后核对正式合并的三个重叠文件与该副本逐字节相同。
 
 在本地集成树根目录对 `744ced6` 的合并内容运行剪贴板检查、`python scripts/check_desktop_ui.py` 和上述 Cargo 命令，将 `--lib --tests` 换为 `--lib --test overview_page --test gpui_shell --test settings_page --test gateway --test overview --test recent_issues`。7 组通过 306 项，忽略 4 项。日志为 `resume1214/startCompose57.log` 和 `batch-startup39/s3-startup-merge-18736f92.log`。这批测试未连接真实 UM，也没有替换[预览 03](stage5-preview-03.md) 或复跑安装版。端口被其他实例接管时的核对仍由后续测试覆盖。
+
+### 桌面归属、日志和外观
+
+2026-12-17，在 `s3-source` 和 `s5-look` 各自票枝的根目录先运行 `python scripts/check_desktop_clipboard.py`，再运行 `CARGO_INCREMENTAL=0 cargo test --locked --offline -j 2 --manifest-path desktop/Cargo.toml --lib --tests -- --test-threads=1`。两次均为 43 组，分别通过 673 和 675 项，各忽略 4 项。日志在 `tmp/um2api-phase3/resume1214/` 的 `srcStable58All.log` 和 `lookUi59All.log`。
+
+- 日志读取分开验证拒绝连接、超时、正文中断。旧逻辑在三个场景都没能给出预期结果，修复后定向 74 项通过。保留 `srcTransportRed58.log` 和 `srcTransportGreen58.log`。
+- 外观使用模拟窗口从设置页打开、关闭选色器并点击预设。合入时核对两处主题的调色板，保留原有深色图表调整。尚未在这份合并版本上实测 Windows 桌面窗口管理器的材质效果。
+- [桌面网关检查](stage3-desktop.md)记录了真实候选进程与动态端口的结果。验收未使用个人账号或在用网关。
 
 ## 恢复顺序
 

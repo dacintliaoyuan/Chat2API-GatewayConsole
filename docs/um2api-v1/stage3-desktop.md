@@ -46,3 +46,15 @@ cargo build -j 2 --locked --offline --manifest-path desktop/Cargo.toml --bin um-
 四种操作共五轮均以退出码 0 结束。替身在退出检查时仍由夹具持有，夹具关闭后 7998 可以独占重绑。恢复场景首次使用的替身只模拟了直接关闭，遗漏实际使用的两步排空，导致退出超时。补齐相同租约的检查和提交后再运行，保留了原超时要求。
 
 实验没有覆盖核对与管理请求之间瞬间再次换绑、真实账号、正式安装目录或升级。正式实施仍应保留未确认、暂时不可用与已停止的区别，保护本机账本读取和其他实例的运行状态，再用交付二进制复测。
+
+## 本机网关的归属应答
+
+2026-12-17，网关实现 `5c55897` 已合入本地集成分支 `a657b5d`。只有本机桌面实例在没有 Origin 且挑战格式有效时，才会对 `/health` 的一次性随机挑战返回校验值。普通健康检查不需要管理令牌。控制请求仍要单独鉴权。该步骤只证明网关能应答，桌面客户端还需要使用它，并在归属变动时撤销旧状态。
+
+在 `s3-proof` 票枝根目录运行以下命令，6 组通过 143 项，忽略 1 项。证据为主工作树 `tmp/um2api-phase3/resume1214/proofStable58.log`。
+
+```sh
+cargo test --locked --offline -j 2 --manifest-path rust/Cargo.toml -p um-gateway --lib --test desktop_identity --test desktop_drain --test parity_admin --test capture_review --test readonly_surface -- --test-threads=1
+```
+
+在集成工作树根目录运行 `python -B -X utf8 <证据目录>/dynamic_proof58.py belong43 proofGate58`。证据目录为主工作树 `tmp/um2api-phase3/silent3/`。旧版 5 次同实例检查均未取得有效应答。候选进程（SHA-256 前缀 `6bd940e85ad6`）的 5 次同实例和 5 次不应答检查都通过，进程正常退出，随即独占重绑动态回环端口成功。详见 `proofRed58belong43.log` 和 `proofGreen58belong43.log`。本轮未验证桌面正式版重新连接或两次连接之间的监听者替换。
