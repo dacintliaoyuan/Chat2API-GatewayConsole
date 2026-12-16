@@ -74,7 +74,7 @@ struct DetailState {
     opened: std::time::Instant,
     read: Arc<RequestDetailRead>,
     logs: Option<RequestLogs>,
-    logs_loading: bool,
+    logs_read: Option<Arc<()>>,
     captured: capture::Detail,
     copy: Option<Entity<CopyButton>>,
     diagnostic: Entity<CopyButton>,
@@ -632,7 +632,7 @@ impl RequestsPage {
     pub fn detail_logs_loading(&self) -> bool {
         self.detail
             .as_ref()
-            .is_some_and(|detail| detail.logs_loading)
+            .is_some_and(|detail| detail.logs_read.is_some())
     }
 
     pub fn detail_diagnostic_text(&self, cx: &App) -> Option<String> {
@@ -734,7 +734,7 @@ impl RequestsPage {
             opened: std::time::Instant::now(),
             read: Arc::clone(&read),
             logs: None,
-            logs_loading: true,
+            logs_read: None,
             captured: Default::default(),
             diagnostic: cx.new(|cx| {
                 CopyButton::new(
@@ -751,28 +751,24 @@ impl RequestsPage {
     }
 
     pub fn reread_detail_logs(&mut self, cx: &mut Context<Self>) {
-        if self
-            .detail
-            .as_ref()
-            .is_none_or(|detail| detail.logs_loading)
-        {
-            return;
-        }
-        let Some(read) = self.sources.nav.reread_detail() else {
+        let Some(read) = self.detail.as_ref().map(|detail| Arc::clone(&detail.read)) else {
             return;
         };
-        self.start_detail_log_read(Arc::new(read), cx);
+        self.start_detail_log_read(read, cx);
     }
 
     fn start_detail_log_read(&mut self, read: Arc<RequestDetailRead>, cx: &mut Context<Self>) {
         let Some(detail) = self.detail.as_mut() else {
             return;
         };
-        if !self.sources.nav.accepts_detail(&read) {
+        if !self.sources.nav.accepts_detail(&read)
+            || !Arc::ptr_eq(&detail.read, &read)
+            || detail.logs_read.is_some()
+        {
             return;
         }
-        detail.read = Arc::clone(&read);
-        detail.logs_loading = true;
+        let operation = Arc::new(());
+        detail.logs_read = Some(operation.clone());
         if let Some(previous) = detail.logs.as_ref() {
             detail.logs = Some(previous.as_previous_loading());
         }
@@ -791,8 +787,10 @@ impl RequestsPage {
                     async move { load_detail_logs(log_reader, log, log_request_id, now) },
                 )
                 .await;
-            this.update(cx, |this, cx| this.apply_detail_logs(&read, logs, cx))
-                .ok();
+            this.update(cx, |this, cx| {
+                this.apply_detail_logs(&read, &operation, logs, cx)
+            })
+            .ok();
         })
         .detach();
         cx.notify();
@@ -913,19 +911,26 @@ impl RequestsPage {
 
     fn apply_detail_logs(
         &mut self,
-        read: &RequestDetailRead,
+        read: &Arc<RequestDetailRead>,
+        operation: &Arc<()>,
         logs: RequestLogs,
         cx: &mut Context<Self>,
     ) {
         let Some(detail) = self.detail.as_mut() else {
             return;
         };
-        if !self.sources.nav.accepts_detail(read) {
+        if !self.sources.nav.accepts_detail(read)
+            || !Arc::ptr_eq(&detail.read, read)
+            || !detail
+                .logs_read
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, operation))
+        {
             // The drawer closed or moved to another request after this read
             // started; the old request's events are dropped.
             return;
         }
-        detail.logs_loading = false;
+        detail.logs_read = None;
         let previous = detail.logs.clone();
         let display = if logs.state == crate::usage::RequestLogsState::Failed {
             previous
@@ -1527,12 +1532,12 @@ impl RequestsPage {
                 Button::new("requests-detail-logs-reload")
                     .small()
                     .compact()
-                    .label(if detail.logs_loading {
+                    .label(if detail.logs_read.is_some() {
                         "读取中…"
                     } else {
                         "重新读取"
                     })
-                    .disabled(detail.logs_loading)
+                    .disabled(detail.logs_read.is_some())
                     .on_click(cx.listener(|page, _, _, cx| {
                         page.reread_detail_logs(cx);
                     })),

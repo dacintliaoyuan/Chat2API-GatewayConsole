@@ -1176,8 +1176,30 @@ fn request_source_distinguishes_unmarked_rows_from_daily_and_tests(cx: &mut Test
     }
 }
 
-#[gpui_kit::test]
-fn temporary_body_is_explicit_and_deletion_needs_confirmation(cx: &mut TestAppContext) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureLogInterleave {
+    None,
+    ShowBody,
+    ConfirmDelete,
+}
+
+fn click_capture_action(
+    w: &mut VisualTestContext,
+    page: &Entity<RequestsPage>,
+    action: &'static str,
+    interleave: CaptureLogInterleave,
+    target: CaptureLogInterleave,
+) {
+    w.update(|window, cx| {
+        window.click(action, cx);
+        if interleave == target {
+            page.update(cx, |page, cx| page.reread_detail_logs(cx));
+        }
+    });
+    render(w);
+}
+
+fn temporary_body_privacy(cx: &mut TestAppContext, interleave: CaptureLogInterleave) {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1242,8 +1264,13 @@ fn temporary_body_is_explicit_and_deletion_needs_confirmation(cx: &mut TestAppCo
     click(&mut w, "requests-row-0");
     render(&mut w);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    click(&mut w, "request-show-body");
-    render(&mut w);
+    click_capture_action(
+        &mut w,
+        &page,
+        "request-show-body",
+        interleave,
+        CaptureLogInterleave::ShowBody,
+    );
     w.update(|w, _| {
         let text = w.find("request-body-text").label().unwrap().to_owned();
         assert!(text.contains("合成问题") && text.contains("合成片段"));
@@ -1257,8 +1284,13 @@ fn temporary_body_is_explicit_and_deletion_needs_confirmation(cx: &mut TestAppCo
     click(&mut w, "request-cancel-delete");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     click(&mut w, "request-delete-body");
-    click(&mut w, "request-confirm-delete");
-    render(&mut w);
+    click_capture_action(
+        &mut w,
+        &page,
+        "request-confirm-delete",
+        interleave,
+        CaptureLogInterleave::ConfirmDelete,
+    );
     w.update(|w, _| {
         assert!(w.try_find("request-body-text").is_none());
         assert!(w
@@ -1280,6 +1312,21 @@ fn temporary_body_is_explicit_and_deletion_needs_confirmation(cx: &mut TestAppCo
     }
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     worker.join().unwrap();
+}
+
+#[gpui_kit::test]
+fn temporary_body_is_explicit_and_deletion_needs_confirmation(cx: &mut TestAppContext) {
+    temporary_body_privacy(cx, CaptureLogInterleave::None);
+}
+
+#[gpui_kit::test]
+fn body_read_survives_a_log_reread_in_the_same_frame(cx: &mut TestAppContext) {
+    temporary_body_privacy(cx, CaptureLogInterleave::ShowBody);
+}
+
+#[gpui_kit::test]
+fn body_deletion_survives_a_log_reread_in_the_same_frame(cx: &mut TestAppContext) {
+    temporary_body_privacy(cx, CaptureLogInterleave::ConfirmDelete);
 }
 
 #[gpui_kit::test]

@@ -719,17 +719,6 @@ impl RequestNav {
         })
     }
 
-    pub fn reread_detail(&mut self) -> Option<RequestDetailRead> {
-        let (key, _) = self.selected.as_ref()?;
-        let row = self.rows().iter().find(|row| row.key == *key)?.clone();
-        self.detail_generation = self.detail_generation.wrapping_add(1);
-        self.selected = Some((key.clone(), self.detail_generation));
-        Some(RequestDetailRead {
-            row,
-            generation: self.detail_generation,
-        })
-    }
-
     pub fn close_detail(&mut self) {
         self.selected = None;
     }
