@@ -1608,6 +1608,39 @@ impl StreamingClient {
         }
         Ok((std::mem::take(&mut self.buffer), false))
     }
+
+    /// Read until EOF or connection reset after the peer closes with unread data.
+    pub fn read_to_close(
+        &mut self,
+        timeout: Duration,
+    ) -> std::io::Result<(Vec<u8>, bool)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match self.read_some(remaining.min(Duration::from_millis(50))) {
+                Ok(Some(bytes)) if bytes.is_empty() => {
+                    return Ok((std::mem::take(&mut self.buffer), true));
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    return Ok((std::mem::take(&mut self.buffer), true));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((std::mem::take(&mut self.buffer), false))
+    }
 }
 
 #[cfg(windows)]

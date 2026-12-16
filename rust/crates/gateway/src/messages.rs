@@ -15,14 +15,17 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::body::{read_json_body, BodyPolicy};
-use crate::chat::{line_text, ChatResult, ClientWatcher, PRELUDE_MAX_BYTES, SSE_CONTENT_TYPE};
+use crate::chat::{line_text, ChatResult, PRELUDE_MAX_BYTES, SSE_CONTENT_TYPE};
 use crate::error::{ErrorProtocol, GatewayError};
 use crate::event_log::{
     AttemptStats, FinalFailure, ModelStreamEnd, ModelStreamProtocol, StreamOutputTiming,
     StreamTerminalMarkers,
 };
 use crate::gate::Admission;
-use crate::http::{write_chunk, write_response_head, Request, Response};
+use crate::http::{
+    peer_disconnected_nonblocking_preserving_timeout, write_chunk, write_response_head, Request,
+    Response,
+};
 use crate::ledger::{
     anthropic_message_usage, anthropic_output_estimate, anthropic_usage_fields, merge_usage_max,
     message_tokens, usage_fields_to_json, NormalizedUsage, UsageRecord,
@@ -817,12 +820,11 @@ fn consume_stream(
     upstream_headers: &HashMap<String, String>,
     attempt_started: Instant,
 ) -> MessagesStreamOutcome {
-    let watcher = ClientWatcher::start(stream);
     let reader = StreamReader::start(body);
     let mut state = MessagesSseState::new();
     let first_data_deadline=context.dispatch.first_deadline(context.deadline);
     loop {
-        if watcher.as_ref().is_some_and(ClientWatcher::disconnected) {
+        if peer_disconnected_nonblocking_preserving_timeout(stream) {
             state.status = MessagesStreamStatus::ClientDisconnected;
             break;
         }
@@ -845,7 +847,11 @@ fn consume_stream(
                     }
                 }
                 if state.status == MessagesStreamStatus::Ok && !state.message_stop_seen {
-                    state.status = MessagesStreamStatus::UpstreamEofWithoutEvent;
+                    state.status = if peer_disconnected_nonblocking_preserving_timeout(stream) {
+                        MessagesStreamStatus::ClientDisconnected
+                    } else {
+                        MessagesStreamStatus::UpstreamEofWithoutEvent
+                    };
                 }
                 break;
             }
@@ -973,6 +979,27 @@ fn process_event(
         crate::ledger::mark_first_token(context.started_at, &mut state.first_token_ms);
     }
 
+    if terminal && state.status == MessagesStreamStatus::UpstreamStreamError {
+        if state.committed && !peer_disconnected_nonblocking_preserving_timeout(stream) {
+            if write_chunk(stream, &wire).is_err() {
+                context.dispatch.capture_write_failed();
+                return EventAction::Stop(MessagesStreamStatus::ClientDisconnected);
+            }
+            context.dispatch.capture_stream_event(&wire);
+            if substantive {
+                state.output.observe(context.started_at);
+            }
+        }
+        // An upstream error before any substantive event never reaches the
+        // client: the 200 stays uncommitted so the request can fail as HTTP 502
+        // (or be retried) instead of relaying an error behind a success status.
+        // A confirmed client half-close also must not mask an explicit upstream
+        // error or cause another write to that client.
+        return EventAction::Stop(state.status);
+    }
+    if peer_disconnected_nonblocking_preserving_timeout(stream) {
+        return EventAction::Stop(MessagesStreamStatus::ClientDisconnected);
+    }
     if state.committed {
         if write_chunk(stream, &wire).is_err() {
             context.dispatch.capture_write_failed();
@@ -987,12 +1014,6 @@ fn process_event(
         } else {
             EventAction::Continue
         };
-    }
-    if terminal && state.status == MessagesStreamStatus::UpstreamStreamError {
-        // An upstream error before any substantive event never reaches the
-        // client: the 200 stays uncommitted so the request can fail as HTTP 502
-        // (or be retried) instead of relaying an error behind a success status.
-        return EventAction::Stop(state.status);
     }
     state.staged.extend_from_slice(&wire);
     state.staged_has_output |= substantive;
@@ -1191,4 +1212,293 @@ fn random_request_id() -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener};
+    use std::sync::Arc;
+    use std::thread;
+
+    fn test_state() -> Arc<AppState> {
+        let mut config = crate::config::GatewayConfig::default();
+        config.upstream_base_url = "http://127.0.0.1:9".to_string();
+        let proxy = Arc::new(
+            crate::readonly::ProxyState::new(&config).expect("proxy state"),
+        );
+        Arc::new(AppState {
+            config: config.clone(),
+            ledger: Arc::clone(&proxy.ledger),
+            event_log: Arc::clone(&proxy.event_log),
+            proxy,
+            gate: None,
+            control_token: None,
+            local_api_key: config.local_api_key.clone(),
+            require_local_api_key: false,
+            reauth: Arc::new(crate::reauth::ReauthenticationService::new(
+                Arc::new(crate::reauth::MissingLoginProvider),
+                crate::reauth::ReauthLimits::from_config(&config),
+            )),
+            login: None,
+            watch: Arc::new(crate::watch::WatchStatus::new()),
+            shutdown_request: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            capture: None,
+            desktop_drain: None,
+        })
+    }
+
+    fn test_request() -> Request {
+        Request {
+            method: "POST".to_string(),
+            target: "/v1/messages".to_string(),
+            headers: crate::http::Headers::default(),
+            body: crate::http::BodyRead::Complete(b"{}".to_vec()),
+            peer_ip: "127.0.0.1".parse().expect("peer ip"),
+            request_id: "request-id".to_string(),
+        }
+    }
+
+    fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("listener address");
+        let peer = thread::spawn(move || TcpStream::connect(addr).expect("client stream"));
+        let (stream, _) = listener.accept().expect("gateway stream");
+        (stream, peer.join().expect("client thread"))
+    }
+
+    fn half_close_with_unread_bytes(stream: &TcpStream, peer: &TcpStream) {
+        let mut peer = peer.try_clone().expect("clone peer");
+        peer.write_all(b"unread").expect("write unread bytes");
+        peer.shutdown(Shutdown::Write).expect("half-close client");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !peer_disconnected_nonblocking_preserving_timeout(stream) {
+            assert!(
+                Instant::now() < deadline,
+                "client half-close was not observed before the deadline"
+            );
+            thread::yield_now();
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn assert_no_peer_bytes(peer: &mut TcpStream) {
+        peer.set_nonblocking(true).expect("nonblocking peer");
+        let mut buffer = [0u8; 256];
+        match peer.read(&mut buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(0) => panic!("unexpected peer EOF"),
+            Ok(read) => panic!(
+                "unexpected bytes after client cancellation: {}",
+                String::from_utf8_lossy(&buffer[..read])
+            ),
+            Err(error) => panic!("unexpected peer read error: {error}"),
+        }
+    }
+
+    fn read_peer_available(peer: &mut TcpStream) -> Vec<u8> {
+        peer.set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("peer read timeout");
+        let mut raw = Vec::new();
+        let mut buffer = [0u8; 512];
+        match peer.read(&mut buffer) {
+            Ok(0) => {}
+            Ok(read) => raw.extend_from_slice(&buffer[..read]),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(error) => panic!("unexpected peer read error: {error}"),
+        }
+        raw
+    }
+
+    fn test_context<'a, 'dispatch>(
+        state: &'a AppState,
+        dispatch: &'a crate::server::ModelDispatch<'dispatch>,
+    ) -> MessagesContext<'a, 'dispatch> {
+        MessagesContext {
+            state,
+            dispatch,
+            model: "claude-x",
+            started_at: Instant::now(),
+            deadline: Instant::now() + Duration::from_secs(5),
+            client_stream: true,
+            input_estimate: 0,
+            key_id: None,
+            request_id: None,
+            http_request_id: "request-id",
+            attribution: "absent",
+            upstream_body: Map::new(),
+            anthropic_headers: Vec::new(),
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn message_stop_is_not_written_after_unread_half_close() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        half_close_with_unread_bytes(&stream, &peer);
+        let mut sse = MessagesSseState::new();
+        sse.committed = true;
+        sse.event_lines = vec![
+            "event: message_stop".to_string(),
+            "data: {\"type\":\"message_stop\"}".to_string(),
+        ];
+
+        let action = process_event(
+            &mut stream,
+            &context,
+            &mut sse,
+            &HashMap::new(),
+            true,
+        );
+        assert!(matches!(
+            action,
+            EventAction::Stop(MessagesStreamStatus::ClientDisconnected)
+        ));
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn message_stop_before_commit_is_not_committed_after_unread_half_close() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        half_close_with_unread_bytes(&stream, &peer);
+        let mut sse = MessagesSseState::new();
+        sse.event_lines = vec![
+            "event: message_stop".to_string(),
+            "data: {\"type\":\"message_stop\"}".to_string(),
+        ];
+
+        let action = process_event(
+            &mut stream,
+            &context,
+            &mut sse,
+            &HashMap::new(),
+            true,
+        );
+        assert!(matches!(
+            action,
+            EventAction::Stop(MessagesStreamStatus::ClientDisconnected)
+        ));
+        assert!(!sse.committed);
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn explicit_upstream_error_is_not_masked_by_unread_half_close() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        half_close_with_unread_bytes(&stream, &peer);
+        let mut sse = MessagesSseState::new();
+        sse.committed = true;
+        sse.event_lines = vec![
+            "event: error".to_string(),
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}"
+                .to_string(),
+        ];
+
+        let action = process_event(
+            &mut stream,
+            &context,
+            &mut sse,
+            &HashMap::new(),
+            true,
+        );
+        assert!(matches!(
+            action,
+            EventAction::Stop(MessagesStreamStatus::UpstreamStreamError)
+        ));
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn delivered_message_stop_stays_ok_when_client_closes_after_receiving_it() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        let mut sse = MessagesSseState::new();
+        sse.committed = true;
+        sse.event_lines = vec![
+            "event: message_stop".to_string(),
+            "data: {\"type\":\"message_stop\"}".to_string(),
+        ];
+
+        let action = process_event(
+            &mut stream,
+            &context,
+            &mut sse,
+            &HashMap::new(),
+            true,
+        );
+        assert!(matches!(
+            action,
+            EventAction::Stop(MessagesStreamStatus::Ok)
+        ));
+        let raw = read_peer_available(&mut peer);
+        assert!(
+            raw.windows(b"event: message_stop".len())
+                .any(|window| window == b"event: message_stop"),
+            "the connected client must receive the successful terminal frame"
+        );
+        let mut peer = peer.try_clone().expect("clone peer");
+        peer.write_all(b"unread").expect("write unread bytes");
+        peer.shutdown(Shutdown::Write).expect("close client");
+        assert_eq!(sse.status, MessagesStreamStatus::Ok);
+    }
+
+    #[test]
+    fn delivered_error_stays_upstream_error_when_client_closes_after_receiving_it() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        let mut sse = MessagesSseState::new();
+        sse.committed = true;
+        sse.event_lines = vec![
+            "event: error".to_string(),
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}"
+                .to_string(),
+        ];
+
+        let action = process_event(
+            &mut stream,
+            &context,
+            &mut sse,
+            &HashMap::new(),
+            true,
+        );
+        assert!(matches!(
+            action,
+            EventAction::Stop(MessagesStreamStatus::UpstreamStreamError)
+        ));
+        let raw = read_peer_available(&mut peer);
+        assert!(
+            raw.windows(b"event: error".len())
+                .any(|window| window == b"event: error"),
+            "the connected client must receive the upstream error event"
+        );
+        let mut peer = peer.try_clone().expect("clone peer");
+        peer.write_all(b"unread").expect("write unread bytes");
+        peer.shutdown(Shutdown::Write).expect("close client");
+        assert_eq!(
+            sse.status,
+            MessagesStreamStatus::UpstreamStreamError,
+            "closing after delivery must not overwrite the upstream error outcome"
+        );
+    }
 }

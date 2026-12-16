@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use support::{
     parse_raw_response, sse_payloads, start_chat_gateway, wait_jsonl, ChatAttempt, ChatChunk,
-    ChatStub, ClientRequest, StreamingClient, TempDir, SHARE_SECRET,
+    ChatSignal, ChatStub, ClientRequest, StreamingClient, TempDir, SHARE_SECRET,
 };
 
 fn event(name: &str, payload: Value) -> Vec<u8> {
@@ -1084,4 +1084,87 @@ fn a_terminal_only_messages_stream_does_not_record_a_first_token() {
         rows[0].get("first_token_ms").is_none(),
         "a terminal-only messages stream never produced substantive output"
     );
+}
+
+#[test]
+fn a_delivered_response_failed_is_not_overwritten_by_unread_half_close() {
+    let temp = TempDir::new("um-rust-responses-delivered-error-");
+    let stub = ChatStub::start();
+    let delivered = ChatSignal::new();
+    stub.push(ChatAttempt::SignaledSse {
+        chunks: vec![
+            ChatChunk::now(chat_events()[0].clone()),
+            ChatChunk::now(b"data: {\"error\":{\"message\":\"boom\"}}\n\n".to_vec()),
+        ],
+        signal: delivered.clone(),
+        hold: Duration::from_secs(2),
+    });
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway = start_chat_gateway(&stub, &temp, true, |config| {
+        config.usage_log = Some(ledger.clone());
+        config.request_total = Duration::from_secs(5);
+        config.first_byte_timeout = Duration::from_secs(2);
+        config.socket_silence_timeout = Duration::from_secs(2);
+        config.max_fast_retries = 0;
+        config.max_slow_retries = 0;
+    });
+    let mut client =
+        StreamingClient::send(gateway.addr, &request()).expect("streaming request");
+    let raw = client
+        .read_until_contains(b"event: response.failed", Duration::from_secs(2))
+        .expect("delivered failure event");
+    assert!(delivered.wait(Duration::from_secs(2)));
+    assert!(
+        raw.windows(b"event: response.failed".len())
+            .any(|window| window == b"event: response.failed"),
+        "the client must receive the failure event"
+    );
+    let _ = client.write_all(b"extra request bytes");
+    let _ = client.shutdown_write();
+
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], json!("upstream_stream_error"));
+    assert_eq!(rows[0]["protocol"], json!("responses"));
+    assert_eq!(stub.attempts(), 1);
+}
+
+#[test]
+fn a_delivered_response_completed_is_not_overwritten_by_unread_half_close() {
+    let temp = TempDir::new("um-rust-responses-delivered-completed-");
+    let stub = ChatStub::start();
+    let delivered = ChatSignal::new();
+    stub.push(ChatAttempt::SignaledSse {
+        chunks: chat_events().into_iter().map(ChatChunk::now).collect(),
+        signal: delivered.clone(),
+        hold: Duration::from_secs(2),
+    });
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway = start_chat_gateway(&stub, &temp, true, |config| {
+        config.usage_log = Some(ledger.clone());
+        config.request_total = Duration::from_secs(5);
+        config.first_byte_timeout = Duration::from_secs(2);
+        config.socket_silence_timeout = Duration::from_secs(2);
+        config.max_fast_retries = 0;
+        config.max_slow_retries = 0;
+    });
+    let mut client =
+        StreamingClient::send(gateway.addr, &request()).expect("streaming request");
+    let raw = client
+        .read_until_contains(b"event: response.completed", Duration::from_secs(2))
+        .expect("delivered terminal event");
+    assert!(delivered.wait(Duration::from_secs(2)));
+    assert!(
+        raw.windows(b"event: response.completed".len())
+            .any(|window| window == b"event: response.completed"),
+        "the client must receive the successful terminal frame"
+    );
+    let _ = client.write_all(b"extra request bytes");
+    let _ = client.shutdown_write();
+
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], json!("ok"));
+    assert_eq!(rows[0]["protocol"], json!("responses"));
+    assert_eq!(stub.attempts(), 1);
 }

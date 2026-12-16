@@ -23,8 +23,10 @@ pub const HARD_BODY_CAP: u64 = 1024 * 1024 * 1024;
 
 /// Test for EOF without consuming any pipelined bytes.
 pub(crate) fn peer_disconnected(stream: &TcpStream, restore_timeout: Duration) -> bool {
-    let disconnected = peek_disconnected(stream);
-    let _ = stream.set_read_timeout(Some(restore_timeout));
+    let disconnected = peer_disconnected_nonblocking_preserving_timeout(stream);
+    if stream.read_timeout().ok().flatten() != Some(restore_timeout) {
+        let _ = stream.set_read_timeout(Some(restore_timeout));
+    }
     disconnected
 }
 
@@ -595,6 +597,39 @@ mod tests {
         let mut bytes = [0u8; 4];
         stream.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes, b"next");
+    }
+
+    #[test]
+    fn ingress_peer_check_detects_half_close_after_unread_data_and_restores_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(111)))
+            .unwrap();
+        let restore_timeout = Duration::from_millis(654);
+
+        client.write_all(b"unread").unwrap();
+        crate::tls::wait_tcp_readable(&stream, Duration::from_secs(1)).unwrap();
+        assert!(!peer_disconnected(&stream, restore_timeout));
+        assert_eq!(stream.read_timeout().unwrap(), Some(restore_timeout));
+
+        client.write_all(b"again").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !peer_disconnected(&stream, restore_timeout) {
+            assert!(
+                Instant::now() < deadline,
+                "half-close after unread bytes was not observed before the deadline"
+            );
+            thread::yield_now();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(stream.read_timeout().unwrap(), Some(restore_timeout));
+
+        let mut bytes = [0u8; 11];
+        stream.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"unreadagain");
     }
 
     #[test]

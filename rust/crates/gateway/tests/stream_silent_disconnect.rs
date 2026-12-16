@@ -5,6 +5,7 @@
 
 mod support;
 
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -29,6 +30,12 @@ enum Protocol {
 enum AggregateUsage {
     Estimated,
     Upstream,
+}
+
+#[derive(Clone, Copy)]
+enum ClientClose {
+    Drop,
+    UnreadHalfClose,
 }
 
 impl Protocol {
@@ -344,6 +351,118 @@ fn a_connected_stream_survives_silence_for_each_protocol() {
     }
 }
 
+fn run_unread_bytes_connected(protocol: Protocol) {
+    let temp = TempDir::new("um-rust-stream-unread-connected-");
+    let stub = ChatStub::start();
+    let headers_written = ChatSignal::new();
+    let release = ChatSignal::new();
+    stub.push(ChatAttempt::SignaledHeadSseGate {
+        chunks: protocol.complete_chunks(),
+        headers_written: headers_written.clone(),
+        release: release.clone(),
+        hold: Duration::ZERO,
+    });
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway = start_stream_gateway(&stub, &temp, ledger.clone(), |config| {
+        config.request_total = Duration::from_secs(10);
+        config.first_byte_timeout = Duration::from_secs(2);
+        config.socket_silence_timeout = Duration::from_secs(3);
+        config.max_fast_retries = 0;
+        config.max_slow_retries = 0;
+    });
+
+    let mut client =
+        StreamingClient::send(gateway.addr, &protocol.request()).expect("stream request");
+    assert!(
+        headers_written.wait(Duration::from_secs(2)),
+        "the upstream response headers were not written"
+    );
+    client
+        .write_all(b"extra request bytes")
+        .expect("write unread bytes without half-close");
+    release.signal();
+    let (raw, closed) = client
+        .read_to_close(Duration::from_secs(5))
+        .expect("complete connected stream");
+    assert!(closed, "the gateway must close the completed stream");
+    let (status, _, body) = parse_raw_response(&raw);
+    assert_eq!(status, 200);
+    protocol.assert_complete(&body);
+    assert_eq!(stub.attempts(), 1);
+
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], json!("ok"));
+    assert_eq!(rows[0]["protocol"], json!(protocol.name()));
+    assert_eq!(read_jsonl(&ledger).len(), 1);
+}
+
+#[test]
+fn unread_bytes_without_half_close_still_complete_each_protocol() {
+    for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
+        run_unread_bytes_connected(protocol);
+    }
+}
+
+fn run_unread_half_close_before_terminal(protocol: Protocol) {
+    let temp = TempDir::new("um-rust-stream-unread-terminal-");
+    let stub = ChatStub::start();
+    let headers_written = ChatSignal::new();
+    let release = ChatSignal::new();
+    stub.push(ChatAttempt::SignaledHeadSseGate {
+        chunks: protocol.complete_chunks(),
+        headers_written: headers_written.clone(),
+        release: release.clone(),
+        hold: Duration::from_secs(10),
+    });
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway = start_stream_gateway(&stub, &temp, ledger.clone(), |config| {
+        config.request_total = Duration::from_secs(10);
+        config.first_byte_timeout = Duration::from_secs(2);
+        config.socket_silence_timeout = Duration::from_secs(3);
+        config.max_fast_retries = 1;
+        config.max_slow_retries = 0;
+    });
+
+    let mut client =
+        StreamingClient::send(gateway.addr, &protocol.request()).expect("stream request");
+    assert!(
+        headers_written.wait(Duration::from_secs(2)),
+        "the upstream response headers were not written"
+    );
+    client
+        .write_all(b"extra request bytes")
+        .expect("write unread bytes");
+    client.shutdown_write().expect("half-close client");
+    thread::sleep(Duration::from_millis(120));
+    release.signal();
+    wait_until(Duration::from_secs(2), || stub.closed());
+
+    let (raw, closed) = client
+        .read_to_close(Duration::from_secs(2))
+        .expect("close half-closed client");
+    assert!(closed, "the gateway must close the half-closed client");
+    assert!(
+        raw.is_empty(),
+        "the gateway must not commit a terminal frame after client disconnect: {}",
+        String::from_utf8_lossy(&raw)
+    );
+    assert_eq!(stub.attempts(), 1, "a disconnect does not retry");
+
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1, "exactly one logical settlement");
+    assert_eq!(rows[0]["status"], json!("client_disconnected"));
+    assert_eq!(rows[0]["protocol"], json!(protocol.name()));
+    assert_eq!(read_jsonl(&ledger).len(), 1);
+}
+
+#[test]
+fn unread_bytes_before_the_terminal_frame_do_not_commit_each_protocol() {
+    for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
+        run_unread_half_close_before_terminal(protocol);
+    }
+}
+
 fn responses_request() -> ClientRequest {
     ClientRequest::post(
         "/v1/responses",
@@ -406,6 +525,7 @@ fn run_postcontent_disconnect(
     marker: &[u8],
     input_tokens: u64,
     output_tokens: u64,
+    close: ClientClose,
 ) {
     let temp = TempDir::new("um-rust-postcontent-silent-disconnect-");
     let stub = ChatStub::start();
@@ -441,7 +561,15 @@ fn run_postcontent_disconnect(
         .read_until_contains(marker, Duration::from_secs(2))
         .expect("protocol content");
     let disconnected_at = Instant::now();
-    drop(client);
+    match close {
+        ClientClose::Drop => drop(client),
+        ClientClose::UnreadHalfClose => {
+            client
+                .write_all(b"extra request bytes")
+                .expect("write unread bytes after the request body");
+            client.shutdown_write().expect("half-close client");
+        }
+    }
 
     let record = wait_interrupted_capture(&gateway, OWNER);
     assert!(
@@ -472,6 +600,19 @@ fn a_silent_messages_disconnect_interrupts_capture_and_wakes_the_reader() {
         b"\"output_tokens\":9",
         7,
         9,
+        ClientClose::Drop,
+    );
+}
+
+#[test]
+fn a_silent_messages_disconnect_with_unread_bytes_wakes_the_reader() {
+    run_postcontent_disconnect(
+        Protocol::Messages,
+        messages_before_silence(),
+        b"\"output_tokens\":9",
+        7,
+        9,
+        ClientClose::UnreadHalfClose,
     );
 }
 
@@ -483,10 +624,27 @@ fn a_silent_responses_disconnect_interrupts_capture_and_wakes_the_reader() {
         b"response.output_text.delta",
         11,
         7,
+        ClientClose::Drop,
     );
 }
 
-fn run_responses_aggregate_disconnect(chunks: Vec<ChatChunk>, expected: AggregateUsage) {
+#[test]
+fn a_silent_responses_disconnect_with_unread_bytes_wakes_the_reader() {
+    run_postcontent_disconnect(
+        Protocol::Responses,
+        responses_before_silence(),
+        b"response.output_text.delta",
+        11,
+        7,
+        ClientClose::UnreadHalfClose,
+    );
+}
+
+fn run_responses_aggregate_disconnect(
+    chunks: Vec<ChatChunk>,
+    expected: AggregateUsage,
+    close: ClientClose,
+) {
     let temp = TempDir::new("um-rust-responses-aggregate-silent-disconnect-");
     let stub = ChatStub::start();
     let body_written = ChatSignal::new();
@@ -529,7 +687,15 @@ fn run_responses_aggregate_disconnect(chunks: Vec<ChatChunk>, expected: Aggregat
         "an incomplete aggregate must not write a client response"
     );
     let disconnected_at = Instant::now();
-    drop(client);
+    match close {
+        ClientClose::Drop => drop(client),
+        ClientClose::UnreadHalfClose => {
+            client
+                .write_all(b"extra request bytes")
+                .expect("write unread bytes after the aggregate request");
+            client.shutdown_write().expect("half-close client");
+        }
+    }
 
     wait_until(Duration::from_secs(2), || stub.closed());
     assert!(
@@ -565,7 +731,7 @@ fn run_responses_aggregate_disconnect(chunks: Vec<ChatChunk>, expected: Aggregat
 
 #[test]
 fn a_silent_responses_aggregate_disconnect_estimates_an_empty_body() {
-    run_responses_aggregate_disconnect(Vec::new(), AggregateUsage::Estimated);
+    run_responses_aggregate_disconnect(Vec::new(), AggregateUsage::Estimated, ClientClose::Drop);
 }
 
 #[test]
@@ -573,5 +739,69 @@ fn a_silent_responses_aggregate_disconnect_keeps_parsed_usage() {
     run_responses_aggregate_disconnect(
         responses_before_silence(),
         AggregateUsage::Upstream,
+        ClientClose::Drop,
     );
+}
+
+#[test]
+fn a_silent_responses_aggregate_disconnect_with_unread_bytes_releases_capacity() {
+    run_responses_aggregate_disconnect(
+        responses_before_silence(),
+        AggregateUsage::Upstream,
+        ClientClose::UnreadHalfClose,
+    );
+}
+
+#[test]
+fn responses_aggregate_with_unread_bytes_and_connected_client_completes() {
+    let temp = TempDir::new("um-rust-responses-aggregate-unread-connected-");
+    let stub = ChatStub::start();
+    let headers_written = ChatSignal::new();
+    let release = ChatSignal::new();
+    let mut chunks = responses_before_silence();
+    chunks.extend(responses_complete());
+    stub.push(ChatAttempt::SignaledHeadSseGate {
+        chunks,
+        headers_written: headers_written.clone(),
+        release: release.clone(),
+        hold: Duration::ZERO,
+    });
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway = start_stream_gateway(&stub, &temp, ledger.clone(), |config| {
+        config.nonstream_upstream_aggregate = true;
+        config.nonstream_aggregate_scope = Some(responses_aggregate_scope());
+        config.request_total = Duration::from_secs(10);
+        config.first_byte_timeout = Duration::from_secs(2);
+        config.socket_silence_timeout = Duration::from_secs(3);
+        config.max_fast_retries = 0;
+        config.max_slow_retries = 0;
+    });
+
+    let mut client = StreamingClient::send(gateway.addr, &responses_aggregate_request())
+        .expect("responses aggregate request");
+    assert!(
+        headers_written.wait(Duration::from_secs(2)),
+        "the aggregate upstream response headers were not written"
+    );
+    client
+        .write_all(b"extra request bytes")
+        .expect("write unread bytes without half-close");
+    release.signal();
+    let raw = client
+        .read_all(Duration::from_secs(5))
+        .expect("complete aggregate response");
+    let (status, _, body) = parse_raw_response(&raw);
+    assert_eq!(status, 200);
+    assert!(
+        String::from_utf8_lossy(&body).contains("\"status\":\"completed\""),
+        "aggregate body: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(stub.attempts(), 1);
+
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], json!("ok"));
+    assert_eq!(rows[0]["protocol"], json!("responses"));
+    assert_eq!(read_jsonl(&ledger).len(), 1);
 }

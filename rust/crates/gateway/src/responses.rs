@@ -16,9 +16,9 @@ use sha2::{Digest, Sha256};
 
 use crate::body::{read_json_body, BodyPolicy};
 use crate::chat::{
-    explicit_error_reason, line_text, ChatResult, ClientWatcher, PRELUDE_MAX_BYTES,
-    UPSTREAM_EOF_WITHOUT_DONE, UPSTREAM_FIRST_BYTE_TIMEOUT, UPSTREAM_PRELUDE_OVERFLOW,
-    UPSTREAM_READ_ERROR, UPSTREAM_STREAM_ERROR,
+    explicit_error_reason, line_text, ChatResult, PRELUDE_MAX_BYTES, UPSTREAM_EOF_WITHOUT_DONE,
+    UPSTREAM_FIRST_BYTE_TIMEOUT, UPSTREAM_PRELUDE_OVERFLOW, UPSTREAM_READ_ERROR,
+    UPSTREAM_STREAM_ERROR,
 };
 use crate::error::{ErrorProtocol, GatewayError};
 use crate::event_log::{
@@ -26,7 +26,10 @@ use crate::event_log::{
     StreamTerminalMarkers,
 };
 use crate::gate::Admission;
-use crate::http::{write_chunk, write_response_head, Request, Response};
+use crate::http::{
+    peer_disconnected_nonblocking_preserving_timeout, write_chunk, write_response_head, Request,
+    Response,
+};
 use crate::ledger::{message_tokens, UsageRecord};
 use crate::nonstream::{AggregateFailure, ChatCompletionAggregator};
 use crate::reauth::{self, AuthWaitBudget, StatusAction};
@@ -1683,13 +1686,12 @@ fn forward_aggregate_inner(
             }
         }
         let mut aggregator = ChatCompletionAggregator::new(Some(context.model));
-        let watcher = ClientWatcher::start(stream);
         let reader = StreamReader::start(response.body);
         let mut data = None;
         let mut status = "ok".to_string();
         let mut exception = None;
         loop {
-            if watcher.as_ref().is_some_and(ClientWatcher::disconnected) {
+            if peer_disconnected_nonblocking_preserving_timeout(stream) {
                 status = "client_disconnected".to_string();
                 break;
             }
@@ -1698,7 +1700,11 @@ fn forward_aggregate_inner(
                 NextItem::End => {
                     match aggregator.finish() {
                         Ok(value) => {
-                            data = Some(value);
+                            if peer_disconnected_nonblocking_preserving_timeout(stream) {
+                                status = "client_disconnected".to_string();
+                            } else {
+                                data = Some(value);
+                            }
                         }
                         Err(failure) => {
                             status = aggregate_status(&failure).to_string();
@@ -2042,12 +2048,11 @@ fn forward_stream_with_inner(
             via_messages,
             context.http_request_id.to_string(),
         );
-        let watcher = ClientWatcher::start(stream);
         let reader = StreamReader::start(response.body);
         let mut state = ResponsesStreamState::new(created_event.clone());
         let first_byte_deadline = context.dispatch.first_deadline(context.deadline);
         loop {
-            if watcher.as_ref().is_some_and(ClientWatcher::disconnected) {
+            if peer_disconnected_nonblocking_preserving_timeout(stream) {
                 state.status = "client_disconnected".to_string();
                 break;
             }
@@ -2198,7 +2203,11 @@ fn forward_stream_with_inner(
             );
             return ChatResult::Response(precommit_stream_error_response(&state, context));
         }
-        if !state.failure_written && state.status != "ok" && state.status != "incomplete" {
+        if !state.failure_written
+            && state.status != "ok"
+            && state.status != "incomplete"
+            && !peer_disconnected_nonblocking_preserving_timeout(stream)
+        {
             let failure = state.failure.clone().unwrap_or_else(|| {
                 ResponsesStreamFailure::local(
                     "upstream_stream_error",
@@ -2383,6 +2392,31 @@ fn handle_responses_stream_event(
             .and_then(Value::as_str)
             .is_some_and(|delta| !delta.is_empty());
     let event = encode_sse_event(name, payload);
+    if name == "response.failed" {
+        if state.committed {
+            if !peer_disconnected_nonblocking_preserving_timeout(stream) {
+                if write_chunk(stream, &event).is_err() {
+                    state.status = "client_disconnected".to_string();
+                    context.dispatch.capture_write_failed();
+                    return false;
+                }
+                context.dispatch.capture_stream_event(&event);
+                if has_output {
+                    state.output.observe(context.started_at);
+                }
+                state.failure_written = true;
+            }
+            state.terminal |= terminal;
+            return true;
+        }
+        state.failure = Some(ResponsesStreamFailure::from_payload(payload));
+        state.terminal = true;
+        return false;
+    }
+    if peer_disconnected_nonblocking_preserving_timeout(stream) {
+        state.status = "client_disconnected".to_string();
+        return false;
+    }
     if state.committed {
         if write_chunk(stream, &event).is_err() {
             state.status = "client_disconnected".to_string();
@@ -2393,16 +2427,8 @@ fn handle_responses_stream_event(
         if has_output {
             state.output.observe(context.started_at);
         }
-        if name == "response.failed" {
-            state.failure_written = true;
-        }
         state.terminal |= terminal;
         return true;
-    }
-    if name == "response.failed" {
-        state.failure = Some(ResponsesStreamFailure::from_payload(payload));
-        state.terminal = true;
-        return false;
     }
     if substantive || terminal {
         if !commit_responses_stream(stream, context, state, substantive) {
@@ -3532,5 +3558,320 @@ fn python_json_dumps(value: &Value) -> String {
             format!("[{items}]")
         }
         value => serde_json::to_string(value).unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener};
+    use std::sync::Arc;
+    use std::thread;
+
+    fn test_state() -> Arc<AppState> {
+        let mut config = crate::config::GatewayConfig::default();
+        config.upstream_base_url = "http://127.0.0.1:9".to_string();
+        let proxy = Arc::new(
+            crate::readonly::ProxyState::new(&config).expect("proxy state"),
+        );
+        Arc::new(AppState {
+            config: config.clone(),
+            ledger: Arc::clone(&proxy.ledger),
+            event_log: Arc::clone(&proxy.event_log),
+            proxy,
+            gate: None,
+            control_token: None,
+            local_api_key: config.local_api_key.clone(),
+            require_local_api_key: false,
+            reauth: Arc::new(crate::reauth::ReauthenticationService::new(
+                Arc::new(crate::reauth::MissingLoginProvider),
+                crate::reauth::ReauthLimits::from_config(&config),
+            )),
+            login: None,
+            watch: Arc::new(crate::watch::WatchStatus::new()),
+            shutdown_request: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            capture: None,
+            desktop_drain: None,
+        })
+    }
+
+    fn test_request() -> Request {
+        Request {
+            method: "POST".to_string(),
+            target: "/v1/responses".to_string(),
+            headers: crate::http::Headers::default(),
+            body: crate::http::BodyRead::Complete(b"{}".to_vec()),
+            peer_ip: "127.0.0.1".parse().expect("peer ip"),
+            request_id: "request-id".to_string(),
+        }
+    }
+
+    fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("listener address");
+        let peer = thread::spawn(move || TcpStream::connect(addr).expect("client stream"));
+        let (stream, _) = listener.accept().expect("gateway stream");
+        (stream, peer.join().expect("client thread"))
+    }
+
+    fn half_close_with_unread_bytes(stream: &TcpStream, peer: &TcpStream) {
+        let mut peer = peer.try_clone().expect("clone peer");
+        peer.write_all(b"unread").expect("write unread bytes");
+        peer.shutdown(Shutdown::Write).expect("half-close client");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !peer_disconnected_nonblocking_preserving_timeout(stream) {
+            assert!(
+                Instant::now() < deadline,
+                "client half-close was not observed before the deadline"
+            );
+            thread::yield_now();
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn assert_no_peer_bytes(peer: &mut TcpStream) {
+        peer.set_nonblocking(true).expect("nonblocking peer");
+        let mut buffer = [0u8; 256];
+        match peer.read(&mut buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(0) => panic!("unexpected peer EOF"),
+            Ok(read) => panic!(
+                "unexpected bytes after client cancellation: {}",
+                String::from_utf8_lossy(&buffer[..read])
+            ),
+            Err(error) => panic!("unexpected peer read error: {error}"),
+        }
+    }
+
+    fn read_peer_available(peer: &mut TcpStream) -> Vec<u8> {
+        peer.set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("peer read timeout");
+        let mut raw = Vec::new();
+        let mut buffer = [0u8; 512];
+        match peer.read(&mut buffer) {
+            Ok(0) => {}
+            Ok(read) => raw.extend_from_slice(&buffer[..read]),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(error) => panic!("unexpected peer read error: {error}"),
+        }
+        raw
+    }
+
+    fn test_context<'a, 'dispatch>(
+        state: &'a AppState,
+        dispatch: &'a crate::server::ModelDispatch<'dispatch>,
+    ) -> ResponsesContext<'a, 'dispatch> {
+        ResponsesContext {
+            state,
+            dispatch,
+            model: "responses-model",
+            started_at: Instant::now(),
+            deadline: Instant::now() + Duration::from_secs(5),
+            client_stream: true,
+            input_estimate: 0,
+            key_id: None,
+            request_id: None,
+            http_request_id: "request-id",
+            attribution: "absent",
+            origin: None,
+        }
+    }
+
+    fn completed_payload() -> Value {
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1",
+                "status": "completed",
+                "output": [],
+                "usage": {}
+            }
+        })
+    }
+
+    fn failed_payload() -> Value {
+        json!({
+            "type": "response.failed",
+            "response": {
+                "id": "resp_1",
+                "status": "failed",
+                "output": [],
+                "error": {
+                    "code": "upstream_stream_error",
+                    "message": "upstream boom",
+                    "detail": {"reason": "upstream_stream_error"}
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn response_completed_is_not_written_after_unread_half_close() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        half_close_with_unread_bytes(&stream, &peer);
+        let mut responses = ResponsesStreamState::new(Vec::new());
+        responses.committed = true;
+
+        let handled = handle_responses_stream_event(
+            &mut stream,
+            &context,
+            &mut responses,
+            "response.completed",
+            &completed_payload(),
+        );
+        assert!(!handled);
+        assert_eq!(responses.status, "client_disconnected");
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn response_completed_before_commit_is_not_committed_after_unread_half_close() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        half_close_with_unread_bytes(&stream, &peer);
+        let mut responses = ResponsesStreamState::new(Vec::new());
+
+        let handled = handle_responses_stream_event(
+            &mut stream,
+            &context,
+            &mut responses,
+            "response.completed",
+            &completed_payload(),
+        );
+        assert!(!handled);
+        assert!(!responses.committed);
+        assert_eq!(responses.status, "client_disconnected");
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn response_failed_is_not_written_after_unread_half_close() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        half_close_with_unread_bytes(&stream, &peer);
+        let mut responses = ResponsesStreamState::new(Vec::new());
+        responses.committed = true;
+
+        let handled = handle_responses_stream_event(
+            &mut stream,
+            &context,
+            &mut responses,
+            "response.failed",
+            &failed_payload(),
+        );
+        assert!(handled);
+        assert_eq!(responses.status, "upstream_stream_error");
+        assert!(responses.terminal);
+        assert!(!responses.failure_written);
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn response_output_delta_is_not_written_after_unread_half_close() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        half_close_with_unread_bytes(&stream, &peer);
+        let mut responses = ResponsesStreamState::new(Vec::new());
+        responses.committed = true;
+        let payload = json!({
+            "type": "response.output_text.delta",
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "late"
+        });
+
+        let handled = handle_responses_stream_event(
+            &mut stream,
+            &context,
+            &mut responses,
+            "response.output_text.delta",
+            &payload,
+        );
+        assert!(!handled);
+        assert_eq!(responses.status, "client_disconnected");
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn delivered_response_completed_stays_ok_when_client_closes_after_receiving_it() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        let mut responses = ResponsesStreamState::new(Vec::new());
+        responses.committed = true;
+
+        let handled = handle_responses_stream_event(
+            &mut stream,
+            &context,
+            &mut responses,
+            "response.completed",
+            &completed_payload(),
+        );
+        assert!(handled);
+        assert_eq!(responses.status, "ok");
+        let raw = read_peer_available(&mut peer);
+        assert!(
+            raw.windows(b"event: response.completed".len())
+                .any(|window| window == b"event: response.completed"),
+            "the connected client must receive the successful terminal frame"
+        );
+        let mut peer = peer.try_clone().expect("clone peer");
+        peer.write_all(b"unread").expect("write unread bytes");
+        peer.shutdown(Shutdown::Write).expect("close client");
+        assert_eq!(responses.status, "ok");
+    }
+
+    #[test]
+    fn delivered_response_failed_stays_upstream_error_when_client_closes_after_receiving_it() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        let mut responses = ResponsesStreamState::new(Vec::new());
+        responses.committed = true;
+
+        let handled = handle_responses_stream_event(
+            &mut stream,
+            &context,
+            &mut responses,
+            "response.failed",
+            &failed_payload(),
+        );
+        assert!(handled);
+        assert_eq!(responses.status, "upstream_stream_error");
+        assert!(responses.failure_written);
+        let raw = read_peer_available(&mut peer);
+        assert!(
+            raw.windows(b"event: response.failed".len())
+                .any(|window| window == b"event: response.failed"),
+            "the connected client must receive the failure frame"
+        );
+        let mut peer = peer.try_clone().expect("clone peer");
+        peer.write_all(b"unread").expect("write unread bytes");
+        peer.shutdown(Shutdown::Write).expect("close client");
+        assert_eq!(
+            responses.status, "upstream_stream_error",
+            "closing after delivery must not overwrite the upstream failure outcome"
+        );
     }
 }

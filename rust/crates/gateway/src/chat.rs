@@ -8,9 +8,7 @@
 //! being ported is `chat2api.Handler._chat` and `_UpstreamStream`.
 
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::thread;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
@@ -1536,52 +1534,6 @@ pub(crate) fn random_request_id() -> String {
         .collect()
 }
 
-pub(crate) struct ClientWatcher {
-    flag: Arc<AtomicBool>,
-    done: Arc<AtomicBool>,
-}
-
-impl ClientWatcher {
-    pub(crate) fn start(stream: &TcpStream) -> Option<Self> {
-        let clone = stream.try_clone().ok()?;
-        let _ = clone.set_read_timeout(Some(Duration::from_millis(100)));
-        let flag = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
-        let worker_flag = Arc::clone(&flag);
-        let worker_done = Arc::clone(&done);
-        thread::spawn(move || {
-            let mut byte = [0u8; 1];
-            while !worker_done.load(Ordering::SeqCst) {
-                match clone.peek(&mut byte) {
-                    Ok(0) => {
-                        worker_flag.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                    Ok(_) => thread::sleep(Duration::from_millis(20)),
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::WouldBlock
-                            || error.kind() == std::io::ErrorKind::TimedOut => {}
-                    Err(_) => {
-                        worker_flag.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                }
-            }
-        });
-        Some(Self { flag, done })
-    }
-
-    pub(crate) fn disconnected(&self) -> bool {
-        self.flag.load(Ordering::SeqCst)
-    }
-}
-
-impl Drop for ClientWatcher {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::SeqCst);
-    }
-}
-
 #[cfg(test)]
 fn failed_stream_outcome() -> StreamOutcome {
     StreamOutcome {
@@ -1617,6 +1569,9 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::net::{Shutdown, TcpListener};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::thread;
 
     fn test_state() -> Arc<AppState> {
         let mut config = crate::config::GatewayConfig::default();
