@@ -1417,6 +1417,7 @@ impl RequestsPage {
         } else if let Some(table) = &self.table {
             let outer = self.scroll_handle.clone();
             let table_for_canvas = table.clone();
+            let covered = self.detail.is_some();
             card = card.child(
                 div()
                     .id("requests-table")
@@ -1430,6 +1431,11 @@ impl RequestsPage {
                                 window.insert_hitbox(bounds, HitboxBehavior::Normal)
                             },
                             move |_, hitbox, window, cx| {
+                                // A covered table must never forward scroll to the page,
+                                // even before the drawer panel has finished sliding in.
+                                if covered {
+                                    return;
+                                }
                                 let view = window.current_view();
                                 let inner = table_for_canvas
                                     .read(cx)
@@ -1471,6 +1477,8 @@ impl RequestsPage {
                             .stripe(true)
                             .bordered(false)
                             .scroll_bounce(false)
+                            // Match render_tr's existing 34 px rows in the virtual
+                            // list as well. Its 32 px default shortens the scroll range.
                             .with_size(ComponentSize::Size(px(34.)))
                             .header_row_height(px(32.))
                             .accessibility_label("请求列表"),

@@ -591,6 +591,30 @@ fn request_table_does_not_hijack_wheel_under_the_detail_drawer(cx: &mut TestAppC
         "抽屉遮盖表格时不得把滚轮转给外层"
     );
     assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+
+    let shade = point(table_bounds.left() + px(40.), overlap.y);
+    assert!(table_bounds.contains(&shade) && drawer_bounds.contains(&shade));
+    assert!(shade.x < drawer_bounds.right() - px(430.));
+    scroll_at(
+        &mut window,
+        shade,
+        ScrollDelta::Pixels(point(px(0.), px(-40.))),
+    );
+    assert_eq!(table_top(&mut window), outer_top, "遮罩下不能滚动页面");
+    assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+}
+
+#[gpui_kit::test]
+fn the_request_rows_and_the_virtual_list_use_the_same_pitch(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-row-height");
+    let (mut window, _) = open_table_page(cx, &dir, 900., 60);
+    window.update(|w, _| {
+        let a = w.find("requests-row-0").bounds();
+        let b = w.find("requests-row-1").bounds();
+        assert_eq!(a.size.height, px(34.));
+        assert_eq!(b.top() - a.top(), a.size.height);
+    });
 }
 
 #[gpui_kit::test]
