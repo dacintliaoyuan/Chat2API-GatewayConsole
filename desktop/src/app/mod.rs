@@ -14,7 +14,7 @@ pub mod theme;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -63,7 +63,7 @@ pub struct ConsoleApp {
     page_changed: Option<std::time::Instant>,
     rail: RailMotion,
     rail_width: f32,
-    resizing_rail: bool,
+    rail_grab: Option<f32>,
     dismissed_login_round: Option<u64>,
     sidebar_collapsed: bool,
     popup: Option<status::Popup>,
@@ -125,7 +125,7 @@ impl ConsoleApp {
             page_changed: None,
             rail: RailMotion::new(!sidebar_collapsed),
             rail_width: theme::SIDEBAR_EXPANDED_WIDTH,
-            resizing_rail: false,
+            rail_grab: None,
             dismissed_login_round: None,
             sidebar_collapsed,
             popup: None,
@@ -260,6 +260,7 @@ impl ConsoleApp {
                     cx.notify();
                     return;
                 }
+                this.rail_grab = None;
                 theme::apply_metrics(&this.services.config_snapshot(), window, cx);
                 if let SettingsEvent::SidebarMode(mode) = event {
                     this.sidebar_collapsed = *mode == SidebarMode::IconsOnly;
@@ -316,6 +317,9 @@ impl ConsoleApp {
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     this.conceal_password(window, cx);
+                    if this.rail_grab.take().is_some() {
+                        cx.notify();
+                    }
                 }
             }));
 
@@ -891,7 +895,7 @@ impl Render for ConsoleApp {
         let collapsed = self.effective_collapsed(window);
         let forced = shell::effective_collapsed(false, window.viewport_size().width);
         if collapsed {
-            self.resizing_rail = false;
+            self.rail_grab = None;
         }
         let min_width = f32::from(theme::metric(cx, 160., 160.));
         let min_max_width = f32::from(theme::metric(cx, 180., 180.));
@@ -903,7 +907,7 @@ impl Render for ConsoleApp {
         let expanded = !collapsed;
         let eased = if self.rail.is_animating()
             && !forced
-            && !self.resizing_rail
+            && self.rail_grab.is_none()
             && theme::motion_enabled(cx)
         {
             Some(theme::progress(
@@ -916,6 +920,8 @@ impl Render for ConsoleApp {
             None
         };
         let rail = self.rail.frame(expanded, eased);
+        let rail_edge =
+            shell::rail_width_at(shell::sidebar_width(true), gpui_kit::px(rail_width), rail);
         let config = self.services.config_snapshot();
         let surface = theme::shell_surface(&config, cx);
         let weak = cx.entity().downgrade();
@@ -956,41 +962,12 @@ impl Render for ConsoleApp {
             .min_w_0()
             .min_h_0()
             .bg(surface)
-            .when(self.resizing_rail, |root| {
+            .when(self.rail_grab.is_some(), |root| {
                 root.cursor(gpui_kit::CursorStyle::ResizeLeftRight)
             })
-            .on_mouse_move(
-                cx.listener(move |app, event: &gpui_kit::MouseMoveEvent, _, cx| {
-                    if !app.resizing_rail {
-                        return;
-                    }
-                    if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
-                        app.resizing_rail = false;
-                        cx.notify();
-                        return;
-                    }
-                    let width = f32::from(event.position.x).clamp(min_width, max_width);
-                    if (app.rail_width - width).abs() >= 1. {
-                        app.rail_width = width;
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_up(
-                gpui_kit::MouseButton::Left,
-                cx.listener(|app, _, _, cx| {
-                    if app.resizing_rail {
-                        app.resizing_rail = false;
-                        cx.notify();
-                    }
-                }),
-            )
             .child(shell::render_title_bar(
-                collapsed,
-                forced,
                 surface,
                 window.is_maximized(),
-                on_toggle,
                 on_close,
                 cx,
             ))
@@ -1044,36 +1021,15 @@ impl Render for ConsoleApp {
                             .min_h_0()
                             .w_full()
                             .items_stretch()
+                            .relative()
                             .child(
                                 Sidebar::new(self.page, collapsed, surface)
                                     .expansion(rail)
                                     .expanded_width(rail_width)
+                                    .when(!forced, |sidebar| sidebar.on_toggle(on_toggle))
                                     .on_select(on_select)
                                     .account(self.account_entry(collapsed, cx)),
                             )
-                            .when(!collapsed, |row| {
-                                row.child(
-                                    div()
-                                        .id("sidebar-resize")
-                                        .test_support()
-                                        .aria_label("调整侧栏宽度")
-                                        .w(gpui_kit::px(5.))
-                                        .ml(gpui_kit::px(-5.))
-                                        .h_full()
-                                        .flex_shrink_0()
-                                        .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
-                                        .hover(|s| s.bg(cx.theme().primary.opacity(0.40)))
-                                        .on_mouse_down(
-                                            gpui_kit::MouseButton::Left,
-                                            cx.listener(|app, _, _, cx| {
-                                                app.resizing_rail = true;
-                                                app.rail.cancel(true);
-                                                cx.notify();
-                                                cx.stop_propagation();
-                                            }),
-                                        ),
-                                )
-                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -1086,7 +1042,16 @@ impl Render for ConsoleApp {
                                             || self.pages[self.page.index()].clone(),
                                         ),
                                     ),
-                            ),
+                            )
+                            .when(!collapsed, |row| {
+                                row.child(shell::resize::grip(
+                                    rail_edge,
+                                    min_width,
+                                    max_width,
+                                    self.rail_grab.is_some(),
+                                    cx,
+                                ))
+                            }),
                     )
                     .child(self.status_bar(config.settings.auto_refresh, window, cx))
                     .children(self.status_popup(cx))

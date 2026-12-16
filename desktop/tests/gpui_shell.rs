@@ -1243,3 +1243,223 @@ fn explicit_sidebar_mode_change_cancels_the_transition(cx: &mut TestAppContext) 
         assert!(app.read(cx).sidebar_collapsed());
     });
 }
+
+#[gpui_kit::test]
+fn sidebar_controls_share_the_rail_and_leave_the_caption_free(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("gpui-rail-top");
+    let (mut window, _, _) = open_window(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        size(px(1060.), px(420.)),
+    );
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        let button = w.find("sidebar-toggle").bounds();
+        let top = w.find("nav-overview").bounds();
+        assert!(button.top() >= w.find("console-sidebar").bounds().top());
+        assert!(button.bottom() <= top.top());
+        assert!((button.center().x - top.left() - px(28.5)).abs() <= px(1.));
+        assert!(
+            w.find("nav-help").bounds().bottom() <= w.find("console-sidebar").bounds().bottom()
+        );
+        let grip = w.find("sidebar-resize").bounds();
+        assert!(grip.size.width >= px(8.));
+        assert!((grip.center().x - w.find("console-sidebar").bounds().right()).abs() <= px(1.));
+    });
+}
+
+#[gpui_kit::test]
+fn sidebar_edge_drag_keeps_the_grab_offset_and_double_click_resets(cx: &mut TestAppContext) {
+    use gpui_kit::{point, InputEvent as _, MouseButton, MouseDownEvent, MouseUpEvent};
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("gpui-rail-edge");
+    let (mut window, _, _) = open_window(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        size(px(1080.), px(680.)),
+    );
+    for dx in [3., -3.] {
+        let at = window.update(|w, cx| {
+            w.render_frame(cx);
+            let rail = w.find("console-sidebar").bounds();
+            point(rail.right() + px(dx), rail.center().y)
+        });
+        let moved = point(at.x + px(43.), at.y);
+        window.simulate_mouse_move(at, None, Default::default());
+        window.simulate_mouse_down(at, MouseButton::Left, Default::default());
+        window.simulate_mouse_move(moved, Some(MouseButton::Left), Default::default());
+        window.simulate_mouse_up(moved, MouseButton::Left, Default::default());
+        window.simulate_mouse_move(at, None, Default::default());
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("console-sidebar").bounds().size.width,
+                px(223.),
+                "edge {dx}"
+            );
+            let position = w.find("sidebar-resize").bounds().center();
+            w.dispatch_event(
+                MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 2,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.dispatch_event(
+                MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 2,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.render_frame(cx);
+            assert_eq!(w.find("console-sidebar").bounds().size.width, px(180.));
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn sidebar_marker_ignores_hover_and_tracks_both_groups_without_motion(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("gpui-rail-marker");
+    let (mut window, _, _) = open_window(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        size(px(1100.), px(720.)),
+    );
+    let verify = |w: &mut Window, cx: &mut gpui_kit::App, id: &str| {
+        w.render_frame(cx);
+        let bounds = w.find(id.to_owned()).bounds().scale(w.scale_factor());
+        let rail = w.find("console-sidebar").bounds().scale(w.scale_factor());
+        let count = w
+            .painted_quads()
+            .iter()
+            .filter(|quad| {
+                rail.contains(&quad.bounds.center())
+                    && quad.bounds.size.width == px(3.).scale(w.scale_factor())
+                    && quad.bounds.size.height == px(16.).scale(w.scale_factor())
+                    && quad.background.as_solid() == Some(Theme::global(cx).primary)
+            })
+            .inspect(|quad| assert_eq!(quad.bounds.center().y, bounds.center().y))
+            // The renderer tiles a rounded fill into disjoint masks with
+            // identical bounds. Exactly one tile covers each marker's center.
+            .filter(|quad| quad.content_mask.bounds.contains(&quad.bounds.center()))
+            .count();
+        assert_eq!(count, 1, "one marker inside {id}");
+    };
+    let target = window.update(|w, cx| {
+        verify(w, cx, "nav-overview");
+        w.find("nav-help").bounds().center()
+    });
+    window.simulate_mouse_move(target, None, Default::default());
+    window.update(|w, cx| verify(w, cx, "nav-overview"));
+    window.simulate_click(target, Default::default());
+    window.update(|w, cx| verify(w, cx, "nav-help"));
+}
+
+#[gpui_kit::test]
+fn sidebar_grip_appears_on_hover_and_stays_highlighted_during_drag(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("gpui-rail-grip");
+    let (mut window, _, _) = open_window(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        size(px(1080.), px(680.)),
+    );
+    let grip = |window: &mut VisualTestContext, expected: Option<bool>| {
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            let grip = w.find("sidebar-resize").bounds();
+            let position = grip.center();
+            let ink = w
+                .painted_quads()
+                .iter()
+                .find(|q| {
+                    q.bounds.size == size(px(2.), px(32.)).scale(w.scale_factor())
+                        && q.bounds.contains(&position.scale(w.scale_factor()))
+                        && q.content_mask
+                            .bounds
+                            .contains(&position.scale(w.scale_factor()))
+                })
+                .and_then(|q| q.background.as_solid());
+            assert_eq!(
+                ink,
+                expected.map(|dragging| if dragging {
+                    Theme::global(cx).primary
+                } else {
+                    Theme::global(cx).muted_foreground
+                })
+            );
+            position
+        })
+    };
+    let position = grip(&mut window, None);
+    window.simulate_mouse_move(position, None, Default::default());
+    grip(&mut window, Some(false));
+    window.simulate_mouse_down(position, gpui_kit::MouseButton::Left, Default::default());
+    grip(&mut window, Some(true));
+    let outside = gpui_kit::point(px(640.), position.y);
+    window.simulate_mouse_move(
+        outside,
+        Some(gpui_kit::MouseButton::Left),
+        Default::default(),
+    );
+    let clamped = grip(&mut window, Some(true));
+    assert_eq!(clamped.x, px(256.));
+    window.simulate_mouse_up(outside, gpui_kit::MouseButton::Left, Default::default());
+    grip(&mut window, None);
+}
+
+#[gpui_kit::test]
+fn sidebar_short_window_keeps_enlarged_account_and_every_page_reachable(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("gpui-rail-short");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let mut config = svc.config_snapshot();
+    config.settings.zoom = um_desktop::config::Zoom::new(150).unwrap();
+    svc.store_config(&config);
+    let (mut window, app, handle) = open_window(cx, svc, size(px(800.), px(420.)));
+    let valid =
+        um_desktop::account::AuthStatus::parse(&serde_json::json!({"state":"valid"})).unwrap();
+    app.update(cx, |this, cx| {
+        this.handle_auth_notification(&valid, false, cx)
+    });
+    for width in [800., 540., 1060.] {
+        window
+            .cx
+            .simulate_window_resize(handle, size(px(width), px(420.)));
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            let rail = w.find("console-sidebar").bounds();
+            let mut below = rail.top();
+            if let Some(button) = w.try_find("sidebar-toggle") {
+                below = button.bounds().bottom();
+            }
+            for page in Page::ALL {
+                let row = w.find(format!("nav-{}", page.key())).bounds();
+                assert!(
+                    row.top() >= below && row.size.height >= px(30.),
+                    "{width} {page:?} {row:?} after {below:?}"
+                );
+                below = row.bottom();
+            }
+            let account = w.find("sidebar-account").bounds();
+            assert!(
+                account.top() >= below && account.bottom() <= rail.bottom(),
+                "{width} {account:?} in {rail:?}"
+            );
+            if width >= 800. {
+                assert!(w.find("sidebar-account-status").bounds().bottom() <= rail.bottom());
+            }
+        });
+    }
+}
