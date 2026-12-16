@@ -158,9 +158,19 @@ pub struct Bucket {
     pub request_count: Option<i64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelUsage {
+    pub model: String,
+    pub token_count: Option<i64>,
+    pub request_count: Option<i64>,
+    pub tokens: String,
+    pub requests: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct UsageView {
     pub buckets: Vec<Bucket>,
+    pub by_model: Vec<Vec<ModelUsage>>,
     pub token_total: String,
     pub request_total: String,
     pub coverage: Coverage,
@@ -1175,6 +1185,7 @@ pub fn scoped_usage(ledger: &Path, range: Range, now_ms: i64, source: RequestSou
         Err(error) => {
             return UsageView {
                 buckets: Vec::new(),
+                by_model: Vec::new(),
                 token_total: "—".into(),
                 request_total: "—".into(),
                 coverage: Coverage::Unavailable,
@@ -1202,8 +1213,27 @@ pub fn scoped_usage(ledger: &Path, range: Range, now_ms: i64, source: RequestSou
             request_count: amount(&row["requests"]),
         })
         .collect();
+    let by_model = rows
+        .iter()
+        .map(|row| {
+            row["models"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .map(|model| ModelUsage {
+                    model: text(&model["model"], "未知模型"),
+                    token_count: amount(&model["tokens"]),
+                    request_count: amount(&model["requests"]),
+                    tokens: amount_display(&model["tokens"]),
+                    requests: amount_display(&model["requests"]),
+                })
+                .collect()
+        })
+        .collect();
     UsageView {
         buckets,
+        by_model,
         token_total: amount_display(&value["total"]["tokens"]),
         request_total: amount_display(&value["total"]["requests"]),
         coverage,
@@ -1471,6 +1501,7 @@ pub fn keep_previous_on_failure(previous: &UsageView, next: UsageView) -> UsageV
     }
     UsageView {
         buckets: previous.buckets.clone(),
+        by_model: previous.by_model.clone(),
         token_total: previous.token_total.clone(),
         request_total: previous.request_total.clone(),
         coverage: Coverage::Unavailable,
