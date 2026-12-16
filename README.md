@@ -42,7 +42,7 @@ pwsh -NoProfile -File scripts/Set-LocalUmCredentials.ps1
 
 按提示输入 UM 账号和密码。该脚本会让密码在输入时可见，方便核对；它会把账号密码**明文**保存在 `%LOCALAPPDATA%\Chat2API\credentials.json`，并限制为当前用户读写。这个文件不是 Windows 受保护凭据存储，请不要同步、分享或提交它。若 `8000` 已在运行，修改后需要重启它才会加载新凭据。
 
-如果不保存账号密码，也可以沿用本机 Edge 中已经可用的 UM 登录状态；需要本人确认时，在可见 Edge 窗口中完成 UMPASS/Duo。
+如果不保存账号密码，也可以复用网关自己已有的登录令牌 `chat2api/token.json` 或专用登录资料 `chat2api/.edge-profile`；网关不会读取日常 Edge 的登录状态。没有可用凭据或网关专用登录资料时，一键部署会停在 `pending_um` 并以退出码 `2` 返回，此时尚未安装 `8001` 控制台，因此首次使用请先保存凭据或准备已有网关资料；需要本人确认时，在可见 Edge 窗口中完成 UMPASS/Duo。
 
 ### 3. 一键部署本机 8000/8001
 
@@ -54,10 +54,11 @@ pwsh -NoProfile -File scripts/deploy-local-gateway.ps1
 
 脚本会构建并暂存 Rust 网关、控制台和本机页面，安装并启动候选 `8000`，向它发送一条真实短请求做验收；通过后再安装并启动 `8001`，创建或修复桌面上的“本地控制台”快捷方式，并打开 `http://127.0.0.1:8001/`。这条验收请求可能产生少量 UM 用量。
 
-如果部署因 UM 暂时不可用而暂停，它会保留候选并以退出码 `2` 返回，输出会给出批次名。恢复登录或网络后，按输出提示运行：
+如果部署因 UM 暂时不可用而暂停，它会保留候选并以退出码 `2` 返回，输出会给出形如 `local-release-YYYYMMDD-HHMMSS-PID` 的批次名（日期、时间和进程号均为实际数字）。恢复登录或网络后，在仓库根运行，按提示输入输出中的实际批次名：
 
 ```powershell
-pwsh -NoProfile -File scripts/deploy-local-gateway.ps1 -Resume <批次名>
+$batch = Read-Host '批次名'
+pwsh -NoProfile -File scripts/deploy-local-gateway.ps1 -Resume $batch
 ```
 
 其他失败会写入发布记录；先按输出中的记录路径检查，不要直接覆盖运行目录。
@@ -130,18 +131,18 @@ $env:UM_DESKTOP_GATEWAY_BIN = (Resolve-Path 'rust/target/debug/um-gateway-candid
 
 ### 当前本机 8000/8001
 
-本机网关 `8000` 启动时会读取启动器注入的 UM 账号密码，或复用已有的 Edge 登录资料。打开 `http://127.0.0.1:8001/` 后，在总览查看“UM 登录”状态：
+本机网关 `8000` 启动时会读取启动器注入的 UM 账号密码，或复用网关自己的登录令牌 `chat2api/token.json` 与专用登录资料 `chat2api/.edge-profile`，不使用日常 Edge 配置。打开 `http://127.0.0.1:8001/` 后，在总览查看“UM 登录”状态：
 
 - 点“检查并按需登录”会先核验当前登录；有效时不打开窗口，需要时再启动登录；
 - 点“强制重新登录（可见窗口）”会在本机打开 Edge，由你在 UMPASS 页面完成登录；
 - 如果出现 Duo 提示，请在手机上批准；需要人工接管时，按页面提示在可见 Edge 中完成；
-- 登录成功后，网关会复用本机保存的登录态和 Edge 资料；会话过期、被撤销或需要再次验证时，仍需重新登录。
+- 登录成功后，网关会把会话令牌保存到 `chat2api/token.json`，并继续使用 `chat2api/.edge-profile`；会话过期、被撤销或需要再次验证时，仍需重新登录。
 
 ### 桌面开发预览
 
 首次启动可以暂时跳过登录，进入总览后再从侧栏底部的账号入口登录。可以输入 UM 账号和密码，也可以选择“使用浏览器登录”。桌面预览一次只管理一个 UM 账号。
 
-当前“记住账号和密码”仍会在 `%LOCALAPPDATA%\Chat2API\credentials.json` 中明文保存，仅限制为当前用户访问；这不是 Windows 受保护凭据存储。取消勾选时不会保存密码，但有效的 UM 登录态仍可复用。首发目标才是改用 Windows 受保护凭据存储，并验证凭据不可用时的重新登录流程。
+当前“记住账号和密码”仍会在 `%LOCALAPPDATA%\Chat2API\credentials.json` 中明文保存，仅限当前用户读写；这不是 Windows 受保护凭据存储。取消勾选时不会保存密码，但有效的 UM 登录态仍可复用。首发目标才是改用 Windows 受保护凭据存储，并验证凭据不可用时的重新登录流程。
 
 ## 确认 URL 与模型
 
@@ -151,7 +152,7 @@ $env:UM_DESKTOP_GATEWAY_BIN = (Resolve-Path 'rust/target/debug/um-gateway-candid
 | --- | --- | --- |
 | 当前本机 `8000/8001` | `http://127.0.0.1:8000/v1` | 本机网页控制台的“模型与设置”页在“接入信息”卡片中显示并可复制 |
 | 桌面开发预览 | `http://127.0.0.1:<当前端口>/v1` | 默认端口 `7999`；总览有两个复制按钮，托盘也能复制 |
-| Claude Code / Anthropic Messages | `http://127.0.0.1:8000` 或 `http://127.0.0.1:7999` | 使用不带 `/v1` 的网关地址，由客户端追加 `/v1/messages` |
+| Claude Code / Anthropic Messages | `http://127.0.0.1:8000` 或当前桌面端口 | 使用不带 `/v1` 的网关地址，由客户端追加 `/v1/messages` |
 
 复制后先检查四点：
 
@@ -247,7 +248,7 @@ $env:ANTHROPIC_API_KEY = '<调用密钥或 local>'
 | `/v1/models` 返回 `404` | URL 是否多写或漏写 `/v1`，是否误用了 `8001` | 改回实际的 `http://127.0.0.1:<网关端口>/v1/models` |
 | 模型不存在或参数错误 | 模型 ID 是否来自最新 `/v1/models` | 刷新模型目录，复制列表中的精确 ID |
 | 登录等待 Duo 或需要人工操作 | 是否需要本人确认或可见 Edge | 在手机上批准 Duo，或按提示打开可见 Edge 完成登录 |
-| 部署因 UM 不可用暂停 | 登录状态、UM 网络和发布批次名 | 恢复后使用 `scripts/deploy-local-gateway.ps1 -Resume <批次名>` |
+| 部署因 UM 不可用暂停 | 登录状态、UM 网络和发布批次名 | 恢复后先运行 `$batch = Read-Host '批次名'` 输入输出中的批次名，再运行 `pwsh -NoProfile -File scripts/deploy-local-gateway.ps1 -Resume $batch` |
 | 端口被占用 | 实际监听进程和地址 | 在控制台查看原因；不要按进程名批量结束无关程序 |
 
 查看本机监听：
@@ -262,10 +263,10 @@ Get-NetTCPConnection -State Listen -LocalPort 8000,8001,7999 -ErrorAction Silent
 ## 隐私与数据
 
 - 本机网关只监听回环地址，不向公网开放 `8000`、`8001` 或 `7999`。模型请求会发往 UM 上游，登录会访问 UM 的 UMPASS/Duo 页面。
-- 运行账本、日志、登录记录和浏览器资料保存在本机：当前部署使用仓库根下的 `data/`、`chat2api/token.json` 与 `chat2api/.edge-profile`；桌面预览使用 `%LOCALAPPDATA%\Chat2API` 下的本实例目录和日志目录。它们不属于源码，不要提交或分享。
-- 当前本机登录使用的账号密码文件，以及桌面预览的“记住账号和密码”，仍是明文凭据文件，只限制为当前用户访问。首发目标才是 Windows 受保护凭据存储，尚未完成。不要把凭据文件、浏览器资料、登录令牌或完整账本发给别人。
+- 运行账本、日志、登录记录和浏览器资料保存在本机：当前部署使用仓库根下的 `data/`、`chat2api/token.json`、`chat2api/.edge-profile` 与当前服务日志 `chat2api/chat2api.log`；桌面预览使用 `%LOCALAPPDATA%\Chat2API` 下的本实例目录和日志目录。它们不属于源码，不要提交或分享。
+- 当前本机登录使用的账号密码文件，以及桌面预览的“记住账号和密码”，仍是明文凭据文件，仅限当前用户读写。首发目标才是 Windows 受保护凭据存储，尚未完成。不要把凭据文件、浏览器资料、登录令牌或完整账本发给别人。
 - 桌面预览的普通诊断和导出会脱敏账号、密码、密钥和认证令牌；临时正文记录默认关闭，开启时有明确提示和自动停止时间。运行日志和请求元数据仍会记录模型、时间和结果，提交问题前请先检查内容。
-- 不要公开分享 `data/`、`profile/`、`tmp/`、`output/`、`chat2api/token.json`、`chat2api/.edge-profile`、`web/dist*` 或 `%LOCALAPPDATA%\Chat2API` 下的运行资料。
+- 不要公开分享 `data/`、`profile/`、`tmp/`、`output/`、`chat2api/token.json`、`chat2api/.edge-profile`、`chat2api/chat2api.log`、`web/dist*` 或 `%LOCALAPPDATA%\Chat2API` 下的运行资料。
 
 ## 云端部署
 
@@ -301,13 +302,18 @@ python scripts/check_docs_references.py
 git -c core.whitespace=cr-at-eol diff --check
 ```
 
-完整门禁入口是 `scripts/check.sh`，首次使用可先运行 `bash scripts/install-hooks.sh`。常用单项检查：
+完整门禁入口是 `scripts/check.sh`，首次使用可先运行 `bash scripts/install-hooks.sh`。以下单项检查从仓库根开始：
 
 ```powershell
 # 前端
-cd web
-npm run check:cloud-console
-npm run check:um
+Push-Location web
+try {
+    npm run check:cloud-console
+    npm run check:um
+}
+finally {
+    Pop-Location
+}
 
 # Python 回归（仓库根）
 python -m unittest discover -s tests -p "test_*.py"

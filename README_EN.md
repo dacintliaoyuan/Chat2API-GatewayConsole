@@ -40,9 +40,9 @@ For first-time use of the current `8000/8001` route, run this from the repositor
 pwsh -NoProfile -File scripts/Set-LocalUmCredentials.ps1
 ```
 
-Enter your UM account and password when prompted. The script shows the password while you type so you can check it, then saves the account and password in **plain text** at `%LOCALAPPDATA%\Chat2API\credentials.json`, readable only by the current user. This is not Windows protected credential storage. Do not sync, back up to a shared location, or share this file. If `8000` is already running, restart it after changing the credentials so they are loaded.
+Enter your UM account and password when prompted. The script shows the password while you type so you can check it, then saves the account and password in **plain text** at `%LOCALAPPDATA%\Chat2API\credentials.json`, readable and writable only by the current user. This is not Windows protected credential storage. Do not sync, back up to a shared location, or share this file. If `8000` is already running, restart it after changing the credentials so they are loaded.
 
-If you prefer not to save credentials, you can instead use a UM session that already works in your local Edge profile. When a person must confirm sign-in, complete UMPASS/Duo in the visible Edge window.
+If you prefer not to save credentials, you can reuse the gateway’s own saved token at `chat2api/token.json` or its dedicated sign-in profile at `chat2api/.edge-profile`; the gateway does not read your regular Edge profile. On a first run with no credentials or gateway-specific sign-in data, one-click deployment pauses in `pending_um` with exit code `2` before installing the `8001` console, so save credentials first or provide existing gateway data. When a person must confirm sign-in, complete UMPASS/Duo in the visible Edge window.
 
 ### 3. Deploy local `8000/8001` with one click
 
@@ -54,10 +54,11 @@ pwsh -NoProfile -File scripts/deploy-local-gateway.ps1
 
 The script builds and stages the Rust gateway, console, and local page, installs and starts candidate `8000`, and sends it one real short request for validation. After that passes, it installs and starts `8001`, creates or repairs the “本地控制台” desktop shortcut, and opens `http://127.0.0.1:8001/`. That validation request can use a small amount of UM usage.
 
-If deployment pauses because UM is temporarily unavailable, it keeps the candidate, exits with code `2`, and prints a batch name. After UM is reachable again or sign-in is ready, resume with:
+If deployment pauses because UM is temporarily unavailable, it keeps the candidate, exits with code `2`, and prints a batch name in the form `local-release-YYYYMMDD-HHMMSS-PID` (with actual digits for the date, time, and process ID). After UM is reachable again or sign-in is ready, run this from the repository root and enter the actual batch name from the output:
 
 ```powershell
-pwsh -NoProfile -File scripts/deploy-local-gateway.ps1 -Resume <batch-name>
+$batch = Read-Host 'Batch name'
+pwsh -NoProfile -File scripts/deploy-local-gateway.ps1 -Resume $batch
 ```
 
 For other failures, check the release record named in the output. Do not overwrite the runtime directories by hand.
@@ -130,18 +131,18 @@ The desktop crate declares Rust `1.95` and needs Windows build tools. It manages
 
 ### Current local `8000/8001`
 
-The local gateway (`8000`) reads UM credentials injected by its launcher when it starts, or reuses an existing Edge sign-in profile. Open `http://127.0.0.1:8001/` and check the UM sign-in card in the overview:
+The local gateway (`8000`) reads UM credentials injected by its launcher when it starts, or reuses the gateway’s own saved token at `chat2api/token.json` and dedicated sign-in profile at `chat2api/.edge-profile`; it does not read your regular Edge profile. Open `http://127.0.0.1:8001/` and check the UM sign-in card in the overview:
 
 - “检查并按需登录” first verifies the current session and starts sign-in only when needed;
 - “强制重新登录（可见窗口）” opens Edge so you can finish sign-in on the UMPASS page;
 - approve a Duo prompt on your phone, or complete any manual step in the visible Edge window;
-- after sign-in succeeds, the gateway reuses the saved session and Edge profile; an expired or revoked session still needs a new sign-in.
+- after sign-in succeeds, the gateway saves the session token in `chat2api/token.json` and continues using `chat2api/.edge-profile`; an expired or revoked session, or one that needs another verification, still needs a new sign-in.
 
 ### Desktop development preview
 
 You can skip sign-in on first launch and sign in later from the account entry at the bottom of the sidebar. Enter your UM account and password, or choose “使用浏览器登录”. The desktop preview manages one UM account at a time.
 
-At present, “记住账号和密码” still saves credentials in plain text at `%LOCALAPPDATA%\Chat2API\credentials.json`, readable only by the current user. This is not Windows protected credential storage. If you clear the checkbox, the password is not written to the credential file, although a valid UM session can still be reused. Moving to Windows protected credential storage is a first-release target and is not complete yet.
+At present, “记住账号和密码” still saves credentials in plain text at `%LOCALAPPDATA%\Chat2API\credentials.json`, readable and writable only by the current user. This is not Windows protected credential storage. If you clear the checkbox, the password is not written to the credential file, although a valid UM session can still be reused. Moving to Windows protected credential storage is a first-release target and is not complete yet; the first-release target also includes verifying the sign-in flow when credentials are unavailable.
 
 ## Check the Copied URL and Available Models
 
@@ -224,7 +225,7 @@ When no local API key is configured, a loopback-only placeholder value such as `
 
 ## Tray Exit and Ports
 
-Closing the desktop preview’s main window leaves the app in the system tray while this instance’s gateway keeps serving requests. Look for the app icon near the clock or in the hidden-icons menu: left-click restores the window and right-click opens the menu. To exit completely and stop this instance’s gateway, choose “退出并停止网关” from the tray menu. With requests in flight, the app waits for them to finish by default, and also lets you cancel or interrupt them explicitly. If the tray is unavailable, closing keeps the window open and explains why.
+Closing the desktop preview’s main window leaves the app in the system tray while this instance’s gateway keeps serving requests. Look for the app icon near the clock or in the hidden-icons menu: left-click restores the window and right-click opens the menu. To exit completely and stop this instance’s gateway, choose “退出并停止网关” from the tray menu. With requests in flight, the app waits for them to finish by default, and also lets you cancel or interrupt them explicitly. If the wait times out, it resumes accepting requests. If the tray is unavailable, closing keeps the window open and explains why.
 
 The current `8001` entry is a browser console and has no tray. Stop services through the console maintenance action or `invoke-gateway-service.ps1`.
 
@@ -247,7 +248,7 @@ The current `8001` entry is a browser console and has no tray. Stop services thr
 | `/v1/models` returns `404` | Whether `/v1` is missing or doubled, or the console port `8001` was used by mistake | Use `http://127.0.0.1:<gateway-port>/v1/models` |
 | Model not found or invalid parameters | Whether the model ID came from the latest `/v1/models` response | Refresh the catalog and copy the exact ID |
 | Duo or manual sign-in is waiting | Whether a person must approve or open Edge | Approve Duo on your phone or finish sign-in in visible Edge |
-| Deployment paused because UM is unavailable | Sign-in state, UM connectivity, and the batch name | Resume with `scripts/deploy-local-gateway.ps1 -Resume <batch-name>` |
+| Deployment paused because UM is unavailable | Sign-in state, UM connectivity, and the batch name | Resume by entering the batch name from the output with `$batch = Read-Host 'Batch name'`, then run `pwsh -NoProfile -File scripts/deploy-local-gateway.ps1 -Resume $batch` |
 | A port is already in use | Which process owns the listener and on which address | Check the console reason; do not bulk-stop unrelated processes by name |
 
 Check listeners on Windows:
@@ -262,10 +263,10 @@ For release verification and time-based incident checks, see [local gateway oper
 ## Privacy and Data
 
 - The local gateway listens on loopback only and does not expose `8000`, `8001`, or `7999` to the public internet. Model requests go to the UM upstream, and sign-in uses UM’s UMPASS/Duo pages.
-- Ledgers, logs, sign-in records, and browser profiles stay on this machine. The current deployment stores them under `data/`, `chat2api/token.json`, and `chat2api/.edge-profile` in the repository root. The desktop preview stores its instance data under `%LOCALAPPDATA%\Chat2API`. These files are runtime data, not source, so do not commit or share them.
-- The account/password file used by current local sign-in, and the desktop preview’s “记住账号和密码” option, still use plain-text files readable by the current user. Windows protected credential storage is a first-release target and is not complete yet. Do not share credential files, browser profiles, login tokens, or full ledgers.
+- Ledgers, logs, sign-in records, and browser profiles stay on this machine. The current deployment stores them under `data/`, `chat2api/token.json`, `chat2api/.edge-profile`, and the current service log at `chat2api/chat2api.log` in the repository root. The desktop preview stores its instance data under `%LOCALAPPDATA%\Chat2API`. These files are runtime data, not source, so do not commit or share them.
+- The account/password file used by current local sign-in, and the desktop preview’s “记住账号和密码” option, still use plain-text files readable and writable only by the current user. Windows protected credential storage is a first-release target and is not complete yet. Do not share credential files, browser profiles, login tokens, or full ledgers.
 - The desktop preview redacts accounts, passwords, keys, and auth tokens from ordinary diagnostics and exports. Temporary content capture is off by default and shows an explicit notice and automatic stop time when enabled. Runtime logs and request metadata are still written locally, so review them before sharing.
-- Do not publish `data/`, `profile/`, `tmp/`, `output/`, `chat2api/token.json`, `chat2api/.edge-profile`, `web/dist*`, or anything under `%LOCALAPPDATA%\Chat2API`.
+- Do not publish `data/`, `profile/`, `tmp/`, `output/`, `chat2api/token.json`, `chat2api/.edge-profile`, `chat2api/chat2api.log`, `web/dist*`, or anything under `%LOCALAPPDATA%\Chat2API`.
 
 ## Cloud Deployment
 
@@ -301,13 +302,18 @@ python scripts/check_docs_references.py
 git -c core.whitespace=cr-at-eol diff --check
 ```
 
-The full gate is `scripts/check.sh`. For a first setup, run `bash scripts/install-hooks.sh`. Common targeted checks:
+The full gate is `scripts/check.sh`. For a first setup, run `bash scripts/install-hooks.sh`. The targeted checks below start from the repository root:
 
 ```powershell
 # Frontend
-cd web
-npm run check:cloud-console
-npm run check:um
+Push-Location web
+try {
+    npm run check:cloud-console
+    npm run check:um
+}
+finally {
+    Pop-Location
+}
 
 # Python regressions from the repository root
 python -m unittest discover -s tests -p "test_*.py"
