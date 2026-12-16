@@ -617,6 +617,14 @@ fn request_table_does_not_hijack_wheel_under_the_detail_drawer(cx: &mut TestAppC
         "抽屉退场时遮罩仍可见，不能把滚轮转给外层"
     );
     assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+    // The table is at its bottom and could still scroll back up.
+    scroll_at(
+        &mut window,
+        shade,
+        ScrollDelta::Pixels(point(px(0.), px(40.))),
+    );
+    assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+    assert_eq!(table_top(&mut window), outer_top);
 
     window.cx.update(|cx| cx.set_reduce_motion(true));
     render(&mut window);
@@ -627,6 +635,49 @@ fn request_table_does_not_hijack_wheel_under_the_detail_drawer(cx: &mut TestAppC
         ScrollDelta::Pixels(point(px(0.), px(-40.))),
     );
     assert!(table_top(&mut window) < outer_top, "退场结束应立即恢复转交");
+}
+
+#[gpui_kit::test]
+fn drawer_keeps_its_own_wheel_while_leaving_without_scrolling_the_background(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-wheel-exit");
+    let data = sources(&dir);
+    write_many_requests(&data.ledger, 3);
+    let (mut window, page, handle) = open_page(cx, services(&dir), data);
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(1060.), px(900.)));
+    refresh(&mut window, &page);
+    render(&mut window);
+    click(&mut window, "requests-row-1");
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(1060.), px(410.)));
+    render(&mut window);
+    let id_top = |window: &mut VisualTestContext| {
+        window.update(|w, _| w.find("requests-drawer-request-id").bounds().top())
+    };
+    let over_detail = window.update(|w, _| {
+        let bounds = w.find("requests-drawer").bounds();
+        point(bounds.right() - px(170.), bounds.center().y)
+    });
+    let delta = || ScrollDelta::Pixels(point(px(0.), px(-28.)));
+    let initial = id_top(&mut window);
+    let outer = table_top(&mut window);
+    scroll_at(&mut window, over_detail, delta());
+    assert!(id_top(&mut window) < initial, "面板在展开时须可滚动");
+    assert_eq!(table_top(&mut window), outer);
+
+    click(&mut window, "requests-drawer-close");
+    render(&mut window);
+    let leaving = id_top(&mut window);
+    let background = table_top(&mut window);
+    scroll_at(&mut window, over_detail, delta());
+    assert!(window.update(|w, _| w.find("requests-drawer-leaving").visible()));
+    assert_eq!(table_top(&mut window), background);
+    assert!(id_top(&mut window) < leaving, "退场期间仍可滚动可见面板");
 }
 
 #[gpui_kit::test]

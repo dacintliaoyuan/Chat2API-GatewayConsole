@@ -2058,9 +2058,46 @@ impl Render for RequestsPage {
             .child(SectionCard::new("requests-summary", "所选范围").child(kpis))
             .child(analysis)
             .child(table);
+        // The table takes vertical wheel input in capture, before bubble.
+        // Register our listener first without taking pointer clicks.
+        let shield = drawer.as_ref().map(|_| {
+            // During exit the panel still scrolls, even though it no longer
+            // occludes pointer events. Forward only the content area's wheel.
+            let leaving = self
+                .leaving
+                .as_ref()
+                .map(|(_, detail)| detail.scroll.clone());
+            gpui_kit::canvas(
+                |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                move |_, hitbox, window, _| {
+                    let view = window.current_view();
+                    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                        if !phase.capture() || !hitbox.should_handle_scroll(window) {
+                            return;
+                        }
+                        if let Some(handle) = leaving
+                            .as_ref()
+                            .filter(|h| h.bounds().contains(&event.position))
+                        {
+                            let mut pos = handle.offset();
+                            let delta = event.delta.pixel_delta(window.line_height());
+                            pos.y =
+                                (pos.y + delta.y).clamp(-handle.max_offset().y.max(px(0.)), px(0.));
+                            handle.set_offset(pos);
+                            cx.notify(view);
+                        }
+                        cx.stop_propagation();
+                    });
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full()
+        });
         let mut root =
             v_flex()
                 .id("page-requests")
+                .children(shield)
                 .test_support()
                 .aria_label("请求诊断")
                 .relative()
@@ -2099,23 +2136,7 @@ impl Render for RequestsPage {
                         )),
                 );
         if let Some(drawer) = drawer {
-            // The short table and empty areas do not own a scroll handle.
-            // Keep wheel input off the page until the visible drawer has left.
-            // The panel above occludes this hitbox and scrolls independently.
-            let shield = gpui_kit::canvas(
-                |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-                |_, hitbox, window, _| {
-                    window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
-                        if phase.capture() && hitbox.should_handle_scroll(window) {
-                            cx.stop_propagation();
-                        }
-                    });
-                },
-            )
-            .absolute()
-            .inset_0()
-            .size_full();
-            root = root.child(shield).child(drawer);
+            root = root.child(drawer);
         }
         root
     }
