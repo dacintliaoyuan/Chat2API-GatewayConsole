@@ -578,6 +578,7 @@ pub(crate) struct ModelDispatch<'a> {
     attempts: std::cell::Cell<u32>,
     sent: std::cell::Cell<bool>,
     delivery_failed: std::cell::Cell<bool>,
+    chat_shutdown_unwritten: std::cell::Cell<bool>,
     waiting: std::cell::Cell<Duration>,
 }
 
@@ -606,6 +607,7 @@ impl<'a> ModelDispatch<'a> {
             attempts: std::cell::Cell::new(0),
             sent: std::cell::Cell::new(false),
             delivery_failed: std::cell::Cell::new(false),
+            chat_shutdown_unwritten: std::cell::Cell::new(false),
             waiting: std::cell::Cell::new(Duration::ZERO),
         }
     }
@@ -638,10 +640,7 @@ impl<'a> ModelDispatch<'a> {
                 return Err(if self.client_cancelled() {
                     ChatResult::ClientDisconnected
                 } else {
-                    ChatResult::Written {
-                        close: true,
-                        failed: false,
-                    }
+                    self.unwritten_chat_shutdown_result()
                 });
             }
             Err(AdmissionError::Timeout) => GatewayError::new(
@@ -691,17 +690,33 @@ impl<'a> ModelDispatch<'a> {
         self.delivery_failed.get()
     }
 
+    fn mark_chat_shutdown_unwritten(&self) {
+        if is_chat_path(self.request.path()) {
+            self.chat_shutdown_unwritten.set(true);
+        }
+    }
+
+    fn unwritten_chat_shutdown_result(&self) -> ChatResult {
+        self.mark_chat_shutdown_unwritten();
+        ChatResult::Written {
+            close: true,
+            failed: false,
+        }
+    }
+
     /// Settle a route that wrote its response itself. A failed delivery
-    /// interrupts capture, skips the chat half-close, and reports the write as
-    /// unsuccessful so the permit cannot complete a trial.
+    /// or an unwritten Chat shutdown interrupts capture, skips the chat
+    /// half-close, and reports the write as unsuccessful so the permit cannot
+    /// complete a trial.
     fn settle_written(&self, close: bool, chat_path: bool) -> (bool, bool) {
         let delivery_failed = self.delivery_failed();
-        self.finish_capture(if delivery_failed {
+        let unwritten_shutdown = chat_path && self.chat_shutdown_unwritten.get();
+        self.finish_capture(if delivery_failed || unwritten_shutdown {
             CaptureState::Interrupted
         } else {
             CaptureState::Complete
         });
-        let write_ok = !delivery_failed;
+        let write_ok = !delivery_failed && !unwritten_shutdown;
         let shutdown_chat_write = close && chat_path && write_ok;
         (write_ok, shutdown_chat_write)
     }
@@ -724,6 +739,7 @@ impl<'a> ModelDispatch<'a> {
         }
         crate::retry::wait_with_deadline(delay, deadline, || {
             if self.state.shutdown_request.load(Ordering::SeqCst) {
+                self.mark_chat_shutdown_unwritten();
                 Some(crate::retry::WaitOutcome::Shutdown)
             } else if self.client_cancelled() {
                 Some(crate::retry::WaitOutcome::ClientDisconnected)
@@ -743,14 +759,11 @@ impl<'a> ModelDispatch<'a> {
 
     pub(crate) fn authorize_send(&self) -> Result<bool, ChatResult> {
         if self.trace.is_some() && self.state.shutdown_request.load(Ordering::SeqCst) {
-            return Err(ChatResult::Written { close: true, failed: false });
+            return Err(self.unwritten_chat_shutdown_result());
         }
         if self.attempts.get() > 1 {
             if self.state.shutdown_request.load(Ordering::SeqCst) {
-                return Err(ChatResult::Written {
-                    close: true,
-                    failed: false,
-                });
+                return Err(self.unwritten_chat_shutdown_result());
             }
             if self.client_cancelled() {
                 return Err(ChatResult::ClientDisconnected);
@@ -767,10 +780,7 @@ impl<'a> ModelDispatch<'a> {
             return Err(if self.client_cancelled() {
                 ChatResult::ClientDisconnected
             } else {
-                ChatResult::Written {
-                    close: true,
-                    failed: false,
-                }
+                self.unwritten_chat_shutdown_result()
             });
         }
         let allowed = recovery.can_send(permit.as_ref());
@@ -2423,6 +2433,79 @@ mod tests {
         }
     }
 
+    fn chat_request(stream: bool) -> Request {
+        let mut request = request();
+        request.body = BodyRead::Complete(
+            serde_json::to_vec(&json!({
+                "model": "fixture-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": stream,
+            }))
+            .expect("chat request JSON"),
+        );
+        request
+    }
+
+    fn capture_state(
+        capture_dir: &std::path::Path,
+        owner: &str,
+        configure: impl FnOnce(&mut GatewayConfig),
+    ) -> (Arc<AppState>, Arc<CaptureStore>) {
+        let mut config = GatewayConfig::default();
+        config.upstream_base_url = "http://127.0.0.1:9".to_string();
+        config.capture_dir = Some(capture_dir.to_path_buf());
+        configure(&mut config);
+        let state = test_state_with(config);
+        let store = Arc::clone(state.capture.as_ref().expect("capture store"));
+        store
+            .start_at(owner, 5, crate::capture::now_ms())
+            .expect("capture session");
+        (state, store)
+    }
+
+    fn recovery_trial(state: &AppState) {
+        let recovery = state.proxy.recovery.as_ref().expect("recovery");
+        recovery.observe_failure(true);
+        let generation = recovery.take_probe(Instant::now()).expect("probe");
+        recovery.finish_probe(
+            generation,
+            crate::upstream_recovery::ProbeEvidence::Valid,
+        );
+    }
+
+    fn assert_peer_open(peer: &mut TcpStream) {
+        peer.set_nonblocking(true).expect("nonblocking peer");
+        let mut buffer = [0u8; 256];
+        match peer.read(&mut buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(0) => panic!("peer reached EOF before the connection closed"),
+            Ok(read) => panic!(
+                "unexpected peer bytes: {}",
+                String::from_utf8_lossy(&buffer[..read])
+            ),
+            Err(error) => panic!("unexpected peer read error: {error}"),
+        }
+        peer.set_nonblocking(false).expect("blocking peer");
+    }
+
+    fn read_peer_eof(peer: &mut TcpStream) -> Vec<u8> {
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("bound peer read timeout");
+        let mut raw = Vec::new();
+        peer.read_to_end(&mut raw).expect("read peer EOF");
+        raw
+    }
+
+    fn capture_record(
+        store: &CaptureStore,
+        owner: &str,
+        request_id: &str,
+    ) -> crate::capture::CaptureRecord {
+        store
+            .read(owner, request_id, crate::capture::now_ms())
+            .expect("capture record")
+    }
+
     #[test]
     fn retry_send_authorization_checks_cancellation_before_fast_paths() {
         let state = test_state();
@@ -2818,6 +2901,325 @@ mod tests {
             .read(owner, &request.request_id, crate::capture::now_ms())
             .expect("capture record");
         assert_eq!(record.state, "interrupted");
+        let _ = std::fs::remove_dir_all(&capture_dir);
+    }
+
+    #[test]
+    fn shutdown_while_waiting_for_recovery_returns_unwritten_chat_result() {
+        static SEQUENCE: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::SeqCst);
+        let capture_dir = std::env::temp_dir().join(format!(
+            "um-gateway-unwritten-wait-{}-{sequence}",
+            std::process::id()
+        ));
+        let owner = "0123456789abcdef0123456789abcdef";
+        let (state, store) = capture_state(&capture_dir, owner, |config| {
+            config.role = Role::Local;
+            config.run_mode = RunMode::Worker;
+        });
+        recovery_trial(&state);
+        let (mut stream, mut peer) = loopback_pair();
+        let mut request = chat_request(true);
+        request.request_id = owner.to_string();
+        let dispatch = ModelDispatch::new(&state, &request, &stream);
+        assert!(dispatch.capture.is_some());
+
+        state.shutdown_request.store(true, Ordering::SeqCst);
+        let result = crate::chat::handle_chat_with_dispatch(
+            &state,
+            &request,
+            &mut stream,
+            None,
+            &dispatch,
+        );
+        assert!(matches!(
+            result,
+            ChatResult::Written {
+                close: true,
+                failed: false
+            }
+        ));
+        assert_eq!(result.final_failure_status(), None);
+        assert!(!dispatch.delivery_failed());
+
+        let outcome = match result {
+            ChatResult::Written { close, .. } => RouteOutcome::Written { close },
+            _ => unreachable!("handle_chat_with_dispatch must return a written shutdown result"),
+        };
+        let (close, write_ok) = settle_route(
+            &state,
+            request.path(),
+            &mut stream,
+            &dispatch,
+            outcome,
+            None,
+        );
+        assert!(close, "unwritten shutdown must end the connection");
+        assert!(!write_ok, "unwritten shutdown must not report a written response");
+        assert_peer_open(&mut peer);
+        drop(dispatch);
+        drop(stream);
+        assert!(
+            read_peer_eof(&mut peer).is_empty(),
+            "unwritten shutdown must write zero bytes"
+        );
+
+        let record = capture_record(&store, owner, &request.request_id);
+        assert_eq!(record.state, "interrupted");
+        assert!(record.response_truncated);
+        let _ = std::fs::remove_dir_all(&capture_dir);
+    }
+
+    #[test]
+    fn shutdown_before_recovery_trial_send_keeps_trial_undelivered() {
+        static SEQUENCE: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::SeqCst);
+        let capture_dir = std::env::temp_dir().join(format!(
+            "um-gateway-unwritten-trial-{}-{sequence}",
+            std::process::id()
+        ));
+        let owner = "0123456789abcdef0123456789abcdef";
+        let (state, store) = capture_state(&capture_dir, owner, |config| {
+            config.role = Role::Local;
+            config.run_mode = RunMode::Worker;
+        });
+        recovery_trial(&state);
+        let (mut stream, mut peer) = loopback_pair();
+        let mut request = chat_request(true);
+        request.request_id = owner.to_string();
+        let dispatch = ModelDispatch::new(&state, &request, &stream);
+        assert!(dispatch.capture.is_some());
+        assert!(
+            dispatch
+                .wait(Instant::now() + Duration::from_secs(1))
+                .is_ok(),
+            "trial permit"
+        );
+        assert!(dispatch.permit.borrow().is_some());
+        let recovery = state.proxy.recovery.as_ref().expect("recovery");
+        recovery.business_succeeded(&request.request_id);
+        state.shutdown_request.store(true, Ordering::SeqCst);
+
+        let result = dispatch.authorize_send();
+        assert!(matches!(
+            result,
+            Err(ChatResult::Written {
+                close: true,
+                failed: false
+            })
+        ));
+        assert!(!dispatch.delivery_failed());
+
+        let (close, write_ok) = settle_route(
+            &state,
+            request.path(),
+            &mut stream,
+            &dispatch,
+            RouteOutcome::Written { close: true },
+            None,
+        );
+        assert!(close);
+        assert!(!write_ok, "unwritten shutdown must not complete the trial");
+        assert!(dispatch.permit.borrow().is_none(), "permit released");
+        assert!(
+            !recovery.can_send(None),
+            "unwritten shutdown must not complete recovery"
+        );
+        assert_peer_open(&mut peer);
+        drop(dispatch);
+        drop(stream);
+        assert!(read_peer_eof(&mut peer).is_empty());
+
+        let record = capture_record(&store, owner, &request.request_id);
+        assert_eq!(record.state, "interrupted");
+        assert!(record.response_truncated);
+        let _ = std::fs::remove_dir_all(&capture_dir);
+    }
+
+    #[test]
+    fn shutdown_before_desktop_send_and_retry_are_unwritten_while_non_chat_is_unchanged() {
+        static SEQUENCE: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::SeqCst);
+        let capture_dir = std::env::temp_dir().join(format!(
+            "um-gateway-unwritten-desktop-{}-{sequence}",
+            std::process::id()
+        ));
+        let owner = "0123456789abcdef0123456789abcdef";
+        let (state, store) = capture_state(&capture_dir, owner, |config| {
+            config.role = Role::Local;
+            config.desktop_instance = true;
+        });
+
+        let (mut stream, mut peer) = loopback_pair();
+        let mut first_request = chat_request(true);
+        first_request.request_id = owner.to_string();
+        let dispatch = ModelDispatch::new(&state, &first_request, &stream);
+        assert!(dispatch.capture.is_some());
+        state.shutdown_request.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            dispatch.authorize_send(),
+            Err(ChatResult::Written {
+                close: true,
+                failed: false
+            })
+        ));
+        let (close, write_ok) = settle_route(
+            &state,
+            first_request.path(),
+            &mut stream,
+            &dispatch,
+            RouteOutcome::Written { close: true },
+            None,
+        );
+        assert!(close);
+        assert!(!write_ok);
+        assert_peer_open(&mut peer);
+        drop(dispatch);
+        drop(stream);
+        assert!(read_peer_eof(&mut peer).is_empty());
+        let record = capture_record(&store, owner, &first_request.request_id);
+        assert_eq!(record.state, "interrupted");
+        assert!(record.response_truncated);
+
+        let (mut stream, mut peer) = loopback_pair();
+        let mut retry_request = chat_request(true);
+        retry_request.request_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let dispatch = ModelDispatch::new(&state, &retry_request, &stream);
+        dispatch.begin_attempt();
+        dispatch.begin_attempt();
+        assert!(matches!(
+            dispatch.authorize_send(),
+            Err(ChatResult::Written {
+                close: true,
+                failed: false
+            })
+        ));
+        let (close, write_ok) = settle_route(
+            &state,
+            retry_request.path(),
+            &mut stream,
+            &dispatch,
+            RouteOutcome::Written { close: true },
+            None,
+        );
+        assert!(close);
+        assert!(!write_ok);
+        assert_peer_open(&mut peer);
+        drop(dispatch);
+        drop(stream);
+        assert!(read_peer_eof(&mut peer).is_empty());
+        let record = capture_record(&store, owner, &retry_request.request_id);
+        assert_eq!(record.state, "interrupted");
+        assert!(record.response_truncated);
+
+        let (mut stream, mut peer) = loopback_pair();
+        let mut non_chat = request();
+        non_chat.target = "/v1/messages".to_string();
+        non_chat.request_id = "cccccccccccccccccccccccccccccccc".to_string();
+        let dispatch = ModelDispatch::new(&state, &non_chat, &stream);
+        assert!(dispatch.capture.is_some());
+        assert!(matches!(
+            dispatch.authorize_send(),
+            Err(ChatResult::Written {
+                close: true,
+                failed: false
+            })
+        ));
+        let (close, write_ok) = settle_route(
+            &state,
+            non_chat.path(),
+            &mut stream,
+            &dispatch,
+            RouteOutcome::Written { close: true },
+            None,
+        );
+        assert!(close);
+        assert!(
+            write_ok,
+            "non-chat written outcome must keep its existing settlement"
+        );
+        assert_peer_open(&mut peer);
+        drop(dispatch);
+        drop(stream);
+        assert!(read_peer_eof(&mut peer).is_empty());
+        let record = capture_record(&store, owner, &non_chat.request_id);
+        assert_eq!(record.state, "complete");
+        let _ = std::fs::remove_dir_all(&capture_dir);
+    }
+
+    #[test]
+    fn delivered_error_frame_still_completes_written_settlement_and_trial() {
+        static SEQUENCE: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::SeqCst);
+        let capture_dir = std::env::temp_dir().join(format!(
+            "um-gateway-delivered-error-{}-{sequence}",
+            std::process::id()
+        ));
+        let owner = "0123456789abcdef0123456789abcdef";
+        let (state, store) = capture_state(&capture_dir, owner, |config| {
+            config.role = Role::Local;
+            config.run_mode = RunMode::Worker;
+        });
+        recovery_trial(&state);
+        let (mut stream, mut peer) = loopback_pair();
+        let mut request = chat_request(true);
+        request.request_id = owner.to_string();
+        let dispatch = ModelDispatch::new(&state, &request, &stream);
+        assert!(dispatch.capture.is_some());
+        assert!(
+            dispatch
+                .wait(Instant::now() + Duration::from_secs(1))
+                .is_ok(),
+            "trial permit"
+        );
+        let recovery = state.proxy.recovery.as_ref().expect("recovery");
+        recovery.business_succeeded(&request.request_id);
+
+        let result = crate::chat::write_failed_stream_error_for_test(
+            &mut stream,
+            &request.request_id,
+            || dispatch.mark_delivery_failed(),
+        );
+        assert!(matches!(
+            result,
+            ChatResult::Written {
+                close: true,
+                failed: true
+            }
+        ));
+        assert!(
+            !dispatch.delivery_failed(),
+            "a delivered error frame is a write success"
+        );
+
+        let (close, write_ok) = settle_route(
+            &state,
+            request.path(),
+            &mut stream,
+            &dispatch,
+            RouteOutcome::Written { close: true },
+            None,
+        );
+        assert!(close);
+        assert!(
+            write_ok,
+            "a delivered error frame must count as written"
+        );
+        assert!(dispatch.permit.borrow().is_none(), "permit released");
+        assert!(
+            recovery.can_send(None),
+            "a delivered error frame must complete the recovery trial"
+        );
+        let raw = read_peer_eof(&mut peer);
+        assert!(raw
+            .windows(b"upstream_eof_without_done".len())
+            .any(|window| window == b"upstream_eof_without_done"));
+        let record = capture_record(&store, owner, &request.request_id);
+        assert_eq!(record.state, "complete");
         let _ = std::fs::remove_dir_all(&capture_dir);
     }
 }
