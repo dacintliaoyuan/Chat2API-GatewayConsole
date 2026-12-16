@@ -40,20 +40,72 @@ fn peek_disconnected(stream: &TcpStream) -> bool {
 
 /// Test for EOF without consuming bytes or changing the configured timeout.
 pub(crate) fn peer_disconnected_preserving_timeout(stream: &TcpStream) -> bool {
-    let Ok(previous) = stream.read_timeout() else {
-        return false;
+    let previous = match stream.read_timeout() {
+        Ok(previous) => previous,
+        Err(_) => {
+            // Without the caller's timeout, the bounded peek could silently
+            // replace the connection's configured blocking mode. Poll readiness
+            // alone is not cancellation evidence, so leave this check inconclusive.
+            return false;
+        }
     };
     let disconnected = peek_disconnected(stream);
-    let _ = stream.set_read_timeout(previous);
-    disconnected
+    match stream.set_read_timeout(previous) {
+        Ok(()) => disconnected,
+        Err(_) => {
+            // The bounded peek has already established the socket state. A failed
+            // restore leaves the socket in 1 ms peek mode, but must not discard a
+            // confirmed EOF or reset. Future reads therefore see a bounded-peek
+            // degradation instead of a false disconnect or an unbounded wait.
+            disconnected
+        }
+    }
 }
 
 /// Test for a confirmed disconnect without waiting or consuming input.
 pub(crate) fn peer_disconnected_nonblocking_preserving_timeout(stream: &TcpStream) -> bool {
-    if crate::tls::wait_tcp_readable(stream, Duration::ZERO).is_err() {
-        return false;
+    confirmed_peer_disconnect(
+        crate::tls::wait_tcp_readable(stream, Duration::ZERO),
+        || peer_disconnected_preserving_timeout(stream),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollReadiness {
+    Ready,
+    NoData,
+    Interrupted,
+    Failed,
+}
+
+fn poll_readiness(result: io::Result<()>) -> PollReadiness {
+    match result {
+        Ok(()) => PollReadiness::Ready,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            PollReadiness::NoData
+        }
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => PollReadiness::Interrupted,
+        Err(_) => PollReadiness::Failed,
     }
-    peer_disconnected_preserving_timeout(stream)
+}
+
+fn confirmed_peer_disconnect(
+    poll_result: io::Result<()>,
+    bounded_peek: impl FnOnce() -> bool,
+) -> bool {
+    match poll_readiness(poll_result) {
+        PollReadiness::NoData => false,
+        // A ready event may expire or report a socket fault. An interrupted
+        // poll is transient, and other poll failures carry no socket state. None
+        // is cancellation evidence, so one existing bounded peek confirms the
+        // state without consuming input or waiting long.
+        PollReadiness::Ready | PollReadiness::Interrupted | PollReadiness::Failed => bounded_peek(),
+    }
 }
 
 fn peek_result_is_disconnected(result: io::Result<usize>) -> bool {
@@ -437,19 +489,56 @@ mod tests {
     use crate::{error::ErrorProtocol, server::write_memory_pressure};
 
     #[test]
+    fn nonblocking_peer_check_only_peeks_after_readiness_or_poll_failure() {
+        for no_data in [
+            io::Error::from(io::ErrorKind::TimedOut),
+            io::Error::from(io::ErrorKind::WouldBlock),
+        ] {
+            let mut peeked = false;
+            assert!(!confirmed_peer_disconnect(Err(no_data), || {
+                peeked = true;
+                true
+            }));
+            assert!(!peeked, "normal no-data poll results must not peek");
+        }
+
+        assert!(confirmed_peer_disconnect(Ok(()), || true));
+        assert!(!confirmed_peer_disconnect(Ok(()), || false));
+        assert!(confirmed_peer_disconnect(
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            || true
+        ));
+        assert!(!confirmed_peer_disconnect(
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            || false
+        ));
+        assert!(!confirmed_peer_disconnect(
+            Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
+            || false
+        ));
+        assert!(confirmed_peer_disconnect(
+            Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
+            || true
+        ));
+    }
+
+    #[test]
     fn nonblocking_peer_check_preserves_timeout_and_unread_data() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
-        let configured = Some(Duration::from_millis(321));
-        stream.set_read_timeout(configured).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(321)))
+            .unwrap();
+        let configured = stream.read_timeout().unwrap().expect("non-zero timeout");
 
         assert!(!peer_disconnected_nonblocking_preserving_timeout(&stream));
-        assert_eq!(stream.read_timeout().unwrap(), configured);
+        assert_eq!(stream.read_timeout().unwrap(), Some(configured));
 
         client.write_all(b"next").unwrap();
+        crate::tls::wait_tcp_readable(&stream, Duration::from_secs(1)).unwrap();
         assert!(!peer_disconnected_nonblocking_preserving_timeout(&stream));
-        assert_eq!(stream.read_timeout().unwrap(), configured);
+        assert_eq!(stream.read_timeout().unwrap(), Some(configured));
 
         let mut bytes = [0u8; 4];
         stream.read_exact(&mut bytes).unwrap();
@@ -461,12 +550,15 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
-        let configured = Some(Duration::from_millis(432));
-        stream.set_read_timeout(configured).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(432)))
+            .unwrap();
+        let configured = stream.read_timeout().unwrap().expect("non-zero timeout");
 
         client.shutdown(Shutdown::Write).unwrap();
+        crate::tls::wait_tcp_readable(&stream, Duration::from_secs(1)).unwrap();
         assert!(peer_disconnected_nonblocking_preserving_timeout(&stream));
-        assert_eq!(stream.read_timeout().unwrap(), configured);
+        assert_eq!(stream.read_timeout().unwrap(), Some(configured));
     }
 
     #[test]

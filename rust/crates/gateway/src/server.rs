@@ -923,6 +923,9 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAdd
         model_dispatch.complete(write_ok);
         release_admission(&state, admission);
         if shutdown_chat_write {
+            // Settlement and permit completion are final above. A failed
+            // half-close falls back to dropping the connection, without a retry
+            // or a second settlement.
             let _ = stream.shutdown(Shutdown::Write);
         }
         if close || !write_ok {

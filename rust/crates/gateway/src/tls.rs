@@ -189,6 +189,7 @@ mod tests {
             io::ErrorKind::TimedOut
         );
         client.write_all(b"x").unwrap();
+        wait_tcp_readable(&stream, Duration::from_secs(1)).unwrap();
         wait_tcp_readable(&stream, Duration::ZERO).unwrap();
 
         let mut byte = [0u8; 1];
@@ -201,12 +202,12 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
+        let started = Instant::now();
         let writer = thread::spawn(move || {
             thread::sleep(Duration::from_millis(20));
             client.write_all(b"x").unwrap();
         });
 
-        let started = Instant::now();
         wait_tcp_readable(&stream, Duration::from_secs(1)).unwrap();
         assert!(started.elapsed() >= Duration::from_millis(10));
         writer.join().unwrap();

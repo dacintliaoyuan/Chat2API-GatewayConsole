@@ -1455,7 +1455,7 @@ impl StreamingClient {
         self.stream.shutdown(Shutdown::Write)
     }
 
-    pub fn abort(&self) -> std::io::Result<()> {
+    pub fn abort(self) -> std::io::Result<()> {
         set_abortive_close(&self.stream)
     }
 

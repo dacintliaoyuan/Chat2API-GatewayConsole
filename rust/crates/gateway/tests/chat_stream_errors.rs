@@ -14,8 +14,9 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use support::{
-    parse_raw_response, sse_payloads, start_chat_gateway, ChatAttempt, ChatChunk, ChatStub,
-    ClientRequest, StreamingClient, TempDir, SHARE_SECRET,
+    assert_upstream_usage, parse_raw_response, read_jsonl, sse_payloads, start_chat_gateway,
+    start_desktop_capture, start_desktop_capture_gateway, wait_capture_record, wait_jsonl,
+    ChatAttempt, ChatChunk, ChatStub, ClientRequest, StreamingClient, TempDir, SHARE_SECRET,
 };
 
 fn request() -> ClientRequest {
@@ -40,6 +41,11 @@ fn metadata_event() -> Vec<u8> {
 
 fn content_event() -> Vec<u8> {
     b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n"
+        .to_vec()
+}
+
+fn usage_content_event() -> Vec<u8> {
+    b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n"
         .to_vec()
 }
 
@@ -156,6 +162,73 @@ fn a_post_commit_eof_writes_one_in_band_error_and_no_done() {
         .map(|(_, value)| value.as_str())
         .expect("X-Request-Id header");
     assert_eq!(error["error"]["detail"]["request_id"], json!(header_id));
+}
+
+#[test]
+fn a_delivered_post_commit_error_preserves_upstream_usage_and_truncated_capture() {
+    const OWNER: &str = "dddddddddddddddddddddddddddddddd";
+
+    let temp = TempDir::new("um-rust-chat-errors-capture-");
+    let stub = ChatStub::start();
+    let content = usage_content_event();
+    stub.push(ChatAttempt::Sse {
+        chunks: vec![ChatChunk::now(content.clone())],
+        hold: Duration::ZERO,
+    });
+    let capture_dir = temp.path().join("capture");
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway =
+        start_desktop_capture_gateway(&stub, &temp, capture_dir, ledger.clone(), |config| {
+            config.first_byte_timeout = Duration::from_secs(2);
+            config.socket_silence_timeout = Duration::from_secs(2);
+            config.request_total = Duration::from_secs(5);
+            config.max_fast_retries = 0;
+            config.max_slow_retries = 0;
+        });
+    start_desktop_capture(&gateway, OWNER);
+
+    let mut client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
+    let raw = client
+        .read_all(Duration::from_secs(5))
+        .expect("gateway closes after the delivered error event");
+    let (status, _, body) = parse_raw_response(&raw);
+    assert_eq!(status, 200);
+    assert!(body.starts_with(&content), "content was forwarded");
+    assert_eq!(
+        sse_payloads(&body)
+            .into_iter()
+            .filter(|payload| payload.get("error").is_some())
+            .count(),
+        1,
+        "the delivered stream has exactly one error event"
+    );
+    assert!(
+        body.windows(b"upstream_eof_without_done".len())
+            .any(|window| window == b"upstream_eof_without_done"),
+        "the delivered error event names the upstream failure"
+    );
+    assert!(
+        !body.windows(12).any(|window| window == b"data: [DONE]"),
+        "a failed stream must not forward [DONE]"
+    );
+
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1, "exactly one upstream settlement");
+    assert_eq!(rows[0]["status"], json!("upstream_eof_without_done"));
+    assert_upstream_usage(&rows[0], 11, 7);
+    assert!(
+        !rows[0].to_string().contains("client_disconnected"),
+        "successful error delivery must not overwrite the upstream outcome"
+    );
+    assert_eq!(read_jsonl(&ledger).len(), 1);
+
+    let record = wait_capture_record(&gateway, OWNER);
+    assert_eq!(record.state, "truncated");
+    assert!(record.response_truncated);
+    assert!(
+        record.response_body.contains("partial"),
+        "the capture keeps the upstream content it observed"
+    );
 }
 
 #[test]

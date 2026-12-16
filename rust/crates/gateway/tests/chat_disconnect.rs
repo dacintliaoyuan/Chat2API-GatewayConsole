@@ -446,7 +446,6 @@ fn a_client_reset_after_content_interrupts_the_stream() {
         .read_until_contains(b"\"content\":\"OK\"", Duration::from_secs(2))
         .expect("first content");
     client.abort().expect("reset client");
-    drop(client);
 
     wait_until(Duration::from_secs(2), || stub.closed());
     let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));

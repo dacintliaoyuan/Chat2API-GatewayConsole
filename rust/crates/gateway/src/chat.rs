@@ -712,9 +712,12 @@ fn forward_stream_inner(
             });
         }
         if outcome.status == StreamStatus::ClientDisconnected {
-            record_stream_usage(context, &outcome);
-            *recorded_final = true;
-            return ChatResult::ClientDisconnected;
+            return finish_stream_outcome(
+                context,
+                &outcome,
+                ChatResult::ClientDisconnected,
+                recorded_final,
+            );
         }
         if !outcome.committed
             && matches!(
@@ -769,27 +772,29 @@ fn forward_stream_inner(
                 continue;
             }
         }
-        if outcome.committed {
-            if !outcome.status.is_success() {
-                write_stream_error(
-                    stream,
-                    outcome.status,
-                    &outcome,
-                    context.http_request_id,
-                    context,
-                );
-            }
-        } else if !outcome.status.is_success() {
-            record_stream_usage(context, &outcome);
-            *recorded_final = true;
-            return ChatResult::Response(stream_error_response(&outcome, context.http_request_id));
+        if !outcome.committed && !outcome.status.is_success() {
+            return finish_stream_outcome(
+                context,
+                &outcome,
+                ChatResult::Response(stream_error_response(&outcome, context.http_request_id)),
+                recorded_final,
+            );
         }
-        record_stream_usage(context, &outcome);
-        *recorded_final = true;
-        return ChatResult::Written {
-            close: true,
-            failed: outcome.committed && !outcome.status.is_success(),
+        let result = if outcome.committed && !outcome.status.is_success() {
+            write_stream_error(
+                stream,
+                outcome.status,
+                &outcome,
+                context.http_request_id,
+                context,
+            )
+        } else {
+            ChatResult::Written {
+                close: true,
+                failed: false,
+            }
         };
+        return finish_stream_outcome(context, &outcome, result, recorded_final);
     }
 }
 
@@ -1218,9 +1223,23 @@ fn finish_client_disconnected(
         explicit_reason: None,
         elapsed: context.started_at.elapsed(),
     };
-    record_stream_usage(context, &outcome);
+    finish_stream_outcome(
+        context,
+        &outcome,
+        ChatResult::ClientDisconnected,
+        recorded_final,
+    )
+}
+
+fn finish_stream_outcome(
+    context: &ChatContext<'_, '_>,
+    outcome: &StreamOutcome,
+    result: ChatResult,
+    recorded_final: &mut bool,
+) -> ChatResult {
+    record_stream_usage(context, outcome);
     *recorded_final = true;
-    ChatResult::ClientDisconnected
+    result
 }
 
 fn stream_error_response(outcome: &StreamOutcome, request_id: &str) -> Response {
@@ -1240,7 +1259,37 @@ fn write_stream_error(
     outcome: &StreamOutcome,
     request_id: &str,
     context: &ChatContext<'_, '_>,
-) {
+) -> ChatResult {
+    write_stream_error_result(stream, status, outcome, request_id, || {
+        context.dispatch.capture_write_failed();
+    })
+}
+
+fn write_stream_error_result(
+    stream: &mut TcpStream,
+    status: StreamStatus,
+    outcome: &StreamOutcome,
+    request_id: &str,
+    on_write_failed: impl FnOnce(),
+) -> ChatResult {
+    match write_stream_error_event(stream, status, outcome, request_id) {
+        Ok(()) => ChatResult::Written {
+            close: true,
+            failed: true,
+        },
+        Err(_) => {
+            on_write_failed();
+            ChatResult::ClientDisconnected
+        }
+    }
+}
+
+fn write_stream_error_event(
+    stream: &mut TcpStream,
+    status: StreamStatus,
+    outcome: &StreamOutcome,
+    request_id: &str,
+) -> std::io::Result<()> {
     let payload = json!({"error": GatewayError::new(502, status.message(), status.reason())
         .with_detail(stream_error_detail(outcome, request_id))
         .object()});
@@ -1249,9 +1298,7 @@ fn write_stream_error(
     event.extend_from_slice(b"data: ");
     event.extend_from_slice(&raw);
     event.extend_from_slice(b"\n\n");
-    if write_chunk(stream, &event).is_err() {
-        context.dispatch.capture_write_failed();
-    }
+    write_chunk(stream, &event)
 }
 
 fn stream_error_detail(outcome: &StreamOutcome, request_id: &str) -> Value {
@@ -1385,5 +1432,87 @@ impl ClientWatcher {
 impl Drop for ClientWatcher {
     fn drop(&mut self) {
         self.done.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::{Shutdown, TcpListener};
+
+    fn failed_stream_outcome() -> StreamOutcome {
+        StreamOutcome {
+            committed: true,
+            output: StreamOutputTiming::default(),
+            body_end: BodyEndEvidence::default(),
+            finish_reason_seen: false,
+            done_seen: false,
+            status: StreamStatus::UpstreamEofWithoutDone,
+            usage: None,
+            completion_chars: 1,
+            reasoning_chars: 0,
+            data_lines: 1,
+            exception: None,
+            explicit_reason: None,
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn error_event_write_failure_maps_committed_stream_to_client_disconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+
+        let outcome = failed_stream_outcome();
+        let mut capture_write_failed = false;
+        let result =
+            write_stream_error_result(&mut stream, outcome.status, &outcome, "request-id", || {
+                capture_write_failed = true
+            });
+        assert!(matches!(
+            result,
+            ChatResult::ClientDisconnected
+        ));
+        assert!(
+            capture_write_failed,
+            "a failed delivery must interrupt capture"
+        );
+        assert_eq!(
+            outcome.status,
+            StreamStatus::UpstreamEofWithoutDone,
+            "delivery failure must not overwrite the observed upstream failure"
+        );
+    }
+
+    #[test]
+    fn delivered_error_event_keeps_the_business_failure_result() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let status = StreamStatus::UpstreamEofWithoutDone;
+        let outcome = failed_stream_outcome();
+        let mut capture_write_failed = false;
+        let result = write_stream_error_result(&mut stream, status, &outcome, "request-id", || {
+            capture_write_failed = true
+        });
+        stream.shutdown(Shutdown::Write).unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).unwrap();
+        assert!(
+            raw.windows(b"upstream_eof_without_done".len())
+                .any(|window| window == b"upstream_eof_without_done"),
+            "the peer must receive the business error event"
+        );
+        assert!(matches!(
+            result,
+            ChatResult::Written {
+                close: true,
+                failed: true
+            }
+        ));
+        assert!(!capture_write_failed);
     }
 }
