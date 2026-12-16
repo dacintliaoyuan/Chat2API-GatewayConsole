@@ -793,10 +793,22 @@ pub struct RequestLogs {
     damaged_lines: usize,
     window_truncated: bool,
     line_limit_reached: bool,
-    previous: bool,
+    previous_state: Option<RequestLogsState>,
 }
 
 impl RequestLogs {
+    fn empty(message: impl Into<String>, state: RequestLogsState) -> Self {
+        Self {
+            lines: Vec::new(),
+            message: message.into(),
+            state,
+            damaged_lines: 0,
+            window_truncated: false,
+            line_limit_reached: false,
+            previous_state: None,
+        }
+    }
+
     pub fn can_reread(&self) -> bool {
         !matches!(
             self.state,
@@ -806,7 +818,7 @@ impl RequestLogs {
 
     fn scope_note(&self) -> String {
         let mut note =
-            "检查本实例运行日志最近 256 KiB 内最多 400 条完整行，最多显示最新 20 条匹配。"
+            "只检查本实例运行日志最近 256 KiB 内最新的 400 条完整行，最多显示最新 20 条匹配。"
                 .to_string();
         if self.window_truncated {
             note.push_str("文件较早内容未读取。");
@@ -817,11 +829,26 @@ impl RequestLogs {
         note
     }
 
+    fn previous_damage_note(&self) -> String {
+        match self.previous_state.unwrap_or(self.state) {
+            RequestLogsState::Partial if self.damaged_lines > 0 => format!(
+                "该数据部分损坏，另有 {} 条完整记录无法解析。",
+                self.damaged_lines
+            ),
+            RequestLogsState::Corrupt if self.damaged_lines > 0 => format!(
+                "该数据全部损坏，{} 条完整记录均无法解析。",
+                self.damaged_lines
+            ),
+            _ => String::new(),
+        }
+    }
+
     pub fn as_previous_loading(&self) -> Self {
         let mut previous = self.clone();
-        previous.previous = true;
+        previous.previous_state = Some(self.previous_state.unwrap_or(self.state));
         previous.message = format!(
-            "正在重新读取。当前显示上次读取结果。{}",
+            "正在重新读取。当前仍显示上次数据。{}{}",
+            previous.previous_damage_note(),
             previous.scope_note()
         );
         previous
@@ -829,17 +856,19 @@ impl RequestLogs {
 
     pub fn as_previous_after_failure(&self, reason: &str) -> Self {
         let mut previous = self.clone();
-        previous.previous = true;
+        previous.previous_state = Some(self.previous_state.unwrap_or(self.state));
+        let damage_note = previous.previous_damage_note();
         previous.state = RequestLogsState::Failed;
         previous.message = format!(
-            "本次重新读取失败。{reason} 以下为上次读取结果。{}",
+            "本次重新读取失败。{reason} 当前仍显示上次数据。{}{}",
+            damage_note,
             previous.scope_note()
         );
         previous
     }
 
     fn label(&self) -> String {
-        if self.previous && !self.lines.is_empty() {
+        if self.previous_state.is_some() && !self.lines.is_empty() {
             return format!("原始日志（{} 条，上次数据）", self.lines.len());
         }
         match self.state {
@@ -1693,50 +1722,26 @@ pub fn read_request_logs(
     _now_ms: i64,
 ) -> RequestLogs {
     if request_id.is_none() {
-        return RequestLogs {
-            lines: Vec::new(),
-            message: "这条账本记录没有可关联的请求 ID。".into(),
-            state: RequestLogsState::NoRequestId,
-            damaged_lines: 0,
-            window_truncated: false,
-            line_limit_reached: false,
-            previous: false,
-        };
+        return RequestLogs::empty(
+            "这条账本记录没有可关联的请求 ID。",
+            RequestLogsState::NoRequestId,
+        );
     }
     let Some(id) = request_id.filter(|_| request_id_is_linkable(request_id)) else {
-        return RequestLogs {
-            lines: Vec::new(),
-            message: "请求 ID 格式无效，无法关联本实例运行日志。".into(),
-            state: RequestLogsState::InvalidRequestId,
-            damaged_lines: 0,
-            window_truncated: false,
-            line_limit_reached: false,
-            previous: false,
-        };
+        return RequestLogs::empty(
+            "请求 ID 格式无效，无法关联本实例运行日志。",
+            RequestLogsState::InvalidRequestId,
+        );
     };
     let window = match read_tail_window(service_log, DEFAULT_TAIL_BYTES) {
         Ok(window) => window,
-        Err(TailReadError::Missing) => {
-            return RequestLogs {
-                lines: Vec::new(),
-                message: "本实例运行日志尚未生成。".into(),
-                state: RequestLogsState::Missing,
-                damaged_lines: 0,
-                window_truncated: false,
-                line_limit_reached: false,
-                previous: false,
-            };
-        }
         Err(error) => {
-            return RequestLogs {
-                lines: Vec::new(),
-                message: error.user_message(),
-                state: RequestLogsState::Failed,
-                damaged_lines: 0,
-                window_truncated: false,
-                line_limit_reached: false,
-                previous: false,
+            let state = if matches!(error, TailReadError::Missing) {
+                RequestLogsState::Missing
+            } else {
+                RequestLogsState::Failed
             };
+            return RequestLogs::empty(error.user_message(), state);
         }
     };
 
@@ -1787,20 +1792,22 @@ pub fn read_request_logs(
     } else if readable_lines == 0 && damaged_lines > 0 {
         (
             RequestLogsState::Corrupt,
-            format!("读取范围内的 {damaged_lines} 条完整记录均无法解析，暂时无法确认是否匹配。"),
+            format!(
+                "该数据全部损坏，读取范围内的 {damaged_lines} 条完整记录均无法解析，暂时无法确认是否匹配。"
+            ),
         )
     } else if damaged_lines > 0 && lines.is_empty() {
         (
             RequestLogsState::Partial,
             format!(
-                "读取窗口内有 {readable_lines} 条可解析完整记录，其中没有匹配。另有 {damaged_lines} 条完整记录无法解析，结果可能不完整。"
+                "读取窗口内有 {readable_lines} 条可解析完整记录，其中没有匹配。该数据部分损坏，另有 {damaged_lines} 条完整记录无法解析，结果可能不完整。"
             ),
         )
     } else if damaged_lines > 0 {
         (
             RequestLogsState::Partial,
             format!(
-                "读取到 {} 条可确认的匹配记录。另有 {damaged_lines} 条完整记录无法解析，结果可能不完整。",
+                "读取到 {} 条可确认的匹配记录。该数据部分损坏，另有 {damaged_lines} 条完整记录无法解析，结果可能不完整。",
                 lines.len()
             ),
         )
@@ -1822,7 +1829,7 @@ pub fn read_request_logs(
         damaged_lines,
         window_truncated: window.window_truncated,
         line_limit_reached,
-        previous: false,
+        previous_state: None,
     };
     logs.message.push_str(&logs.scope_note());
     RequestLogs {

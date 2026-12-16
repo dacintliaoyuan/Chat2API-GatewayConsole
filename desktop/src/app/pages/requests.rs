@@ -10,7 +10,7 @@
 mod capture;
 mod filters;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,13 +51,10 @@ use gpui_kit::base::Disableable as _;
 
 /// The injected read sources. Production uses the instance ledger and service log;
 /// tests point both at a temp directory and may start with a prepared nav.
-pub type RequestLogReader = Arc<dyn Fn(&Path, Option<&str>, i64) -> RequestLogs + Send + Sync>;
-
 pub struct RequestSources {
     pub ledger: PathBuf,
     pub history_log: PathBuf,
     pub nav: RequestNav,
-    pub log_reader: Option<RequestLogReader>,
 }
 
 /// The page's view of the last query. `Failed` keeps the previous rows visible
@@ -385,7 +382,6 @@ impl RequestsPage {
                 ledger: paths.usage_log,
                 history_log: paths.service_log,
                 nav: RequestNav::default(),
-                log_reader: None,
             },
         )
     }
@@ -767,6 +763,17 @@ impl RequestsPage {
         {
             return;
         }
+        let request_id = read.row.request_id.clone();
+        if !request_id_is_linkable(request_id.as_deref()) {
+            let logs =
+                read_request_logs(&self.sources.history_log, request_id.as_deref(), self.now);
+            detail.diagnostic.update(cx, |button, cx| {
+                button.set_text(diagnostic_report(&read.row, Some(&logs)), cx)
+            });
+            detail.logs = Some(logs);
+            cx.notify();
+            return;
+        }
         let operation = Arc::new(());
         detail.logs_read = Some(operation.clone());
         if let Some(previous) = detail.logs.as_ref() {
@@ -778,13 +785,11 @@ impl RequestsPage {
             button.set_text(diagnostic_report(&read.row, display.as_ref()), cx)
         });
         let log = self.sources.history_log.clone();
-        let log_request_id = read.row.request_id.clone();
         let now = self.now;
-        let log_reader = self.sources.log_reader.clone();
         cx.spawn(async move |this, cx| {
             let logs = cx
                 .background_spawn(
-                    async move { load_detail_logs(log_reader, log, log_request_id, now) },
+                    async move { read_request_logs(&log, request_id.as_deref(), now) },
                 )
                 .await;
             this.update(cx, |this, cx| {
@@ -1523,10 +1528,8 @@ impl RequestsPage {
                     .font_medium()
                     .child(label),
             );
-        let can_reread = detail.logs.as_ref().map_or_else(
-            || request_id_is_linkable(row.request_id.as_deref()),
-            RequestLogs::can_reread,
-        );
+        let can_reread = request_id_is_linkable(row.request_id.as_deref())
+            && detail.logs.as_ref().map_or(true, RequestLogs::can_reread);
         if can_reread {
             header = header.child(
                 Button::new("requests-detail-logs-reload")
@@ -1591,7 +1594,11 @@ impl RequestsPage {
         if let Some(copy) = &detail.copy {
             id_row = id_row.child(copy.clone());
         }
-        if let Some(id) = row.request_id.clone().filter(|v| !v.is_empty()) {
+        if let Some(id) = row
+            .request_id
+            .clone()
+            .filter(|id| request_id_is_linkable(Some(id.as_str())))
+        {
             children.push(
                 Button::new("request-related-logs")
                     .compact()
@@ -1672,18 +1679,6 @@ impl RequestsPage {
     }
 }
 
-fn load_detail_logs(
-    reader: Option<RequestLogReader>,
-    log: PathBuf,
-    request_id: Option<String>,
-    now: i64,
-) -> RequestLogs {
-    match reader {
-        Some(reader) => reader(&log, request_id.as_deref(), now),
-        None => read_request_logs(&log, request_id.as_deref(), now),
-    }
-}
-
 fn diagnostic_report(row: &RequestRow, logs: Option<&RequestLogs>) -> String {
     let clean = crate::logs::diagnostic_text;
     let mut report = format!(
@@ -1709,7 +1704,7 @@ fn diagnostic_report(row: &RequestRow, logs: Option<&RequestLogs>) -> String {
             }
         }
         None => {
-            report.push_str("\n原始日志：正在读取，暂无本轮结果。");
+            report.push_str("\n原始日志：正在读取关联运行日志…");
         }
     }
     report

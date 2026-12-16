@@ -1513,6 +1513,115 @@ fn request_log_labels_only_show_a_trusted_match_count() {
 }
 
 #[test]
+fn previous_log_data_keeps_partial_damage_across_loading_and_repeated_failures() {
+    let tmp = common::TempDir::new("request-log-previous");
+    let ledger = tmp.path().join("usage.jsonl");
+    let log = tmp.path().join("gateway.log");
+    let now = time("2026-11-20T19:00:00+08:00");
+    write_rows(&ledger, &[row("2026-11-20T00:01:00+08:00", "ok", 8, 2)]);
+    let request = read_requests(&ledger, Range::Today, None, 0, "", None, now)
+        .rows
+        .remove(0);
+    let matching = format!(
+        "{}\n",
+        json!({
+            "time": "2026-11-20T00:01:00+08:00",
+            "request_id": REQUEST,
+            "event": "first-event",
+        })
+    );
+    std::fs::write(&log, format!("{matching}{{bad JSON\n")).unwrap();
+    let partial = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(partial.state, RequestLogsState::Partial);
+
+    let loading = partial.as_previous_loading();
+    assert_eq!(loading.lines, partial.lines);
+    assert!(
+        loading.message.contains("正在重新读取") && loading.message.contains("上次数据"),
+        "{}",
+        loading.message
+    );
+    assert_eq!(
+        loading.message.matches("部分损坏").count(),
+        1,
+        "{}",
+        loading.message
+    );
+    assert_eq!(
+        request_detail(&request, Some(&loading)).log_label,
+        "原始日志（1 条，上次数据）"
+    );
+
+    let failed = loading.as_previous_after_failure("本实例运行日志暂不可读，日志路径不是文件。");
+    assert_eq!(failed.state, RequestLogsState::Failed);
+    assert_eq!(failed.lines, partial.lines);
+    assert_eq!(
+        failed.message.matches("本次重新读取失败").count(),
+        1,
+        "{}",
+        failed.message
+    );
+    assert_eq!(
+        failed.message.matches("上次数据").count(),
+        1,
+        "{}",
+        failed.message
+    );
+    assert_eq!(
+        failed.message.matches("部分损坏").count(),
+        1,
+        "{}",
+        failed.message
+    );
+    assert_eq!(
+        failed.message.matches("1 条完整记录").count(),
+        1,
+        "{}",
+        failed.message
+    );
+
+    let repeated = failed
+        .as_previous_loading()
+        .as_previous_after_failure("本实例运行日志暂不可读，日志路径不是文件。");
+    assert_eq!(repeated.state, RequestLogsState::Failed);
+    assert_eq!(repeated.lines, partial.lines);
+    assert_eq!(
+        repeated.message.matches("本次重新读取失败").count(),
+        1,
+        "{}",
+        repeated.message
+    );
+    assert_eq!(
+        repeated.message.matches("上次数据").count(),
+        1,
+        "{}",
+        repeated.message
+    );
+    assert_eq!(
+        repeated.message.matches("部分损坏").count(),
+        1,
+        "{}",
+        repeated.message
+    );
+    assert_eq!(
+        repeated.message.matches("1 条完整记录").count(),
+        1,
+        "{}",
+        repeated.message
+    );
+
+    std::fs::write(&log, matching).unwrap();
+    let ready = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(ready.state, RequestLogsState::Ready);
+    let failed_after_ready = ready
+        .as_previous_loading()
+        .as_previous_after_failure("本实例运行日志暂不可读，日志路径不是文件。");
+    assert_eq!(failed_after_ready.lines, ready.lines);
+    assert!(failed_after_ready.message.contains("上次数据"));
+    assert!(!failed_after_ready.message.contains("部分损坏"));
+}
+
+#[test]
 fn request_logs_explain_the_bounded_window_and_apply_line_and_match_limits() {
     let tmp = common::TempDir::new("request-log-limits");
     let log = tmp.path().join("gateway.log");
