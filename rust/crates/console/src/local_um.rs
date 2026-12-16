@@ -5,6 +5,7 @@
 //! operation records for maintenance. Unknown values stay explicit readings; a
 //! missing ledger is never folded into a real zero.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -2004,28 +2005,25 @@ fn python_json(value: &Value) -> String {
     }
 }
 
-fn occurrence_keys(events: &[&Event]) -> Vec<String> {
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut keys = Vec::with_capacity(events.len());
-    for event in events {
-        let digest = row_digest(event);
-        let occurrence = *counts.get(&digest).unwrap_or(&0);
-        keys.push(format!("chat2api:{digest}:{occurrence}"));
-        counts.insert(digest, occurrence + 1);
-    }
-    keys
+fn request_order_key(at: i64, key: &str) -> (Reverse<i64>, &str) {
+    (Reverse(at), key)
 }
 
-#[derive(Clone, Copy)]
 struct RequestPageCandidate<'a> {
     event: &'a Event,
     at: i64,
-    key: &'a str,
+    key: String,
+}
+
+impl RequestPageCandidate<'_> {
+    fn order_key(&self) -> (Reverse<i64>, &str) {
+        request_order_key(self.at, &self.key)
+    }
 }
 
 impl PartialEq for RequestPageCandidate<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.at == other.at && self.key == other.key
+        self.order_key() == other.order_key()
     }
 }
 
@@ -2039,53 +2037,56 @@ impl PartialOrd for RequestPageCandidate<'_> {
 
 impl Ord for RequestPageCandidate<'_> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other
-            .at
-            .cmp(&self.at)
-            .then_with(|| self.key.cmp(other.key))
+        self.order_key().cmp(&other.order_key())
     }
 }
 
 struct RequestPageSelection<'a> {
     items: Vec<RequestPageCandidate<'a>>,
-    earlier: Option<(i64, &'a str)>,
+    earlier: Option<(i64, String)>,
 }
 
 fn select_request_page<'a>(
     logical: &[&'a Event],
-    keys: &'a [String],
     cursor: Option<&(i64, String)>,
     limit: usize,
     mut include: impl FnMut(&'a Event) -> bool,
 ) -> RequestPageSelection<'a> {
-    debug_assert_eq!(logical.len(), keys.len());
     debug_assert!(limit > 0);
     let capacity = limit.saturating_add(1);
     let mut items = BinaryHeap::with_capacity(capacity);
-    for (event, key) in logical.iter().zip(keys) {
-        if !include(event) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for &event in logical {
+        let digest = row_digest(event);
+        let occurrence = *counts.get(&digest).unwrap_or(&0);
+        let key = if include(event) {
+            Some(format!("chat2api:{digest}:{occurrence}"))
+        } else {
+            None
+        };
+        counts.insert(digest, occurrence + 1);
+        let Some(key) = key else {
             continue;
-        }
+        };
         let at = event.ms.map(|ms| ms.floor() as i64).unwrap_or(0);
+        let candidate = RequestPageCandidate { event, at, key };
         if cursor.is_some_and(|(cursor_at, cursor_key)| {
-            !(at < *cursor_at
-                || (at == *cursor_at && key.as_str() > cursor_key.as_str()))
+            candidate.order_key() <= request_order_key(*cursor_at, cursor_key)
         }) {
             continue;
         }
-        items.push(RequestPageCandidate {
-            event,
-            at,
-            key,
-        });
-        if items.len() > capacity {
-            items.pop();
+        if items.len() < capacity {
+            items.push(candidate);
+        } else if let Some(mut worst) = items.peek_mut() {
+            if candidate.order_key() < worst.order_key() {
+                *worst = candidate;
+            }
         }
     }
     let mut items = items.into_sorted_vec();
     let earlier = if items.len() > limit {
-        let last = items[limit - 1];
-        Some((last.at, last.key))
+        let last = &items[limit - 1];
+        Some((last.at, last.key.clone()))
     } else {
         None
     };
@@ -2126,9 +2127,8 @@ mod request_page_selection_tests {
             .map(|index| event(index, format!("{index:032x}")))
             .collect();
         let logical: Vec<&Event> = events.iter().collect();
-        let keys = occurrence_keys(&logical);
 
-        let page = select_request_page(&logical, &keys, None, 7, |_| true);
+        let page = select_request_page(&logical, None, 7, |_| true);
 
         assert_eq!(page.items.len(), 7);
         assert!(page.earlier.is_some());
@@ -2138,14 +2138,13 @@ mod request_page_selection_tests {
     fn cursor_comparison_covers_the_full_signed_range() {
         let events = [event(0, "0".repeat(32))];
         let logical: Vec<&Event> = events.iter().collect();
-        let keys = occurrence_keys(&logical);
         let minimum = (i64::MIN, String::new());
         let maximum = (i64::MAX, String::new());
 
         let before_minimum =
-            select_request_page(&logical, &keys, Some(&minimum), 7, |_| true);
+            select_request_page(&logical, Some(&minimum), 7, |_| true);
         let before_maximum =
-            select_request_page(&logical, &keys, Some(&maximum), 7, |_| true);
+            select_request_page(&logical, Some(&maximum), 7, |_| true);
 
         assert!(before_minimum.items.is_empty());
         assert_eq!(before_maximum.items.len(), 1);
@@ -2489,7 +2488,6 @@ fn read_request_page(
     let retries: Vec<&Event> = events.iter().copied().filter(|event| is_retry(event)).collect();
     let logical: Vec<&Event> = events.iter().copied().filter(|event| !is_retry(event)).collect();
     let retry_map = retry_map(&read.events);
-    let keys = occurrence_keys(&logical);
     let logical_ids: BTreeSet<String> = logical
         .iter()
         .filter_map(|event| valid_request_id(event.request_id.as_deref()))
@@ -2505,7 +2503,6 @@ fn read_request_page(
     let search_lower = (!search.is_empty()).then(|| search.to_lowercase());
     let selection = select_request_page(
         &logical,
-        &keys,
         cursor_at_key.as_ref(),
         limit as usize,
         |event| {
@@ -2557,7 +2554,7 @@ fn read_request_page(
         },
     );
     let RequestPageSelection { items, earlier } = selection;
-    let earlier = earlier.map(|(at, key)| encode_cursor(at, key));
+    let earlier = earlier.map(|(at, key)| encode_cursor(at, &key));
     let rows = items
         .into_iter()
         .map(|candidate| {
@@ -2568,7 +2565,7 @@ fn read_request_page(
                 .and_then(|id| retry_map.get(id))
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            request_row(candidate.event, candidate.key, attached)
+            request_row(candidate.event, &candidate.key, attached)
         })
         .collect::<Vec<_>>();
     let mut models: Vec<String> = events.iter().map(|event| event.model.clone()).collect();

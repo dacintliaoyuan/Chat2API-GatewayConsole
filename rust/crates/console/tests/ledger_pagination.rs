@@ -214,3 +214,58 @@ fn page_rows_keep_unknown_usage_and_attached_retries() {
         json!({"kind": "exact", "value": 2})
     );
 }
+
+#[test]
+fn desktop_second_page_keeps_full_summary_and_attached_retry_usage() {
+    let temp = temp();
+    let first_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let second_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let third_id = "cccccccccccccccccccccccccccccccc";
+    let first = logical_row("2026-11-17T11:00:00+08:00", "m1", first_id, 10, 2);
+    let mut retry = logical_row("2026-11-17T11:00:05+08:00", "m1", first_id, 5, 0);
+    retry["status"] = json!("upstream_transient_retried");
+    let second = logical_row("2026-11-17T10:00:00+08:00", "m1", second_id, 20, 4);
+    let third = logical_row("2026-11-17T09:00:00+08:00", "m1", third_id, 30, 6);
+    let ledger = write_ledger_rows(&temp, &[first, retry, second, third]);
+
+    let full = desktop_requests(&ledger, "today", Some("m1"), "all", "", None, 50, now())
+        .expect("full desktop page");
+    let first_page =
+        desktop_requests(&ledger, "today", Some("m1"), "all", "", None, 1, now())
+            .expect("first desktop page");
+    let first_cursor = cursor(&first_page).expect("first page cursor");
+    let second_page = desktop_requests(
+        &ledger,
+        "today",
+        Some("m1"),
+        "all",
+        "",
+        Some(&first_cursor),
+        1,
+        now(),
+    )
+    .expect("second desktop page");
+
+    let full_rows = full["page"]["rows"].as_array().expect("full rows");
+    let first_rows = first_page["page"]["rows"].as_array().expect("first rows");
+    let second_rows = second_page["page"]["rows"].as_array().expect("second rows");
+    assert_eq!(full_rows.len(), 3);
+    assert_eq!(first_rows.len(), 1);
+    assert_eq!(second_rows.len(), 1);
+    assert_eq!(first_rows[0]["requestId"], json!(first_id));
+    assert_eq!(second_rows[0]["requestId"], json!(second_id));
+    assert_ne!(first_rows[0]["key"], second_rows[0]["key"]);
+    assert_eq!(first_rows[0]["retries"].as_array().map(Vec::len), Some(1));
+
+    assert_eq!(first_page["summary"], full["summary"]);
+    assert_eq!(second_page["summary"], full["summary"]);
+    assert_eq!(
+        second_page["summary"]["tokens"]["total"],
+        json!({"kind": "exact", "value": 77})
+    );
+    assert_eq!(
+        second_page["summary"]["requests"]["recorded"],
+        json!({"kind": "exact", "value": 3})
+    );
+    assert_eq!(second_page["summary"]["requests"]["counts"]["success"], json!(3));
+}
