@@ -230,6 +230,10 @@ fn finish_unwritten_chat_shutdown(context: &ChatContext<'_, '_>) -> Option<ChatR
         .then(|| context.dispatch.unwritten_chat_shutdown_result())
 }
 
+fn finish_json_response(context: &ChatContext<'_, '_>, response: Response) -> ChatResult {
+    finish_unwritten_chat_shutdown(context).unwrap_or(ChatResult::Response(response))
+}
+
 fn post_chat_attempt(
     context: &ChatContext<'_, '_>,
     body: &Map<String, Value>,
@@ -458,26 +462,35 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
                 }
             }
         }
+        if let Some(result) = finish_unwritten_chat_shutdown(context) {
+            return result;
+        }
         let raw = match response.body.read_all() {
             Ok(raw) => raw,
             Err(_) => {
-                return ChatResult::Response(
+                return finish_json_response(
+                    context,
                     GatewayError::new(502, "Upstream returned invalid JSON", "JSONDecodeError")
                         .response(),
                 )
             }
         };
+        if let Some(result) = finish_unwritten_chat_shutdown(context) {
+            return result;
+        }
         let data: Value = match serde_json::from_slice(&raw) {
             Ok(data) => data,
             Err(_) => {
-                return ChatResult::Response(
+                return finish_json_response(
+                    context,
                     GatewayError::new(502, "Upstream returned invalid JSON", "JSONDecodeError")
                         .response(),
                 )
             }
         };
         let Value::Object(data) = data else {
-            return ChatResult::Response(
+            return finish_json_response(
+                context,
                 GatewayError::new(
                     502,
                     "Upstream returned an invalid JSON shape",
@@ -486,8 +499,12 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
                 .response(),
             );
         };
+        if let Some(result) = finish_unwritten_chat_shutdown(context) {
+            return result;
+        }
         if let Some(reason) = explicit_error_reason(&Value::Object(data.clone())) {
-            return ChatResult::Response(
+            return finish_json_response(
+                context,
                 GatewayError::new(502, "Upstream request failed", "upstream_explicit_error")
                     .with_detail(json!({
                         "reason": "upstream_explicit_error",
@@ -505,6 +522,9 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
             .and_then(Value::as_str)
             .map(estimate_tokens)
             .unwrap_or(0);
+        if let Some(result) = finish_unwritten_chat_shutdown(context) {
+            return result;
+        }
         context.record(UsageRecord {
             model: context.model,
             stream: false,
@@ -744,6 +764,11 @@ fn forward_stream_inner(
             &response.headers,
         );
         let outcome = consume_stream(context, stream, response.body);
+        if outcome.unwritten_shutdown
+            || (!outcome.committed && context.dispatch.shutdown_requested())
+        {
+            return context.dispatch.unwritten_chat_shutdown_result();
+        }
         if let Some(diagnostic) = diagnostic {
             diagnostic.record(ModelStreamEnd {
                 protocol: ModelStreamProtocol::Chat,
@@ -857,6 +882,7 @@ struct SseState {
     status: StreamStatus,
     exception: Option<&'static str>,
     explicit_reason: Option<String>,
+    unwritten_shutdown: bool,
 }
 
 impl SseState {
@@ -876,6 +902,7 @@ impl SseState {
             status: StreamStatus::Ok,
             exception: None,
             explicit_reason: None,
+            unwritten_shutdown: false,
         }
     }
 }
@@ -894,6 +921,7 @@ struct StreamOutcome {
     exception: Option<&'static str>,
     explicit_reason: Option<String>,
     elapsed: Duration,
+    unwritten_shutdown: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -961,6 +989,10 @@ fn consume_stream(
     let mut state = SseState::new();
     let first_byte_deadline = context.dispatch.first_deadline(context.deadline);
     loop {
+        if !state.committed && context.dispatch.shutdown_requested() {
+            state.unwritten_shutdown = true;
+            break;
+        }
         if peer_disconnected(stream) {
             state.status = StreamStatus::ClientDisconnected;
             break;
@@ -980,6 +1012,10 @@ fn consume_stream(
                 break;
             }
             NextItem::Error(error) => {
+                if !state.committed && context.dispatch.shutdown_requested() {
+                    state.unwritten_shutdown = true;
+                    break;
+                }
                 state.status = if error.timed_out && !state.committed {
                     StreamStatus::UpstreamFirstByteTimeout
                 } else if error.timed_out && Instant::now() >= context.deadline {
@@ -1024,6 +1060,7 @@ fn consume_stream(
         exception: state.exception,
         explicit_reason: state.explicit_reason,
         elapsed: context.started_at.elapsed(),
+        unwritten_shutdown: state.unwritten_shutdown,
     }
 }
 
@@ -1032,10 +1069,17 @@ fn finish_upstream_end(
     context: &ChatContext<'_, '_>,
     state: &mut SseState,
 ) -> StreamStatus {
+    if !state.committed && context.dispatch.shutdown_requested() {
+        state.unwritten_shutdown = true;
+        return state.status;
+    }
     if !state.event_raw.is_empty() {
         if let EventAction::Stop(status) = process_event(stream, context, state, false) {
             return status;
         }
+    }
+    if state.unwritten_shutdown {
+        return state.status;
     }
     if state.status.is_success() {
         if peer_disconnected(stream) {
@@ -1054,6 +1098,10 @@ fn process_event(
     state: &mut SseState,
     had_separator: bool,
 ) -> EventAction {
+    if !state.committed && context.dispatch.shutdown_requested() {
+        state.unwritten_shutdown = true;
+        return EventAction::Stop(state.status);
+    }
     let data_lines: Vec<&String> = state
         .event_lines
         .iter()
@@ -1157,11 +1205,24 @@ fn process_event(
         return EventAction::Stop(StreamStatus::Ok);
     }
     if substantive {
+        if !state.committed && context.dispatch.shutdown_requested() {
+            state.unwritten_shutdown = true;
+            return EventAction::Stop(state.status);
+        }
         if peer_disconnected(stream) {
             return EventAction::Stop(StreamStatus::ClientDisconnected);
         }
-        if !state.committed && !commit(stream, context, state) {
-            return EventAction::Stop(StreamStatus::ClientDisconnected);
+        if !state.committed {
+            match commit(stream, context, state) {
+                CommitOutcome::Committed => {}
+                CommitOutcome::WriteFailed => {
+                    return EventAction::Stop(StreamStatus::ClientDisconnected);
+                }
+                CommitOutcome::Shutdown => {
+                    state.unwritten_shutdown = true;
+                    return EventAction::Stop(state.status);
+                }
+            }
         }
         if write_chunk(stream, &raw).is_err() {
             context.dispatch.capture_write_failed();
@@ -1191,7 +1252,20 @@ fn process_event(
     EventAction::Continue
 }
 
-fn commit(stream: &mut TcpStream, context: &ChatContext<'_, '_>, state: &mut SseState) -> bool {
+enum CommitOutcome {
+    Committed,
+    WriteFailed,
+    Shutdown,
+}
+
+fn commit(
+    stream: &mut TcpStream,
+    context: &ChatContext<'_, '_>,
+    state: &mut SseState,
+) -> CommitOutcome {
+    if context.dispatch.shutdown_requested() {
+        return CommitOutcome::Shutdown;
+    }
     state.committed = true;
     let mut headers = vec![
         ("Content-Type".to_string(), SSE_CONTENT_TYPE.to_string()),
@@ -1207,15 +1281,15 @@ fn commit(stream: &mut TcpStream, context: &ChatContext<'_, '_>, state: &mut Sse
     }
     if write_response_head(stream, 200, &headers).is_err() {
         context.dispatch.capture_write_failed();
-        return false;
+        return CommitOutcome::WriteFailed;
     }
     let staged = std::mem::take(&mut state.staged);
     if write_chunk(stream, &staged).is_err() {
         context.dispatch.capture_write_failed();
-        return false;
+        return CommitOutcome::WriteFailed;
     }
     context.dispatch.capture_stream_event(&staged);
-    true
+    CommitOutcome::Committed
 }
 
 fn record_stream_usage(context: &ChatContext<'_, '_>, outcome: &StreamOutcome) {
@@ -1291,6 +1365,7 @@ fn finish_client_disconnected(
         exception: None,
         explicit_reason: None,
         elapsed: context.started_at.elapsed(),
+        unwritten_shutdown: false,
     };
     finish_stream_outcome(
         context,
@@ -1509,6 +1584,7 @@ fn failed_stream_outcome() -> StreamOutcome {
         exception: None,
         explicit_reason: None,
         elapsed: Duration::ZERO,
+        unwritten_shutdown: false,
     }
 }
 

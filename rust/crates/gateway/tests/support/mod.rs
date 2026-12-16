@@ -896,6 +896,11 @@ pub enum ChatAttempt {
         bytes: Vec<u8>,
         hold: Duration,
     },
+    SignaledRawResponse {
+        bytes: Vec<u8>,
+        signal: ChatSignal,
+        hold: Duration,
+    },
     Json {
         status: u16,
         body: Value,
@@ -905,6 +910,11 @@ pub enum ChatAttempt {
         hold: Duration,
     },
     SignaledSse {
+        chunks: Vec<ChatChunk>,
+        signal: ChatSignal,
+        hold: Duration,
+    },
+    SignaledHeadSse {
         chunks: Vec<ChatChunk>,
         signal: ChatSignal,
         hold: Duration,
@@ -1195,6 +1205,16 @@ fn serve_chat(
             stream.flush()?;
             thread::sleep(hold);
         }
+        ChatAttempt::SignaledRawResponse {
+            bytes,
+            signal,
+            hold,
+        } => {
+            stream.write_all(&bytes)?;
+            stream.flush()?;
+            signal.signal();
+            hold_until_peer_closes(&mut stream, hold, closed, shutdown);
+        }
         ChatAttempt::Json { status, body } => {
             let raw = serde_json::to_vec(&body).unwrap_or_default();
             let head = format!(
@@ -1271,6 +1291,29 @@ fn serve_chat(
                 closed,
                 shutdown,
             )?;
+        }
+        ChatAttempt::SignaledHeadSse {
+            chunks,
+            signal,
+            hold,
+        } => {
+            stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
+                  Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            )?;
+            stream.flush()?;
+            signal.signal();
+            for chunk in chunks {
+                if !chunk.delay.is_zero() {
+                    thread::sleep(chunk.delay);
+                }
+                if stream.write_all(&chunk.bytes).is_err() {
+                    closed.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+                let _ = stream.flush();
+            }
+            hold_until_peer_closes(&mut stream, hold, closed, shutdown);
         }
         ChatAttempt::SseChunked { chunks, hold } => {
             stream.write_all(

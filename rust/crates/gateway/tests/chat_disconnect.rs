@@ -993,6 +993,10 @@ fn non_desktop_shutdown_before_first_send_closes_without_post() {
         "shutdown before first send must not POST upstream"
     );
     gateway.server.shutdown();
+    assert!(
+        read_jsonl(&ledger).is_empty(),
+        "unwritten shutdown must not record a usage settlement"
+    );
 }
 
 #[test]
@@ -1132,4 +1136,242 @@ fn desktop_shutdown_during_precommit_stream_backoff_closes_without_retry_and_int
     assert!(!rows[0].to_string().contains("client_disconnected"));
     assert!(!rows[0].to_string().contains("stream_error"));
     assert!(!rows[0].to_string().contains("\"ok\""));
+}
+
+#[test]
+fn desktop_shutdown_after_upstream_200_before_commit_closes_without_bytes() {
+    const OWNER: &str = "33333333333333333333333333333333";
+
+    let temp = TempDir::new("um-rust-chat-shutdown-head-wait-");
+    let stub = ChatStub::start();
+    let headers_written = ChatSignal::new();
+    stub.push(ChatAttempt::SignaledHeadSse {
+        chunks: vec![ChatChunk::after(
+            Duration::from_millis(150),
+            content_event(),
+        )],
+        signal: headers_written.clone(),
+        hold: Duration::from_secs(1),
+    });
+    stub.push(success_stream());
+    let capture_dir = temp.path().join("capture");
+    let ledger = temp.path().join("usage.jsonl");
+    let mut gateway =
+        start_desktop_capture_gateway(&stub, &temp, capture_dir, ledger.clone(), |config| {
+            config.request_total = Duration::from_secs(10);
+            config.first_byte_timeout = Duration::from_secs(10);
+            config.socket_silence_timeout = Duration::from_secs(10);
+            config.retry_delay_base = Duration::ZERO;
+            config.max_fast_retries = 1;
+            config.max_slow_retries = 0;
+            config.max_physical_attempts = 12;
+        });
+    start_desktop_capture(&gateway, OWNER);
+
+    let mut client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
+    assert!(
+        headers_written.wait(Duration::from_secs(2)),
+        "the upstream 200 headers were not written"
+    );
+    gateway
+        .server
+        .state()
+        .shutdown_request
+        .store(true, Ordering::SeqCst);
+    let started = Instant::now();
+
+    let (raw, eof) = client
+        .read_to_eof(Duration::from_secs(2))
+        .expect("read zero-byte shutdown close");
+    assert!(eof, "shutdown must end the connection before commit");
+    assert!(
+        raw.is_empty(),
+        "shutdown before commit must not write a 200 or late stream data"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "shutdown must not wait for the delayed first byte"
+    );
+    wait_until(Duration::from_secs(2), || stub.closed());
+    assert_eq!(
+        stub.attempts(),
+        1,
+        "shutdown before commit must not retry upstream"
+    );
+
+    let record = wait_interrupted_capture(&gateway, OWNER);
+    assert!(record.response_truncated);
+
+    gateway.server.shutdown();
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1, "exactly one cancelled settlement");
+    assert_eq!(rows[0]["status"], json!("cancelled"));
+    assert!(!rows[0].to_string().contains("client_disconnected"));
+    assert!(!rows[0].to_string().contains("stream_error"));
+    assert!(!rows[0].to_string().contains("\"ok\""));
+}
+
+#[test]
+fn desktop_shutdown_during_json_body_read_closes_without_bytes() {
+    const OWNER: &str = "44444444444444444444444444444444";
+
+    let temp = TempDir::new("um-rust-chat-shutdown-json-body-");
+    let stub = ChatStub::start();
+    let body = br#"{"id":"chatcmpl-fixture","object":"chat.completion","model":"fixture-model","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}"#;
+    let mut raw = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len() + 32
+    )
+    .into_bytes();
+    raw.extend_from_slice(&body[..body.len() / 2]);
+    let body_written = ChatSignal::new();
+    stub.push(ChatAttempt::SignaledRawResponse {
+        bytes: raw,
+        signal: body_written.clone(),
+        hold: Duration::from_secs(1),
+    });
+    stub.push(non_stream_success());
+    let capture_dir = temp.path().join("capture");
+    let ledger = temp.path().join("usage.jsonl");
+    let mut gateway =
+        start_desktop_capture_gateway(&stub, &temp, capture_dir, ledger.clone(), |config| {
+            config.request_total = Duration::from_secs(10);
+            config.first_byte_timeout = Duration::from_secs(10);
+            config.socket_silence_timeout = Duration::from_secs(10);
+            config.retry_delay_base = Duration::ZERO;
+            config.max_fast_retries = 1;
+            config.max_slow_retries = 0;
+            config.max_physical_attempts = 12;
+        });
+    start_desktop_capture(&gateway, OWNER);
+
+    let mut client =
+        StreamingClient::send(gateway.addr, &request_with_stream(false)).expect("chat request");
+    assert!(
+        body_written.wait(Duration::from_secs(2)),
+        "the partial JSON body was not written"
+    );
+    gateway
+        .server
+        .state()
+        .shutdown_request
+        .store(true, Ordering::SeqCst);
+
+    let (raw, eof) = client
+        .read_to_eof(Duration::from_secs(2))
+        .expect("read zero-byte shutdown close");
+    assert!(eof, "shutdown must end the connection");
+    assert!(
+        raw.is_empty(),
+        "shutdown during JSON body read must not write a 502 or 200"
+    );
+    wait_until(Duration::from_secs(2), || stub.closed());
+    assert_eq!(
+        stub.attempts(),
+        1,
+        "shutdown during JSON body read must not retry upstream"
+    );
+
+    let record = wait_interrupted_capture(&gateway, OWNER);
+    assert!(record.response_truncated);
+
+    gateway.server.shutdown();
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1, "exactly one cancelled settlement");
+    assert_eq!(rows[0]["status"], json!("cancelled"));
+    assert!(!rows[0].to_string().contains("client_disconnected"));
+    assert!(!rows[0].to_string().contains("stream_error"));
+    assert!(!rows[0].to_string().contains("\"ok\""));
+}
+
+#[test]
+fn desktop_shutdown_while_waiting_for_capacity_closes_without_bytes() {
+    use um_gateway::config::DesktopLimits;
+
+    let temp = TempDir::new("um-rust-chat-shutdown-capacity-");
+    let stub = ChatStub::start();
+    let headers_written = ChatSignal::new();
+    stub.push(ChatAttempt::SignaledHeadSse {
+        chunks: Vec::new(),
+        signal: headers_written.clone(),
+        hold: Duration::from_secs(2),
+    });
+    stub.push(success_stream());
+    let ledger = temp.path().join("usage.jsonl");
+    let mut gateway = start_desktop_capture_gateway(
+        &stub,
+        &temp,
+        temp.path().join("capture"),
+        ledger.clone(),
+        |config| {
+            config.desktop_limits = Some(DesktopLimits {
+                concurrency: 1,
+                queue: 1,
+                first: 2,
+                silence: 2,
+                total: 10,
+            });
+            config.max_fast_retries = 1;
+            config.max_slow_retries = 0;
+        },
+    );
+
+    let mut first = StreamingClient::send(gateway.addr, &request()).expect("first chat request");
+    assert!(
+        headers_written.wait(Duration::from_secs(2)),
+        "the first request did not acquire the only capacity slot"
+    );
+    let mut queued =
+        StreamingClient::send(gateway.addr, &request()).expect("queued chat request");
+    wait_until(Duration::from_secs(2), || {
+        let health = support::client_request(
+            gateway.addr,
+            &ClientRequest::get("/health"),
+        )
+        .expect("health")
+        .json();
+        health["activity"]["queued"].as_u64().unwrap_or(0) >= 1
+    });
+    gateway
+        .server
+        .state()
+        .shutdown_request
+        .store(true, Ordering::SeqCst);
+
+    let (queued_raw, queued_eof) = queued
+        .read_to_eof(Duration::from_secs(2))
+        .expect("read queued zero-byte shutdown close");
+    assert!(queued_eof, "queued shutdown must end the connection");
+    assert!(
+        queued_raw.is_empty(),
+        "queued Chat shutdown must not write a 499 or other response"
+    );
+    let (first_raw, first_eof) = first
+        .read_to_eof(Duration::from_secs(2))
+        .expect("read active zero-byte shutdown close");
+    assert!(first_eof, "active shutdown must end the connection");
+    assert!(
+        first_raw.is_empty(),
+        "active Chat shutdown before commit must not write bytes"
+    );
+    assert_eq!(
+        stub.attempts(),
+        1,
+        "the queued request must not reach upstream"
+    );
+    wait_until(Duration::from_secs(2), || {
+        let health = support::client_request(
+            gateway.addr,
+            &ClientRequest::get("/health"),
+        )
+        .expect("health")
+        .json();
+        health["activity"]["in_flight"].as_u64().unwrap_or(1) == 0
+    });
+
+    gateway.server.shutdown();
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1, "only the admitted request was tracked");
+    assert_eq!(rows[0]["status"], json!("cancelled"));
 }

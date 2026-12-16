@@ -748,7 +748,10 @@ impl<'a> ModelDispatch<'a> {
                 None
             }
         });
-        if outcome == crate::retry::WaitOutcome::Deadline && self.shutdown_requested() {
+        if is_chat_path(self.request.path())
+            && self.shutdown_requested()
+            && outcome != crate::retry::WaitOutcome::Shutdown
+        {
             self.mark_chat_shutdown_unwritten();
             return crate::retry::WaitOutcome::Shutdown;
         }
@@ -1173,7 +1176,18 @@ fn dispatch_inner(
         if let Err(error) = local_key_allowed(state,request).and_then(|_| origin_allowed(state, request)) {
             return (RouteOutcome::Response(error.response_for(protocol)),admission);
         }
+        if is_chat_path(path) && model_dispatch.shutdown_requested() {
+            let _ = model_dispatch.unwritten_chat_shutdown_result();
+            return (RouteOutcome::Written { close: true }, admission);
+        }
         if let Err(error)=model_dispatch.acquire_capacity(){
+            if is_chat_path(path)
+                && error.code == "client_disconnected"
+                && model_dispatch.shutdown_requested()
+            {
+                let _ = model_dispatch.unwritten_chat_shutdown_result();
+                return (RouteOutcome::Written { close: true }, admission);
+            }
             return (RouteOutcome::Response(error.response_for(protocol).closing()),admission);
         }
     }
@@ -3210,9 +3224,9 @@ mod tests {
     fn wait_retry_observes_shutdown_without_client_and_at_deadline() {
         let state = test_state();
         let (stream, _peer) = loopback_pair();
-        let mut request = request();
-        request.method = "GET".to_string();
-        let dispatch = ModelDispatch::new(&state, &request, &stream);
+        let mut chat = request();
+        chat.method = "GET".to_string();
+        let dispatch = ModelDispatch::new(&state, &chat, &stream);
         assert!(dispatch.client.is_none());
         state.shutdown_request.store(true, Ordering::SeqCst);
 
@@ -3232,6 +3246,25 @@ mod tests {
             ),
             crate::retry::WaitOutcome::Shutdown
         );
+        assert!(dispatch.chat_shutdown_unwritten.get());
+
+        for path in ["/v1/messages", "/v1/responses", "/v1/embeddings"] {
+            let mut non_chat = request();
+            non_chat.target = path.to_string();
+            let dispatch = ModelDispatch::new(&state, &non_chat, &stream);
+            assert_eq!(
+                dispatch.wait_retry(
+                    Duration::ZERO,
+                    Instant::now() - Duration::from_millis(1)
+                ),
+                crate::retry::WaitOutcome::Deadline,
+                "{path} must keep its deadline terminal state"
+            );
+            assert!(
+                !dispatch.chat_shutdown_unwritten.get(),
+                "{path} must not be marked as an unwritten Chat shutdown"
+            );
+        }
     }
 
     #[test]
