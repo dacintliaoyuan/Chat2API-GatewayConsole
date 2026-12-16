@@ -3,7 +3,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use serde_json::json;
-use um_console::local_um::{read_ledger, UM_MAX_READ_BYTES};
+use um_console::local_um::{read_ledger, UM_LEDGER_RECORD_LIMIT, UM_MAX_READ_BYTES};
 use um_test_harness::TempDataDir;
 
 const RECORD_BYTES: usize = 256;
@@ -34,6 +34,10 @@ fn record_at(index: usize, time: &str, ending: &[u8]) -> Vec<u8> {
 
 fn record(index: usize, ending: &[u8]) -> Vec<u8> {
     record_at(index, RECORD_TIME, ending)
+}
+
+fn compact_record(index: usize, time: &str) -> String {
+    format!(r#"{{"time":"{time}","model":"m{index:06}"}}"#)
 }
 
 fn large_records(bytes: usize, ending: &[u8]) -> Vec<u8> {
@@ -299,4 +303,107 @@ fn ledger_records_remain_sorted_by_time() {
             .collect::<Vec<_>>(),
         vec!["m000001", "m000000", "m000002"]
     );
+}
+
+#[test]
+fn record_limit_is_inclusive_and_excess_marks_truncated() {
+    let temp = TempDataDir::new("um-ledger-tail-").expect("temp dir");
+    let path = temp.path().join("usage-chat2api.jsonl");
+    let mut ledger = String::with_capacity(UM_LEDGER_RECORD_LIMIT * 3);
+    for _ in 0..UM_LEDGER_RECORD_LIMIT {
+        ledger.push_str("{}\n");
+    }
+    fs::write(&path, ledger).expect("write ledger");
+
+    let read = read_ledger(&path);
+
+    assert!(!read.truncated);
+    assert!(read.errors.is_empty());
+    assert_eq!(read.events.len(), UM_LEDGER_RECORD_LIMIT);
+
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("open ledger");
+    file.write_all(b"{\"model\":\"m-over-limit\"}\n")
+        .expect("append ledger");
+
+    let read = read_ledger(&path);
+
+    assert!(read.truncated);
+    assert!(read.errors.is_empty());
+    assert_eq!(read.events.len(), UM_LEDGER_RECORD_LIMIT);
+    assert_eq!(
+        read.events.last().map(|event| event.model.as_str()),
+        Some("m-over-limit")
+    );
+}
+
+#[test]
+fn malformed_empty_and_non_object_lines_do_not_consume_record_limit() {
+    let temp = TempDataDir::new("um-ledger-tail-").expect("temp dir");
+    let path = temp.path().join("usage-chat2api.jsonl");
+    let mut ledger = String::new();
+    ledger.push_str("not-json-before\n\nnull\n[]\n");
+    for index in 0..(UM_LEDGER_RECORD_LIMIT / 2) {
+        ledger.push_str(&compact_record(index, RECORD_TIME));
+        ledger.push('\n');
+    }
+    ledger.push_str("not-json-middle\n\n\"not-an-object\"\n");
+    for index in (UM_LEDGER_RECORD_LIMIT / 2)..UM_LEDGER_RECORD_LIMIT {
+        ledger.push_str(&compact_record(index, RECORD_TIME));
+        ledger.push('\n');
+    }
+    ledger.push_str("not-json-after\n\n42\n");
+    fs::write(&path, ledger).expect("write ledger");
+
+    let read = read_ledger(&path);
+
+    assert!(!read.truncated);
+    assert_eq!(
+        read.errors,
+        vec![json!({"type": "malformed_lines", "bad_lines": 7})]
+    );
+    assert_eq!(read.events.len(), UM_LEDGER_RECORD_LIMIT);
+    assert_eq!(
+        read.events.first().map(|event| event.model.as_str()),
+        Some("m000000")
+    );
+    assert_eq!(
+        read.events.last().map(|event| event.model.as_str()),
+        Some("m199999")
+    );
+}
+
+#[test]
+fn record_limit_keeps_physical_tail_then_sorts_stably_by_time() {
+    let temp = TempDataDir::new("um-ledger-tail-").expect("temp dir");
+    let path = temp.path().join("usage-chat2api.jsonl");
+    let mut ledger = String::new();
+    ledger.push_str(&compact_record(0, "2026-12-16T00:00:03+08:00"));
+    ledger.push('\n');
+    for index in 1..UM_LEDGER_RECORD_LIMIT {
+        ledger.push_str(&compact_record(index, "2026-12-16T00:00:02+08:00"));
+        ledger.push('\n');
+    }
+    ledger.push_str(&compact_record(
+        UM_LEDGER_RECORD_LIMIT,
+        "2026-12-16T00:00:01+08:00",
+    ));
+    ledger.push('\n');
+    fs::write(&path, ledger).expect("write ledger");
+
+    let read = read_ledger(&path);
+
+    assert!(read.truncated);
+    assert!(read.errors.is_empty());
+    assert_eq!(read.events.len(), UM_LEDGER_RECORD_LIMIT);
+    assert_eq!(
+        read.events.first().map(|event| event.model.as_str()),
+        Some("m200000")
+    );
+    for (position, event) in read.events.iter().enumerate().skip(1) {
+        assert_eq!(event.model, format!("m{position:06}"));
+    }
+    assert!(read.events[0].ms < read.events[1].ms);
 }
