@@ -7,9 +7,10 @@ use serde_json::{json, Value};
 use um_desktop::tail::read_tail;
 use um_desktop::usage::{
     export_request_rows_with_cancel, export_requests_csv, export_requests_csv_with_cancel,
-    export_usage_csv, keep_previous_on_failure, read_request_logs, read_requests, read_usage,
-    request_detail, write_export_with_cancel, Coverage, ExportCancel, ExportError, Range,
-    RequestFilters, RequestLogs, RequestLogsState, RequestNav, RequestReadOutcome, RequestSummary,
+    export_usage_csv, keep_previous_on_failure, read_request_logs, read_requests,
+    read_scoped_requests, read_usage, request_detail, write_export_with_cancel, Coverage,
+    ExportCancel, ExportError, Range, RequestFilters, RequestLogs, RequestLogsState, RequestNav,
+    RequestReadOutcome, RequestRow, RequestSource, RequestSummary,
 };
 
 const REQUEST: &str = "f314e7d8c7526367baec95ac155b6406";
@@ -2191,6 +2192,247 @@ fn request_export_reads_every_page_of_the_current_filter() {
         .map(|row| row.key.clone())
         .collect::<std::collections::HashSet<_>>();
     assert_eq!(keys.len(), 65, "exported rows must stay unique");
+}
+
+fn export_request_id(index: u64) -> String {
+    format!("{:032x}", index)
+}
+
+fn export_request_fixture_rows() -> Vec<Value> {
+    let mut rows = Vec::new();
+    for index in 0..65u64 {
+        let effective = if index < 3 { 0 } else { index };
+        let at = match index {
+            0..=3 => "2026-11-17T10:00:00+08:00".to_string(),
+            4 => "2026-11-17T02:00:00Z".to_string(),
+            5 => "2026-11-17T10:00:01+08:00".to_string(),
+            6 => "2026-11-17T10:00:02+08:00".to_string(),
+            7 => "2026-11-17T10:00:03+08:00".to_string(),
+            8 => "2026-11-17T10:00:04+08:00".to_string(),
+            9 => "2026-11-17T10:00:05+08:00".to_string(),
+            10 => "2026-11-17T10:00:06+08:00".to_string(),
+            11 => "2026-11-01T01:30:00-04:00".to_string(),
+            12 => "2026-11-01T01:30:00-05:00".to_string(),
+            _ => format!(
+                "2026-11-17T10:{:02}:{:02}+08:00",
+                1 + (index - 13) / 60,
+                (index - 13) % 60
+            ),
+        };
+        let model = match index {
+            3 => "beta",
+            4 => "zulu",
+            5 => "missing",
+            6 | 7 => "retried",
+            8 => "traced",
+            9 => "failed",
+            10 => "retained",
+            11 => "dst_first",
+            12 => "dst_second",
+            _ => {
+                if effective % 3 == 0 {
+                    "alpha"
+                } else {
+                    "beta"
+                }
+            }
+        };
+        let status = match index {
+            7 => "upstream_transient_retried",
+            9 => "upstream_unavailable",
+            _ if index >= 13 && index % 5 == 0 => "upstream_unavailable",
+            _ => "ok",
+        };
+        let request_id = match index {
+            0..=2 => export_request_id(1),
+            6 | 7 => export_request_id(6),
+            _ => export_request_id(index + 1),
+        };
+        let mut row = if index == 9 {
+            failed_row(&at, model, &request_id)
+        } else {
+            ledger_row(
+                &at,
+                status,
+                model,
+                false,
+                "chat",
+                10 + effective,
+                2,
+                &request_id,
+            )
+        };
+        row["request_source"] = json!(match index % 3 {
+            0 => "daily",
+            1 => "speed_test",
+            _ => "context_probe",
+        });
+        if index == 5 || (index >= 13 && index % 7 == 0) {
+            row["usage_source"] = json!("none");
+            row["input_tokens"] = json!(0);
+            row["output_tokens"] = json!(0);
+            if index == 5 {
+                row["duration_ms"] = json!(0);
+                row["first_token_ms"] = json!(-1);
+            }
+        }
+        if index == 8 {
+            row["desktop_trace"] = json!([
+                {"at": time(&at), "event": "retry"}
+            ]);
+        }
+        if index == 10 {
+            row["desktop_retained"] = json!("usage");
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+fn all_request_rows(ledger: &Path, filters: &RequestFilters, now: i64) -> Vec<RequestRow> {
+    let model = (!filters.model.is_empty()).then_some(filters.model.as_str());
+    let mut rows = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let page = read_scoped_requests(
+            ledger,
+            filters.range,
+            model,
+            filters.result,
+            &filters.keyword,
+            cursor.as_deref(),
+            now,
+            filters.source,
+        );
+        assert!(
+            !matches!(page.coverage, Coverage::Unavailable | Coverage::Partial),
+            "{}",
+            page.message
+        );
+        rows.extend(page.rows);
+        pages += 1;
+        assert!(pages < 100, "pagination did not terminate");
+        match page.earlier {
+            Some(next) => cursor = Some(next),
+            None => return rows,
+        }
+    }
+}
+
+#[test]
+fn request_export_matches_every_paginated_request_row_for_each_filter() {
+    let tmp = common::TempDir::new("requests-export-snapshot");
+    let ledger = tmp.path().join("usage.jsonl");
+    write_rows(&ledger, &export_request_fixture_rows());
+    let now = time("2026-11-17T19:00:00+08:00");
+    let filters = [
+        request_filters(Range::Today),
+        RequestFilters {
+            model: "alpha".into(),
+            ..request_filters(Range::Today)
+        },
+        RequestFilters {
+            result: 2,
+            ..request_filters(Range::Today)
+        },
+        RequestFilters {
+            result: 7,
+            ..request_filters(Range::Today)
+        },
+        RequestFilters {
+            keyword: "alpha".into(),
+            ..request_filters(Range::Today)
+        },
+        RequestFilters {
+            model: "missing-model".into(),
+            ..request_filters(Range::Today)
+        },
+        RequestFilters {
+            source: RequestSource::Daily,
+            ..request_filters(Range::All)
+        },
+        RequestFilters {
+            source: RequestSource::Test,
+            ..request_filters(Range::All)
+        },
+        request_filters(Range::All),
+    ];
+    let mut exported_all = Vec::new();
+    for filters in &filters {
+        let expected = all_request_rows(&ledger, filters, now);
+        let progress = ExportCancel::new();
+        let exported = export_request_rows_with_cancel(&ledger, filters, now, &progress)
+            .expect("export request rows");
+        assert_eq!(exported, expected);
+        assert_eq!(progress.processed(), expected.len());
+        if filters.range == Range::Today
+            && filters.model.is_empty()
+            && filters.result == 0
+            && filters.keyword.is_empty()
+            && filters.source == RequestSource::All
+        {
+            exported_all = exported;
+        }
+    }
+    let duplicate_id = export_request_id(1);
+    let retried_id = export_request_id(6);
+    let duplicates = exported_all
+        .iter()
+        .filter(|row| row.request_id.as_deref() == Some(duplicate_id.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(duplicates.len(), 3);
+    assert_eq!(
+        duplicates
+            .iter()
+            .map(|row| row.key.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        3
+    );
+    assert!(exported_all
+        .iter()
+        .any(|row| row.request_id.as_deref() == Some(retried_id.as_str())
+            && row.retries.as_ref().is_some_and(|steps| steps.len() == 1)));
+}
+
+#[test]
+fn request_export_keeps_empty_missing_and_damaged_read_semantics() {
+    let tmp = common::TempDir::new("requests-export-coverage");
+    let now = time("2026-11-17T19:00:00+08:00");
+    let filters = request_filters(Range::Today);
+
+    let missing = tmp.path().join("missing.jsonl");
+    assert_eq!(
+        export_request_rows_with_cancel(&missing, &filters, now, &ExportCancel::new()),
+        Ok(Vec::new())
+    );
+
+    let empty = tmp.path().join("empty.jsonl");
+    std::fs::write(&empty, "").unwrap();
+    assert_eq!(
+        export_request_rows_with_cancel(&empty, &filters, now, &ExportCancel::new()),
+        Ok(Vec::new())
+    );
+
+    let partial = tmp.path().join("partial.jsonl");
+    let ok = row("2026-11-17T10:00:00+08:00", "ok", 10, 2);
+    std::fs::write(&partial, format!("{ok}\n{{bad JSON\n")).unwrap();
+    let error = export_request_rows_with_cancel(&partial, &filters, now, &ExportCancel::new())
+        .expect_err("damaged ledger must not export");
+    assert!(
+        matches!(&error, ExportError::Read(message) if message.contains("导出未完成")),
+        "{error:?}"
+    );
+
+    let unreadable = tmp.path().join("unreadable.jsonl");
+    std::fs::create_dir_all(&unreadable).unwrap();
+    let error = export_request_rows_with_cancel(&unreadable, &filters, now, &ExportCancel::new())
+        .expect_err("unreadable ledger must not export");
+    assert!(
+        matches!(&error, ExportError::Read(message) if message.contains("导出未完成")),
+        "{error:?}"
+    );
 }
 
 #[test]
