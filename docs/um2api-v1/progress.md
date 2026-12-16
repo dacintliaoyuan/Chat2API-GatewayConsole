@@ -85,6 +85,15 @@ Python 的既有 `HTTPError 404` 资源清理警告仍在。最终两轮日志�
 - `46557b8`、`65c39e1` 处理客户端取消后的静默读取回收，以及上游已结束时先交付排队内容。流式响应结束和错误提示的送达状态还在单独复测。
 - `a9a9448`、`9c5ba6d`、`112f79b`、`d2ae7fc` 依次修正读取边界、减少无用明细、保持游标标识、限制有效记录占用。见[账本窗口与请求分页](stage4-ledger.md)。完整响应差分 5,058 份一致，包含 624 份预期错误。
 
+## 模型、Windows 运行检查与 Chat 结束边界
+
+2026-12-16，本地集成分支从 `d2ae7fc` 前进到 `d849373`，另在票枝复测 Chat 终态。以下记录不代表已部署。
+
+- `4ecdf21` 更新 DeepSeek 默认与优选模型为 1214。在集成树根用 `git grep` 核对所有跟踪文件，未发现旧模型引用。未改写历史、用户数据或正在运行的网关。
+- `77ebdf3` 增加 Windows 发布脚本的 npm 调用回归，`097e7b4` 针对偶发丢失方向键的隔离托盘测试补上有界重试，`d849373` 将其纳入现有 Windows 工作流。
+- 在 `96d0bde` 票枝根提取工作流命令，8 组隔离脚本均按预期传回首个失败码或成功码。首次运行真实发布测试超过外层 120 秒。随后在该提交的临时副本根分别执行 `pwsh -NoProfile -NonInteractive -File tests/local-release.Tests.ps1` 与 `pwsh -NoProfile -NonInteractive -File tests/desktop-tray-menu.Tests.ps1`，前者 18 项通过，后者退出码 0。日志在主工作树 `tmp/um2api-phase3/resume1214/` 的 `valci43.log` 和 `ci43wide/`。尚未在 GitHub 托管运行器验证。
+- `c6eb108` 的 Chat 末行对照按最后一次检查前后分别核对。详见[正常短流与错误帧](stage3-streams.md#正常短流与错误帧)。新的异步交错用例与[历史缺陷](stage3-history.md)分开统计。
+
 ## 恢复顺序
 
 1. 核对当前仓库、远端名称、分支、HEAD、工作树与未提交改动。保留他人修改，避免重复更名。

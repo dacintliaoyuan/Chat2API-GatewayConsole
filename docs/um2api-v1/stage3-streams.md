@@ -37,6 +37,7 @@
 | `130580e`，仅修复静默读取 | 20.924 / 30.455 / 32.086 | 89.674 / 96.805 / 99.484 |
 | `6c4bf66`，Chat 结束候选 | 18.721 / 31.824 / 32.909 | 1.262 / 2.270 / 2.801 |
 | `f519ee4`，收紧错误帧与服务器结算测试后 | 11.108 / 31.601 / 32.832 | 1.742 / 2.762 / 10.933 |
+| `c6eb108`，补足结束前的断开检查 | 19.287 / 26.678 / 30.888 | 1.067 / 1.475 / 1.599 |
 
 该候选在 Chat 已决定关闭的响应上，先完成抓取、容量与恢复许可结算，再结束写方向。首段到达时间没有一致的改善。这些局部数字不能代表真实 UM 推理速度。对比不同源码副本时需要独立构建目录或刷新副本源码时间戳，避免 Cargo 复用另一个版本的本地库。
 
@@ -55,6 +56,24 @@
 | Linux 原版定向测试与单独的半关闭副本 | 原版 14 组共 78 项通过，1 项忽略。副本验证等待中的 12 组和最后一次检查后的 34 组，其中 8 组延迟发包，全部通过 |
 
 复核日志在同一目录的 `f519smoke-*`、`tlsf519check-*`、`writetestf519`、`strictcheckf519` 与 `linux/linf519-run`、`linux/linlatef519-run`、`linux/linwritef519-run`。构建对应的票枝工作树为 `codex/um2api-s3-fin`。Linux 原版编译记录的首行版本字段未正确展开，已用编译前的同树构建版本、Git 引用变更时间和编译后干净工作树复核。
+
+### 结束标志还差最后一个空行
+
+让模拟上游依次送出正文、完成原因、用量以及只有一个换行的 `data: [DONE]`。客户端读到用量后决定是否关闭写方向，随后上游才补空行或结束 HTTP 正文。在同一套 Windows 回环夹具中，`f519ee4` 的 10 次半关闭都收到了结束标志，被误记为成功。保持连接的 10 次正确。
+
+`c6eb108` 在正常终止前再次确认断开，Windows 发行构建 SHA256 前缀为 `beb0554bdb51`。20 次半关闭都没有发送结束标志，账本为 `client_disconnected`，抓取为 `interrupted`。保持连接的 20 次均正常完成。每次只发出一个 POST、结算一次，退出后端口可重绑。该版再次通过 11 项 Chat 对照、容量 1、三协议常规收发、36 次并发取消、12 条分段恢复和 2 轮长流。隔离 TLS 副本的三协议 9 项、24 次并发取消和 12 条分段恢复均通过。
+
+Linux 原版定向测试 15 组共 93 项通过，1 项忽略。最初沿用旧的同步位置，17 组半关闭没收到预期的结束标志。复查发现原探针停在设置 `done_seen` 后，新版在该位置之后还会核对一次连接。于是保留原交付断言并把同步点移到最后检查之后，再单独测检查之前。
+
+| Linux 隔离副本的同步点 | 验证内容 | 通过 |
+|---|---|---:|
+| 等待读取 | 分开判断额外字节、断开和重置 | 12 / 12 |
+| 最后一次检查前 | 仅有额外字节时正常结束，另有半关闭时取消 | 34 / 34 |
+| 最后一次检查后 | 已决定交付的结束标志恰好发出一次 | 34 / 34 |
+
+前后两组各含 8 次延迟发包。另在 Windows 和 Linux 隔离副本各复跑 7 项错误帧、写超时、恢复试用和取消测试，Windows 额外 5 项资源回收检查通过。该证据限定在实际观察的检查点，不能保证判断两个主机上任意时刻的先后顺序。
+
+对应日志为 `redDone43-done43`、`finprobe43-*`、`tlsc643check-*`、`winstrictc643`、`winwritec643` 和 `linux/` 下的 `linwritec643-run`、`linfin43-run`、`linlatec643-run`、`edgeprec643-run`、`edgeatc643-run`。隔离副本由 `edge43.py` 从指定提交生成，旧探针失败记录保留。
 
 ## 确认断开的边界
 
@@ -87,6 +106,7 @@ python -B -X utf8 "$s/segmented.py" $tlsFixture split tls
 python -B -X utf8 "$s/queue_model.py"
 python -B -X utf8 "$s/fin_matrix.py" $gateway
 python -B -X utf8 "$s/fin_matrix.py" $gateway all
+python -B -X utf8 "$s/done43.py" $gateway 10
 ```
 
 证据按本机文件前缀检索。容量和读取观察见 `capacity-base`、`sil1305-*`、`strict-baseline`、`strict1305`。队列见 `queuered1305`、`queue0bfc` 和 `queue_model`。短流见 `base285-1`、`measure1305`、`measuref6c4`。错误帧见 `writemore328`、`writemore6c4`、`linux/linwritemore6c4-run`。三协议对照见 `redfin42-fin_matrix`、`greenproto42-fin_matrix`、`winproto42` 和 `linux/linuxproto42-run`。未使用真实账号，也未验证外部服务的计费或终止推理行为。
