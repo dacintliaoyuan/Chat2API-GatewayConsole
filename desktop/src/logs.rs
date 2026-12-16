@@ -126,10 +126,17 @@ fn redact_json_string_content(text: &str, depth: usize) -> String {
 
 fn redact_json_secret_values(text: &str, depth: usize) -> String {
     let bytes = text.as_bytes();
+    let mut json = JsonStructure::new(bytes);
     let mut cursor = 0usize;
     let mut copied_until = 0usize;
     let mut out: Option<String> = None;
     while cursor < bytes.len() {
+        if bytes[cursor] == b'\'' {
+            if let Some(end) = single_quoted_management_end(bytes, cursor) {
+                cursor = end;
+                continue;
+            }
+        }
         if bytes[cursor] != b'"' {
             let ch = text[cursor..].chars().next().expect("valid utf-8 boundary");
             cursor += ch.len_utf8();
@@ -151,7 +158,8 @@ fn redact_json_secret_values(text: &str, depth: usize) -> String {
                 if value_start >= bytes.len() {
                     break;
                 }
-                let value_end = json_secret_value_end(bytes, value_start, key);
+                let value_end =
+                    json_secret_value_end(bytes, value_start, key, json.expected_close_at(cursor));
                 if value_end <= value_start {
                     cursor = key_end;
                     continue;
@@ -232,8 +240,51 @@ fn json_secret_key(token: &str) -> Option<&'static str> {
         .find(|secret| key.eq_ignore_ascii_case(secret))
 }
 
-fn json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start) != Some(&b'"') {
+// Both passes visit keys from left to right. Track only nesting depth,
+// even if a single line contains a large serialized request.
+struct JsonStructure<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+    stack: Vec<u8>,
+}
+
+impl<'a> JsonStructure<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            cursor: 0,
+            stack: Vec::new(),
+        }
+    }
+
+    fn expected_close_at(&mut self, offset: usize) -> Option<u8> {
+        while self.cursor < offset {
+            let byte = self.bytes[self.cursor];
+            let string_end = match byte {
+                b'"' => Some(json_string_end_or_len(self.bytes, self.cursor)),
+                b'\'' => single_quoted_json_string_end(self.bytes, self.cursor),
+                _ => None,
+            };
+            if let Some(end) = string_end {
+                self.cursor = end;
+                continue;
+            }
+            match byte {
+                b'{' => self.stack.push(b'}'),
+                b'[' => self.stack.push(b']'),
+                b'}' | b']' if self.stack.last() == Some(&byte) => {
+                    self.stack.pop();
+                }
+                _ => {}
+            }
+            self.cursor += 1;
+        }
+        self.stack.last().copied()
+    }
+}
+
+fn quoted_string_end(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
+    if bytes.get(start) != Some(&quote) {
         return None;
     }
     let mut cursor = start + 1;
@@ -245,22 +296,64 @@ fn json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
                     cursor += 1;
                 }
             }
-            b'"' => return Some(cursor + 1),
+            byte if byte == quote => return Some(cursor + 1),
             _ => cursor += 1,
         }
     }
     None
 }
 
+fn json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    quoted_string_end(bytes, start, b'"')
+}
+
+fn single_quoted_json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if start > 0 {
+        let previous = bytes[start - 1];
+        if previous.is_ascii_alphanumeric() || !previous.is_ascii() {
+            return None;
+        }
+    }
+    quoted_string_end(bytes, start, b'\'')
+}
+
+// The inline pass masks single-quoted management values. A double quote
+// inside one is data, not the start of a JSON token extending into later fields.
+fn single_quoted_management_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let end = single_quoted_json_string_end(bytes, start)?;
+    let colon = skip_spaces(bytes, end);
+    if !matches!(bytes.get(colon), Some(b':' | b'=')) {
+        return None;
+    }
+    let value = skip_spaces(bytes, colon + 1);
+    if bytes.get(value) != Some(&b'\'') {
+        return None;
+    }
+    let key_end = end - 1;
+    let key = &bytes[start + 1..key_end];
+    SECRET_KEYS.iter().find(|name| {
+        is_management_secret_key(name)
+            && key.len() >= name.len()
+            && is_secret_key_boundary(bytes, key_end - name.len(), name.len())
+            && key[key.len() - name.len()..].eq_ignore_ascii_case(name.as_bytes())
+    })?;
+    quoted_string_end(bytes, value, b'\'')
+}
+
 fn json_string_end_or_len(bytes: &[u8], start: usize) -> usize {
     json_string_end(bytes, start).unwrap_or(bytes.len())
 }
 
-fn json_secret_value_end(bytes: &[u8], start: usize, key: &str) -> usize {
+fn json_secret_value_end(
+    bytes: &[u8],
+    start: usize,
+    key: &str,
+    json_container: Option<u8>,
+) -> usize {
     if is_management_secret_key(key) {
         return match bytes[start] {
-            b'"' | b'\'' => management_quoted_value_end(bytes, start, true),
-            _ => management_value_end(bytes, start, true),
+            b'"' | b'\'' => management_quoted_value_end(bytes, start, json_container),
+            _ => management_value_end(bytes, start, json_container),
         };
     }
     match bytes[start] {
@@ -308,14 +401,30 @@ fn json_container_end(bytes: &[u8], start: usize, close: u8) -> usize {
 
 fn redact_inline_secrets_mode(text: &str, in_json_string: bool) -> String {
     let bytes = text.as_bytes();
+    let mut json = JsonStructure::new(bytes);
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     while cursor < bytes.len() {
-        if let Some(secret) = secret_key_match(bytes, cursor, in_json_string) {
+        if let Some(secret) = secret_key_match(
+            bytes,
+            cursor,
+            in_json_string,
+            json.expected_close_at(cursor),
+        ) {
             out.push_str(&text[cursor..secret.value_start]);
             let value = &text[secret.value_start..secret.value_end];
             if matches!(value, "[redacted]" | "\"[redacted]\"" | "'[redacted]'") {
                 out.push_str(value);
+            } else if value.starts_with('\'')
+                && value.ends_with('\'')
+                && is_management_secret_key(secret.key)
+                && is_valid_json_value_terminator(
+                    bytes,
+                    secret.value_end,
+                    json.expected_close_at(cursor),
+                )
+            {
+                out.push_str("'[redacted]'");
             } else {
                 out.push_str("[redacted]");
             }
@@ -366,7 +475,12 @@ struct InlineSecret {
     value_end: usize,
 }
 
-fn secret_key_match(bytes: &[u8], cursor: usize, in_json_string: bool) -> Option<InlineSecret> {
+fn secret_key_match(
+    bytes: &[u8],
+    cursor: usize,
+    in_json_string: bool,
+    json_container: Option<u8>,
+) -> Option<InlineSecret> {
     for key in SECRET_KEYS {
         let key_bytes = key.as_bytes();
         if !starts_with_ignore_case(bytes, cursor, key_bytes)
@@ -375,9 +489,6 @@ fn secret_key_match(bytes: &[u8], cursor: usize, in_json_string: bool) -> Option
             continue;
         }
         let key_end = cursor + key_bytes.len();
-        let quoted_key = cursor > 0
-            && matches!(bytes[cursor - 1], b'"' | b'\'')
-            && bytes.get(key_end) == Some(&bytes[cursor - 1]);
         let mut separator = skip_spaces(bytes, key_end);
         if separator < bytes.len() && (bytes[separator] == b'"' || bytes[separator] == b'\'') {
             separator = skip_spaces(bytes, separator + 1);
@@ -385,18 +496,17 @@ fn secret_key_match(bytes: &[u8], cursor: usize, in_json_string: bool) -> Option
         if separator >= bytes.len() || (bytes[separator] != b':' && bytes[separator] != b'=') {
             continue;
         }
-        let json_key = quoted_key && bytes[separator] == b':';
         let value_start = skip_spaces(bytes, separator + 1);
         let value_end = if value_start >= bytes.len() {
             value_start
         } else if bytes[value_start] == b'"' || bytes[value_start] == b'\'' {
             if is_management_secret_key(key) {
-                management_quoted_value_end(bytes, value_start, in_json_string || json_key)
+                management_quoted_value_end(bytes, value_start, json_container)
             } else {
                 quoted_value_end(bytes, value_start)
             }
         } else if is_management_secret_key(key) {
-            management_value_end(bytes, value_start, in_json_string || json_key)
+            management_value_end(bytes, value_start, json_container)
         } else if in_json_string {
             bytes.len()
         } else if bytes
@@ -430,7 +540,7 @@ fn secret_key_match(bytes: &[u8], cursor: usize, in_json_string: bool) -> Option
 
 // A bare header value can contain punctuation. Preserve only a following known
 // safe metric or log field; everything else stays masked through the line.
-fn management_value_end(bytes: &[u8], start: usize, in_json: bool) -> usize {
+fn management_value_end(bytes: &[u8], start: usize, json_container: Option<u8>) -> usize {
     // Copying already displayed text sees the escaped line break.
     let masked = b"[redacted]";
     if let Some(tail) = bytes[start..].strip_prefix(masked) {
@@ -452,14 +562,14 @@ fn management_value_end(bytes: &[u8], start: usize, in_json: bool) -> usize {
                 cursor = end;
                 continue;
             }
-            if in_json {
+            if json_container.is_some() {
                 return bytes.len();
             }
             scan_containers = false;
         }
-        if in_json
-            && matches!(byte, b'}' | b']')
-            && is_management_value_terminator(bytes.get(cursor + 1).copied())
+        if json_container == Some(byte)
+            && !previous_non_space_is_comma(bytes, cursor)
+            && skip_json_whitespace(bytes, cursor + 1) == bytes.len()
         {
             break;
         }
@@ -471,8 +581,14 @@ fn management_value_end(bytes: &[u8], start: usize, in_json: bool) -> usize {
             continue;
         }
         let name_start = skip_spaces(bytes, cursor + 1);
-        if scan_quoted_names && bytes.get(name_start) == Some(&b'"') {
-            if let Some(name_end) = json_string_end(bytes, name_start) {
+        if scan_quoted_names && matches!(bytes.get(name_start), Some(b'"' | b'\'')) {
+            let quote = bytes[name_start];
+            let quoted_end = if quote == b'"' {
+                json_string_end(bytes, name_start)
+            } else {
+                quoted_string_end(bytes, name_start, b'\'')
+            };
+            if let Some(name_end) = quoted_end {
                 let separator = skip_spaces(bytes, name_end);
                 if matches!(bytes.get(separator), Some(b'=' | b':'))
                     && bytes.get(separator + 1) != Some(&b'=')
@@ -485,7 +601,9 @@ fn management_value_end(bytes: &[u8], start: usize, in_json: bool) -> usize {
                 cursor = name_end;
                 continue;
             }
-            scan_quoted_names = false;
+            if quote == b'"' {
+                scan_quoted_names = false;
+            }
         }
         let mut name_end = name_start;
         while bytes
@@ -509,7 +627,7 @@ fn management_value_end(bytes: &[u8], start: usize, in_json: bool) -> usize {
     cursor
 }
 
-fn management_quoted_value_end(bytes: &[u8], start: usize, in_json: bool) -> usize {
+fn management_quoted_value_end(bytes: &[u8], start: usize, json_container: Option<u8>) -> usize {
     let end = if bytes[start] == b'"' {
         json_string_end_or_len(bytes, start)
     } else {
@@ -518,29 +636,54 @@ fn management_quoted_value_end(bytes: &[u8], start: usize, in_json: bool) -> usi
     if end >= bytes.len() {
         return end;
     }
-    if in_json && is_valid_json_value_terminator(bytes, end) {
+    if json_container.is_some() && is_valid_json_value_terminator(bytes, end, json_container) {
         return end;
     }
-    management_value_end(bytes, end, in_json)
+    management_value_end(bytes, end, json_container)
 }
 
-fn is_valid_json_value_terminator(bytes: &[u8], end: usize) -> bool {
+fn is_valid_json_value_terminator(bytes: &[u8], end: usize, json_container: Option<u8>) -> bool {
+    let Some(expected) = json_container else {
+        return false;
+    };
     let next = skip_json_whitespace(bytes, end);
     match bytes.get(next).copied() {
         None => true,
-        Some(b'}' | b']') => true,
+        Some(byte) if byte == expected => true,
         Some(b',') => {
             let after_comma = skip_json_whitespace(bytes, next + 1);
             match bytes.get(after_comma).copied() {
-                None | Some(b'}' | b']') => true,
-                Some(b'"') => json_string_end(bytes, after_comma).is_some_and(|key_end| {
-                    bytes.get(skip_json_whitespace(bytes, key_end)) == Some(&b':')
-                }),
+                None => true,
+                Some(b'"') if expected == b'}' => {
+                    json_string_end(bytes, after_comma).is_some_and(|key_end| {
+                        bytes.get(skip_json_whitespace(bytes, key_end)) == Some(&b':')
+                    })
+                }
+                Some(b'\'') if expected == b'}' => quoted_string_end(bytes, after_comma, b'\'')
+                    .is_some_and(|key_end| {
+                        bytes.get(skip_json_whitespace(bytes, key_end)) == Some(&b':')
+                    }),
+                Some(byte) if byte == expected => {
+                    skip_json_whitespace(bytes, after_comma + 1) == bytes.len()
+                }
                 _ => false,
             }
         }
         _ => false,
     }
+}
+
+fn previous_non_space_is_comma(bytes: &[u8], cursor: usize) -> bool {
+    let mut index = cursor;
+    while index > 0 {
+        index -= 1;
+        match bytes[index] {
+            b' ' | b'\t' => {}
+            b',' => return true,
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn is_safe_management_field_value(
@@ -555,6 +698,11 @@ fn is_safe_management_field_value(
     let name = token
         .strip_prefix('"')
         .and_then(|token| token.strip_suffix('"'))
+        .or_else(|| {
+            token
+                .strip_prefix('\'')
+                .and_then(|token| token.strip_suffix('\''))
+        })
         .unwrap_or(token);
     if is_safe_numeric_management_field(name) {
         return safe_management_numeric_value(bytes, value_start);
@@ -703,20 +851,7 @@ fn authorization_scheme_value_end(bytes: &[u8], start: usize) -> usize {
 
 fn quoted_value_end(bytes: &[u8], start: usize) -> usize {
     let quote = bytes[start];
-    let mut end = start + 1;
-    while end < bytes.len() {
-        if bytes[end] == b'\\' {
-            end += 1;
-            if end < bytes.len() {
-                end += 1;
-            }
-        } else if bytes[end] == quote {
-            return end + 1;
-        } else {
-            end += 1;
-        }
-    }
-    bytes.len()
+    quoted_string_end(bytes, start, quote).unwrap_or(bytes.len())
 }
 
 fn value_end(bytes: &[u8], start: usize) -> usize {
@@ -903,10 +1038,17 @@ fn diagnostic_residual(text: &str) -> Option<String> {
 
 fn diagnostic_json_residual(text: &str, depth: usize) -> Option<String> {
     let bytes = text.as_bytes();
+    let mut json = JsonStructure::new(bytes);
     let mut cursor = 0usize;
     let mut copied_until = 0usize;
     let mut out: Option<String> = None;
     while cursor < bytes.len() {
+        if bytes[cursor] == b'\'' {
+            if let Some(end) = single_quoted_management_end(bytes, cursor) {
+                cursor = end;
+                continue;
+            }
+        }
         if bytes[cursor] != b'"' {
             let ch = text[cursor..].chars().next().expect("valid utf-8 boundary");
             cursor += ch.len_utf8();
@@ -925,7 +1067,8 @@ fn diagnostic_json_residual(text: &str, depth: usize) -> Option<String> {
                 if value_start >= bytes.len() {
                     break;
                 }
-                let value_end = json_secret_value_end(bytes, value_start, key);
+                let value_end =
+                    json_secret_value_end(bytes, value_start, key, json.expected_close_at(cursor));
                 if value_end <= value_start {
                     cursor = key_end;
                     continue;
@@ -996,11 +1139,17 @@ fn diagnostic_json_string_content(text: &str, depth: usize) -> Option<String> {
 
 fn diagnostic_inline_residual(text: &str, in_json_string: bool) -> Option<String> {
     let bytes = text.as_bytes();
+    let mut json = JsonStructure::new(bytes);
     let mut cursor = 0usize;
     let mut copied_until = 0usize;
     let mut out: Option<String> = None;
     while cursor < bytes.len() {
-        if let Some(secret) = secret_key_match(bytes, cursor, in_json_string) {
+        if let Some(secret) = secret_key_match(
+            bytes,
+            cursor,
+            in_json_string,
+            json.expected_close_at(cursor),
+        ) {
             if is_management_secret_key(secret.key) && is_management_boundary(bytes, cursor) {
                 let value = &text[secret.value_start..secret.value_end];
                 if contains_diagnostic_secret(value) || value.contains('@') {

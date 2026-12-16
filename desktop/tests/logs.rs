@@ -250,6 +250,231 @@ fn quoted_management_values_keep_safe_metrics_after_punctuation_and_suffix() {
 }
 
 #[test]
+fn single_quoted_management_values_stay_masked_when_copied_from_display() {
+    for key in [
+        "x-api-key",
+        "x_api_key",
+        "X-Admin-Control",
+        "x_admin_control",
+        "control_token",
+    ] {
+        for prefix in ["", "my_", "my-"] {
+            for value in [
+                "TEST-local",
+                r#"TEST-v \" TEST-v2"#,
+                r#"TEST-v " TEST-v2"#,
+                r#"TEST-\'v, ]TEST-tail"#,
+            ] {
+                let line = format!(
+                    "prefix {{'{prefix}{key}':'{value}','safe':'KEEP-ME','input_tokens':123}} suffix"
+                );
+                let display = sanitize_text(&line);
+                for text in [&display, &sanitize_text(&display)] {
+                    assert!(!text.contains("TEST-"), "{line} -> {text}");
+                    assert!(text.contains("KEEP-ME"), "{line} -> {text}");
+                    assert!(text.contains("'input_tokens':123"), "{line} -> {text}");
+                }
+                for text in [diagnostic_text(&line), diagnostic_text(&display)] {
+                    assert!(!text.contains("TEST-"), "{line} -> {text}");
+                    if prefix.is_empty() {
+                        assert!(text.contains("KEEP-ME"), "{line} -> {text}");
+                        assert!(text.contains("'input_tokens':123"), "{line} -> {text}");
+                    } else {
+                        assert_eq!(text, "[敏感字段已隐藏]");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn isolated_closers_after_quoted_management_keys_do_not_leak_tails() {
+    for key in [
+        "x-api-key",
+        "x_api_key",
+        "X-Admin-Control",
+        "x_admin_control",
+        "control_token",
+    ] {
+        for quote in ['"', '\''] {
+            for closer in ["}", "]", ",}", ",]", " } ", " ] ", " ,} ", " ,] "] {
+                let raw = format!(
+                    "KEEP-ME {quote}{key}{quote}: {quote}first second, third{quote}{closer}TEST-TAIL input_tokens=123 TAIL-ME"
+                );
+                let display = sanitize_text(&raw);
+                for text in [&display, &diagnostic_text(&raw), &diagnostic_text(&display)] {
+                    assert!(!text.contains("TEST-"), "{raw} -> {text}");
+                    assert!(!text.contains("first"), "{raw} -> {text}");
+                    assert!(text.contains("KEEP-ME"), "{raw} -> {text}");
+                    assert!(text.contains("input_tokens=123"), "{raw} -> {text}");
+                    assert!(text.contains("TAIL-ME"), "{raw} -> {text}");
+                }
+            }
+
+            for incomplete in [
+                format!("KEEP-ME {quote}{key}{quote}: {quote}first{quote}   "),
+                format!("KEEP-ME {quote}{key}{quote}: {quote}first{quote},   "),
+                format!("KEEP-ME {quote}{key}{quote}: {quote}first{quote} , }}   "),
+                format!("KEEP-ME {quote}{key}{quote}: {quote}first{quote} , ]   "),
+            ] {
+                let display = sanitize_text(&incomplete);
+                for text in [
+                    &display,
+                    &diagnostic_text(&incomplete),
+                    &diagnostic_text(&display),
+                ] {
+                    assert!(!text.contains("first"), "{incomplete} -> {text}");
+                    assert!(text.contains("KEEP-ME"), "{incomplete} -> {text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bare_management_values_before_closers_do_not_leak_spaced_tails() {
+    for key in [
+        "x-api-key",
+        "x_api_key",
+        "X-Admin-Control",
+        "x_admin_control",
+        "control_token",
+    ] {
+        for closer in ["}", "]", ",}", ",]"] {
+            for raw in [
+                format!(r#"KEEP-ME {{"{key}": first{closer} TEST-TAIL input_tokens=123 TAIL-ME"#),
+                format!(r#"KEEP-ME {{"{key}": first {closer} TEST-TAIL input_tokens=123 TAIL-ME"#),
+                format!(r#"KEEP-ME {{"{key}": first{closer}TEST-TAIL input_tokens=123 TAIL-ME"#),
+            ] {
+                let display = sanitize_text(&raw);
+                for text in [&display, &diagnostic_text(&raw), &diagnostic_text(&display)] {
+                    assert!(!text.contains("TEST-"), "{raw} -> {text}");
+                    assert!(text.contains("KEEP-ME"), "{raw} -> {text}");
+                    assert!(text.contains("input_tokens=123"), "{raw} -> {text}");
+                    assert!(text.contains("TAIL-ME"), "{raw} -> {text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn prefixed_json_management_keys_keep_safe_fields_in_display_and_hide_diagnostic() {
+    let prefixed_management = [
+        "my_x_api_key",
+        "my-x-api-key",
+        "my_x_admin_control",
+        "my-x-admin-control",
+        "my_control_token",
+        "my-control-token",
+    ];
+    let prefixed_token = ["my_token", "my-token"];
+
+    for key in prefixed_management.iter().chain(prefixed_token.iter()) {
+        for raw in [
+            format!(r#"{{"{key}":"TEST-local","safe":"KEEP-ME","input_tokens":123}}"#),
+            format!(
+                r#"{{"{key}":"first}}TEST-TAIL, second","safe":"KEEP-ME","input_tokens":123}}"#
+            ),
+            format!(r#"{{"{key}":"TEST-local", "safe": "KEEP-ME", "input_tokens": 123}}"#),
+        ] {
+            let display = sanitize_text(&raw);
+            assert!(!display.contains("TEST-"), "{raw} -> {display}");
+            assert!(!display.contains("first"), "{raw} -> {display}");
+            assert!(display.contains("KEEP-ME"), "{raw} -> {display}");
+            assert!(display.contains("input_tokens"), "{raw} -> {display}");
+            assert!(display.contains("123"), "{raw} -> {display}");
+            assert_eq!(diagnostic_text(&raw), "[敏感字段已隐藏]", "{raw}");
+            assert_eq!(
+                diagnostic_text(&display),
+                "[敏感字段已隐藏]",
+                "{raw} -> {display}"
+            );
+        }
+    }
+
+    for key in prefixed_management {
+        for raw in [
+            format!(r#"{{'{key}':'TEST-local','safe':'KEEP-ME','input_tokens':123}}"#),
+            format!(
+                r#"{{'{key}':'first}}TEST-TAIL, second','safe':'KEEP-ME','input_tokens':123}}"#
+            ),
+        ] {
+            let display = sanitize_text(&raw);
+            assert!(!display.contains("TEST-"), "{raw} -> {display}");
+            assert!(!display.contains("first"), "{raw} -> {display}");
+            assert!(display.contains("KEEP-ME"), "{raw} -> {display}");
+            assert!(display.contains("input_tokens"), "{raw} -> {display}");
+            assert!(display.contains("123"), "{raw} -> {display}");
+            let diagnostic = diagnostic_text(&raw);
+            assert!(!diagnostic.contains("TEST-"), "{raw} -> {diagnostic}");
+            if key == "my-control-token" {
+                assert!(diagnostic.contains("KEEP-ME"), "{raw} -> {diagnostic}");
+                assert!(diagnostic.contains("input_tokens"), "{raw} -> {diagnostic}");
+            } else {
+                assert_eq!(diagnostic, "[敏感字段已隐藏]", "{raw}");
+                assert_eq!(
+                    diagnostic_text(&display),
+                    "[敏感字段已隐藏]",
+                    "{raw} -> {display}"
+                );
+            }
+        }
+    }
+
+    for key in prefixed_token {
+        let raw = format!(r#"{{'{key}':'TEST-local','safe':'KEEP-ME','input_tokens':123}}"#);
+        let display = sanitize_text(&raw);
+        assert!(!display.contains("TEST-"), "{raw} -> {display}");
+        assert!(!display.contains("first"), "{raw} -> {display}");
+        assert!(display.contains("KEEP-ME"), "{raw} -> {display}");
+        assert!(display.contains("input_tokens"), "{raw} -> {display}");
+        assert!(display.contains("123"), "{raw} -> {display}");
+        assert!(!diagnostic_text(&raw).contains("TEST-"), "{raw}");
+    }
+}
+
+#[test]
+fn nested_inline_json_preserves_safe_fields_for_exact_and_prefixed_management_keys() {
+    for key in [
+        "x-api-key",
+        "x_api_key",
+        "X-Admin-Control",
+        "x_admin_control",
+        "control_token",
+        "my_x_api_key",
+        "my-x-api-key",
+        "my_token",
+    ] {
+        let raw = format!(
+            r#"KEEP-ME {{"outer":{{"{key}":"TEST-local","safe":"KEEP-ME"}},"input_tokens":123}} TAIL-ME"#
+        );
+        let display = sanitize_text(&raw);
+        assert!(!display.contains("TEST-"), "{raw} -> {display}");
+        assert!(!display.contains("first"), "{raw} -> {display}");
+        assert!(
+            display.contains(r#""safe":"KEEP-ME""#),
+            "{raw} -> {display}"
+        );
+        assert!(
+            display.contains(r#""input_tokens":123"#),
+            "{raw} -> {display}"
+        );
+        assert!(display.contains("TAIL-ME"), "{raw} -> {display}");
+        if key.starts_with("my") {
+            assert_eq!(diagnostic_text(&raw), "[敏感字段已隐藏]", "{raw}");
+        } else {
+            let diagnostic = diagnostic_text(&raw);
+            assert!(!diagnostic.contains("TEST-"), "{raw} -> {diagnostic}");
+            assert!(diagnostic.contains("KEEP-ME"), "{raw} -> {diagnostic}");
+            assert!(diagnostic.contains("input_tokens"), "{raw} -> {diagnostic}");
+            assert!(diagnostic.contains("123"), "{raw} -> {diagnostic}");
+        }
+    }
+}
+
+#[test]
 fn diagnostic_hides_unrecognized_management_key_mentions() {
     for line in [
         "control_token is set TEST-UNKNOWN input_tokens=123",
