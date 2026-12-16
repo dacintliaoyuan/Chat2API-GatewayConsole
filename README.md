@@ -42,7 +42,7 @@ pwsh -NoProfile -File scripts/Set-LocalUmCredentials.ps1
 
 按提示输入 UM 账号和密码。该脚本会让密码在输入时可见，方便核对；它会把账号密码**明文**保存在 `%LOCALAPPDATA%\Chat2API\credentials.json`，并限制为当前用户读写。这个文件不是 Windows 受保护凭据存储，请不要同步、分享或提交这个文件。若 `8000` 已在运行，修改后需要重启它才会加载新凭据。
 
-如果不保存账号密码，也可以复用网关自己已有的登录令牌 `chat2api/token.json` 或专用登录资料 `chat2api/.edge-profile`；网关不会读取日常 Edge 的登录状态。缺少可用凭据或网关专用登录资料时，一键部署会按普通验收失败处理并以退出码 `1` 返回，此时尚未安装 `8001` 控制台；请先用 `scripts/Set-LocalUmCredentials.ps1` 保存凭据或准备已有网关资料，再重新运行。只有明确 UM 上游暂时不可用时，部署才会进入 `pending_um`（发布记录为 `paused_um`）、以退出码 `2` 返回并保留候选，之后可用 `-Resume $batch` 继续（见下一步）。
+如果不保存账号密码，也可以复用网关自己已有的登录令牌 `chat2api/token.json` 或专用登录资料 `chat2api/.edge-profile`；网关不会读取日常 Edge 的登录状态。缺少可用凭据或网关专用登录资料时，一键部署会按普通验收失败处理并以退出码 `1` 返回，本次不会安装或切换 `8001` 控制台，升级前已有旧实例也会保持原状。请先用 `scripts/Set-LocalUmCredentials.ps1` 保存凭据或准备已有网关资料，再重新运行。只有明确 UM 上游暂时不可用时，部署才会进入 `pending_um`（发布记录为 `paused_um`）、以退出码 `2` 返回并保留候选，之后可用 `-Resume $batch` 继续（见下一步）。
 
 ### 3. 一键部署本机 8000/8001
 
@@ -61,7 +61,7 @@ $batch = Read-Host '批次名'
 pwsh -NoProfile -File scripts/deploy-local-gateway.ps1 -Resume $batch
 ```
 
-进入候选验收后的其他失败会写入发布记录；先按输出中的记录路径检查，不要直接覆盖运行目录。
+候选网关和控制台验收期间的实际结果会写入发布记录，验收通过后记录即写为通过，后续创建或修复桌面快捷方式失败可能令脚本报错退出，但不会改写该记录。请先按输出中的记录路径检查，不要直接覆盖运行目录。
 
 ### 4. 日常启动与打开控制台
 

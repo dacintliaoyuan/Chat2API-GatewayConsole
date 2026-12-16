@@ -42,7 +42,7 @@ pwsh -NoProfile -File scripts/Set-LocalUmCredentials.ps1
 
 Enter your UM account and password when prompted. The script shows the password while you type so you can check it, then saves the account and password in **plain text** at `%LOCALAPPDATA%\Chat2API\credentials.json`, readable and writable only by the current user. This is not Windows protected credential storage. Do not sync, share, or commit this file. If `8000` is already running, restart it after changing the credentials so they are loaded.
 
-If you prefer not to save credentials, you can reuse the gateway’s own saved token at `chat2api/token.json` or its dedicated sign-in profile at `chat2api/.edge-profile`; the gateway does not read your regular Edge profile. When usable credentials or gateway-specific sign-in data are missing, one-click deployment treats it as an ordinary validation failure and exits with code `1` before installing the `8001` console; save credentials with `scripts/Set-LocalUmCredentials.ps1` or prepare existing gateway data, then run it again. Only when UM upstream is explicitly confirmed temporarily unavailable does deployment enter `pending_um` (recorded as `paused_um`), exit with code `2`, and keep the candidate for a later `-Resume $batch` (see the next step).
+If you prefer not to save credentials, you can reuse the gateway’s own saved token at `chat2api/token.json` or its dedicated sign-in profile at `chat2api/.edge-profile`; the gateway does not read your regular Edge profile. When usable credentials or gateway-specific sign-in data are missing, one-click deployment treats it as an ordinary validation failure and exits with code `1`, without installing or switching the `8001` console in this run, and any existing console from before the upgrade stays as it is. Save credentials with `scripts/Set-LocalUmCredentials.ps1` or prepare existing gateway data, then run it again. Only when UM upstream is explicitly confirmed temporarily unavailable does deployment enter `pending_um` (recorded as `paused_um`), exit with code `2`, and keep the candidate for a later `-Resume $batch` (see the next step).
 
 ### 3. Deploy local `8000/8001` with one click
 
@@ -61,7 +61,7 @@ $batch = Read-Host 'Batch name'
 pwsh -NoProfile -File scripts/deploy-local-gateway.ps1 -Resume $batch
 ```
 
-Other failures after candidate validation begins are written to the release record; check the record path named in the output, and do not overwrite the runtime directories by hand.
+Candidate gateway and console validation results are written to the release record, and once validation passes the record is saved as passed. A later failure while creating or repairing the desktop shortcut may make the script report an error and exit without changing that record, so check the record path named in the output and do not overwrite the runtime directories by hand.
 
 ### 4. Daily use
 
