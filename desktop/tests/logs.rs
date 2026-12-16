@@ -15,6 +15,31 @@ fn at(text: &str) -> i64 {
 }
 
 #[test]
+fn gateway_control_and_api_headers_stay_out_of_display_and_diagnostics() {
+    for key in ["X-Admin-Control", "CONTROL_TOKEN", "X-Api-Key"] {
+        let field = json!({key: "TEST-local", "input_tokens": 123}).to_string();
+        for line in [
+            format!("{key}: TEST-local, input_tokens=123"),
+            format!("{key}=TEST-local input_tokens=123"),
+            field.clone(),
+            json!({"note": field}).to_string(),
+            field.replacen(
+                key,
+                &format!(r"\u{:04x}{}", key.as_bytes()[0], &key[1..]),
+                1,
+            ),
+        ] {
+            let entry = parse_log_line(&line);
+            assert!(!entry.text.contains("TEST-"), "display: {key}");
+            assert!(!diagnostic_text(&line).contains("TEST-"), "copy: {key}");
+            assert!(entry.text.contains("input_tokens") && entry.text.contains("123"));
+        }
+    }
+    let counts = "x-admin-control-count=1 control_token_age_ms=8 input_tokens=123";
+    assert_eq!(sanitize_text(counts), counts);
+}
+
+#[test]
 fn request_summary_line_becomes_a_compact_entry() {
     let entry = parse_log_line(
         &json!({

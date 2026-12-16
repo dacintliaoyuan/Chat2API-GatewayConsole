@@ -92,6 +92,9 @@ fn escape_control_chars(text: &str) -> String {
 
 const SECRET_KEYS: &[&str] = &[
     "authorization",
+    "x-admin-control",
+    "control_token",
+    "x-api-key",
     "access_token",
     "refresh_token",
     "client_secret",
