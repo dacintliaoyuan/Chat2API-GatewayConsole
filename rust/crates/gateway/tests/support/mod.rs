@@ -919,6 +919,12 @@ pub enum ChatAttempt {
         signal: ChatSignal,
         hold: Duration,
     },
+    SignaledHeadSseGate {
+        chunks: Vec<ChatChunk>,
+        headers_written: ChatSignal,
+        release: ChatSignal,
+        hold: Duration,
+    },
     SseChunked {
         chunks: Vec<ChatChunk>,
         hold: Duration,
@@ -978,7 +984,7 @@ impl ChatSignal {
         *ready
     }
 
-    fn signal(&self) {
+    pub fn signal(&self) {
         let (lock, changed) = &*self.state;
         let mut ready = lock.lock().expect("chat signal");
         *ready = true;
@@ -1307,6 +1313,28 @@ fn serve_chat(
                 if !chunk.delay.is_zero() {
                     thread::sleep(chunk.delay);
                 }
+                if stream.write_all(&chunk.bytes).is_err() {
+                    closed.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+                let _ = stream.flush();
+            }
+            hold_until_peer_closes(&mut stream, hold, closed, shutdown);
+        }
+        ChatAttempt::SignaledHeadSseGate {
+            chunks,
+            headers_written,
+            release,
+            hold,
+        } => {
+            stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
+                  Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            )?;
+            stream.flush()?;
+            headers_written.signal();
+            release.wait(Duration::from_secs(5));
+            for chunk in chunks {
                 if stream.write_all(&chunk.bytes).is_err() {
                     closed.store(true, Ordering::SeqCst);
                     return Ok(());

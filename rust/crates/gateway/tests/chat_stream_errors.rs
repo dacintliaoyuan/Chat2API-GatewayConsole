@@ -9,6 +9,7 @@
 mod support;
 
 use std::fs;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -16,7 +17,8 @@ use serde_json::{json, Value};
 use support::{
     assert_upstream_usage, parse_raw_response, read_jsonl, sse_payloads, start_chat_gateway,
     start_desktop_capture, start_desktop_capture_gateway, wait_capture_record, wait_jsonl,
-    ChatAttempt, ChatChunk, ChatStub, ClientRequest, StreamingClient, TempDir, SHARE_SECRET,
+    wait_until, ChatAttempt, ChatChunk, ChatSignal, ChatStub, ClientRequest, StreamingClient,
+    TempDir, SHARE_SECRET,
 };
 
 fn request() -> ClientRequest {
@@ -125,6 +127,58 @@ fn an_explicit_error_event_before_the_200_is_502() {
     assert_eq!(
         body["error"]["detail"]["upstream_message"],
         json!("upstream boom")
+    );
+}
+
+#[test]
+fn shutdown_before_an_unobserved_sse_error_closes_without_bytes_or_settlement() {
+    let temp = TempDir::new("um-rust-chat-errors-shutdown-");
+    let stub = ChatStub::start();
+    let headers_written = ChatSignal::new();
+    let release = ChatSignal::new();
+    stub.push(ChatAttempt::SignaledHeadSseGate {
+        chunks: vec![ChatChunk::now(explicit_error_event())],
+        headers_written: headers_written.clone(),
+        release: release.clone(),
+        hold: Duration::from_secs(2),
+    });
+    let ledger = temp.path().join("usage.jsonl");
+    let mut gateway = start_chat_gateway(&stub, &temp, true, |config| {
+        config.usage_log = Some(ledger.clone());
+        config.first_byte_timeout = Duration::from_secs(2);
+        config.socket_silence_timeout = Duration::from_secs(2);
+        config.request_total = Duration::from_secs(5);
+        config.max_fast_retries = 0;
+        config.max_slow_retries = 0;
+    });
+
+    let mut client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
+    assert!(
+        headers_written.wait(Duration::from_secs(2)),
+        "the upstream 200 headers were not written"
+    );
+    gateway
+        .server
+        .state()
+        .shutdown_request
+        .store(true, Ordering::SeqCst);
+
+    let (raw, eof) = client
+        .read_to_eof(Duration::from_secs(2))
+        .expect("read zero-byte shutdown close");
+    release.signal();
+    assert!(eof, "shutdown must close before the unobserved error event");
+    assert!(
+        raw.is_empty(),
+        "unobserved queued SSE error must not write a 502 or stream error"
+    );
+    wait_until(Duration::from_secs(2), || stub.closed());
+    assert_eq!(stub.attempts(), 1, "shutdown must not retry upstream");
+
+    gateway.server.shutdown();
+    assert!(
+        read_jsonl(&ledger).is_empty(),
+        "unwritten shutdown must not record a settlement"
     );
 }
 

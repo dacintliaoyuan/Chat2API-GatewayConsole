@@ -230,6 +230,16 @@ fn finish_unwritten_chat_shutdown(context: &ChatContext<'_, '_>) -> Option<ChatR
         .then(|| context.dispatch.unwritten_chat_shutdown_result())
 }
 
+fn unwritten_shutdown_overrides(
+    context: &ChatContext<'_, '_>,
+    committed: bool,
+    status: StreamStatus,
+) -> bool {
+    !committed
+        && status != StreamStatus::UpstreamStreamError
+        && context.dispatch.shutdown_requested()
+}
+
 fn finish_json_response(context: &ChatContext<'_, '_>, response: Response) -> ChatResult {
     finish_unwritten_chat_shutdown(context).unwrap_or(ChatResult::Response(response))
 }
@@ -765,7 +775,7 @@ fn forward_stream_inner(
         );
         let outcome = consume_stream(context, stream, response.body);
         if outcome.unwritten_shutdown
-            || (!outcome.committed && context.dispatch.shutdown_requested())
+            || unwritten_shutdown_overrides(context, outcome.committed, outcome.status)
         {
             return context.dispatch.unwritten_chat_shutdown_result();
         }
@@ -989,7 +999,7 @@ fn consume_stream(
     let mut state = SseState::new();
     let first_byte_deadline = context.dispatch.first_deadline(context.deadline);
     loop {
-        if !state.committed && context.dispatch.shutdown_requested() {
+        if unwritten_shutdown_overrides(context, state.committed, state.status) {
             state.unwritten_shutdown = true;
             break;
         }
@@ -1012,7 +1022,7 @@ fn consume_stream(
                 break;
             }
             NextItem::Error(error) => {
-                if !state.committed && context.dispatch.shutdown_requested() {
+                if unwritten_shutdown_overrides(context, state.committed, state.status) {
                     state.unwritten_shutdown = true;
                     break;
                 }
@@ -1069,16 +1079,16 @@ fn finish_upstream_end(
     context: &ChatContext<'_, '_>,
     state: &mut SseState,
 ) -> StreamStatus {
-    if !state.committed && context.dispatch.shutdown_requested() {
-        state.unwritten_shutdown = true;
-        return state.status;
-    }
     if !state.event_raw.is_empty() {
         if let EventAction::Stop(status) = process_event(stream, context, state, false) {
             return status;
         }
     }
     if state.unwritten_shutdown {
+        return state.status;
+    }
+    if unwritten_shutdown_overrides(context, state.committed, state.status) {
+        state.unwritten_shutdown = true;
         return state.status;
     }
     if state.status.is_success() {
@@ -1098,10 +1108,6 @@ fn process_event(
     state: &mut SseState,
     had_separator: bool,
 ) -> EventAction {
-    if !state.committed && context.dispatch.shutdown_requested() {
-        state.unwritten_shutdown = true;
-        return EventAction::Stop(state.status);
-    }
     let data_lines: Vec<&String> = state
         .event_lines
         .iter()
@@ -1122,8 +1128,13 @@ fn process_event(
             context.state.proxy.observe_explicit_outage(&payload);
             state.data_lines += data_lines.len() as u64;
             state.explicit_reason = Some(reason);
-            return EventAction::Stop(StreamStatus::UpstreamStreamError);
+            state.status = StreamStatus::UpstreamStreamError;
+            return EventAction::Stop(state.status);
         }
+    }
+    if unwritten_shutdown_overrides(context, state.committed, state.status) {
+        state.unwritten_shutdown = true;
+        return EventAction::Stop(state.status);
     }
     let mut substantive = false;
     let mut has_output = false;
@@ -1205,7 +1216,7 @@ fn process_event(
         return EventAction::Stop(StreamStatus::Ok);
     }
     if substantive {
-        if !state.committed && context.dispatch.shutdown_requested() {
+        if unwritten_shutdown_overrides(context, state.committed, state.status) {
             state.unwritten_shutdown = true;
             return EventAction::Stop(state.status);
         }
@@ -1875,6 +1886,100 @@ mod tests {
 
         let status = finish_upstream_end(&mut stream, &context, &mut sse);
         assert_eq!(status, StreamStatus::UpstreamStreamError);
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn explicit_upstream_error_is_not_masked_by_shutdown() {
+        let state = test_state();
+        let (mut stream, _peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        state.shutdown_request.store(true, Ordering::SeqCst);
+        let mut sse = SseState::new();
+        sse.event_lines.push(
+            "data: {\"error\":{\"message\":\"upstream boom\"}}".to_string(),
+        );
+        sse.event_raw
+            .extend_from_slice(b"data: {\"error\":{\"message\":\"upstream boom\"}}\n");
+
+        let action = process_event(&mut stream, &context, &mut sse, true);
+        assert!(matches!(
+            action,
+            EventAction::Stop(StreamStatus::UpstreamStreamError)
+        ));
+        assert_eq!(sse.explicit_reason.as_deref(), Some("upstream boom"));
+        assert!(!sse.unwritten_shutdown);
+    }
+
+    #[test]
+    fn buffered_explicit_upstream_error_is_not_masked_by_shutdown() {
+        let state = test_state();
+        let (mut stream, _peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        state.shutdown_request.store(true, Ordering::SeqCst);
+        let mut sse = SseState::new();
+        sse.event_lines.push(
+            "data: {\"error\":{\"message\":\"upstream boom\"}}".to_string(),
+        );
+        sse.event_raw
+            .extend_from_slice(b"data: {\"error\":{\"message\":\"upstream boom\"}}\n");
+
+        let status = finish_upstream_end(&mut stream, &context, &mut sse);
+        assert_eq!(status, StreamStatus::UpstreamStreamError);
+        assert_eq!(sse.explicit_reason.as_deref(), Some("upstream boom"));
+        assert!(!sse.unwritten_shutdown);
+    }
+
+    #[test]
+    fn explicit_stream_error_outcome_is_not_overridden_by_shutdown() {
+        let state = test_state();
+        let (stream, _peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        state.shutdown_request.store(true, Ordering::SeqCst);
+
+        assert!(!unwritten_shutdown_overrides(
+            &context,
+            false,
+            StreamStatus::UpstreamStreamError
+        ));
+        assert!(unwritten_shutdown_overrides(
+            &context,
+            false,
+            StreamStatus::UpstreamEofWithoutDone
+        ));
+        assert!(!unwritten_shutdown_overrides(
+            &context,
+            true,
+            StreamStatus::UpstreamStreamError
+        ));
+    }
+
+    #[test]
+    fn shutdown_still_precedes_an_unwritten_substantive_event() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        state.shutdown_request.store(true, Ordering::SeqCst);
+        let mut sse = SseState::new();
+        sse.event_lines.push(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"late\"},\"finish_reason\":null}]}"
+                .to_string(),
+        );
+        sse.event_raw.extend_from_slice(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"},\"finish_reason\":null}]}\n",
+        );
+
+        let action = process_event(&mut stream, &context, &mut sse, true);
+        assert!(matches!(action, EventAction::Stop(StreamStatus::Ok)));
+        assert!(sse.unwritten_shutdown);
         assert_no_peer_bytes(&mut peer);
     }
 
