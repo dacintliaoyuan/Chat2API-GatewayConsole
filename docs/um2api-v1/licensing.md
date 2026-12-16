@@ -1,10 +1,10 @@
 # UM2API 第三方许可核查记录
 
-2026-12-17 · 基线 `243f454a895fa471b17e006d27542d8f1b500a65`，增量核对快照为本票 HEAD `d2abf1df12c2785dbca8cc7a2b3fec6e4e765673`（相对基线仅新增这两份文档） · 第三方归属清单见 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。
+2026-12-17 · 基线 `243f454a895fa471b17e006d27542d8f1b500a65`，事实核对快照 `d2abf1df12c2785dbca8cc7a2b3fec6e4e765673`（相对基线仅新增这两份文档） · 第三方归属清单见 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。
 
 ## 范围与现有读者
 
-本票只修改 `THIRD_PARTY_NOTICES.md` 与本文件。核查只使用仓库源码、锁文件、随仓第三方许可证文件、本机只读依赖缓存和已注册 Python 3.14 的安装元数据。未联网，未读取个人配置、私密数据、凭据或运行日志，未使用真实服务，未启动桌面应用，未修改依赖、其他工作树或根目录 `LICENSE`。本记录仅反映上述快照，不代表相关安装包已生成或发行，新增镜像直接依赖由独立票处理，合入时由主控更新。
+本票只修改 `THIRD_PARTY_NOTICES.md` 与本文件。核查只使用仓库源码、锁文件、随仓第三方许可证文件、本机只读依赖缓存和已注册 Python 3.14 的安装元数据；Cargo 依赖闭包与许可证元数据使用本机缓存 registry 和带 `--locked --offline` 的离线命令核对。未联网，未读取个人配置、私密数据、凭据或运行日志，未使用真实服务，未启动桌面应用，未修改依赖、其他工作树或根目录 `LICENSE`。本记录仅反映上述事实核对快照，不代表相关安装包已生成或发行，新增镜像直接依赖由独立票处理，合入时由主控更新。
 
 基线提交中没有文件引用 `THIRD_PARTY_NOTICES.md` 或 `docs/um2api-v1/licensing.md`，`git grep` 无匹配。根目录没有 `LICENSE`。现有 `web/LICENSE` 为前端目录 MIT 文本，版权行为 `Copyright (c) 2026 LBEILC`，`web/package.json` 的 `license` 为 `MIT`。本次保留这些文件原样，也不把它们解释为全仓许可。
 
@@ -22,9 +22,9 @@
 
 ### 2. Rust 依赖
 
-先对 `desktop/Cargo.toml` 执行 `cargo metadata --locked --offline --format-version 1 --manifest-path desktop/Cargo.toml`。未加平台过滤时，Cargo 尝试下载本机缓存缺失的 `accesskit_atspi_common v0.19.1`，按 `--offline` 失败退出。之后增加 `--filter-platform x86_64-pc-windows-msvc` 重试，退出码为 0。
+先对 `desktop/Cargo.toml` 执行 `cargo metadata --locked --offline --format-version 1 --manifest-path desktop/Cargo.toml`。未加平台过滤时，Cargo 因本机缓存缺少 `accesskit_atspi_common v0.19.1` 且指定了 `--offline` 而失败退出（退出码 101，未发起网络请求）。之后增加 `--filter-platform x86_64-pc-windows-msvc` 重试，退出码为 0。
 
-`cargo metadata` 的 `resolve.nodes` 会列出未启用的可选依赖。例如 `gpui-kit` 节点中出现 `gpui-fast 0.1.22`，但 `cargo tree -e normal` 的当前启用闭包没有它。因此最终数量使用 `cargo tree --locked --offline -e normal --prefix none --format '{p}|{l}|{r}'` 按目标平台统计。命令按 `um-desktop`、`um-gateway`、`um-console` 的 Windows `x86_64-pc-windows-msvc` 与 Linux `x86_64-unknown-linux-gnu` 五个目标运行，去重后得到下表。
+`cargo metadata` 的 `resolve.nodes` 会列出未启用的可选依赖。例如 `gpui-kit` 节点中出现 `gpui-fast 0.1.22`，但 `cargo tree -e normal` 的当前启用闭包没有它。因此最终数量使用 `cargo tree --locked --offline -e normal --manifest-path <manifest> --target <target> -p <package> --prefix none --format '{p}|{l}|{r}'` 按目标平台统计。输出中 `{p}` 对 proc-macro 包带有 `(proc-macro)` 标记，对本地路径包带有本机路径；按包名与版本去重并排除本地路径包后，以 `(proc-macro)` 标记区分 proc-macro 与其余正常依赖。五条命令按 `um-desktop`（`desktop/Cargo.toml`，`x86_64-pc-windows-msvc`）、`um-gateway` 与 `um-console`（`rust/Cargo.toml`，各跑 `x86_64-pc-windows-msvc` 与 `x86_64-unknown-linux-gnu`）运行，退出码均为 0，去重后得到下表。
 
 | 目标 | 正常闭包包数 | 第三方 crate | 本地项目 crate | proc-macro |
 |---|---:|---:|---:|---:|
@@ -33,9 +33,11 @@
 | `um-console`，Windows x64 | 57 | 53 | 4 | 1 |
 | `um-gateway`，Linux x64 | 34 | 33 | 1 | 1 |
 | `um-console`，Linux x64 | 60 | 55 | 5 | 1 |
-| 五个目标第三方并集 | 405 | 405 | 0 | 30 |
+| 五个目标并集（去重） | 411 | 405 | 6 | 30 |
 
-405 个第三方 crate 中，375 个是非 proc-macro 正常依赖，30 个是 proc-macro。特别许可表共 57 项，其中 55 个非 proc-macro、2 个 proc-macro（`enum-iterator-derive 1.5.0`、`zerocopy-derive 0.8.63`）。相对桌面闭包，工作区还增加 `hmac 0.12.1`、`iana-time-zone 0.1.65`、`smallvec 1.16.5` 与 `zeroize 1.9.1` 四个第三方 crate。`um-desktop` 的 5 个本地 crate 是 `um-desktop`、`um-gateway`、`um-console`、`um-store` 与 `um-contract`。Linux `um-console` 还包含本地 `um-broker`。
+五个目标并集去重后共 411 个正常闭包包，其中 6 个是本地项目 crate（`um-broker`、`um-console`、`um-contract`、`um-desktop`、`um-gateway`、`um-store`），405 个是第三方 crate。405 个第三方 crate 中，375 个是非 proc-macro 正常依赖，30 个是 proc-macro；表中的 proc-macro 是第三方 crate 的子集。按文档既有分类口径，375 个非 proc-macro 中有 320 个为常见许可、55 个为特别许可；30 个 proc-macro 中有 24 个为常见许可、6 个为特别许可。特别许可表共 61 项，其中 55 个非 proc-macro、6 个 proc-macro（`bytemuck_derive 1.12.1`、`enum-iterator-derive 1.5.0`、`yoke-derive 0.8.4`、`zerocopy-derive 0.8.63`、`zerofrom-derive 0.1.8`、`zerovec-derive 0.11.7`）。相对桌面闭包，工作区还增加 `hmac 0.12.1`、`iana-time-zone 0.1.65`、`smallvec 1.16.5` 与 `zeroize 1.9.1` 四个第三方 crate（按名称与版本去重）。`um-desktop` 的 5 个本地 crate 是 `um-desktop`、`um-gateway`、`um-console`、`um-store` 与 `um-contract`。Linux `um-console` 还包含本地 `um-broker`。
+
+这里的常见许可指许可证字段为 `MIT`、`Apache-2.0`、`Unlicense`、`Zlib`，或其中两者之间的二选一组合（含 `/` 旧写法）；其余表达式计入特别许可表。该口径只用于统计，不对许可义务作法律判断。
 
 `cargo tree -e normal` 不包含 `dev-dependencies` 与 `build-dependencies`，但仍会列出由正常依赖引入的 proc-macro。proc-macro 在主机上编译，不链接进目标二进制。正常闭包也不证明链接器保留了每个 crate 的代码。最终发行二进制仍需在打包后检查实际符号、嵌入资源与随包文件。
 
@@ -65,7 +67,7 @@
 
 用只读 AST 扫描 `share/` 与 `um-cloud-deploy/` 的 Python 文件。非标准库、非本地模块导入为 `share/secret_protection.py` 与 `um-cloud-deploy/backup_restore/` 的 `cryptography`，以及 `um-cloud-deploy/cloudflared/check-ingress.py` 的 `yaml`。`um-cloud-deploy/install.sh` 在目标机使用 `/opt/um-share/venv`（不存在时创建），从 `requirements.lock` 安装 `requests`、`playwright`、`PyYAML`、`cryptography` 及传递包，并运行 `playwright install chromium`。`um-cloud-deploy/bootstrap-wsl.sh` 仅用于任务专用 Ubuntu 24.04 WSL2 环境的引导和 `--verify`，其验证块导入 `requests`、`playwright`、`yaml` 与 `cryptography`，不属于云端发布闭包。`rust/crates/gateway/src/login/playwright_worker.py` 是项目自有文件，由 `um-gateway` 通过 `include_str!` 内嵌，只有 Windows 本机生产角色设置 `CHAT2API_LOGIN_PLAYWRIGHT_PYTHON` 时才使用外部 Python `playwright`。
 
-`um-cloud-deploy/dependencies.lock.json` 记录 4 个直接 Python 包、9 个传递 Python 包、117 个 apt 包与 Playwright Chromium 156.0.8078.4。`um-cloud-deploy/install.sh` 在目标机从 `requirements.lock` 安装 Python 包并下载 Chromium。`um-cloud-deploy/verify-release.ps1` 与 `install.sh` 均引用 `um-cloud-deploy/requirements.lock`，当前提交树没有该文件，也没有 wheelhouse，`package-release.sh` 仅在显式传入 `--wheelhouse` 时复制该目录。按本机 `py -3.14` 注册的 `C:\Users\dacint\AppData\Local\Programs\Python\Python314\python.exe`（3.14.10）只读核对解释器级 `Lib\site-packages`（不含用户级 `AppData\Roaming\Python\Python314\site-packages`），直接包 `cryptography 50.0.2`、`PyYAML 6.0.3`、`requests 2.34.2`、`playwright 1.64.0` 中仅 `playwright` 与锁文件 `1.64.1` 不同，传递包 `certifi 2026.10.19` 与锁文件一致。默认 `sys.path` 还会检索用户级目录，其中 `certifi` 为 `2026.10.23`，因此必须区分路径类别。这些本机安装元数据只能作为线索，不能作为发布包证据。
+`um-cloud-deploy/dependencies.lock.json` 记录 4 个直接 Python 包、9 个传递 Python 包、117 个 apt 包与 Playwright Chromium 156.0.8078.4。`um-cloud-deploy/install.sh` 在目标机从 `requirements.lock` 安装 Python 包并下载 Chromium。`um-cloud-deploy/verify-release.ps1` 与 `install.sh` 均引用 `um-cloud-deploy/requirements.lock`，当前提交树没有该文件，也没有 wheelhouse，`package-release.sh` 仅在显式传入 `--wheelhouse` 时复制该目录。按本机 `py -3.14` 注册的 `C:\Users\dacint\AppData\Local\Programs\Python\Python314\python.exe`（3.14.10）只读核对解释器级 `Lib\site-packages`（不含用户级 `AppData\Roaming\Python\Python314\site-packages`），直接包 `cryptography 50.0.2`、`PyYAML 6.0.3`、`requests 2.34.2`、`playwright 1.64.0` 中仅 `playwright` 与锁文件 `1.64.1` 不同，传递包 `certifi 2026.10.19` 与锁文件一致。默认 `sys.path` 还会检索用户级目录，其中 `certifi` 为 `2026.10.23`（用户级目录的差异为前次记录，本轮未复核，留待主控复核），因此必须区分路径类别。这些本机安装元数据只能作为线索，不能作为发布包证据。
 
 ## 对应版本与证据
 
@@ -136,12 +138,12 @@
 6. 核对贡献者与历史版权记录，确定根 `LICENSE` 的版权人和年份。
 7. 由维护者完成法律或合规复核后再添加根 `LICENSE`，不把本记录当作法律结论。
 
-## 本票验证结果
+## 验证结果
 
-在工作树根设置 `$env:Path='C:/Program Files/Git/bin;'+$env:Path` 与 `$env:PYTHONUTF8='1'`，所用 `python` 为 `C:\Users\dacint\AppData\Local\Programs\Python\Python314\python.exe`（3.14.10），执行以下只读检查，实际退出码均为 0。
+以下只读检查在事实核对快照 `d2abf1df12c2785dbca8cc7a2b3fec6e4e765673` 对应的代码、锁文件与依赖内容上执行；本轮只更正这两份文档的计数、版本标识与离线证据表述，未改动源码、锁文件或依赖。工作目录为工作树根（分支 `codex/um2api-s7-licenses`），`cargo` 为 `cargo 1.100.0 (3acc79c0c 2026-11-05)`，`rustc` 为 `rustc 1.100.0 (0ef1bc386 2026-11-09)`。
 
-- `python scripts/check_docs_references.py`，退出码 0。
-- `python scripts/check_line_endings.py`，退出码 0。
-- `git -c core.whitespace=cr-at-eol diff --check`，退出码 0。
+- 五条离线依赖枚举：`cargo tree --locked --offline -e normal --manifest-path <manifest> --target <target> -p <package> --prefix none --format '{p}|{l}|{r}'`，按 `um-desktop`（`desktop/Cargo.toml`，Windows x64）、`um-gateway` 与 `um-console`（`rust/Cargo.toml`，各跑 Windows x64 与 Linux x64）运行，退出码均为 0。按包名与版本去重并排除本地路径包后得到 405 个第三方 crate，其中 30 个 proc-macro、375 个非 proc-macro；五目标并集共 411 个正常闭包包（405 个第三方 crate、6 个本地项目 crate）。特别许可 61 项（55 个非 proc-macro、6 个 proc-macro）。
+- `cargo metadata --locked --offline --format-version 1 --manifest-path desktop/Cargo.toml`：退出码 101，因本机缓存缺少 `accesskit_atspi_common v0.19.1` 且指定 `--offline` 而停止，未发起网络请求；增加 `--filter-platform x86_64-pc-windows-msvc` 后退出码 0。
+- 在工作树根设置 `$env:Path='C:/Program Files/Git/bin;'+$env:Path` 与 `$env:PYTHONUTF8='1'`，所用 `python` 为 `C:\Users\dacint\AppData\Local\Programs\Python\Python314\python.exe`（3.14.10）：`python scripts/check_docs_references.py` 退出码 0；`python scripts/check_line_endings.py` 退出码 0；`git -c core.whitespace=cr-at-eol diff --check` 退出码 0。
 
-实际改动范围只包含 `THIRD_PARTY_NOTICES.md` 与 `docs/um2api-v1/licensing.md`。未运行应用、桌面、构建、打包、真实服务或联网测试。
+实际改动范围只包含 `THIRD_PARTY_NOTICES.md` 与 `docs/um2api-v1/licensing.md`。未运行应用、桌面、构建、打包、真实服务或联网测试；未验证 Windows 与云端发布包、前端产物、最终二进制符号、随包许可原文、签名与运行库。本轮未重新读取本机 Python 安装元数据（含用户级 `site-packages`），本文件第 68 行的用户级目录差异为前次记录，留待主控复核。

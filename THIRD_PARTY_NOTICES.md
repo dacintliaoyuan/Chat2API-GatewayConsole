@@ -1,6 +1,6 @@
 # 第三方组件与归属说明
 
-核对基线为 `243f454a895fa471b17e006d27542d8f1b500a65`，增量核对快照为本票 HEAD `d2abf1df12c2785dbca8cc7a2b3fec6e4e765673`（相对基线仅新增这两份文档），核对日期为 2026-12-17。依据只限仓库源码、锁文件、随仓第三方许可证文件、本机只读依赖缓存和已注册 Python 3.14 的安装元数据。本文件记录可查证的版本、归属和上游入口，不构成法律意见，也不替代发行包必须附带的许可证原文。本记录仅反映上述快照，不代表相关安装包已生成或发行，新增镜像直接依赖由独立票处理，合入时由主控更新。
+核对基线为 `243f454a895fa471b17e006d27542d8f1b500a65`，事实核对快照 `d2abf1df12c2785dbca8cc7a2b3fec6e4e765673`（相对基线仅新增这两份文档），核对日期为 2026-12-17。依据只限仓库源码、锁文件、随仓第三方许可证文件、本机只读依赖缓存和已注册 Python 3.14 的安装元数据；Cargo 依赖闭包与许可证元数据使用本机缓存 registry 和带 `--locked --offline` 的离线命令核对，未联网。本文件记录可查证的版本、归属和上游入口，不构成法律意见，也不替代发行包必须附带的许可证原文。本记录仅反映上述事实核对快照，不代表相关安装包已生成或发行，新增镜像直接依赖由独立票处理，合入时由主控更新。
 
 根目录当前没有 `LICENSE`。现有 `web/LICENSE`、`web/public/fonts/`、`web/public/licenses/rolling-number.txt` 等文件保持原样。项目自有部分的 MIT 计划、核查方法和发行前条件见 [许可核查记录](docs/um2api-v1/licensing.md)。
 
@@ -56,7 +56,7 @@
 
 ## Rust 传递依赖中的特别许可
 
-按 `cargo tree -e normal` 汇总五个产品目标并去重后，共有 405 个第三方 crate，其中 30 个是 proc-macro 主机构建依赖，375 个是非 proc-macro 正常依赖。375 个中有 320 个的许可证字段为 MIT、Apache-2.0、Unlicense、Zlib 或其简单组合。下表列出其余 55 个非 proc-macro 与 2 个 proc-macro（`enum-iterator-derive 1.5.0`、`zerocopy-derive 0.8.63`），共 57 个包含附加条件、非 MIT/Apache 单一许可或组合许可的 crate，版本和入口来自离线 Cargo 元数据。
+按 `cargo tree --locked --offline -e normal` 汇总五个产品目标并去重后，共有 411 个正常闭包包，其中 405 个第三方 crate、6 个本地项目 crate。405 个第三方 crate 中，30 个是 proc-macro 主机构建依赖，375 个是非 proc-macro 正常依赖。按文档既有分类口径，375 个非 proc-macro 中有 320 个的许可证字段为常见许可、55 个为特别许可；30 个 proc-macro 中有 24 个的许可证字段为常见许可、6 个为特别许可。下表列出其余 55 个非 proc-macro 与 6 个 proc-macro（`bytemuck_derive 1.12.1`、`enum-iterator-derive 1.5.0`、`yoke-derive 0.8.4`、`zerocopy-derive 0.8.63`、`zerofrom-derive 0.1.8`、`zerovec-derive 0.11.7`），共 61 个不满足上述常见许可口径的 crate；版本和入口来自离线 Cargo 元数据。这里的常见许可指许可证字段为 `MIT`、`Apache-2.0`、`Unlicense`、`Zlib`，或其中两者之间的二选一组合（含 `/` 旧写法）；其余表达式计入特别许可表。该分类只用于统计，不对许可义务作法律判断。
 
 | 声明的许可证 | crate 与版本 | 已核对上游仓库入口 |
 |---|---|---|
@@ -65,7 +65,7 @@
 | Apache-2.0 AND ISC | `ring 0.17.14` | <https://github.com/briansmith/ring> |
 | Apache-2.0 OR ISC OR MIT | `rustls 0.23.46` | <https://github.com/rustls/rustls> |
 | ISC | `rustls-webpki 0.103.17`、`untrusted 0.9.0` | <https://github.com/rustls/webpki>、<https://github.com/briansmith/untrusted> |
-| Unicode-3.0 | `icu_collections 2.4.0`、`icu_locale_core 2.4.0`、`icu_locale_fallback 2.4.0`、`icu_locale_fallback_data 2.4.0`、`icu_normalizer 2.4.0`、`icu_normalizer_data 2.4.0`、`icu_properties 2.4.0`、`icu_properties_data 2.4.0`、`icu_provider 2.4.0`、`icu_segmenter 2.4.0`、`icu_segmenter_data 2.4.0`、`litemap 0.8.3`、`potential_utf 0.1.6`、`tinystr 0.8.5`、`writeable 0.6.4`、`yoke 0.8.4`、`zerofrom 0.1.8`、`zerotrie 0.2.5`、`zerovec 0.11.9` | <https://github.com/unicode-org/icu4x> |
+| Unicode-3.0 | `icu_collections 2.4.0`、`icu_locale_core 2.4.0`、`icu_locale_fallback 2.4.0`、`icu_locale_fallback_data 2.4.0`、`icu_normalizer 2.4.0`、`icu_normalizer_data 2.4.0`、`icu_properties 2.4.0`、`icu_properties_data 2.4.0`、`icu_provider 2.4.0`、`icu_segmenter 2.4.0`、`icu_segmenter_data 2.4.0`、`litemap 0.8.3`、`potential_utf 0.1.6`、`tinystr 0.8.5`、`writeable 0.6.4`、`yoke 0.8.4`、`yoke-derive 0.8.4`、`zerofrom 0.1.8`、`zerofrom-derive 0.1.8`、`zerotrie 0.2.5`、`zerovec 0.11.9`、`zerovec-derive 0.11.7` | <https://github.com/unicode-org/icu4x> |
 | (MIT OR Apache-2.0) AND Unicode-3.0 | `unicode-ident 1.0.27` | <https://github.com/dtolnay/unicode-ident> |
 | (Apache-2.0 OR MIT) AND BSD-3-Clause | `encoding_rs 0.8.44` | <https://github.com/hsivonen/encoding_rs> |
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | `rustix 1.1.6` | <https://github.com/bytecodealliance/rustix> |
@@ -81,9 +81,9 @@
 | CC0-1.0 OR MIT-0 OR Apache-2.0 | `dunce 1.0.5` | <https://gitlab.com/kornelski/dunce> |
 | MIT OR Apache-2.0 OR Zlib | `raw-window-handle 0.6.2`、`zune-core 0.5.3`、`zune-inflate 0.2.54`、`zune-jpeg 0.5.15` | <https://github.com/rust-windowing/raw-window-handle>、<https://github.com/etemesi254/zune-image> |
 | MIT OR Zlib OR Apache-2.0 | `miniz_oxide 0.8.9`、`miniz_oxide 0.9.1` | <https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide> |
-| Zlib OR Apache-2.0 OR MIT | `bytemuck 1.25.2`、`tinyvec 1.13.3` | <https://github.com/Lokathor/bytemuck>、<https://github.com/Lokathor/tinyvec> |
+| Zlib OR Apache-2.0 OR MIT | `bytemuck 1.25.2`、`bytemuck_derive 1.12.1`、`tinyvec 1.13.3` | <https://github.com/Lokathor/bytemuck>、<https://github.com/Lokathor/tinyvec> |
 
-`ring 0.17.14` 的本地缓存同时有 `LICENSE`、`LICENSE-BoringSSL` 与 `LICENSE-other-bits`。`encoding_rs`、`unicode-ident` 与 ICU4X 系列也有多个许可证原文文件。`zune-inflate` 的元数据未记录 repository，`gpui-component-macros` 的元数据也未记录 repository，但后者有 `LICENSE-APACHE`。完整 405 个第三方 crate 的版本、许可证表达式和仓库地址可通过 [许可核查记录](docs/um2api-v1/licensing.md) 中的离线命令复现。本文件只逐项列出直接依赖与特别许可类别，发行包仍应为最终纳入二进制的全部第三方 crate 收集适用原文。直接依赖表与特别许可表的上游入口仅为仓库 URL，未固定到具体 commit 的 `LICENSE` 原文链接，本次未联网，固定链接需在联网或打包核对时按锁文件版本补齐并核验。
+`ring 0.17.14` 的本地缓存同时有 `LICENSE`、`LICENSE-BoringSSL` 与 `LICENSE-other-bits`。`encoding_rs`、`unicode-ident` 与 ICU4X 系列也有多个许可证原文文件。`zune-inflate` 的元数据未记录 repository，`gpui-component-macros` 的元数据也未记录 repository，但后者有 `LICENSE-APACHE`。完整 405 个第三方 crate 的版本、许可证表达式和仓库地址可通过 [许可核查记录](docs/um2api-v1/licensing.md) 中的离线命令复现；这些命令带 `--locked --offline`，未联网验证上游可达性或固定到具体 commit 的原文链接。本文件只逐项列出直接依赖与特别许可类别，发行包仍应为最终纳入二进制的全部第三方 crate 收集适用原文。直接依赖表与特别许可表的上游入口仅为仓库 URL，未固定到具体 commit 的 `LICENSE` 原文链接，固定链接需在联网或打包核对时按锁文件版本补齐并核验；本文件不判断具体许可义务，也不构成法律意见。
 
 本地缓存中 405 个第三方 crate 有 390 个存在根目录许可证样式文件，以下 15 个未发现根目录许可证样式文件。它们仍需在打包前从上游补齐原文，不能仅凭 `Cargo.toml` 的许可证字段替代。
 
@@ -129,7 +129,7 @@
 
 ## 云端 Python 与目标机环境
 
-`share/secret_protection.py` 在 AES-GCM 路径惰性导入 `cryptography`。`um-cloud-deploy/backup_restore/package.py` 与 `recovery.py` 也惰性导入 `cryptography`。`um-cloud-deploy/cloudflared/check-ingress.py` 导入 `PyYAML`。`um-cloud-deploy/dependencies.lock.json` 记录直接 Python 包 `cryptography 50.0.2`、`PyYAML 6.0.3`、`requests 2.34.2`、`playwright 1.64.1`，以及 9 个传递包。`um-cloud-deploy/install.sh` 在目标机使用 `/opt/um-share/venv`（不存在时创建），从 `requirements.lock` 安装这些 Python 包，并运行 `playwright install chromium` 下载浏览器。`um-cloud-deploy/bootstrap-wsl.sh` 是任务专用 Ubuntu 24.04 WSL2 环境的引导与 `--verify` 脚本，其验证块导入 `requests`、`playwright`、`yaml` 与 `cryptography`，不属于云端发布闭包。当前提交树没有 `requirements.lock` 与 wheelhouse，`package-release.sh` 仅在显式传入 `--wheelhouse` 时复制该目录。按本机 `py -3.14` 注册的 `C:\Users\dacint\AppData\Local\Programs\Python\Python314\python.exe`（3.14.10）只读核对解释器级 `Lib\site-packages`（不含用户级 `AppData\Roaming\Python\Python314\site-packages`），直接包仅 `playwright 1.64.0` 与锁文件 `1.64.1` 不同，传递包 `certifi 2026.10.19` 与锁文件一致。默认 `sys.path` 还会检索用户级目录，其中 `certifi` 为 `2026.10.23`，因此必须区分路径类别。这些本机安装元数据只能作为线索，不能作为发布包证据。
+`share/secret_protection.py` 在 AES-GCM 路径惰性导入 `cryptography`。`um-cloud-deploy/backup_restore/package.py` 与 `recovery.py` 也惰性导入 `cryptography`。`um-cloud-deploy/cloudflared/check-ingress.py` 导入 `PyYAML`。`um-cloud-deploy/dependencies.lock.json` 记录直接 Python 包 `cryptography 50.0.2`、`PyYAML 6.0.3`、`requests 2.34.2`、`playwright 1.64.1`，以及 9 个传递包。`um-cloud-deploy/install.sh` 在目标机使用 `/opt/um-share/venv`（不存在时创建），从 `requirements.lock` 安装这些 Python 包，并运行 `playwright install chromium` 下载浏览器。`um-cloud-deploy/bootstrap-wsl.sh` 是任务专用 Ubuntu 24.04 WSL2 环境的引导与 `--verify` 脚本，其验证块导入 `requests`、`playwright`、`yaml` 与 `cryptography`，不属于云端发布闭包。当前提交树没有 `requirements.lock` 与 wheelhouse，`package-release.sh` 仅在显式传入 `--wheelhouse` 时复制该目录。按本机 `py -3.14` 注册的 `C:\Users\dacint\AppData\Local\Programs\Python\Python314\python.exe`（3.14.10）只读核对解释器级 `Lib\site-packages`（不含用户级 `AppData\Roaming\Python\Python314\site-packages`），直接包仅 `playwright 1.64.0` 与锁文件 `1.64.1` 不同，传递包 `certifi 2026.10.19` 与锁文件一致。默认 `sys.path` 还会检索用户级目录，其中 `certifi` 为 `2026.10.23`（用户级目录的差异为前次记录，本轮未复核，留待主控复核），因此必须区分路径类别。这些本机安装元数据只能作为线索，不能作为发布包证据。
 
 [playwright_worker.py](rust/crates/gateway/src/login/playwright_worker.py) 是项目自有脚本，由 `um-gateway` 通过 `include_str!` 内嵌。它在 Windows 本机生产角色显式设置 `CHAT2API_LOGIN_PLAYWRIGHT_PYTHON` 时才启动并调用外部 Python `playwright`。桌面默认登录使用 Edge。云端 `install.sh` 下载 Playwright Chromium 到 `/opt/um-share/pw-browsers`，并把 `CHAT2API_BROWSER_PATH` 写入 `console.env`，`um-share-gateway.service` 读取该文件，Rust `SystemBrowserFactory` 优先使用这个覆盖值，因此正常安装后的云端默认登录浏览器是 Playwright Chromium。Rust 发布闭包本身不含 Playwright Python 包，云端目标机安装的 Python 包与 Chromium 仍需纳入许可收集。
 
