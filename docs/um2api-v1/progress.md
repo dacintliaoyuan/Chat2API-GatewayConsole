@@ -1,6 +1,6 @@
 # 进度与恢复入口
 
-[总体规划](README.md) · 最近记录于 2026-12-16。
+[总体规划](README.md) · 最近记录于 2026-12-17。
 
 ## 阶段 1 · 工程基线与首批调查票
 
@@ -123,6 +123,22 @@ Python 的既有 `HTTPError 404` 资源清理警告仍在。最终两轮日志�
 ### 预览 03 的体验停点
 
 2026-12-17，[隔离实机预览](stage5-preview-03.md)已交付。八轮交互与两次启动退出分别复核，完整证据只对应这份组合。保留试用入口和原窗口，后续正式分支的回归与发布验收另记。
+
+## 预览交付后的正式分支
+
+2026-12-17，以下结果对应本地 `codex/um2api-v1` 和注明的票枝。试用入口仍指向原来的 03 组合。用户可以继续体验，后续提交不覆盖该目录。
+
+| 范围 | 票枝提交 | 本地合入 | 已核对的行为 |
+| --- | --- | --- | --- |
+| 背景读取 | `6e32284` | `b862348` | 读取前验证 WebP 容器并限制图片解码与转换内存。 |
+| 中英文使用说明 | `b9a0c8a` | `eafae66` | 补齐候选验收和常见故障路径，区分用户操作与部署步骤。 |
+| Chat 流式结束 | `cbb0be3` | `67be86b` | 保留已写出的末帧和停机前已消费的明确上游错误，未写出内容不计成功。 |
+| 第三方组件 | `bff1dba` | `65f8004` | [许可核查记录](licensing.md)列出五个目标共 405 个第三方 Rust 包和 6 个本地包，随包材料尚待核对。 |
+| 图标反馈 | `8c5d776` | `2fef01f` | 按动作区分反馈，鼠标释放后复位按压状态。 |
+
+- 在 `s3-fin` 票枝根目录运行 `cargo test --locked --offline -j 2 --manifest-path rust/Cargo.toml -p um-gateway --lib` 并在同一命令中逐项附加 `--test <目标>`，末尾加 `-- --test-threads=1`。目标为 `chat_aliases`、`chat_budgets`、`chat_commit_gate`、`chat_completion`、`chat_disconnect`、`chat_forwarding`、`chat_ledger`、`chat_reasoning_commit`、`chat_retry`、`chat_stream_errors`、`client_errors`、`retry_cancel_matrix`、`stream_silent_disconnect`、`upstream_recovery_wait`、`messages_stream`、`responses_stream`。17 组通过 223 项，忽略 1 项。原有 `readonly.rs` 未使用导入警告仍在。命令和输出保留在 `tmp/um2api-phase3/resume1214/finReg56.log`。未用真实 UM，未重跑原生停机全过程。
+- 图标票在该票枝根目录按上面的桌面全套命令通过 653 项，忽略 4 项，记录为 `icon55bAll.log`。本次仅记录票枝结果，尚未在最终集成程序上验收。
+- 在 `2fef01f` 集成树根目录运行 `python scripts/check_docs_references.py` 与留存的 `python -B -X utf8 <证据目录>/guide56/check_current.py` 均通过。首轮临时检查只匹配旧标题而失败，保留失败记录，按实际部署顺序与中英文表述复核。许可计数依据锁文件与离线依赖树，未读取个人 Python 安装目录，也未核验最终分发包。发布、签名和推送均未执行。
 
 ## 恢复顺序
 
