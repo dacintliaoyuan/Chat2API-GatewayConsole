@@ -221,6 +221,7 @@ fn a_new_filter_invalidates_late_append_and_holds_previous_results_until_retry_s
         Coverage::Complete,
     );
     before.summary.request_failed = "6".into();
+    before.summary.request_failed_count = Some(6);
     before.chart.models.push("old-model".into());
     load_page(&mut nav, before.clone());
     let append = nav.append().unwrap();
@@ -282,6 +283,7 @@ fn a_new_filter_invalidates_late_append_and_holds_previous_results_until_retry_s
         Coverage::Complete,
     );
     replacement.summary.request_failed = "2".into();
+    replacement.summary.request_failed_count = Some(2);
     replacement.chart.models.push("beta".into());
     assert_eq!(
         nav.finish(&retry, replacement.clone()),
