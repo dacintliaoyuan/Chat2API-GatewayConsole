@@ -43,6 +43,7 @@ pub enum SettingsEvent {
     SidebarMode(SidebarMode),
     /// A theme, accent or transparency change needs a shell re-render.
     AppearanceChanged,
+    BackgroundChanged,
     Imported {
         requests: bool,
         history: bool,
@@ -221,6 +222,12 @@ impl ConsoleApp {
             &settings_page,
             window,
             |this, _, event: &SettingsEvent, window, cx| {
+                let config = this.services.config_snapshot();
+                theme::set_wallpaper(this.settings.read(cx).picture_visible(&config), cx);
+                if matches!(event, SettingsEvent::BackgroundChanged) {
+                    cx.notify();
+                    return;
+                }
                 if let SettingsEvent::Imported { requests, history } = *event {
                     this.requests
                         .update(cx, |page, cx| page.apply_import(requests, cx));
@@ -306,7 +313,9 @@ impl ConsoleApp {
             if let Some(this) = weak.upgrade() {
                 this.update(cx, |this, cx| {
                     let config = this.services.config_snapshot();
-                    if config.theme == crate::config::ThemeMode::System {
+                    if config.theme == crate::config::ThemeMode::System
+                        || config.settings.accent == crate::config::AccentMode::System
+                    {
                         theme::apply_appearance(&config, window, cx);
                     }
                 });
@@ -1035,8 +1044,17 @@ impl Render for ConsoleApp {
                                     .flex_1()
                                     .min_w_0()
                                     .min_h_0()
-                                    .bg(surface)
+                                    .bg(if self.settings.read(cx).picture_visible(&config) {
+                                        gpui_kit::component::Theme::global(cx).background
+                                    } else {
+                                        surface
+                                    })
+                                    .relative()
                                     .opacity(opacity)
+                                    .when_some(
+                                        self.settings.read(cx).wallpaper(&config, cx),
+                                        |layer, paper| layer.child(paper),
+                                    )
                                     .child(
                                         self.trail.last().map(|v| v.view.clone()).unwrap_or_else(
                                             || self.pages[self.page.index()].clone(),

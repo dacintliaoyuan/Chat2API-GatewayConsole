@@ -2356,3 +2356,223 @@ fn segmented_keyboard_focus_uses_the_theme_and_enter_changes_density(cx: &mut Te
     render(&mut window);
     assert!(svc.config_snapshot().settings.compact);
 }
+
+#[gpui_kit::test]
+fn appearance_can_preview_customise_and_reset_only_the_look(cx: &mut TestAppContext) {
+    use um_desktop::config::{BackgroundTint, DarkStyle, Look, Material};
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("appearance-scope");
+    let path = dir.path().join("desktop.json");
+    let mut initial = DesktopConfig::default();
+    initial.settings.compact = true;
+    initial.settings.sidebar = SidebarMode::IconsOnly;
+    initial.settings.auto_refresh = AutoRefresh::Fifteen;
+    let svc = services(&dir, Some(path.clone()), initial, LoadOutcome::Missing);
+    let (mut window, _) = open_sized_page(cx, svc.clone(), isolated_sources(), 1240., 2300.);
+    render(&mut window);
+    click(&mut window, "settings-nav-appearance");
+    render(&mut window);
+    for id in [
+        "settings-theme-light-button",
+        "settings-theme-dark-button",
+        "settings-theme-system-button",
+    ] {
+        window.update(|w, _| {
+            assert!(
+                w.find(id).bounds().size.height >= px(70.),
+                "{id} needs a visible preview"
+            )
+        });
+    }
+    click(&mut window, "settings-theme-dark-button");
+    render(&mut window);
+    let gray = window.cx.update(|cx| Theme::global(cx).background);
+    click(&mut window, "look-dark-black-button");
+    render(&mut window);
+    let black = window.cx.update(|cx| Theme::global(cx).background);
+    assert!(black.l < gray.l);
+    click(&mut window, "look-swatch-rose");
+    render(&mut window);
+    let pink = window.cx.update(|cx| Theme::global(cx).primary);
+    assert!(pink.h > 0.8 || pink.h < 0.04);
+    click(&mut window, "look-material-acrylic-button");
+    render(&mut window);
+    click(&mut window, "look-tint-accent-button");
+    render(&mut window);
+    let chosen = svc.config_snapshot().settings.look;
+    assert_eq!(chosen.dark, DarkStyle::Black);
+    assert!(chosen.accent_rgb.is_some());
+    assert_eq!(chosen.material, Material::Acrylic);
+    assert_eq!(chosen.tint, BackgroundTint::Accent);
+    click(&mut window, "settings-reduce-transparency");
+    render(&mut window);
+    assert!(svc.config_snapshot().settings.reduce_transparency);
+    assert_eq!(svc.config_snapshot().settings.look, chosen);
+    match load_config(&path) {
+        ConfigLoadOutcome::Loaded(saved) => assert_eq!(saved.settings.look, chosen),
+        other => panic!("{other:?}"),
+    }
+    let changes = label(&mut window, "look-reset").unwrap();
+    for field in [
+        "主题",
+        "深色样式",
+        "强调色",
+        "背景材质",
+        "背景色调",
+        "降低透明度",
+    ] {
+        assert!(changes.contains(field), "{field} / {changes}");
+    }
+    assert!(!changes.contains("背景图片"));
+    click(&mut window, "look-reset");
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "look-reset").as_deref(),
+        Some("重置外观")
+    );
+    let reset = match load_config(&path) {
+        ConfigLoadOutcome::Loaded(saved) => saved,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(reset.settings.look, Look::default());
+    assert_eq!(reset.theme, DesktopConfig::default().theme);
+    assert_eq!(reset.settings.accent, AccentMode::Unified);
+    assert!(!reset.settings.reduce_transparency);
+    assert!(reset.settings.compact);
+    assert_eq!(reset.settings.sidebar, SidebarMode::IconsOnly);
+    assert_eq!(reset.settings.auto_refresh, AutoRefresh::Fifteen);
+}
+
+fn enter_background(window: &mut VisualTestContext, path: &std::path::Path) {
+    click(window, "look-image-paste");
+    render(window);
+    click(window, "look-image-path");
+    window.update(|w, cx| w.input(path.to_str().unwrap(), cx));
+    render(window);
+    click(window, "look-image-apply");
+    window.cx.run_until_parked();
+    render(window);
+}
+
+#[gpui_kit::test]
+fn appearance_background_is_confirmed_before_replace_and_survives_reduced_transparency(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("appearance-image");
+    let path = dir.path().join("desktop.json");
+    let pic = dir.path().join("本机 背景.png");
+    image::RgbaImage::from_pixel(4, 2, image::Rgba([12, 40, 128, 255]))
+        .save(&pic)
+        .unwrap();
+    let svc = services(
+        &dir,
+        Some(path.clone()),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut window, _) = open_sized_page(cx, svc.clone(), isolated_sources(), 1240., 2800.);
+    render(&mut window);
+    click(&mut window, "settings-nav-appearance");
+    render(&mut window);
+    assert!(visible(&mut window, "look-image-row"));
+    enter_background(&mut window, &pic);
+    assert_eq!(
+        svc.config_snapshot().settings.look.image.as_ref(),
+        Some(&pic)
+    );
+    assert!(visible(&mut window, "look-image-preview"));
+    assert!(visible(&mut window, "look-image-opacity"));
+    let missing = dir.path().join("private-do-not-display.jpg");
+    enter_background(&mut window, &missing);
+    assert_eq!(
+        svc.config_snapshot().settings.look.image.as_ref(),
+        Some(&pic)
+    );
+    assert!(visible(&mut window, "look-image-preview"));
+    assert!(visible(&mut window, "look-image-error"));
+    assert!(!std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("private-do-not-display"));
+    click(&mut window, "settings-reduce-transparency");
+    render(&mut window);
+    assert!(svc.config_snapshot().settings.reduce_transparency);
+    assert_eq!(
+        svc.config_snapshot().settings.look.image.as_ref(),
+        Some(&pic)
+    );
+    assert!(visible(&mut window, "look-image-paused"));
+    click(&mut window, "settings-reduce-transparency");
+    render(&mut window);
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(visible(&mut window, "look-image-preview"));
+    click(&mut window, "look-image-clear");
+    render(&mut window);
+    assert!(svc.config_snapshot().settings.look.image.is_none());
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("背景.png"));
+}
+
+#[gpui_kit::test]
+fn appearance_background_unavailable_on_start_is_reported_and_can_be_cleared(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("appearance-restore");
+    let mut cfg = DesktopConfig::default();
+    let missing = dir.path().join("private-unavailable.webp");
+    cfg.settings.look.image = Some(missing.clone());
+    let svc = services(
+        &dir,
+        Some(dir.path().join("desktop.json")),
+        cfg,
+        LoadOutcome::Missing,
+    );
+    let (mut window, _) = open_sized_page(cx, svc.clone(), isolated_sources(), 1220., 2700.);
+    render(&mut window);
+    click(&mut window, "settings-nav-appearance");
+    render(&mut window);
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(visible(&mut window, "look-image-error"));
+    assert!(visible(&mut window, "look-image-retry"));
+    assert_eq!(
+        svc.config_snapshot().settings.look.image.as_ref(),
+        Some(&missing)
+    );
+    click(&mut window, "look-image-clear");
+    render(&mut window);
+    assert!(svc.config_snapshot().settings.look.image.is_none());
+}
+
+#[gpui_kit::test]
+fn settings_account_separates_the_session_from_saved_credentials(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-session-account");
+    let (mut window, _) = open_page(
+        cx,
+        services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing),
+        isolated_sources(),
+    );
+    render(&mut window);
+    click(&mut window, "settings-nav-login");
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "settings-account-saved-value").as_deref(),
+        Some("本机未保存账号")
+    );
+    window.update(|w, _| {
+        let session = w.find("settings-account-session-row").bounds();
+        let saved = w.find("settings-account-storage-row").bounds();
+        assert!(session.bottom() <= saved.top());
+        assert!(session.contains(&w.find("settings-account-state-label").bounds().center()));
+        assert!(saved.contains(&w.find("settings-account-saved-value").bounds().center()));
+    });
+    click(&mut window, "settings-nav-advanced");
+    render(&mut window);
+    assert!(visible(&mut window, "migration-export"));
+    assert!(visible(&mut window, "migration-choose"));
+    assert!(visible(&mut window, "migration-preview"));
+}

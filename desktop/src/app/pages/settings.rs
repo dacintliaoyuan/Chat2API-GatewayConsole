@@ -7,10 +7,12 @@
 //! through the injected [`SettingsSources`], so the GPUI window tests never touch
 //! a live gateway or the real startup registry.
 
+mod appearance;
 mod capture;
 mod limits;
 mod migration;
 mod navigation;
+mod picture;
 mod retention;
 
 use navigation::Navigation;
@@ -41,7 +43,6 @@ use crate::app::components::{
     export_button, export_job, icon_button, info_button,
     page_header::PageHeader,
     refresh_button,
-    section_card::SectionCard,
 };
 use crate::app::notify;
 use crate::app::services::Services;
@@ -180,6 +181,8 @@ pub struct SettingsPage {
     services: Arc<Services>,
     sources: SettingsSources,
     navigation: Navigation,
+    appearance: appearance::Appearance,
+    picture: picture::Picture,
     retention: retention::Panel,
     limits: limits::Editor,
     migration: migration::Panel,
@@ -237,6 +240,8 @@ impl SettingsPage {
             services,
             sources,
             navigation: Navigation::new(cx),
+            appearance: Default::default(),
+            picture: Default::default(),
             retention: Default::default(),
             limits: Default::default(),
             migration: Default::default(),
@@ -319,6 +324,7 @@ impl SettingsPage {
             return;
         }
         self.started = true;
+        self.restore_picture(cx);
         self.observe_cleanup(cx);
         self.schedule_retention(cx);
         self.check_config(cx);
@@ -810,48 +816,6 @@ impl SettingsPage {
         cx.notify();
     }
 
-    fn set_theme(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
-        let mut config = self.services.config_snapshot();
-        let result = config::apply_theme(self.services.config_path.as_deref(), &mut config, mode);
-        self.services.store_config(&config);
-        theme::apply_theme_mode(mode, Some(window), cx);
-        if config.settings.accent == AccentMode::System {
-            theme::apply_accent_mode(config.settings.accent, Some(window), cx);
-        }
-        self.preference_status = Some(save_message("主题已切换", result));
-        cx.emit(SettingsEvent::AppearanceChanged);
-        cx.notify();
-    }
-
-    fn set_accent(&mut self, mode: AccentMode, window: &mut Window, cx: &mut Context<Self>) {
-        let mut config = self.services.config_snapshot();
-        let result = config::apply_accent(self.services.config_path.as_deref(), &mut config, mode);
-        self.services.store_config(&config);
-        theme::apply_accent_mode(mode, Some(window), cx);
-        self.preference_status = Some(save_message("强调色已切换", result));
-        cx.emit(SettingsEvent::AppearanceChanged);
-        cx.notify();
-    }
-
-    fn set_reduce_transparency(
-        &mut self,
-        reduce: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut config = self.services.config_snapshot();
-        let result = config::apply_reduce_transparency(
-            self.services.config_path.as_deref(),
-            &mut config,
-            reduce,
-        );
-        self.services.store_config(&config);
-        window.set_background_appearance(theme::window_background(reduce));
-        self.preference_status = Some(save_message("透明度设置已更新", result));
-        cx.emit(SettingsEvent::AppearanceChanged);
-        cx.notify();
-    }
-
     fn set_sidebar(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
         let mut config = self.services.config_snapshot();
         let result = config::apply_sidebar(self.services.config_path.as_deref(), &mut config, mode);
@@ -984,6 +948,7 @@ impl SettingsPage {
                 .default_value(export_dir)
         });
         self.init_migration(window, cx);
+        self.init_appearance(window, cx);
         self.port_input_state = Some(port);
         self.export_dir_input = Some(export_dir_input);
         self.subscriptions.push(port_subscription);
@@ -1011,39 +976,16 @@ impl SettingsPage {
         };
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
-        SectionCard::new("settings-account-card", "UM 账号")
-            .child(
-                v_flex()
-                    .id("settings-account-saved")
-                    .test_support()
-                    .gap_1()
-                    .when(matches!(self.saved, LoadOutcome::Loaded(_)), |row| {
-                        row.child(div().text_xs().text_color(muted).child("本机已保存"))
-                    })
-                    .child(
-                        div()
-                            .id("settings-account-saved-value")
-                            .test_support()
-                            .aria_label(saved.clone())
-                            .font_family(mono.clone())
-                            .text_sm()
-                            .child(saved),
-                    )
-                    .when_some(unavailable, |this, reason| {
-                        this.child(
-                            div()
-                                .id("settings-credential-unavailable")
-                                .test_support()
-                                .aria_label(format!("凭据不可用：{reason}"))
-                                .text_sm()
-                                .text_color(cx.theme().danger)
-                                .child(format!("凭据不可用：{reason}")),
-                        )
-                    }),
-            )
+        let session = h_flex()
+            .min_w_0()
+            .max_w_full()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
             .child(
                 h_flex()
                     .items_center()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         div()
@@ -1077,6 +1019,86 @@ impl SettingsPage {
                         )
                     }),
             )
+            .when(view.can_continue_login, |this| {
+                this.child(
+                    Button::new("settings-account-on-demand")
+                        .compact()
+                        .label("按需登录")
+                        .on_click(cx.listener(|this, _, _, cx| this.on_demand_login(cx))),
+                )
+            })
+            .when(view.manual_takeover, |this| {
+                this.child(
+                    Button::new("settings-account-manual")
+                        .compact()
+                        .label("人工接管")
+                        .on_click(cx.listener(|this, _, _, cx| this.manual_takeover(cx))),
+                )
+            });
+        let stored = h_flex()
+            .min_w_0()
+            .max_w_full()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
+            .child(
+                v_flex()
+                    .id("settings-account-saved")
+                    .min_w_0()
+                    .max_w_full()
+                    .test_support()
+                    .gap_1()
+                    .when(matches!(self.saved, LoadOutcome::Loaded(_)), |row| {
+                        row.child(div().text_xs().text_color(muted).child("本机已保存"))
+                    })
+                    .child(
+                        div()
+                            .id("settings-account-saved-value")
+                            .test_support()
+                            .aria_label(saved.clone())
+                            .when(matches!(self.saved, LoadOutcome::Loaded(_)), |val| {
+                                val.font_family(mono.clone())
+                            })
+                            .whitespace_normal()
+                            .text_sm()
+                            .child(saved),
+                    )
+                    .when_some(unavailable, |this, reason| {
+                        this.child(
+                            div()
+                                .id("settings-credential-unavailable")
+                                .test_support()
+                                .aria_label(format!("凭据不可用：{reason}"))
+                                .text_sm()
+                                .text_color(cx.theme().danger)
+                                .child(format!("凭据不可用：{reason}")),
+                        )
+                    }),
+            )
+            .when(view.can_clear, |this| {
+                this.child(
+                    Button::new("settings-account-clear")
+                        .compact()
+                        .label("清除")
+                        .on_click(cx.listener(|this, _, _, cx| this.begin_clear(cx))),
+                )
+            });
+        v_flex()
+            .id("settings-account-card")
+            .test_support()
+            .aria_label("UM 账号")
+            .w_full()
+            .min_w_0()
+            .gap(px(6.))
+            .child(setting_group_title("登录与恢复", cx))
+            .child(setting_row_card(
+                "settings-account-session-row",
+                IconName::Globe,
+                "当前会话",
+                "本机网关当前的 UM 登录状态",
+                session,
+                cx,
+            ))
             .when(!view.state_detail.is_empty(), |this| {
                 this.child(
                     div()
@@ -1087,39 +1109,19 @@ impl SettingsPage {
                         .child(view.state_detail.clone()),
                 )
             })
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .when(view.can_clear, |this| {
-                        this.child(
-                            Button::new("settings-account-clear")
-                                .compact()
-                                .label("清除")
-                                .on_click(cx.listener(|this, _, _, cx| this.begin_clear(cx))),
-                        )
-                    })
-                    .when(view.can_continue_login, |this| {
-                        this.child(
-                            Button::new("settings-account-on-demand")
-                                .compact()
-                                .label("按需登录")
-                                .on_click(cx.listener(|this, _, _, cx| this.on_demand_login(cx))),
-                        )
-                    })
-                    .when(view.manual_takeover, |this| {
-                        this.child(
-                            Button::new("settings-account-manual")
-                                .compact()
-                                .label("人工接管")
-                                .on_click(cx.listener(|this, _, _, cx| this.manual_takeover(cx))),
-                        )
-                    }),
-            )
+            .child(setting_row_card(
+                "settings-account-storage-row",
+                IconName::User,
+                "UM 账号",
+                "按需登录时使用本机保存的凭据",
+                stored,
+                cx,
+            ))
             .when(self.clear_confirm, |this| {
                 this.child(
                     h_flex()
                         .id("settings-account-clear-confirm")
+                        .flex_wrap()
                         .test_support()
                         .items_center()
                         .gap_2()
@@ -1405,8 +1407,6 @@ impl SettingsPage {
 
     fn appearance_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let config = self.services.config_snapshot();
-        let theme = config.theme;
-        let accent = config.settings.accent;
         let sidebar = config.settings.sidebar;
         let reduce = config.settings.reduce_transparency;
 
@@ -1416,7 +1416,59 @@ impl SettingsPage {
             .aria_label("外观")
             .w_full()
             .gap(px(6.))
-            .child(setting_group_title("外观", cx))
+            .child(self.color_settings(&config, cx))
+            .child(setting_row_card(
+                "settings-transparency-row",
+                IconName::Eye,
+                "降低透明",
+                "用纯色背景提高文字对比度。",
+                h_flex()
+                    .gap_1()
+                    .child(info_button(
+                        "settings-transparency-info",
+                        "降低透明说明",
+                        "暂时隐藏背景图片并停用半透明材质。之前的选择会保留。",
+                    ))
+                    .child(
+                        Switch::new("settings-reduce-transparency")
+                            .accessibility_label("降低透明")
+                            .checked(reduce)
+                            .on_change(cx.listener(|this, enabled, window, cx| {
+                                this.update_look("透明度已更新", window, cx, |cfg| {
+                                    cfg.settings.reduce_transparency = *enabled
+                                })
+                            })),
+                    ),
+                cx,
+            ))
+            .child(setting_group_title("布局与缩放", cx))
+            .child(choice_row(
+                "settings-sidebar",
+                IconName::PanelLeftClose,
+                "侧栏默认",
+                "窄窗口自动收起。",
+                [
+                    (
+                        "settings-sidebar-expanded",
+                        "展开",
+                        sidebar == SidebarMode::Expanded,
+                    ),
+                    (
+                        "settings-sidebar-icons",
+                        "仅图标",
+                        sidebar == SidebarMode::IconsOnly,
+                    ),
+                ],
+                cx,
+                |this, index, _, cx| {
+                    let mode = if index == 1 {
+                        SidebarMode::IconsOnly
+                    } else {
+                        SidebarMode::Expanded
+                    };
+                    this.set_sidebar(mode, cx);
+                },
+            ))
             .child(choice_row(
                 "settings-density",
                 IconName::Settings,
@@ -1463,106 +1515,9 @@ impl SettingsPage {
                     cx.notify();
                 },
             ))
-            .child(choice_row(
-                "settings-theme",
-                IconName::Moon,
-                "控制台主题",
-                "",
-                [
-                    (
-                        "settings-theme-system",
-                        "跟随系统",
-                        theme == ThemeMode::System,
-                    ),
-                    ("settings-theme-light", "浅色", theme == ThemeMode::Light),
-                    ("settings-theme-dark", "深色", theme == ThemeMode::Dark),
-                ],
-                cx,
-                |this, index, window, cx| {
-                    let mode = match index {
-                        1 => ThemeMode::Light,
-                        2 => ThemeMode::Dark,
-                        _ => ThemeMode::System,
-                    };
-                    this.set_theme(mode, window, cx);
-                },
-            ))
-            .child(choice_row(
-                "settings-accent",
-                IconName::Palette,
-                "强调色",
-                "",
-                [
-                    (
-                        "settings-accent-unified",
-                        "统一克制色",
-                        accent == AccentMode::Unified,
-                    ),
-                    (
-                        "settings-accent-system",
-                        "跟随 Windows",
-                        accent == AccentMode::System,
-                    ),
-                ],
-                cx,
-                |this, index, window, cx| {
-                    let mode = if index == 1 {
-                        AccentMode::System
-                    } else {
-                        AccentMode::Unified
-                    };
-                    this.set_accent(mode, window, cx);
-                },
-            ))
-            .child(setting_row_card(
-                "settings-transparency-row",
-                IconName::Eye,
-                "降低透明",
-                "用纯色背景提高文字对比度。",
-                h_flex()
-                    .gap_1()
-                    .child(info_button(
-                        "settings-transparency-info",
-                        "降低透明说明",
-                        "开启后关闭 Mica 云母材质，改用纯色背景。",
-                    ))
-                    .child(
-                        Switch::new("settings-reduce-transparency")
-                            .accessibility_label("降低透明")
-                            .checked(reduce)
-                            .on_change(cx.listener(|this, enabled, window, cx| {
-                                this.set_reduce_transparency(*enabled, window, cx)
-                            })),
-                    ),
-                cx,
-            ))
-            .child(choice_row(
-                "settings-sidebar",
-                IconName::PanelLeftClose,
-                "侧栏默认",
-                "窄窗口自动收起。",
-                [
-                    (
-                        "settings-sidebar-expanded",
-                        "展开",
-                        sidebar == SidebarMode::Expanded,
-                    ),
-                    (
-                        "settings-sidebar-icons",
-                        "仅图标",
-                        sidebar == SidebarMode::IconsOnly,
-                    ),
-                ],
-                cx,
-                |this, index, _, cx| {
-                    let mode = if index == 1 {
-                        SidebarMode::IconsOnly
-                    } else {
-                        SidebarMode::Expanded
-                    };
-                    this.set_sidebar(mode, cx);
-                },
-            ))
+            .child(setting_group_title("背景", cx))
+            .child(self.materials(&config, cx))
+            .child(self.picture_card(&config, cx))
     }
 
     fn paths_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1822,6 +1777,46 @@ fn setting_group_title(title: &'static str, cx: &App) -> impl IntoElement {
         .child(title)
 }
 
+fn setting_label(
+    icon: IconName,
+    title: &'static str,
+    subtitle: &'static str,
+    cx: &App,
+) -> impl IntoElement {
+    h_flex()
+        .flex_1()
+        .min_w(px(180.))
+        .max_w_full()
+        .items_center()
+        .gap_3()
+        .child(
+            Icon::from(icon)
+                .size(px(18.))
+                .text_color(cx.theme().muted_foreground)
+                .flex_shrink_0(),
+        )
+        .child(
+            v_flex()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .text_color(cx.theme().foreground)
+                        .child(title),
+                )
+                .when(!subtitle.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(subtitle),
+                    )
+                }),
+        )
+}
+
 fn setting_row_card(
     id: impl Into<gpui_kit::SharedString>,
     icon: IconName,
@@ -1843,43 +1838,10 @@ fn setting_row_card(
         .rounded_lg()
         .border_1()
         .border_color(cx.theme().border)
-        .bg(cx.theme().secondary)
+        .bg(theme::panel_surface(cx))
         .px_4()
         .py_3()
-        .child(
-            h_flex()
-                .flex_1()
-                .min_w(px(180.))
-                .max_w_full()
-                .items_center()
-                .gap_3()
-                .child(
-                    Icon::from(icon)
-                        .size(px(18.))
-                        .text_color(cx.theme().muted_foreground)
-                        .flex_shrink_0(),
-                )
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_medium()
-                                .text_color(cx.theme().foreground)
-                                .child(title),
-                        )
-                        .when(!subtitle.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(subtitle),
-                            )
-                        }),
-                ),
-        )
+        .child(setting_label(icon, title, subtitle, cx))
         .child(control)
 }
 

@@ -59,7 +59,7 @@ impl RenderOnce for SectionCard {
             .rounded_lg()
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
+            .bg(crate::app::theme::panel_surface(cx))
             .p(crate::app::theme::metric(cx, 12., 10.))
             .child(
                 h_flex()
