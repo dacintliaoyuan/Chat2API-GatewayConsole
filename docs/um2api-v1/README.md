@@ -17,6 +17,7 @@ UM2API 面向 UM 用户，提供 Windows 本机模型网关与桌面管理工具
 | 本机页面能否退役，发行包还有哪些缺口？ | [本机 Web 对等性](web-retirement.md) · [首次运行与退出](runtime-study.md) |
 | 接下来先保护什么行为，哪些改动需要分开验证？ | [阶段 3 实施候选](implementation-candidates.md) |
 | 怎样复测客户端取消和重试用量？ | [阶段 3 修复与验证](stage3.md) · [重试规则与边界](../invariants/retry.md) |
+| 账本读到哪里，分页和内存优化是否改变查询结果？ | [账本窗口与请求分页](stage4-ledger.md) |
 | 怎样证明改动有效，哪些结果能支持发布？ | [验收标准](acceptance.md) |
 | 上次停在哪里，恢复前要核对什么？ | [进度记录](progress.md) |
 | 哪些情况需要暂停，怎样保留恢复路径？ | [风险与未决事项](risks.md) |
