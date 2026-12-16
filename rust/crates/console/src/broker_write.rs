@@ -386,7 +386,7 @@ pub fn production_write_seams(config: &ConsoleConfig) -> std::sync::Arc<dyn Shar
 }
 
 /// Known-good model ids preferred over the first catalog entry.
-pub const PREFERRED_MODEL_IDS: &[&str] = &["Qwen3.5-397B-A17B", "DeepSeek-V4.1-Flash-1017"];
+pub const PREFERRED_MODEL_IDS: &[&str] = &["Qwen3.5-397B-A17B", "DeepSeek-V4.1-Flash-1214"];
 
 /// One structured probe failure; `None` is never flattened into a bare
 /// connection error, so the UI can tell timeout, DNS, HTTP and shape failures
