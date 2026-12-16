@@ -4,11 +4,12 @@ use std::path::Path;
 
 use chrono::DateTime;
 use serde_json::{json, Value};
+use um_desktop::tail::read_tail;
 use um_desktop::usage::{
     export_request_rows_with_cancel, export_requests_csv, export_requests_csv_with_cancel,
     export_usage_csv, keep_previous_on_failure, read_request_logs, read_requests, read_usage,
     request_detail, write_export_with_cancel, Coverage, ExportCancel, ExportError, Range,
-    RequestFilters, RequestNav, RequestReadOutcome, RequestSummary,
+    RequestFilters, RequestLogs, RequestLogsState, RequestNav, RequestReadOutcome, RequestSummary,
 };
 
 const REQUEST: &str = "f314e7d8c7526367baec95ac155b6406";
@@ -1271,9 +1272,724 @@ fn request_detail_shows_ledger_fields_and_only_sanitized_events_for_this_request
     assert!(without_id_detail.log_note.contains("没有可关联的请求 ID"));
 
     let unreadable = read_request_logs(&tmp.path().join("missing.log"), Some(REQUEST), now);
-    assert!(unreadable.message.contains("暂不可读"));
+    assert!(
+        unreadable.message.contains("尚未生成"),
+        "{}",
+        unreadable.message
+    );
     let unreadable_detail = request_detail(request, Some(&unreadable));
-    assert!(unreadable_detail.log_note.contains("暂不可读"));
+    assert!(
+        unreadable_detail.log_note.contains("尚未生成"),
+        "{}",
+        unreadable_detail.log_note
+    );
+
+    let directory = tmp.path().join("log-directory");
+    std::fs::create_dir(&directory).unwrap();
+    let directory_error = read_request_logs(&directory, Some(REQUEST), now);
+    assert!(
+        directory_error.message.contains("暂不可读"),
+        "{}",
+        directory_error.message
+    );
+}
+
+#[test]
+fn request_log_states_distinguish_missing_empty_no_match_invalid_id_and_read_errors() {
+    let tmp = common::TempDir::new("request-log-states");
+    let log = tmp.path().join("gateway.log");
+    let now = time("2026-11-20T19:00:00+08:00");
+
+    let missing = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(missing.state, RequestLogsState::Missing);
+    assert!(missing.message.contains("尚未生成"), "{}", missing.message);
+
+    std::fs::write(&log, "").unwrap();
+    let empty = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(empty.state, RequestLogsState::Empty);
+    assert!(
+        empty.message.contains("还没有完整记录"),
+        "{}",
+        empty.message
+    );
+    std::fs::write(
+        &log,
+        format!("{{\"request_id\":\"{REQUEST}\",\"event\":\"unfinished\""),
+    )
+    .unwrap();
+    let incomplete_only = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(incomplete_only.state, RequestLogsState::Empty);
+    assert!(
+        incomplete_only.message.contains("还没有完整记录"),
+        "{}",
+        incomplete_only.message
+    );
+    assert!(
+        !incomplete_only.message.contains("均无法解析"),
+        "{}",
+        incomplete_only.message
+    );
+
+    write_rows(
+        &log,
+        &[json!({
+            "time": "2026-11-20T00:01:00+08:00",
+            "request_id": OTHER_REQUEST,
+            "event": "other",
+        })],
+    );
+    let no_match = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(no_match.state, RequestLogsState::NoMatch);
+    assert!(
+        no_match.message.contains("没有匹配"),
+        "{}",
+        no_match.message
+    );
+
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    let unreadable = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(unreadable.state, RequestLogsState::Failed);
+    assert!(
+        unreadable.message.contains("不是文件"),
+        "{}",
+        unreadable.message
+    );
+
+    let invalid = read_request_logs(&log, Some("not-a-request-id"), now);
+    assert_eq!(invalid.state, RequestLogsState::InvalidRequestId);
+    assert!(invalid.message.contains("格式无效"), "{}", invalid.message);
+    assert!(invalid.lines.is_empty(), "{:?}", invalid.lines);
+}
+
+#[test]
+fn whitespace_only_complete_lines_are_empty_not_no_match() {
+    let tmp = common::TempDir::new("request-log-whitespace");
+    let log = tmp.path().join("gateway.log");
+    let now = time("2026-11-20T19:00:00+08:00");
+
+    for content in [
+        "\n",
+        "   \n",
+        "\n \n",
+        "{\"event\":\"unfinished\"",
+        " \n{\"request_id\":\"f314e7d8c7526367baec95ac155b6406\",\"event\":\"unfinished\"",
+    ] {
+        std::fs::write(&log, content).unwrap();
+        let logs = read_request_logs(&log, Some(REQUEST), now);
+        assert_eq!(
+            logs.state,
+            RequestLogsState::Empty,
+            "content {content:?}: {}",
+            logs.message
+        );
+        assert!(logs.lines.is_empty(), "{:?}", logs.lines);
+        assert!(
+            logs.message.contains("还没有完整记录"),
+            "content {content:?}: {}",
+            logs.message
+        );
+        let loading = logs.as_previous_loading();
+        let failed = loading.as_previous_after_failure("读取失败");
+        for state in [loading, failed.clone(), failed.as_previous_loading()] {
+            assert!(state.message.contains("没有完整记录"), "{}", state.message);
+            assert!(!state.message.contains("空文件"), "{}", state.message);
+            assert!(!state.message.contains("上次数据"), "{}", state.message);
+        }
+    }
+
+    write_rows(
+        &log,
+        &[json!({
+            "time": "2026-11-20T00:01:00+08:00",
+            "request_id": OTHER_REQUEST,
+            "event": "other",
+        })],
+    );
+    let no_match = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(no_match.state, RequestLogsState::NoMatch);
+}
+
+#[test]
+fn request_logs_keep_confirmed_matches_and_report_damaged_complete_lines() {
+    let tmp = common::TempDir::new("request-log-damage");
+    let log = tmp.path().join("gateway.log");
+    let now = time("2026-11-20T19:00:00+08:00");
+    let matching = format!(
+        "{}\n",
+        json!({
+            "time": "2026-11-20T00:01:00+08:00",
+            "request_id": REQUEST,
+            "event": "request_summary",
+            "protocol": "chat",
+            "final": "ok",
+            "tries": 1,
+        })
+    );
+    let bad_json = b"{\"request_id\":\"f314e7d8c7526367baec95ac155b6406\"\n";
+    let invalid_utf8 =
+        b"{\"request_id\":\"f314e7d8c7526367baec95ac155b6406\",\"event\":\"bad-\xff\"}\n";
+    let mut mixed = matching.as_bytes().to_vec();
+    mixed.extend_from_slice(bad_json);
+    mixed.extend_from_slice(invalid_utf8);
+    mixed.extend_from_slice(
+        format!("{{\"request_id\":\"{REQUEST}\",\"event\":\"unfinished\"").as_bytes(),
+    );
+    std::fs::write(&log, mixed).unwrap();
+
+    let partial = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(partial.state, RequestLogsState::Partial);
+    assert_eq!(partial.lines.len(), 1, "{:?}", partial.lines);
+    assert!(
+        partial.message.contains("2 条") && partial.message.contains("无法解析"),
+        "{}",
+        partial.message
+    );
+    assert!(
+        !partial.message.contains("未写完"),
+        "the unfinished trailing line is not damage: {}",
+        partial.message
+    );
+
+    write_rows(
+        &log,
+        &[json!({
+            "time": "2026-11-20T00:01:00+08:00",
+            "request_id": OTHER_REQUEST,
+            "event": "other",
+        })],
+    );
+    let mut readable_and_bad = std::fs::read(&log).unwrap();
+    readable_and_bad.extend_from_slice(bad_json);
+    std::fs::write(&log, readable_and_bad).unwrap();
+    let no_confirmed_match = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(no_confirmed_match.state, RequestLogsState::Partial);
+    assert!(
+        no_confirmed_match.lines.is_empty(),
+        "{:?}",
+        no_confirmed_match.lines
+    );
+    assert!(
+        no_confirmed_match.message.contains("可解析")
+            && no_confirmed_match.message.contains("没有匹配")
+            && no_confirmed_match.message.contains("无法解析"),
+        "{}",
+        no_confirmed_match.message
+    );
+    assert!(
+        !no_confirmed_match.message.contains("均无法解析"),
+        "one readable record does not mean all records are damaged: {}",
+        no_confirmed_match.message
+    );
+
+    std::fs::write(
+        &log,
+        [bad_json.as_slice(), invalid_utf8.as_slice()].concat(),
+    )
+    .unwrap();
+    let corrupt = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(corrupt.state, RequestLogsState::Corrupt);
+    assert!(corrupt.lines.is_empty(), "{:?}", corrupt.lines);
+    assert!(
+        corrupt.message.contains("均无法解析") || corrupt.message.contains("全部"),
+        "{}",
+        corrupt.message
+    );
+    assert!(
+        !corrupt.message.contains("没有匹配"),
+        "damaged records are not a confirmed no-match result: {}",
+        corrupt.message
+    );
+}
+
+#[test]
+fn request_log_labels_only_show_a_trusted_match_count() {
+    let tmp = common::TempDir::new("request-log-labels");
+    let ledger = tmp.path().join("usage.jsonl");
+    let log = tmp.path().join("gateway.log");
+    let now = time("2026-11-20T19:00:00+08:00");
+    write_rows(&ledger, &[row("2026-11-20T00:01:00+08:00", "ok", 8, 2)]);
+    let request = read_requests(&ledger, Range::Today, None, 0, "", None, now)
+        .rows
+        .remove(0);
+
+    let missing = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(
+        request_detail(&request, Some(&missing)).log_label,
+        "原始日志"
+    );
+
+    std::fs::create_dir(&log).unwrap();
+    let failed = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(
+        request_detail(&request, Some(&failed)).log_label,
+        "原始日志"
+    );
+    std::fs::remove_dir(&log).unwrap();
+
+    std::fs::write(&log, "").unwrap();
+    let empty = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(
+        request_detail(&request, Some(&empty)).log_label,
+        "原始日志（0 条）"
+    );
+
+    let matching = format!(
+        "{}\n",
+        json!({
+            "time": "2026-11-20T00:01:00+08:00",
+            "request_id": REQUEST,
+            "event": "match",
+        })
+    );
+    std::fs::write(&log, format!("{matching}{{bad JSON\n")).unwrap();
+    let partial = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(
+        request_detail(&request, Some(&partial)).log_label,
+        "原始日志（1 条可确认）"
+    );
+
+    std::fs::write(&log, "{bad JSON\n").unwrap();
+    let corrupt = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(
+        request_detail(&request, Some(&corrupt)).log_label,
+        "原始日志"
+    );
+
+    let no_id = read_request_logs(&log, None, now);
+    assert_eq!(request_detail(&request, Some(&no_id)).log_label, "原始日志");
+}
+
+#[test]
+fn previous_log_data_keeps_partial_damage_across_loading_and_repeated_failures() {
+    let tmp = common::TempDir::new("request-log-previous");
+    let ledger = tmp.path().join("usage.jsonl");
+    let log = tmp.path().join("gateway.log");
+    let now = time("2026-11-20T19:00:00+08:00");
+    write_rows(&ledger, &[row("2026-11-20T00:01:00+08:00", "ok", 8, 2)]);
+    let request = read_requests(&ledger, Range::Today, None, 0, "", None, now)
+        .rows
+        .remove(0);
+    let matching = format!(
+        "{}\n",
+        json!({
+            "time": "2026-11-20T00:01:00+08:00",
+            "request_id": REQUEST,
+            "event": "first-event",
+        })
+    );
+    std::fs::write(&log, format!("{matching}{{bad JSON\n")).unwrap();
+    let partial = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(partial.state, RequestLogsState::Partial);
+
+    let loading = partial.as_previous_loading();
+    assert_eq!(loading.lines, partial.lines);
+    assert!(
+        loading.message.contains("正在重新读取") && loading.message.contains("上次数据"),
+        "{}",
+        loading.message
+    );
+    assert_eq!(
+        loading.message.matches("部分损坏").count(),
+        1,
+        "{}",
+        loading.message
+    );
+    assert_eq!(
+        request_detail(&request, Some(&loading)).log_label,
+        "原始日志（1 条，上次数据）"
+    );
+
+    let failed = loading.as_previous_after_failure("本实例运行日志暂不可读，日志路径不是文件。");
+    assert_eq!(failed.state, RequestLogsState::Failed);
+    assert_eq!(failed.lines, partial.lines);
+    assert_eq!(
+        failed.message.matches("本次重新读取失败").count(),
+        1,
+        "{}",
+        failed.message
+    );
+    assert_eq!(
+        failed.message.matches("上次数据").count(),
+        1,
+        "{}",
+        failed.message
+    );
+    assert_eq!(
+        failed.message.matches("部分损坏").count(),
+        1,
+        "{}",
+        failed.message
+    );
+    assert_eq!(
+        failed.message.matches("1 条完整记录").count(),
+        1,
+        "{}",
+        failed.message
+    );
+
+    let repeated = failed
+        .as_previous_loading()
+        .as_previous_after_failure("本实例运行日志暂不可读，日志路径不是文件。");
+    assert_eq!(repeated.state, RequestLogsState::Failed);
+    assert_eq!(repeated.lines, partial.lines);
+    assert_eq!(
+        repeated.message.matches("本次重新读取失败").count(),
+        1,
+        "{}",
+        repeated.message
+    );
+    assert_eq!(
+        repeated.message.matches("上次数据").count(),
+        1,
+        "{}",
+        repeated.message
+    );
+    assert_eq!(
+        repeated.message.matches("部分损坏").count(),
+        1,
+        "{}",
+        repeated.message
+    );
+    assert_eq!(
+        repeated.message.matches("1 条完整记录").count(),
+        1,
+        "{}",
+        repeated.message
+    );
+
+    std::fs::write(&log, matching).unwrap();
+    let ready = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(ready.state, RequestLogsState::Ready);
+    let failed_after_ready = ready
+        .as_previous_loading()
+        .as_previous_after_failure("本实例运行日志暂不可读，日志路径不是文件。");
+    assert_eq!(failed_after_ready.lines, ready.lines);
+    assert!(failed_after_ready.message.contains("上次数据"));
+    assert!(!failed_after_ready.message.contains("部分损坏"));
+}
+
+#[test]
+fn previous_zero_row_log_results_keep_their_outcome_without_claiming_rows() {
+    let tmp = common::TempDir::new("request-log-previous-zero");
+    let ledger = tmp.path().join("usage.jsonl");
+    let log = tmp.path().join("gateway.log");
+    let now = time("2026-11-20T19:00:00+08:00");
+    write_rows(&ledger, &[row("2026-11-20T00:01:00+08:00", "ok", 8, 2)]);
+    let request = read_requests(&ledger, Range::Today, None, 0, "", None, now)
+        .rows
+        .remove(0);
+    let failure = "本实例运行日志暂不可读，日志路径不是文件。";
+
+    std::fs::write(&log, "").unwrap();
+    let empty = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(empty.state, RequestLogsState::Empty);
+    assert!(empty.lines.is_empty());
+
+    std::fs::remove_file(&log).unwrap();
+    write_rows(
+        &log,
+        &[json!({
+            "time": "2026-11-20T00:01:00+08:00",
+            "request_id": OTHER_REQUEST,
+            "event": "other",
+        })],
+    );
+    let no_match = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(no_match.state, RequestLogsState::NoMatch);
+    assert!(no_match.lines.is_empty());
+
+    let mut partial_bytes = std::fs::read(&log).unwrap();
+    partial_bytes.extend_from_slice(b"{\"broken\":\n");
+    std::fs::write(&log, partial_bytes).unwrap();
+    let partial_zero = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(partial_zero.state, RequestLogsState::Partial);
+    assert!(partial_zero.lines.is_empty());
+
+    std::fs::write(&log, "{\"broken\":\n").unwrap();
+    let corrupt = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(corrupt.state, RequestLogsState::Corrupt);
+    assert!(corrupt.lines.is_empty());
+
+    std::fs::remove_file(&log).unwrap();
+    let missing = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(missing.state, RequestLogsState::Missing);
+    assert!(missing.lines.is_empty());
+
+    std::fs::create_dir(&log).unwrap();
+    let failed = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(failed.state, RequestLogsState::Failed);
+    assert!(failed.lines.is_empty());
+
+    let check_zero_row_retry = |logs: &RequestLogs, expected: &[&str], label: &str| {
+        let loading = logs.as_previous_loading();
+        assert!(loading.lines.is_empty());
+        assert!(
+            loading.message.contains("正在重新读取"),
+            "{}",
+            loading.message
+        );
+        assert!(
+            loading.message.contains("没有可显示的旧行"),
+            "{}",
+            loading.message
+        );
+        assert!(
+            !loading.message.contains("上次数据") && !loading.message.contains("仍显示"),
+            "{}",
+            loading.message
+        );
+        for &needle in expected {
+            assert!(
+                loading.message.contains(needle),
+                "missing {needle:?}: {}",
+                loading.message
+            );
+        }
+        assert_eq!(request_detail(&request, Some(&loading)).log_label, label);
+        assert_eq!(
+            loading.message.matches("部分损坏").count(),
+            usize::from(expected.contains(&"部分损坏")),
+            "{}",
+            loading.message
+        );
+
+        let failed = loading.as_previous_after_failure(failure);
+        assert_eq!(failed.state, RequestLogsState::Failed);
+        assert!(failed.lines.is_empty());
+        assert!(
+            failed.message.contains("本次重新读取失败"),
+            "{}",
+            failed.message
+        );
+        assert!(failed.message.contains(failure), "{}", failed.message);
+        assert!(
+            failed.message.contains("没有可显示的旧行"),
+            "{}",
+            failed.message
+        );
+        assert!(
+            !failed.message.contains("上次数据") && !failed.message.contains("仍显示"),
+            "{}",
+            failed.message
+        );
+        for &needle in expected {
+            assert!(
+                failed.message.contains(needle),
+                "missing {needle:?}: {}",
+                failed.message
+            );
+        }
+        assert_eq!(
+            failed.message.matches("部分损坏").count(),
+            usize::from(expected.contains(&"部分损坏")),
+            "{}",
+            failed.message
+        );
+
+        let repeated = failed
+            .as_previous_loading()
+            .as_previous_after_failure(failure);
+        assert_eq!(repeated.state, RequestLogsState::Failed);
+        assert_eq!(
+            repeated.message.matches("本次重新读取失败").count(),
+            1,
+            "{}",
+            repeated.message
+        );
+        assert_eq!(
+            repeated.message.matches("没有可显示的旧行").count(),
+            1,
+            "{}",
+            repeated.message
+        );
+        assert_eq!(
+            repeated.message.matches("部分损坏").count(),
+            usize::from(expected.contains(&"部分损坏")),
+            "{}",
+            repeated.message
+        );
+        for &needle in expected {
+            assert!(
+                repeated.message.contains(needle),
+                "missing {needle:?}: {}",
+                repeated.message
+            );
+        }
+        assert!(
+            !repeated.message.contains("上次数据") && !repeated.message.contains("仍显示"),
+            "{}",
+            repeated.message
+        );
+    };
+
+    check_zero_row_retry(&empty, &["空文件"], "原始日志（0 条）");
+    check_zero_row_retry(&no_match, &["没有匹配"], "原始日志（0 条）");
+    check_zero_row_retry(
+        &partial_zero,
+        &["没有可确认的匹配", "部分损坏", "1 条完整记录"],
+        "原始日志（0 条可确认）",
+    );
+    check_zero_row_retry(&corrupt, &["全部损坏", "1 条完整记录"], "原始日志");
+
+    let missing_loading = missing.as_previous_loading();
+    assert!(
+        missing_loading.message.contains("正在重新读取")
+            && missing_loading.message.contains("尚未生成")
+            && missing_loading.message.contains("没有可显示的旧行"),
+        "{}",
+        missing_loading.message
+    );
+    assert!(
+        !missing_loading.message.contains("上次数据")
+            && !missing_loading.message.contains("仍显示"),
+        "{}",
+        missing_loading.message
+    );
+    let failed_after_missing = missing_loading.as_previous_after_failure(failure);
+    assert!(
+        failed_after_missing.message.contains("本次重新读取失败")
+            && failed_after_missing.message.contains(failure)
+            && failed_after_missing.message.contains("没有可显示的旧行"),
+        "{}",
+        failed_after_missing.message
+    );
+    assert!(
+        !failed_after_missing.message.contains("上次数据")
+            && !failed_after_missing.message.contains("仍显示"),
+        "{}",
+        failed_after_missing.message
+    );
+
+    let failed_loading = failed.as_previous_loading();
+    assert!(
+        failed_loading.message.contains("正在重新读取")
+            && failed_loading.message.contains("没有可显示的旧行"),
+        "{}",
+        failed_loading.message
+    );
+    assert!(
+        !failed_loading.message.contains("上次数据") && !failed_loading.message.contains("仍显示"),
+        "{}",
+        failed_loading.message
+    );
+    let failed_again = failed_loading.as_previous_after_failure(failure);
+    assert_eq!(failed_again.state, RequestLogsState::Failed);
+    assert_eq!(
+        failed_again.message.matches("本次重新读取失败").count(),
+        1,
+        "{}",
+        failed_again.message
+    );
+    assert_eq!(
+        failed_again.message.matches(failure).count(),
+        1,
+        "{}",
+        failed_again.message
+    );
+    assert!(
+        failed_again.message.contains("没有可显示的旧行")
+            && !failed_again.message.contains("上次数据")
+            && !failed_again.message.contains("仍显示"),
+        "{}",
+        failed_again.message
+    );
+}
+
+#[test]
+fn request_logs_explain_the_bounded_window_and_apply_line_and_match_limits() {
+    let tmp = common::TempDir::new("request-log-limits");
+    let log = tmp.path().join("gateway.log");
+    let now = time("2026-11-20T19:00:00+08:00");
+
+    let matches = (0..21)
+        .map(|index| {
+            json!({
+                "time": "2026-11-20T00:01:00+08:00",
+                "request_id": REQUEST,
+                "event": format!("match-{index}"),
+            })
+        })
+        .collect::<Vec<_>>();
+    write_rows(&log, &matches);
+    let limited_matches = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(limited_matches.lines.len(), 20);
+    assert!(
+        limited_matches.message.contains("20"),
+        "{}",
+        limited_matches.message
+    );
+
+    let mut line_limited = vec![json!({
+        "time": "2026-11-20T00:01:00+08:00",
+        "request_id": REQUEST,
+        "event": "oldest-match",
+    })];
+    line_limited.extend((0..400).map(|index| {
+        json!({
+            "time": "2026-11-20T00:01:00+08:00",
+            "request_id": OTHER_REQUEST,
+            "event": format!("later-{index}"),
+        })
+    }));
+    write_rows(&log, &line_limited);
+    let lines_limited = read_request_logs(&log, Some(REQUEST), now);
+    assert!(lines_limited.lines.is_empty(), "{:?}", lines_limited.lines);
+    assert!(
+        lines_limited.message.contains("400"),
+        "{}",
+        lines_limited.message
+    );
+
+    let target = json!({
+        "time": "2026-11-20T00:01:00+08:00",
+        "request_id": REQUEST,
+        "event": "behind-blank-lines",
+    });
+    std::fs::write(&log, format!("{target}\n{}\n", "\n".repeat(400))).unwrap();
+    let blanks_use_the_line_window = read_request_logs(&log, Some(REQUEST), now);
+    assert!(
+        blanks_use_the_line_window.lines.is_empty(),
+        "{:?}",
+        blanks_use_the_line_window.lines
+    );
+    assert!(
+        blanks_use_the_line_window.message.contains("400"),
+        "{}",
+        blanks_use_the_line_window.message
+    );
+
+    let target = format!(
+        "{}\n",
+        json!({
+            "time": "2026-11-20T00:01:00+08:00",
+            "request_id": REQUEST,
+            "event": "too-old",
+        })
+    );
+    let oversized = json!({
+        "time": "2026-11-20T00:02:00+08:00",
+        "request_id": OTHER_REQUEST,
+        "event": "padding",
+        "padding": "x".repeat(270 * 1024),
+    });
+    std::fs::write(&log, format!("{target}{oversized}\n")).unwrap();
+    let bytes_limited = read_request_logs(&log, Some(REQUEST), now);
+    assert!(bytes_limited.lines.is_empty(), "{:?}", bytes_limited.lines);
+    assert!(
+        bytes_limited.message.contains("256 KiB"),
+        "{}",
+        bytes_limited.message
+    );
+}
+
+#[test]
+fn tail_window_keeps_the_first_complete_line_when_the_limit_starts_at_its_boundary() {
+    let tmp = common::TempDir::new("tail-line-boundary");
+    let log = tmp.path().join("gateway.log");
+    std::fs::write(&log, b"older\nfirst\n123456789\n").unwrap();
+    let tail = read_tail(&log, 16).expect("read the bounded tail");
+    assert_eq!(tail, "first\n123456789\n");
 }
 
 #[test]

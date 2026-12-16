@@ -332,7 +332,7 @@ fn retry_steps_expand_with_each_retry_and_logs_keep_only_this_request() {
     );
     assert_eq!(detail.log_label, "原始日志（2 条）");
     assert!(
-        detail.log_note.contains("仅列出近期运行日志"),
+        detail.log_note.contains("最近 256 KiB") && detail.log_note.contains("最新 20 条"),
         "{}",
         detail.log_note
     );

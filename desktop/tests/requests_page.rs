@@ -324,6 +324,18 @@ fn reopening_details_drops_late_logs_for_an_earlier_request(cx: &mut TestAppCont
     click(&mut window, "requests-row-0");
     click(&mut window, "requests-drawer-close");
     click(&mut window, "requests-row-1");
+    window.update(|window, cx| {
+        assert_eq!(
+            window.find("requests-detail-logs-reload").label(),
+            Some("读取中…")
+        );
+        assert_eq!(
+            window.find("requests-detail-logs-reload").disabled(),
+            Some(true)
+        );
+        assert!(page.read(cx).detail_logs_loading());
+        assert!(page.read(cx).detail_log_text().is_none());
+    });
     window.cx.run_until_parked();
     window.update(|window, cx| window.render_frame(cx));
 
@@ -347,6 +359,7 @@ fn reopening_details_drops_late_logs_for_an_earlier_request(cx: &mut TestAppCont
             !logs.contains("alpha-event"),
             "an earlier request's late logs reached the drawer: {logs}"
         );
+        assert!(!page.read(cx).detail_logs_loading());
     });
 
     click(&mut window, "requests-drawer-close");
@@ -355,6 +368,543 @@ fn reopening_details_drops_late_logs_for_an_earlier_request(cx: &mut TestAppCont
             .try_find("requests-drawer")
             .map_or(true, |drawer| !drawer.visible()));
         assert_eq!(page.read(cx).filters().range, Range::Today);
+    });
+}
+
+#[gpui_kit::test]
+fn a_missing_log_can_be_read_again_in_the_same_detail(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-page-reread-missing-log");
+    let services = services(&dir);
+    let sources = sources(&dir);
+    let ledger = sources.ledger.clone();
+    let log = sources.history_log.clone();
+    let now = noon_ms();
+    write_rows(
+        &ledger,
+        &[ledger_row(
+            &beijing(now, 1),
+            "fixture-model",
+            "ok",
+            REQUEST_A,
+        )],
+    );
+    let (mut window, page, _) = open_page(cx, services, sources);
+    refresh(&mut window, &page);
+
+    click(&mut window, "requests-row-0");
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, _cx| {
+        assert!(
+            window.find("requests-drawer-logs").visible(),
+            "the detail keeps its log section visible"
+        );
+        assert!(
+            window.try_find("request-related-logs").is_some(),
+            "a valid request keeps the log jump"
+        );
+        assert!(
+            window.try_find("requests-detail-logs-reload").is_some(),
+            "a missing log offers an in-place reread"
+        );
+    });
+
+    write_log(
+        &log,
+        &[log_row(&beijing(now, 1), REQUEST_A, "recovered-event")],
+    );
+    click(&mut window, "requests-detail-logs-reload");
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|_window, cx| {
+        let logs = page
+            .read(cx)
+            .detail_log_text()
+            .expect("the same detail read the newly generated log");
+        assert!(logs.contains("recovered-event"), "{logs}");
+    });
+}
+
+#[gpui_kit::test]
+fn request_details_without_an_id_do_not_offer_a_reread(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-page-unlinkable-log");
+    let services = services(&dir);
+    let sources = sources(&dir);
+    let ledger = sources.ledger.clone();
+    let now = noon_ms();
+    let mut missing_id = ledger_row(&beijing(now, 1), "fixture-model", "ok", REQUEST_A);
+    missing_id["request_id"] = Value::Null;
+    missing_id["requestId"] = Value::Null;
+    write_rows(&ledger, &[missing_id]);
+    let (mut window, page, _) = open_page(cx, services, sources);
+    refresh(&mut window, &page);
+
+    click(&mut window, "requests-row-0");
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, cx| {
+        let message = window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(
+            message.contains("没有可关联"),
+            "request id {:?}, message {message:?}",
+            page.read(cx).detail_request_id()
+        );
+        assert!(window.try_find("request-related-logs").is_none());
+        assert!(window.try_find("requests-detail-logs-reload").is_none());
+        assert!(!page.read(cx).detail_logs_loading());
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert!(diagnostic.contains(&message), "{diagnostic}");
+    });
+}
+
+#[gpui_kit::test]
+fn malformed_request_ids_do_not_offer_or_start_linked_logs(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-page-invalid-log-id");
+    let services = services(&dir);
+    let mut sources = sources(&dir);
+    let now = noon_ms();
+    write_rows(
+        &sources.ledger,
+        &[ledger_row(
+            &beijing(now, 1),
+            "fixture-model",
+            "ok",
+            REQUEST_A,
+        )],
+    );
+    let mut nav = RequestNav::default();
+    let read = nav.query(
+        um_desktop::usage::RequestFilters {
+            source: Default::default(),
+            range: Range::Today,
+            model: String::new(),
+            result: 0,
+            keyword: String::new(),
+        },
+        now,
+    );
+    let mut page = read.load(&sources.ledger);
+    page.rows[0].request_id = Some("not-a-request-id".into());
+    assert!(nav.finish(&read, page).is_some());
+    sources.nav = nav;
+
+    let (mut window, page, _) = open_page(cx, services, sources);
+    render(&mut window);
+    click(&mut window, "requests-row-0");
+    window.cx.run_until_parked();
+    render(&mut window);
+    window.update(|window, cx| {
+        let message = window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(message.contains("格式无效"), "{message}");
+        assert_eq!(page.read(cx).detail_log_message(), Some(message.as_str()));
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert!(diagnostic.contains(&message), "{diagnostic}");
+        assert!(!diagnostic.contains("正在读取"), "{diagnostic}");
+        assert!(window.try_find("request-related-logs").is_none());
+        assert!(window.try_find("requests-detail-logs-reload").is_none());
+        assert!(!page.read(cx).detail_logs_loading());
+    });
+}
+
+#[gpui_kit::test]
+fn reopening_the_same_request_starts_a_fresh_log_read(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-page-same-request-reread");
+    let services = services(&dir);
+    let sources = sources(&dir);
+    let ledger = sources.ledger.clone();
+    let log = sources.history_log.clone();
+    let now = noon_ms();
+    write_rows(
+        &ledger,
+        &[ledger_row(
+            &beijing(now, 1),
+            "fixture-model",
+            "ok",
+            REQUEST_A,
+        )],
+    );
+    write_log(&log, &[log_row(&beijing(now, 1), REQUEST_A, "first-event")]);
+    let (mut window, page, _) = open_page(cx, services, sources);
+    refresh(&mut window, &page);
+    click(&mut window, "requests-row-0");
+    window.cx.run_until_parked();
+    render(&mut window);
+    window.update(|_, cx| {
+        assert!(page
+            .read(cx)
+            .detail_log_text()
+            .unwrap()
+            .contains("first-event"));
+    });
+
+    click(&mut window, "requests-drawer-close");
+    write_log(
+        &log,
+        &[log_row(&beijing(now, 1), REQUEST_A, "second-event")],
+    );
+    click(&mut window, "requests-row-0");
+    window.update(|window, cx| {
+        assert_eq!(
+            window.find("requests-detail-logs-reload").label(),
+            Some("读取中…")
+        );
+        assert_eq!(
+            window.find("requests-detail-logs-reload").disabled(),
+            Some(true)
+        );
+        assert!(page.read(cx).detail_logs_loading());
+        assert!(page.read(cx).detail_log_text().is_none());
+        assert!(page.read(cx).detail_log_message().is_none());
+    });
+    window.cx.run_until_parked();
+    render(&mut window);
+    window.update(|window, cx| {
+        assert!(!page.read(cx).detail_logs_loading());
+        let logs = page.read(cx).detail_log_text().unwrap();
+        assert!(logs.contains("second-event"), "{logs}");
+        assert!(!logs.contains("first-event"), "{logs}");
+        let message = window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(message.contains("读取到 1 条匹配记录"), "{message}");
+        assert_eq!(page.read(cx).detail_log_message(), Some(message.as_str()));
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert!(diagnostic.contains(&message), "{diagnostic}");
+        assert!(diagnostic.contains("second-event"), "{diagnostic}");
+        assert!(!diagnostic.contains("first-event"), "{diagnostic}");
+    });
+}
+
+#[gpui_kit::test]
+fn reread_keeps_previous_rows_marked_stale_and_recovers_after_failure(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-page-reread-failure");
+    let services = services(&dir);
+    let sources = sources(&dir);
+    let ledger = sources.ledger.clone();
+    let log = sources.history_log.clone();
+    let now = noon_ms();
+    write_rows(
+        &ledger,
+        &[ledger_row(
+            &beijing(now, 1),
+            "fixture-model",
+            "ok",
+            REQUEST_A,
+        )],
+    );
+    std::fs::write(
+        &log,
+        format!(
+            "{}\n{{\"broken\":\n",
+            log_row(&beijing(now, 1), REQUEST_A, "first-event")
+        ),
+    )
+    .unwrap();
+    let (mut window, page, _) = open_page(cx, services, sources);
+    refresh(&mut window, &page);
+    click(&mut window, "requests-row-0");
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, cx| {
+        assert!(window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .contains("读取到 1 条可确认的匹配记录"));
+        assert!(window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .contains("1 条完整记录无法解析"));
+        assert!(page
+            .read(cx)
+            .detail_log_text()
+            .unwrap()
+            .contains("first-event"));
+        assert!(page
+            .read(cx)
+            .detail_diagnostic_text(cx)
+            .unwrap()
+            .contains("first-event"));
+    });
+    let rows_before = window.update(|_, cx| page.read(cx).rows().to_vec());
+
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    click(&mut window, "requests-detail-logs-reload");
+    window.update(|window, cx| {
+        assert_eq!(
+            window.find("requests-detail-logs-reload").label(),
+            Some("读取中…")
+        );
+        assert_eq!(
+            window.find("requests-detail-logs-reload").disabled(),
+            Some(true)
+        );
+        let logs = page
+            .read(cx)
+            .detail_log_text()
+            .expect("the previous rows stay visible");
+        assert!(logs.contains("first-event"), "{logs}");
+        assert!(page
+            .read(cx)
+            .detail_log_message()
+            .unwrap()
+            .contains("上次数据"));
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert!(diagnostic.contains("正在重新读取"), "{diagnostic}");
+        assert!(diagnostic.contains("first-event"), "{diagnostic}");
+        assert_eq!(page.read(cx).rows(), rows_before.as_slice());
+        assert!(page.read(cx).detail_logs_loading());
+    });
+
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, cx| {
+        assert!(window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .contains("上次数据"));
+        assert!(page
+            .read(cx)
+            .detail_log_message()
+            .unwrap()
+            .contains("本次重新读取失败"));
+        assert!(page
+            .read(cx)
+            .detail_log_message()
+            .unwrap()
+            .contains("不是文件"));
+        assert!(page
+            .read(cx)
+            .detail_log_message()
+            .unwrap()
+            .contains("上次数据"));
+        assert!(page
+            .read(cx)
+            .detail_log_message()
+            .unwrap()
+            .contains("部分损坏"));
+        let message = page.read(cx).detail_log_message().unwrap().to_owned();
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert!(diagnostic.contains(&message), "{diagnostic}");
+        assert!(diagnostic.contains("本次重新读取失败"), "{diagnostic}");
+        assert!(diagnostic.contains("部分损坏"), "{diagnostic}");
+        assert!(diagnostic.contains("first-event"), "{diagnostic}");
+        assert!(
+            !diagnostic.contains(&dir.path().display().to_string()),
+            "the diagnostic copy must not include the instance path: {diagnostic}"
+        );
+        assert_eq!(page.read(cx).rows(), rows_before.as_slice());
+    });
+
+    // A second failure must preserve the original Partial state from the last
+    // successful read instead of treating its own Failed state as the last data.
+    click(&mut window, "requests-detail-logs-reload");
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, cx| {
+        let message = window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert_eq!(message.matches("本次重新读取失败").count(), 1, "{message}");
+        assert_eq!(message.matches("上次数据").count(), 1, "{message}");
+        assert_eq!(message.matches("部分损坏").count(), 1, "{message}");
+        assert_eq!(message.matches("1 条完整记录").count(), 1, "{message}");
+        assert_eq!(page.read(cx).detail_log_message(), Some(message.as_str()));
+
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert_eq!(
+            diagnostic.matches("本次重新读取失败").count(),
+            1,
+            "{diagnostic}"
+        );
+        assert_eq!(diagnostic.matches("上次数据").count(), 1, "{diagnostic}");
+        assert_eq!(diagnostic.matches("部分损坏").count(), 1, "{diagnostic}");
+        assert_eq!(
+            diagnostic.matches("1 条完整记录").count(),
+            1,
+            "{diagnostic}"
+        );
+        assert!(diagnostic.contains("first-event"), "{diagnostic}");
+        assert!(
+            !diagnostic.contains(&dir.path().display().to_string()),
+            "the diagnostic copy must not include the instance path: {diagnostic}"
+        );
+        assert_eq!(page.read(cx).rows(), rows_before.as_slice());
+    });
+
+    std::fs::remove_dir(&log).unwrap();
+    write_log(
+        &log,
+        &[log_row(&beijing(now, 1), REQUEST_A, "second-event")],
+    );
+    click(&mut window, "requests-detail-logs-reload");
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, cx| {
+        assert!(window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .contains("读取到 1 条匹配记录"));
+        let logs = page.read(cx).detail_log_text().unwrap();
+        assert!(logs.contains("second-event"), "{logs}");
+        assert!(!logs.contains("first-event"), "{logs}");
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert!(diagnostic.contains("second-event"), "{diagnostic}");
+        assert!(!diagnostic.contains("first-event"), "{diagnostic}");
+        assert!(!diagnostic.contains("上次数据"), "{diagnostic}");
+        assert!(!diagnostic.contains("部分损坏"), "{diagnostic}");
+        let message = window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(!message.contains("上次数据"), "{message}");
+        assert!(!message.contains("部分损坏"), "{message}");
+        assert!(diagnostic.contains(&message), "{diagnostic}");
+        assert_eq!(
+            window.find("requests-drawer-logs-label").label(),
+            Some("原始日志（1 条）")
+        );
+        assert_eq!(page.read(cx).rows(), rows_before.as_slice());
+    });
+}
+
+#[gpui_kit::test]
+fn rereading_empty_logs_keeps_the_empty_outcome_without_claiming_old_rows(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-page-reread-empty-log");
+    let services = services(&dir);
+    let sources = sources(&dir);
+    let ledger = sources.ledger.clone();
+    let log = sources.history_log.clone();
+    let now = noon_ms();
+    write_rows(
+        &ledger,
+        &[ledger_row(
+            &beijing(now, 1),
+            "fixture-model",
+            "ok",
+            REQUEST_A,
+        )],
+    );
+    std::fs::write(&log, "").unwrap();
+    let (mut window, page, _) = open_page(cx, services, sources);
+    refresh(&mut window, &page);
+    click(&mut window, "requests-row-0");
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, cx| {
+        let message = window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(message.contains("还没有完整记录"), "{message}");
+        assert_eq!(
+            window.find("requests-drawer-logs-label").label(),
+            Some("原始日志（0 条）")
+        );
+        assert_eq!(page.read(cx).detail_log_text().as_deref(), Some(""));
+    });
+
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    click(&mut window, "requests-detail-logs-reload");
+    window.update(|window, cx| {
+        assert_eq!(
+            window.find("requests-detail-logs-reload").label(),
+            Some("读取中…")
+        );
+        assert!(page.read(cx).detail_logs_loading());
+        let message = page.read(cx).detail_log_message().unwrap().to_owned();
+        assert!(message.contains("正在重新读取"), "{message}");
+        assert!(message.contains("空文件"), "{message}");
+        assert!(message.contains("没有可显示的旧行"), "{message}");
+        assert!(
+            !message.contains("上次数据") && !message.contains("仍显示"),
+            "{message}"
+        );
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert!(diagnostic.contains(&message), "{diagnostic}");
+        assert!(!diagnostic.contains("上次数据"), "{diagnostic}");
+    });
+
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, cx| {
+        let message = page.read(cx).detail_log_message().unwrap().to_owned();
+        assert!(message.contains("本次重新读取失败"), "{message}");
+        assert!(message.contains("不是文件"), "{message}");
+        assert!(message.contains("空文件"), "{message}");
+        assert!(message.contains("没有可显示的旧行"), "{message}");
+        assert!(
+            !message.contains("上次数据") && !message.contains("仍显示"),
+            "{message}"
+        );
+        assert_eq!(
+            window.find("requests-drawer-logs-label").label(),
+            Some("原始日志")
+        );
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert!(diagnostic.contains(&message), "{diagnostic}");
+        assert!(!diagnostic.contains("上次数据"), "{diagnostic}");
+        assert!(
+            !diagnostic.contains(&dir.path().display().to_string()),
+            "the diagnostic copy must not include the instance path: {diagnostic}"
+        );
+    });
+
+    click(&mut window, "requests-detail-logs-reload");
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|_, cx| {
+        let message = page.read(cx).detail_log_message().unwrap().to_owned();
+        assert_eq!(message.matches("本次重新读取失败").count(), 1, "{message}");
+        assert_eq!(message.matches("不是文件").count(), 1, "{message}");
+        assert_eq!(message.matches("空文件").count(), 1, "{message}");
+        assert_eq!(message.matches("没有可显示的旧行").count(), 1, "{message}");
+        assert!(!message.contains("上次数据"), "{message}");
+    });
+
+    std::fs::remove_dir(&log).unwrap();
+    write_log(
+        &log,
+        &[log_row(&beijing(now, 1), REQUEST_A, "recovered-event")],
+    );
+    click(&mut window, "requests-detail-logs-reload");
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|_, cx| {
+        let message = page.read(cx).detail_log_message().unwrap().to_owned();
+        assert!(message.contains("读取到 1 条匹配记录"), "{message}");
+        assert!(!message.contains("上次数据"), "{message}");
+        assert!(!message.contains("本次重新读取失败"), "{message}");
+        let logs = page.read(cx).detail_log_text().unwrap();
+        assert!(logs.contains("recovered-event"), "{logs}");
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert!(diagnostic.contains("recovered-event"), "{diagnostic}");
+        assert!(!diagnostic.contains("上次数据"), "{diagnostic}");
     });
 }
 
@@ -935,8 +1485,30 @@ fn request_source_distinguishes_unmarked_rows_from_daily_and_tests(cx: &mut Test
     }
 }
 
-#[gpui_kit::test]
-fn temporary_body_is_explicit_and_deletion_needs_confirmation(cx: &mut TestAppContext) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureLogInterleave {
+    None,
+    ShowBody,
+    ConfirmDelete,
+}
+
+fn click_capture_action(
+    w: &mut VisualTestContext,
+    page: &Entity<RequestsPage>,
+    action: &'static str,
+    interleave: CaptureLogInterleave,
+    target: CaptureLogInterleave,
+) {
+    w.update(|window, cx| {
+        window.click(action, cx);
+        if interleave == target {
+            page.update(cx, |page, cx| page.reread_detail_logs(cx));
+        }
+    });
+    render(w);
+}
+
+fn temporary_body_privacy(cx: &mut TestAppContext, interleave: CaptureLogInterleave) {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1001,8 +1573,13 @@ fn temporary_body_is_explicit_and_deletion_needs_confirmation(cx: &mut TestAppCo
     click(&mut w, "requests-row-0");
     render(&mut w);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    click(&mut w, "request-show-body");
-    render(&mut w);
+    click_capture_action(
+        &mut w,
+        &page,
+        "request-show-body",
+        interleave,
+        CaptureLogInterleave::ShowBody,
+    );
     w.update(|w, _| {
         let text = w.find("request-body-text").label().unwrap().to_owned();
         assert!(text.contains("合成问题") && text.contains("合成片段"));
@@ -1016,8 +1593,13 @@ fn temporary_body_is_explicit_and_deletion_needs_confirmation(cx: &mut TestAppCo
     click(&mut w, "request-cancel-delete");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     click(&mut w, "request-delete-body");
-    click(&mut w, "request-confirm-delete");
-    render(&mut w);
+    click_capture_action(
+        &mut w,
+        &page,
+        "request-confirm-delete",
+        interleave,
+        CaptureLogInterleave::ConfirmDelete,
+    );
     w.update(|w, _| {
         assert!(w.try_find("request-body-text").is_none());
         assert!(w
@@ -1039,6 +1621,21 @@ fn temporary_body_is_explicit_and_deletion_needs_confirmation(cx: &mut TestAppCo
     }
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     worker.join().unwrap();
+}
+
+#[gpui_kit::test]
+fn temporary_body_is_explicit_and_deletion_needs_confirmation(cx: &mut TestAppContext) {
+    temporary_body_privacy(cx, CaptureLogInterleave::None);
+}
+
+#[gpui_kit::test]
+fn body_read_survives_a_log_reread_in_the_same_frame(cx: &mut TestAppContext) {
+    temporary_body_privacy(cx, CaptureLogInterleave::ShowBody);
+}
+
+#[gpui_kit::test]
+fn body_deletion_survives_a_log_reread_in_the_same_frame(cx: &mut TestAppContext) {
+    temporary_body_privacy(cx, CaptureLogInterleave::ConfirmDelete);
 }
 
 #[gpui_kit::test]
