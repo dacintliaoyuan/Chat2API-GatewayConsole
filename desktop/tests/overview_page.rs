@@ -318,10 +318,7 @@ fn overview_toolbar_keeps_direct_actions_and_moves_secondary_ones_in_and_out(
         assert!(win.try_find("overview-more").is_none());
         assert!(win.find("overview-maintenance-toggle-button").visible());
         assert!(win.find("overview-access-config-button").visible());
-        assert_eq!(
-            win.find("copy-service-diagnostic-button").disabled(),
-            Some(true)
-        );
+        assert!(win.try_find("copy-service-diagnostic-button").is_none());
         win.window_handle()
     });
     read(cx, &page);
@@ -332,7 +329,6 @@ fn overview_toolbar_keeps_direct_actions_and_moves_secondary_ones_in_and_out(
         for id in [
             "overview-address-base-copy-button",
             "overview-address-v1-copy-button",
-            "copy-service-diagnostic-button",
             "overview-refresh-button",
             "overview-more",
         ] {
@@ -342,6 +338,7 @@ fn overview_toolbar_keeps_direct_actions_and_moves_secondary_ones_in_and_out(
                 "{id} {b:?}"
             );
         }
+        assert!(win.try_find("copy-service-diagnostic-button").is_none());
         assert_eq!(win.find("overview-more").label(), Some("更多操作"));
         assert_eq!(
             win.find("overview-refresh-button").label(),
@@ -397,7 +394,6 @@ fn keyboard_hints_reach_the_more_menu_and_enter_opens_it(cx: &mut TestAppContext
     for id in [
         "overview-address-base-copy-button-hint",
         "overview-address-v1-copy-button-hint",
-        "copy-service-diagnostic-button-hint",
         "overview-refresh-button-hint",
         "overview-more-hint",
     ] {
@@ -420,9 +416,7 @@ fn keyboard_hints_reach_the_more_menu_and_enter_opens_it(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-fn overview_short_address_copies_the_complete_endpoint_and_diagnostics_follow_refresh(
-    cx: &mut TestAppContext,
-) {
+fn overview_copies_both_complete_addresses_without_service_diagnostics(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-copy");
     let (mut w, page) = open_page(
@@ -449,16 +443,21 @@ fn overview_short_address_copies_the_complete_endpoint_and_diagnostics_follow_re
         label(&mut w, "overview-address-v1-copy").as_deref(),
         Some("已复制")
     );
-    click(&mut w, "copy-service-diagnostic-button");
+    click(&mut w, "overview-address-base-copy-button");
     render(&mut w);
-    let diagnostic = w
-        .update(|_, cx| cx.read_from_clipboard().and_then(|v| v.text()))
-        .unwrap();
-    assert!(diagnostic.contains("服务状态") && diagnostic.contains("UM 登录 已登录"));
     assert_eq!(
-        label(&mut w, "copy-service-diagnostic").as_deref(),
+        w.update(|_, cx| cx.read_from_clipboard().and_then(|v| v.text()))
+            .as_deref(),
+        Some("http://127.0.0.1:7999")
+    );
+    assert_eq!(
+        label(&mut w, "overview-address-base-copy").as_deref(),
         Some("已复制")
     );
+    w.update(|win, _| {
+        assert!(win.try_find("copy-service-diagnostic").is_none());
+        assert!(win.try_find("copy-service-diagnostic-button").is_none());
+    });
     w.update(|win, cx| {
         win.click("overview-refresh-button", cx);
         win.render_frame(cx);
@@ -473,6 +472,7 @@ fn overview_short_address_copies_the_complete_endpoint_and_diagnostics_follow_re
         label(&mut w, "overview-refresh-button").as_deref(),
         Some("刷新总览")
     );
+    w.update(|win, _| assert!(win.try_find("copy-service-diagnostic-button").is_none()));
 }
 
 #[gpui_kit::test]
