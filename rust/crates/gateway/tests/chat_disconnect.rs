@@ -11,15 +11,16 @@
 
 mod support;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
-use um_gateway::Role;
 
 use support::{
-    parse_raw_response, read_jsonl, sse_payloads, start_chat_gateway, wait_jsonl, wait_until,
-    ChatAttempt, ChatChunk, ChatSignal, ChatStub, ClientRequest, StreamingClient, TempDir,
-    CONTROL_TOKEN, SECOND_SECRET, SHARE_SECRET,
+    assert_estimated_usage, assert_upstream_usage, parse_raw_response, read_jsonl,
+    sse_payloads, start_desktop_capture, start_desktop_capture_gateway,
+    start_stream_gateway, wait_capture_record, wait_interrupted_capture, wait_jsonl,
+    wait_until, ChatAttempt, ChatChunk, ChatSignal, ChatStub, ClientRequest,
+    StreamingClient, TempDir, SECOND_SECRET, SHARE_SECRET,
 };
 
 fn request() -> ClientRequest {
@@ -59,45 +60,6 @@ fn success_stream() -> ChatAttempt {
     }
 }
 
-fn wait_capture_record(
-    gateway: &support::Gateway,
-    owner: &str,
-) -> um_gateway::capture::CaptureRecord {
-    let store = gateway
-        .server
-        .state()
-        .capture
-        .as_ref()
-        .expect("capture store")
-        .clone();
-    let mut record_id = None;
-    wait_until(Duration::from_secs(2), || {
-        let status = support::client_request(
-            gateway.addr,
-            &ClientRequest::get("/admin/desktop/capture")
-                .header("X-Admin-Control", CONTROL_TOKEN)
-                .header("X-Desktop-Capture-Instance", owner),
-        )
-        .expect("capture status")
-        .json();
-        record_id = status["records"]
-            .as_array()
-            .and_then(|records| records.first())
-            .and_then(|record| record["id"].as_str())
-            .map(str::to_string);
-        record_id.is_some()
-    });
-    let record_id = record_id.expect("capture record id");
-    wait_until(Duration::from_secs(2), || {
-        store
-            .read(owner, &record_id, um_gateway::capture::now_ms())
-            .is_ok_and(|record| record.finished_at_ms.is_some())
-    });
-    store
-        .read(owner, &record_id, um_gateway::capture::now_ms())
-        .expect("capture record")
-}
-
 #[test]
 fn a_client_disconnect_during_retry_backoff_does_not_send_again() {
     let temp = TempDir::new("um-rust-chat-retry-cancel-");
@@ -112,8 +74,7 @@ fn a_client_disconnect_during_retry_backoff_does_not_send_again() {
     });
     stub.push(success_stream());
     let ledger = temp.path().join("usage.jsonl");
-    let gateway = start_chat_gateway(&stub, &temp, true, |config| {
-        config.usage_log = Some(ledger.clone());
+    let gateway = start_stream_gateway(&stub, &temp, ledger.clone(), |config| {
         config.request_total = Duration::from_secs(5);
         config.first_byte_timeout = Duration::from_secs(2);
         config.socket_silence_timeout = Duration::from_secs(2);
@@ -150,19 +111,22 @@ fn a_desktop_disconnect_during_retry_backoff_marks_only_the_first_send() {
     });
     stub.push(success_stream());
     let ledger = temp.path().join("usage.jsonl");
-    let gateway = start_chat_gateway(&stub, &temp, false, |config| {
-        config.role = Role::Local;
-        config.desktop_instance = true;
-        config.usage_log = Some(ledger.clone());
-        config.request_total = Duration::from_secs(5);
-        config.first_byte_timeout = Duration::from_secs(2);
-        config.socket_silence_timeout = Duration::from_secs(2);
-        config.retry_delay_base = Duration::from_millis(500);
-        config.slow_retry_threshold = Duration::from_secs(30);
-        config.max_fast_retries = 1;
-        config.max_slow_retries = 0;
-        config.max_physical_attempts = 12;
-    });
+    let gateway = start_desktop_capture_gateway(
+        &stub,
+        &temp,
+        temp.path().join("unused-capture"),
+        ledger.clone(),
+        |config| {
+            config.request_total = Duration::from_secs(5);
+            config.first_byte_timeout = Duration::from_secs(2);
+            config.socket_silence_timeout = Duration::from_secs(2);
+            config.retry_delay_base = Duration::from_millis(500);
+            config.slow_retry_threshold = Duration::from_secs(30);
+            config.max_fast_retries = 1;
+            config.max_slow_retries = 0;
+            config.max_physical_attempts = 12;
+        },
+    );
     let client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
     assert!(
         first_response.wait(Duration::from_secs(2)),
@@ -205,32 +169,18 @@ fn a_desktop_disconnect_during_retry_backoff_interrupts_capture() {
     stub.push(success_stream());
     let capture_dir = temp.path().join("capture");
     let ledger = temp.path().join("usage.jsonl");
-    let gateway = start_chat_gateway(&stub, &temp, false, |config| {
-        config.role = Role::Local;
-        config.desktop_instance = true;
-        config.capture_dir = Some(capture_dir);
-        config.usage_log = Some(ledger.clone());
-        config.request_total = Duration::from_secs(5);
-        config.first_byte_timeout = Duration::from_secs(2);
-        config.socket_silence_timeout = Duration::from_secs(2);
-        config.retry_delay_base = Duration::from_millis(500);
-        config.slow_retry_threshold = Duration::from_secs(30);
-        config.max_fast_retries = 1;
-        config.max_slow_retries = 0;
-        config.max_physical_attempts = 12;
-    });
-    let started = support::client_request(
-        gateway.addr,
-        &ClientRequest::post(
-            "/admin/desktop/capture/start",
-            &json!({"minutes": 5}).to_string(),
-        )
-        .header("X-Admin-Control", CONTROL_TOKEN)
-        .header("X-Desktop-Capture-Instance", OWNER)
-        .header("Content-Type", "application/json"),
-    )
-    .expect("capture start");
-    assert_eq!(started.status, 200);
+    let gateway =
+        start_desktop_capture_gateway(&stub, &temp, capture_dir, ledger.clone(), |config| {
+            config.request_total = Duration::from_secs(5);
+            config.first_byte_timeout = Duration::from_secs(2);
+            config.socket_silence_timeout = Duration::from_secs(2);
+            config.retry_delay_base = Duration::from_millis(500);
+            config.slow_retry_threshold = Duration::from_secs(30);
+            config.max_fast_retries = 1;
+            config.max_slow_retries = 0;
+            config.max_physical_attempts = 12;
+        });
+    start_desktop_capture(&gateway, OWNER);
 
     let client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
     assert!(
@@ -242,8 +192,7 @@ fn a_desktop_disconnect_during_retry_backoff_interrupts_capture() {
     let rows = wait_jsonl(&ledger, 1, Duration::from_secs(3));
     assert_eq!(rows.len(), 1, "exactly one ledger row");
     assert_eq!(rows[0]["status"], json!("client_disconnected"));
-    let record = wait_capture_record(&gateway, OWNER);
-    assert_eq!(record.state, "interrupted");
+    wait_interrupted_capture(&gateway, OWNER);
     assert_eq!(stub.attempts(), 1);
 }
 
@@ -256,24 +205,9 @@ fn a_completed_desktop_request_keeps_capture_complete() {
     stub.push(success_stream());
     let capture_dir = temp.path().join("capture");
     let ledger = temp.path().join("usage.jsonl");
-    let gateway = start_chat_gateway(&stub, &temp, false, |config| {
-        config.role = Role::Local;
-        config.desktop_instance = true;
-        config.capture_dir = Some(capture_dir);
-        config.usage_log = Some(ledger.clone());
-    });
-    let started = support::client_request(
-        gateway.addr,
-        &ClientRequest::post(
-            "/admin/desktop/capture/start",
-            &json!({"minutes": 5}).to_string(),
-        )
-        .header("X-Admin-Control", CONTROL_TOKEN)
-        .header("X-Desktop-Capture-Instance", OWNER)
-        .header("Content-Type", "application/json"),
-    )
-    .expect("capture start");
-    assert_eq!(started.status, 200);
+    let gateway =
+        start_desktop_capture_gateway(&stub, &temp, capture_dir, ledger.clone(), |_| {});
+    start_desktop_capture(&gateway, OWNER);
 
     let mut client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
     client
@@ -294,16 +228,17 @@ fn a_connected_client_still_retries_after_502() {
         retry_after: None,
     });
     stub.push(success_stream());
-    let gateway = start_chat_gateway(&stub, &temp, true, |config| {
-        config.request_total = Duration::from_secs(5);
-        config.first_byte_timeout = Duration::from_secs(2);
-        config.socket_silence_timeout = Duration::from_secs(2);
-        config.retry_delay_base = Duration::ZERO;
-        config.slow_retry_threshold = Duration::from_secs(30);
-        config.max_fast_retries = 1;
-        config.max_slow_retries = 0;
-        config.max_physical_attempts = 12;
-    });
+    let gateway =
+        start_stream_gateway(&stub, &temp, temp.path().join("usage.jsonl"), |config| {
+            config.request_total = Duration::from_secs(5);
+            config.first_byte_timeout = Duration::from_secs(2);
+            config.socket_silence_timeout = Duration::from_secs(2);
+            config.retry_delay_base = Duration::ZERO;
+            config.slow_retry_threshold = Duration::from_secs(30);
+            config.max_fast_retries = 1;
+            config.max_slow_retries = 0;
+            config.max_physical_attempts = 12;
+        });
     let mut client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
     let raw = client
         .read_all(Duration::from_secs(5))
@@ -335,19 +270,22 @@ fn a_disconnect_after_the_retry_is_sent_keeps_both_sent_events() {
         hold: Duration::from_secs(2),
     });
     let ledger = temp.path().join("usage.jsonl");
-    let gateway = start_chat_gateway(&stub, &temp, false, |config| {
-        config.role = Role::Local;
-        config.desktop_instance = true;
-        config.usage_log = Some(ledger.clone());
-        config.request_total = Duration::from_secs(5);
-        config.first_byte_timeout = Duration::from_secs(2);
-        config.socket_silence_timeout = Duration::from_secs(2);
-        config.retry_delay_base = Duration::ZERO;
-        config.slow_retry_threshold = Duration::from_secs(30);
-        config.max_fast_retries = 1;
-        config.max_slow_retries = 0;
-        config.max_physical_attempts = 12;
-    });
+    let gateway = start_desktop_capture_gateway(
+        &stub,
+        &temp,
+        temp.path().join("unused-capture"),
+        ledger.clone(),
+        |config| {
+            config.request_total = Duration::from_secs(5);
+            config.first_byte_timeout = Duration::from_secs(2);
+            config.socket_silence_timeout = Duration::from_secs(2);
+            config.retry_delay_base = Duration::ZERO;
+            config.slow_retry_threshold = Duration::from_secs(30);
+            config.max_fast_retries = 1;
+            config.max_slow_retries = 0;
+            config.max_physical_attempts = 12;
+        },
+    );
     let client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
     assert!(
         stub.wait_for_attempts(2, Duration::from_secs(2)),
@@ -384,8 +322,7 @@ fn a_post_commit_disconnect_closes_the_upstream() {
         hold: Duration::from_secs(2),
     });
     let ledger = temp.path().join("usage.jsonl");
-    let gateway = start_chat_gateway(&stub, &temp, true, |config| {
-        config.usage_log = Some(ledger.clone());
+    let gateway = start_stream_gateway(&stub, &temp, ledger.clone(), |config| {
         config.request_total = Duration::from_secs(5);
         config.first_byte_timeout = Duration::from_secs(2);
         config.socket_silence_timeout = Duration::from_millis(300);
@@ -409,6 +346,7 @@ fn a_post_commit_disconnect_closes_the_upstream() {
     assert_eq!(rows[0]["protocol"], json!("chat"));
     assert_eq!(rows[0]["attribution"], json!("verified"));
     assert_eq!(rows[0]["key_id"], json!("friend"));
+    assert_estimated_usage(&rows[0], 5, 0);
     let request_id = rows[0]["request_id"].as_str().expect("request id");
     assert_eq!(request_id.len(), 16);
     assert!(request_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
@@ -427,6 +365,65 @@ fn a_post_commit_disconnect_closes_the_upstream() {
 }
 
 #[test]
+fn a_silent_desktop_disconnect_interrupts_capture_and_wakes_the_reader() {
+    const OWNER: &str = "cccccccccccccccccccccccccccccccc";
+
+    let temp = TempDir::new("um-rust-chat-silent-disconnect-");
+    let stub = ChatStub::start();
+    let body_written = ChatSignal::new();
+    stub.push(ChatAttempt::SignaledSse {
+        chunks: vec![ChatChunk::now(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n"
+                .to_vec(),
+        )],
+        signal: body_written.clone(),
+        hold: Duration::from_secs(10),
+    });
+    stub.push(success_stream());
+    let capture_dir = temp.path().join("capture");
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway =
+        start_desktop_capture_gateway(&stub, &temp, capture_dir, ledger.clone(), |config| {
+            config.request_total = Duration::from_secs(30);
+            config.first_byte_timeout = Duration::from_secs(2);
+            config.socket_silence_timeout = Duration::from_secs(10);
+            config.max_fast_retries = 1;
+            config.max_slow_retries = 0;
+        });
+    start_desktop_capture(&gateway, OWNER);
+
+    let mut client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
+    assert!(
+        body_written.wait(Duration::from_secs(2)),
+        "the upstream response headers and content fragment were not written"
+    );
+    client
+        .read_until_contains(b"\"content\":\"OK\"", Duration::from_secs(2))
+        .expect("first content");
+    let disconnected_at = Instant::now();
+    drop(client);
+
+    wait_interrupted_capture(&gateway, OWNER);
+    assert!(
+        disconnected_at.elapsed() < Duration::from_secs(2),
+        "the silent upstream must finish well before its 10 second silence timeout"
+    );
+    wait_until(Duration::from_secs(2), || stub.closed());
+    assert_eq!(
+        stub.attempts(),
+        1,
+        "a disconnect does not use the available fast retry"
+    );
+
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1, "exactly one logical settlement");
+    assert_eq!(rows[0]["status"], json!("client_disconnected"));
+    assert_eq!(rows[0]["protocol"], json!("chat"));
+    assert_upstream_usage(&rows[0], 11, 7);
+    assert_eq!(read_jsonl(&ledger).len(), 1);
+}
+
+#[test]
 fn a_second_stream_is_admitted_while_the_first_upstream_is_still_open() {
     let temp = TempDir::new("um-rust-chat-disconnect-");
     let stub = ChatStub::start();
@@ -436,13 +433,14 @@ fn a_second_stream_is_admitted_while_the_first_upstream_is_still_open() {
         hold: Duration::from_secs(2),
     });
     stub.push(success_stream());
-    let gateway = start_chat_gateway(&stub, &temp, true, |config| {
-        config.request_total = Duration::from_secs(5);
-        config.first_byte_timeout = Duration::from_secs(2);
-        config.socket_silence_timeout = Duration::from_millis(300);
-        config.max_fast_retries = 0;
-        config.max_slow_retries = 0;
-    });
+    let gateway =
+        start_stream_gateway(&stub, &temp, temp.path().join("usage.jsonl"), |config| {
+            config.request_total = Duration::from_secs(5);
+            config.first_byte_timeout = Duration::from_secs(2);
+            config.socket_silence_timeout = Duration::from_millis(300);
+            config.max_fast_retries = 0;
+            config.max_slow_retries = 0;
+        });
     let mut first = StreamingClient::send(gateway.addr, &request()).expect("first stream");
     first
         .read_until(b"\"content\":\"OK\"", Duration::from_secs(2))
@@ -475,16 +473,20 @@ fn a_pre_commit_disconnect_records_client_disconnected_without_a_200() {
         chunks: vec![ChatChunk::now(metadata_event())],
         hold: Duration::from_secs(2),
     });
+    stub.push(success_stream());
     let ledger = temp.path().join("usage.jsonl");
-    let gateway = start_chat_gateway(&stub, &temp, true, |config| {
-        config.usage_log = Some(ledger.clone());
+    let gateway = start_stream_gateway(&stub, &temp, ledger.clone(), |config| {
         config.request_total = Duration::from_secs(5);
         config.first_byte_timeout = Duration::from_secs(2);
         config.socket_silence_timeout = Duration::from_millis(300);
-        config.max_fast_retries = 0;
+        config.max_fast_retries = 1;
         config.max_slow_retries = 0;
     });
     let mut client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
+    assert!(
+        stub.wait_for_attempts(1, Duration::from_secs(2)),
+        "the precommit request reached the upstream"
+    );
     assert_eq!(
         client
             .read_some(Duration::from_millis(100))
@@ -498,7 +500,12 @@ fn a_pre_commit_disconnect_records_client_disconnected_without_a_200() {
     assert_eq!(rows.len(), 1, "exactly one ledger row");
     assert_eq!(rows[0]["status"], json!("client_disconnected"));
     assert_eq!(rows[0]["stream"], json!(true));
-    assert_eq!(rows[0]["estimated"], json!(true));
+    assert_estimated_usage(&rows[0], 5, 0);
     assert_eq!(read_jsonl(&ledger).len(), 1);
     wait_until(Duration::from_secs(2), || stub.closed());
+    assert_eq!(
+        stub.attempts(),
+        1,
+        "a disconnect does not use the available fast retry"
+    );
 }

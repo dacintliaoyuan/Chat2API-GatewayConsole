@@ -1782,10 +1782,7 @@ fn forward_aggregate_inner(
                 aggregator.usage(),
                 aggregator.output_estimate(),
             );
-            return ChatResult::Written {
-                close: true,
-                failed: false,
-            };
+            return ChatResult::ClientDisconnected;
         }
         let summary = exception
             .as_deref()
@@ -2150,6 +2147,7 @@ fn forward_stream_with_inner(
             });
         }
         if state.status == "client_disconnected" {
+            state.usage = translator.usage.clone();
             record_stream_usage(
                 context,
                 &state.status,
@@ -2157,10 +2155,7 @@ fn forward_stream_with_inner(
                 state.output_chars,
                 state.first_token_ms,
             );
-            return ChatResult::Written {
-                close: true,
-                failed: false,
-            };
+            return ChatResult::ClientDisconnected;
         }
         if !state.committed {
             if state

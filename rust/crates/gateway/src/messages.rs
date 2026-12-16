@@ -590,10 +590,7 @@ fn forward_stream_inner(
         }
         if outcome.status == MessagesStreamStatus::ClientDisconnected {
             record_stream_usage(context, &outcome);
-            return ChatResult::Written {
-                close: true,
-                failed: false,
-            };
+            return ChatResult::ClientDisconnected;
         }
         if !outcome.committed && outcome.status.is_retryable_precommit() {
             if let Some(plan) = retry_state.plan(
