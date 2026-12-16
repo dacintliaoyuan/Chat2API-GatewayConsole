@@ -462,11 +462,18 @@ pub fn read_ledger(path: &Path) -> LedgerRead {
     if !metadata.is_file() {
         return ledger_read_error("ledger not a file".to_string());
     }
-    if offset > 0 {
-        if let Err(error) = file.seek(SeekFrom::Start(offset)) {
+    let skip_partial_line = if offset > 0 {
+        if let Err(error) = file.seek(SeekFrom::Start(offset - 1)) {
             return ledger_read_error(error.to_string());
         }
-    }
+        let mut byte = [0u8; 1];
+        if let Err(error) = file.read_exact(&mut byte) {
+            return ledger_read_error(error.to_string());
+        }
+        byte[0] != b'\n'
+    } else {
+        false
+    };
     // Bound the snapshot to its observed length even while a writer appends.
     let mut data = Vec::new();
     if let Err(error) = file.take(size - offset).read_to_end(&mut data) {
@@ -476,8 +483,8 @@ pub fn read_ledger(path: &Path) -> LedgerRead {
     let mut lines = text.lines();
     let mut events = Vec::new();
     let mut bad_lines = 0usize;
-    if truncated {
-        // Drop the first partial line of a tail-only read.
+    if skip_partial_line {
+        // Drop the first partial line when the window begins inside a record.
         let _ = lines.next();
     }
     for line in lines {
