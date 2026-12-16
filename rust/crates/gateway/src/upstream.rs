@@ -13,7 +13,7 @@ use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -635,8 +635,10 @@ pub enum NextItem {
 pub struct StreamReader {
     receiver: RefCell<Option<Receiver<StreamItem>>>,
     finished: Arc<AtomicBool>,
-    terminal: Arc<Mutex<StreamTerminal>>,
+    terminal: Arc<OnceLock<StreamTerminal>>,
     cancel: Arc<AtomicBool>,
+    #[cfg(test)]
+    timeout_hook: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 #[derive(Default)]
@@ -650,10 +652,10 @@ impl StreamReader {
     pub fn start(mut body: UpstreamBody) -> Self {
         let (sender, receiver) = sync_channel(UPSTREAM_QUEUE_MAX);
         let finished = Arc::new(AtomicBool::new(false));
-        let terminal = Arc::new(Mutex::new(StreamTerminal::default()));
+        let terminal = Arc::new(OnceLock::new());
         let cancel = Arc::new(AtomicBool::new(false));
         body.cancel = Some(Arc::clone(&cancel));
-        let startup_error = prepare_stream(&mut body);
+        let startup_result = prepare_stream(&mut body);
         let worker_finished = Arc::clone(&finished);
         let worker_terminal = Arc::clone(&terminal);
         let worker_cancel = Arc::clone(&cancel);
@@ -664,7 +666,7 @@ impl StreamReader {
                 worker_finished,
                 worker_terminal,
                 worker_cancel,
-                startup_error,
+                startup_result,
             );
         });
         Self {
@@ -672,6 +674,8 @@ impl StreamReader {
             finished,
             terminal,
             cancel,
+            #[cfg(test)]
+            timeout_hook: RefCell::new(None),
         }
     }
 
@@ -696,8 +700,9 @@ impl StreamReader {
                 Ok(StreamItem::End) => return NextItem::End,
                 Ok(StreamItem::Error(error)) => return NextItem::Error(error),
                 Err(RecvTimeoutError::Timeout) => {
-                    if self.finished.load(Ordering::SeqCst) {
-                        return self.finish();
+                    #[cfg(test)]
+                    if let Some(hook) = self.timeout_hook.borrow_mut().take() {
+                        hook();
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => return self.finish(),
@@ -706,8 +711,11 @@ impl StreamReader {
     }
 
     fn finish(&self) -> NextItem {
-        let terminal = self.terminal.lock().expect("stream terminal poisoned");
-        if let Some(error) = terminal.error.clone() {
+        if let Some(error) = self
+            .terminal
+            .get()
+            .and_then(|terminal| terminal.error.clone())
+        {
             NextItem::Error(error)
         } else {
             NextItem::End
@@ -715,7 +723,15 @@ impl StreamReader {
     }
 
     pub(crate) fn body_end_evidence(&self) -> BodyEndEvidence {
-        self.terminal.lock().expect("stream terminal poisoned").body
+        self.terminal
+            .get()
+            .map(|terminal| terminal.body)
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn set_timeout_hook(&self, hook: impl Fn() + 'static) {
+        *self.timeout_hook.borrow_mut() = Some(Box::new(hook));
     }
 
     /// Stop at the next byte; the producer closes the upstream socket itself.
@@ -753,7 +769,7 @@ fn produce(
     mut body: UpstreamBody,
     sender: SyncSender<StreamItem>,
     finished: Arc<AtomicBool>,
-    terminal: Arc<Mutex<StreamTerminal>>,
+    terminal: Arc<OnceLock<StreamTerminal>>,
     cancel: Arc<AtomicBool>,
     startup_result: io::Result<()>,
 ) {
@@ -811,10 +827,10 @@ fn produce(
     };
     let body_end = body.end;
     drop(body);
-    *terminal.lock().expect("stream terminal poisoned") = StreamTerminal {
+    let _ = terminal.set(StreamTerminal {
         error,
         body: body_end,
-    };
+    });
     finished.store(true, Ordering::SeqCst);
 }
 
@@ -1012,6 +1028,112 @@ mod tests {
         }
     }
 
+    fn test_stream_reader() -> (
+        StreamReader,
+        SyncSender<StreamItem>,
+        Arc<AtomicBool>,
+        Arc<OnceLock<StreamTerminal>>,
+    ) {
+        let (sender, receiver) = sync_channel(UPSTREAM_QUEUE_MAX);
+        let finished = Arc::new(AtomicBool::new(false));
+        let terminal = Arc::new(OnceLock::new());
+        (
+            StreamReader {
+                receiver: RefCell::new(Some(receiver)),
+                finished: Arc::clone(&finished),
+                terminal: Arc::clone(&terminal),
+                cancel: Arc::new(AtomicBool::new(false)),
+                timeout_hook: RefCell::new(None),
+            },
+            sender,
+            finished,
+            terminal,
+        )
+    }
+
+    fn expect_line(reader: &StreamReader, timeout: Duration, expected: &[u8]) {
+        match reader.next_item(timeout) {
+            NextItem::Line(line) => assert_eq!(line, expected),
+            other => panic!(
+                "expected {:?}, got {other:?}",
+                String::from_utf8_lossy(expected)
+            ),
+        }
+    }
+
+    #[test]
+    fn queued_lines_drain_after_timeout_before_eof() {
+        let (reader, sender, finished, terminal) = test_stream_reader();
+        reader.set_timeout_hook(move || {
+            for line in [
+                &b"data: first\n"[..],
+                &b"data: second\n"[..],
+                &b"data: last\n"[..],
+                &b"data: [DONE]\n"[..],
+            ] {
+                sender
+                    .send(StreamItem::Line(line.to_vec()))
+                    .expect("queue line after receive timeout");
+            }
+            assert!(
+                terminal.set(StreamTerminal::default()).is_ok(),
+                "publish EOF once"
+            );
+            finished.store(true, Ordering::SeqCst);
+        });
+
+        expect_line(&reader, Duration::from_millis(100), b"data: first\n");
+        expect_line(&reader, Duration::from_secs(1), b"data: second\n");
+        expect_line(&reader, Duration::from_secs(1), b"data: last\n");
+        expect_line(&reader, Duration::from_secs(1), b"data: [DONE]\n");
+        assert!(matches!(
+            reader.next_item(Duration::from_secs(1)),
+            NextItem::End
+        ));
+    }
+
+    #[test]
+    fn queued_lines_drain_after_timeout_before_error() {
+        let (reader, sender, finished, terminal) = test_stream_reader();
+        reader.set_timeout_hook(move || {
+            for line in [
+                &b"data: first\n"[..],
+                &b"data: second\n"[..],
+                &b"data: last\n"[..],
+                &b"data: [DONE]\n"[..],
+            ] {
+                sender
+                    .send(StreamItem::Line(line.to_vec()))
+                    .expect("queue line after receive timeout");
+            }
+            assert!(
+                terminal
+                    .set(StreamTerminal {
+                        error: Some(StreamError {
+                            name: "ConnectionError",
+                            timed_out: false,
+                        }),
+                        body: BodyEndEvidence::default(),
+                    })
+                    .is_ok(),
+                "publish Error once"
+            );
+            finished.store(true, Ordering::SeqCst);
+        });
+
+        expect_line(&reader, Duration::from_millis(100), b"data: first\n");
+        expect_line(&reader, Duration::from_secs(1), b"data: second\n");
+        expect_line(&reader, Duration::from_secs(1), b"data: last\n");
+        expect_line(&reader, Duration::from_secs(1), b"data: [DONE]\n");
+        assert!(matches!(
+            reader.next_item(Duration::from_secs(1)),
+            NextItem::Error(StreamError {
+                name: "ConnectionError",
+                timed_out: false,
+            })
+        ));
+    }
+
     #[test]
     fn rustls_unexpected_eof_keeps_the_eof_contract_and_reports_transport_evidence() {
         let reader = StreamReader::start(upstream_body(
@@ -1042,7 +1164,7 @@ mod tests {
         body.cancel = Some(Arc::clone(&cancel));
         let (sender, _receiver) = sync_channel(1);
         let finished = Arc::new(AtomicBool::new(false));
-        let terminal = Arc::new(Mutex::new(StreamTerminal::default()));
+        let terminal = Arc::new(OnceLock::new());
         let worker_finished = Arc::clone(&finished);
         let worker_terminal = Arc::clone(&terminal);
         let worker_cancel = Arc::clone(&cancel);
@@ -1065,7 +1187,7 @@ mod tests {
         worker.join().expect("EOF worker");
 
         assert!(finished.load(Ordering::SeqCst));
-        let terminal = terminal.lock().expect("stream terminal poisoned");
+        let terminal = terminal.get().expect("stream terminal published");
         assert!(terminal.error.is_none(), "cancel is not an upstream fault");
         assert_eq!(terminal.body.transport_end, "tcp_eof");
         assert_eq!(terminal.body.http_body, "unknown");
@@ -1085,7 +1207,7 @@ mod tests {
         );
         body.cancel = Some(Arc::clone(&cancel));
         let (sender, _receiver) = sync_channel(1);
-        let terminal = Arc::new(Mutex::new(StreamTerminal::default()));
+        let terminal = Arc::new(OnceLock::new());
 
         produce(
             body,
@@ -1101,7 +1223,7 @@ mod tests {
             dropped_before_finished.load(Ordering::SeqCst),
             "the body must close before the worker is published as finished"
         );
-        let terminal = terminal.lock().expect("stream terminal poisoned");
+        let terminal = terminal.get().expect("stream terminal published");
         assert!(terminal.error.is_none(), "cancel is not an upstream fault");
         assert_eq!(terminal.body.transport_end, "unknown");
         assert_eq!(terminal.body.http_body, "unknown");
@@ -1116,7 +1238,7 @@ mod tests {
         body.framing = Framing::Identity { remaining: Some(0) };
         let (sender, _receiver) = sync_channel(1);
         let finished = Arc::new(AtomicBool::new(false));
-        let terminal = Arc::new(Mutex::new(StreamTerminal::default()));
+        let terminal = Arc::new(OnceLock::new());
 
         produce(
             body,
@@ -1128,7 +1250,7 @@ mod tests {
         );
 
         assert!(finished.load(Ordering::SeqCst));
-        let terminal = terminal.lock().expect("stream terminal poisoned");
+        let terminal = terminal.get().expect("stream terminal published");
         assert!(terminal.error.is_none());
         assert_eq!(terminal.body.transport_end, "unknown");
         assert_eq!(terminal.body.http_body, "complete");
