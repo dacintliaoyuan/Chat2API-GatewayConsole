@@ -95,11 +95,11 @@ fn tail_window_keeps_first_complete_record_at_line_start() {
 
     assert!(read.truncated);
     assert!(read.errors.is_empty());
+    assert_eq!(read.events.len(), UM_MAX_READ_BYTES as usize / RECORD_BYTES);
     assert_eq!(
-        read.events.len(),
-        UM_MAX_READ_BYTES as usize / RECORD_BYTES
+        read.events.first().map(|event| event.model.as_str()),
+        Some("m000000")
     );
-    assert_eq!(read.events.first().map(|event| event.model.as_str()), Some("m000000"));
     assert_eq!(
         read.events.last().map(|event| event.model.as_str()),
         Some("m131071")
