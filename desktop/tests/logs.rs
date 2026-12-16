@@ -121,6 +121,209 @@ fn encoded_duplicate_and_truncated_json_secrets_do_not_leak() {
     assert!(redacted.contains("prefix"), "{redacted}");
     assert!(redacted.contains("tail"), "{redacted}");
     assert_eq!(diagnostic_text(malformed), "[敏感字段已隐藏]");
+
+    let truncated_serialized = r#"{"request_id":"b314e7d8c7526367baec95ac155b6406","note":"{\"password\":\"first,TEST-SERIALIZED-TRUNC"#;
+    let redacted = sanitize_text(truncated_serialized);
+    assert!(!redacted.contains("TEST-"), "{redacted}");
+    assert!(
+        redacted.contains("\"request_id\":\"b314e7d8c7526367baec95ac155b6406\""),
+        "{redacted}"
+    );
+}
+
+#[test]
+fn serialized_secret_records_inside_json_strings_do_not_leak() {
+    const REQUEST_ID: &str = "a314e7d8c7526367baec95ac155b6406";
+    let embedded = [
+        r#"{"password":"first,TEST-JSON"}"#,
+        r#"{"authorization":"first,\"TEST-AUTH\""}"#,
+        r#"{"token":"first TEST-TOKEN"}"#,
+        r#"{"client_secret":"first\\TEST-SECRET"}"#,
+        r#"{"p\u0061ssword":"TEST-ENCODED"}"#,
+        r#"password="first,TEST-TEXT""#,
+        r#"{"nested":"{\"password\":\"TEST-NESTED\"}"}"#,
+    ];
+    let dir = TempDir::new("logs-serialized-secrets");
+    let path = dir.path().join("gateway.log");
+    let mut file = String::new();
+
+    for (index, note) in embedded.iter().enumerate() {
+        let line = json!({
+            "request_id": REQUEST_ID,
+            "input_tokens": 123,
+            "note": note,
+            "output_tokens": 45,
+            "ok": "KEEP-ME"
+        })
+        .to_string();
+        let redacted = sanitize_text(&line);
+        assert!(!redacted.contains("TEST-"), "case {index}: {redacted}");
+        assert!(
+            !diagnostic_text(&line).contains("TEST-"),
+            "diagnostic case {index}: {}",
+            diagnostic_text(&line)
+        );
+        for safe in [
+            format!("\"request_id\":\"{REQUEST_ID}\""),
+            "\"input_tokens\":123".to_string(),
+            "\"output_tokens\":45".to_string(),
+            "\"ok\":\"KEEP-ME\"".to_string(),
+        ] {
+            assert!(
+                redacted.contains(&safe),
+                "case {index} missing {safe}: {redacted}"
+            );
+        }
+        assert_eq!(parse_log_line(&line).text, redacted, "case {index}");
+        file.push_str(&line);
+        file.push('\n');
+    }
+
+    std::fs::write(&path, &file).unwrap();
+    let related = read_request_logs(&path, Some(REQUEST_ID), 0);
+    assert_eq!(related.lines.len(), embedded.len(), "{}", related.message);
+    for (index, detail) in related.lines.iter().enumerate() {
+        assert!(!detail.contains("TEST-"), "case {index}: {detail}");
+        for safe in [
+            REQUEST_ID,
+            "KEEP-ME",
+            "input_tokens\":123",
+            "output_tokens\":45",
+        ] {
+            assert!(
+                detail.contains(safe),
+                "case {index} missing {safe}: {detail}"
+            );
+        }
+    }
+
+    let multiple = json!({
+        "first": r#"{"password":"TEST-FIRST"}"#,
+        "second": r#"authorization="first,TEST-SECOND""#,
+        "safe": "KEEP-ME",
+        "input_tokens": 123
+    })
+    .to_string();
+    let redacted = sanitize_text(&multiple);
+    assert!(!redacted.contains("TEST-"), "{redacted}");
+    assert!(redacted.contains("\"safe\":\"KEEP-ME\""), "{redacted}");
+    assert!(redacted.contains("\"input_tokens\":123"), "{redacted}");
+
+    let safe_escaped = r#"{"note":"path C:\\tmp\\safe and quote \"ok\"","input_tokens":123}"#;
+    assert_eq!(sanitize_text(safe_escaped), safe_escaped);
+    assert_eq!(diagnostic_text(safe_escaped), safe_escaped);
+
+    let safe_token_stats =
+        r#"{"note":"{\"input_tokens\":123,\"output_tokens\":45}","safe":"KEEP-ME"}"#;
+    assert_eq!(sanitize_text(safe_token_stats), safe_token_stats);
+
+    let safe_unicode = r#"{"note":"\u4f60\u597d","input_tokens":123}"#;
+    assert_eq!(sanitize_text(safe_unicode), safe_unicode);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), file);
+}
+
+#[test]
+fn inline_authorization_containers_are_redacted_to_their_full_boundary() {
+    let raw = r#"KEEP-ME authorization={"x":["TEST-1","TEST-2"]} TAIL-ME"#;
+    let redacted = sanitize_text(raw);
+    assert!(!redacted.contains("TEST-"), "{redacted}");
+    assert!(redacted.contains("KEEP-ME"), "{redacted}");
+    assert!(redacted.contains("TAIL-ME"), "{redacted}");
+    assert!(redacted.contains("authorization=[redacted]"), "{redacted}");
+    assert_eq!(diagnostic_text(raw), "[敏感字段已隐藏]");
+
+    let quoted = r#"KEEP-ME authorization="Bearer sk-abc123" TAIL-ME"#;
+    let redacted = sanitize_text(quoted);
+    assert!(!redacted.contains("abc123"), "{redacted}");
+    assert!(redacted.contains("KEEP-ME"), "{redacted}");
+    assert!(redacted.contains("TAIL-ME"), "{redacted}");
+    assert_eq!(diagnostic_text(quoted), "[敏感字段已隐藏]");
+}
+
+#[test]
+fn json_whitespace_around_secret_keys_does_not_skip_redaction() {
+    let raw = "{ \"password\":\r\n \"TEST-Q\", \"safe\":\"KEEP-ME\", \"input_tokens\":123 }";
+    let redacted = sanitize_text(raw);
+    assert!(!redacted.contains("TEST-"), "{redacted}");
+    assert!(redacted.contains("KEEP-ME"), "{redacted}");
+    assert!(redacted.contains("input_tokens\":123"), "{redacted}");
+    assert!(redacted.contains("[redacted]"), "{redacted}");
+    assert_eq!(diagnostic_text(raw), "[敏感字段已隐藏]");
+    let entry = parse_log_line(raw);
+    assert!(!entry.text.contains("TEST-"), "{}", entry.text);
+    assert!(entry.text.contains("KEEP-ME"), "{}", entry.text);
+    assert!(entry.text.contains("input_tokens\":123"), "{}", entry.text);
+
+    let encoded_key = "{ \"p\\u0061ssword\" \r\n : \n \"TEST-ENCODED\", \"output_tokens\":45 }";
+    let redacted = sanitize_text(encoded_key);
+    assert!(!redacted.contains("TEST-"), "{redacted}");
+    assert!(redacted.contains("output_tokens\":45"), "{redacted}");
+    assert!(!diagnostic_text(encoded_key).contains("TEST-"));
+
+    let inline = "password=\r\nTAIL-ME";
+    assert!(sanitize_text(inline).contains("TAIL-ME"));
+}
+
+#[test]
+fn unquoted_bearer_and_single_quoted_containers_do_not_leak() {
+    let json_bearer = r#"{"request_id":"c314e7d8c7526367baec95ac155b6406","authorization": Bearer TEST-JSON-BEARER, "safe":"KEEP-ME","input_tokens":123}"#;
+    let redacted = sanitize_text(json_bearer);
+    assert!(!redacted.contains("TEST-"), "{redacted}");
+    assert!(
+        redacted.contains("\"request_id\":\"c314e7d8c7526367baec95ac155b6406\""),
+        "{redacted}"
+    );
+    assert!(redacted.contains("\"safe\":\"KEEP-ME\""), "{redacted}");
+    assert!(redacted.contains("\"input_tokens\":123"), "{redacted}");
+    assert!(!diagnostic_text(json_bearer).contains("TEST-"));
+
+    let serialized_bearer = r#"{"request_id":"c314e7d8c7526367baec95ac155b6406","note":"{\"authorization\": Bearer TEST-SERIALIZED,\"safe\":\"KEEP-ME\"}","input_tokens":123}"#;
+    let redacted = sanitize_text(serialized_bearer);
+    assert!(!redacted.contains("TEST-"), "{redacted}");
+    assert!(redacted.contains("KEEP-ME"), "{redacted}");
+    assert!(redacted.contains("input_tokens\":123"), "{redacted}");
+
+    let inline_bearer = r#"KEEP-ME password=Bearer TEST-INLINE, safe=KEEP"#;
+    let redacted = sanitize_text(inline_bearer);
+    assert!(!redacted.contains("TEST-"), "{redacted}");
+    assert!(redacted.contains("KEEP-ME"), "{redacted}");
+    assert!(redacted.contains("safe=KEEP"), "{redacted}");
+
+    let auth_quoted_bearer = r#"KEEP-ME authorization=Bearer "first,TEST-QUOTED" TAIL-ME"#;
+    let redacted = sanitize_text(auth_quoted_bearer);
+    assert!(!redacted.contains("TEST-"), "{redacted}");
+    assert!(redacted.contains("KEEP-ME"), "{redacted}");
+    assert!(redacted.contains("TAIL-ME"), "{redacted}");
+
+    let auth_quoted_basic = r#"KEEP-ME authorization=Basic "first,TEST-BASIC" TAIL-ME"#;
+    let redacted = sanitize_text(auth_quoted_basic);
+    assert!(!redacted.contains("TEST-"), "{redacted}");
+    assert!(redacted.contains("KEEP-ME"), "{redacted}");
+    assert!(redacted.contains("TAIL-ME"), "{redacted}");
+
+    let json_quoted_basic = r#"{"request_id":"c314e7d8c7526367baec95ac155b6406","authorization": Basic "first,TEST-JSON-BASIC", "safe":"KEEP-ME","input_tokens":123}"#;
+    let redacted = sanitize_text(json_quoted_basic);
+    assert!(!redacted.contains("TEST-"), "{redacted}");
+    assert!(
+        redacted.contains("\"request_id\":\"c314e7d8c7526367baec95ac155b6406\""),
+        "{redacted}"
+    );
+    assert!(redacted.contains("\"safe\":\"KEEP-ME\""), "{redacted}");
+    assert!(redacted.contains("\"input_tokens\":123"), "{redacted}");
+
+    let single_quoted_inline = r#"KEEP-ME password={'nested':'TEST}LEAK'} TAIL-ME"#;
+    let redacted = sanitize_text(single_quoted_inline);
+    assert!(!redacted.contains("TEST-"), "{redacted}");
+    assert!(!redacted.contains("LEAK"), "{redacted}");
+    assert!(redacted.contains("KEEP-ME"), "{redacted}");
+    assert!(redacted.contains("TAIL-ME"), "{redacted}");
+
+    let single_quoted_json = r#"{"request_id":"c314e7d8c7526367baec95ac155b6406","password": {'nested':'TEST}LEAK'}, "safe":"KEEP-ME","input_tokens":123}"#;
+    let redacted = sanitize_text(single_quoted_json);
+    assert!(!redacted.contains("TEST-"), "{redacted}");
+    assert!(!redacted.contains("LEAK"), "{redacted}");
+    assert!(redacted.contains("\"safe\":\"KEEP-ME\""), "{redacted}");
+    assert!(redacted.contains("\"input_tokens\":123"), "{redacted}");
 }
 
 #[test]

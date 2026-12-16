@@ -103,13 +103,18 @@ const SECRET_KEYS: &[&str] = &[
     "secret",
     "token",
 ];
+const MAX_SERIALIZED_SECRET_DEPTH: usize = 4;
 
 fn redact_secrets(text: &str) -> String {
-    let json_redacted = redact_json_secret_values(text);
+    redact_secrets_with_depth(text, 0)
+}
+
+fn redact_secrets_with_depth(text: &str, depth: usize) -> String {
+    let json_redacted = redact_json_secret_values(text, depth);
     redact_inline_secrets(&json_redacted)
 }
 
-fn redact_json_secret_values(text: &str) -> String {
+fn redact_json_secret_values(text: &str, depth: usize) -> String {
     let bytes = text.as_bytes();
     let mut cursor = 0usize;
     let mut copied_until = 0usize;
@@ -121,27 +126,41 @@ fn redact_json_secret_values(text: &str) -> String {
             continue;
         }
         let Some(key_end) = json_string_end(bytes, cursor) else {
+            if serialized_string_may_contain_secret(&text[cursor..]) {
+                let output = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                output.push_str(&text[copied_until..cursor]);
+                output.push_str("\"[redacted]\"");
+                copied_until = bytes.len();
+            }
             break;
         };
-        let colon = skip_spaces(bytes, key_end);
-        if bytes.get(colon) != Some(&b':') || !json_key_is_secret(&text[cursor..key_end]) {
-            cursor = key_end;
-            continue;
+        let colon = skip_json_whitespace(bytes, key_end);
+        if bytes.get(colon) == Some(&b':') {
+            if let Some(key) = json_secret_key(&text[cursor..key_end]) {
+                let value_start = skip_json_whitespace(bytes, colon + 1);
+                if value_start >= bytes.len() {
+                    break;
+                }
+                let value_end = json_secret_value_end(bytes, value_start, key);
+                if value_end <= value_start {
+                    cursor = key_end;
+                    continue;
+                }
+                let output = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                output.push_str(&text[copied_until..value_start]);
+                output.push_str("\"[redacted]\"");
+                copied_until = value_end;
+                cursor = value_end;
+                continue;
+            }
+        } else if let Some(redacted) = redact_serialized_json_string(&text[cursor..key_end], depth)
+        {
+            let output = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            output.push_str(&text[copied_until..cursor]);
+            output.push_str(&redacted);
+            copied_until = key_end;
         }
-        let value_start = skip_spaces(bytes, colon + 1);
-        if value_start >= bytes.len() {
-            break;
-        }
-        let value_end = json_value_end(bytes, value_start);
-        if value_end <= value_start {
-            cursor = key_end;
-            continue;
-        }
-        let output = out.get_or_insert_with(|| String::with_capacity(text.len()));
-        output.push_str(&text[copied_until..value_start]);
-        output.push_str("\"[redacted]\"");
-        copied_until = value_end;
-        cursor = value_end;
+        cursor = key_end;
     }
     match out {
         Some(mut output) => {
@@ -152,7 +171,35 @@ fn redact_json_secret_values(text: &str) -> String {
     }
 }
 
-fn json_key_is_secret(token: &str) -> bool {
+fn redact_serialized_json_string(token: &str, depth: usize) -> Option<String> {
+    if !token.contains('\\') || !serialized_string_may_contain_secret(token) {
+        return None;
+    }
+    let Ok(decoded) = serde_json::from_str::<String>(token) else {
+        return serialized_string_may_contain_secret(token).then(|| "\"[redacted]\"".to_string());
+    };
+    if depth >= MAX_SERIALIZED_SECRET_DEPTH {
+        return serialized_string_may_contain_secret(&decoded)
+            .then(|| "\"[redacted]\"".to_string());
+    }
+    let redacted = redact_secrets_with_depth(&decoded, depth + 1);
+    if redacted == decoded {
+        return None;
+    }
+    serde_json::to_string(&redacted)
+        .ok()
+        .or_else(|| Some("\"[redacted]\"".to_string()))
+}
+
+fn serialized_string_may_contain_secret(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    SECRET_KEYS.iter().any(|key| lower.contains(key))
+        || lower.contains("bearer")
+        || lower.contains("sk-")
+        || lower.contains("\\u")
+}
+
+fn json_secret_key(token: &str) -> Option<&'static str> {
     let raw = token
         .strip_prefix('"')
         .and_then(|token| token.strip_suffix('"'))
@@ -164,7 +211,8 @@ fn json_key_is_secret(token: &str) -> bool {
     let key = decoded.as_deref().unwrap_or(raw);
     SECRET_KEYS
         .iter()
-        .any(|secret| key.eq_ignore_ascii_case(secret))
+        .copied()
+        .find(|secret| key.eq_ignore_ascii_case(secret))
 }
 
 fn json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
@@ -191,12 +239,19 @@ fn json_string_end_or_len(bytes: &[u8], start: usize) -> usize {
     json_string_end(bytes, start).unwrap_or(bytes.len())
 }
 
-fn json_value_end(bytes: &[u8], start: usize) -> usize {
+fn json_secret_value_end(bytes: &[u8], start: usize, key: &str) -> usize {
     match bytes[start] {
         b'"' => json_string_end_or_len(bytes, start),
+        b'\'' => quoted_value_end(bytes, start),
         b'{' => json_container_end(bytes, start, b'}'),
         b'[' => json_container_end(bytes, start, b']'),
-        _ => value_end(bytes, start),
+        _ if key == "authorization"
+            || (starts_with_ignore_case(bytes, start, b"bearer")
+                && is_word_boundary(bytes, start, 6)) =>
+        {
+            authorization_scheme_value_end(bytes, start)
+        }
+        _ => authorization_value_end(bytes, start),
     }
 }
 
@@ -206,6 +261,7 @@ fn json_container_end(bytes: &[u8], start: usize, close: u8) -> usize {
     while cursor < bytes.len() {
         match bytes[cursor] {
             b'"' => cursor = json_string_end_or_len(bytes, cursor),
+            b'\'' => cursor = quoted_value_end(bytes, cursor),
             b'{' => {
                 expected.push(b'}');
                 cursor += 1;
@@ -242,7 +298,7 @@ fn redact_inline_secrets(text: &str) -> String {
             out.push_str(&text[cursor..cursor + 6]);
             let value_start = skip_spaces(bytes, cursor + 6);
             out.push_str(&text[cursor + 6..value_start]);
-            let value_end = value_end(bytes, value_start);
+            let value_end = authorization_scheme_value_end(bytes, cursor);
             if value_end > value_start {
                 out.push_str("[redacted]");
             }
@@ -285,8 +341,6 @@ fn secret_key_value(bytes: &[u8], cursor: usize) -> Option<(usize, usize)> {
             && (bytes[value_start] == b'"' || bytes[value_start] == b'\'')
         {
             quoted_value_end(bytes, value_start)
-        } else if *key == "authorization" {
-            authorization_value_end(bytes, value_start)
         } else if bytes
             .get(value_start)
             .is_some_and(|byte| matches!(byte, b'{' | b'['))
@@ -297,6 +351,11 @@ fn secret_key_value(bytes: &[u8], cursor: usize) -> Option<(usize, usize)> {
                 b']'
             };
             json_container_end(bytes, value_start, close)
+        } else if *key == "authorization"
+            || (starts_with_ignore_case(bytes, value_start, b"bearer")
+                && is_word_boundary(bytes, value_start, 6))
+        {
+            authorization_scheme_value_end(bytes, value_start)
         } else {
             value_end(bytes, value_start)
         };
@@ -315,6 +374,27 @@ fn authorization_value_end(bytes: &[u8], start: usize) -> usize {
         end += 1;
     }
     end
+}
+
+fn authorization_scheme_value_end(bytes: &[u8], start: usize) -> usize {
+    let scheme_end = value_end(bytes, start);
+    let token_start = if scheme_end < bytes.len() && matches!(bytes[scheme_end], b' ' | b'\t') {
+        skip_spaces(bytes, scheme_end)
+    } else if scheme_end < bytes.len() && matches!(bytes[scheme_end], b'"' | b'\'' | b'{' | b'[') {
+        scheme_end
+    } else {
+        return authorization_value_end(bytes, start);
+    };
+    if token_start < bytes.len() {
+        match bytes[token_start] {
+            b'"' => return json_string_end_or_len(bytes, token_start),
+            b'\'' => return quoted_value_end(bytes, token_start),
+            b'{' => return json_container_end(bytes, token_start, b'}'),
+            b'[' => return json_container_end(bytes, token_start, b']'),
+            _ => {}
+        }
+    }
+    authorization_value_end(bytes, start)
 }
 
 fn quoted_value_end(bytes: &[u8], start: usize) -> usize {
@@ -346,6 +426,14 @@ fn value_end(bytes: &[u8], start: usize) -> usize {
 fn skip_spaces(bytes: &[u8], start: usize) -> usize {
     let mut cursor = start;
     while cursor < bytes.len() && (bytes[cursor] == b' ' || bytes[cursor] == b'\t') {
+        cursor += 1;
+    }
+    cursor
+}
+
+fn skip_json_whitespace(bytes: &[u8], start: usize) -> usize {
+    let mut cursor = start;
+    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
         cursor += 1;
     }
     cursor

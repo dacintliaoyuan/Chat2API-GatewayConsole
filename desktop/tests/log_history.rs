@@ -156,6 +156,7 @@ fn history_rows_redact_complex_json_without_dropping_safe_fields() {
         "input_tokens": 123,
         "output_tokens": 45,
         "safe": "KEEP-ME",
+        "note": r#"{"nested":"{\"p\u0061ssword\":\"TEST-HISTORY-NESTED\"}"}"#,
         "password": "first\"TEST-QUOTE",
         "authorization": "first,TEST-COMMA",
         "secret": {"nested": "TEST-SUB"},
@@ -173,6 +174,14 @@ fn history_rows_redact_complex_json_without_dropping_safe_fields() {
                 "source": "chat2api",
                 "text": line,
                 "requestId": REQUEST_ID
+            },
+            {
+                "key": "11",
+                "at": 1001,
+                "level": "raw",
+                "source": "chat2api",
+                "text": r#"KEEP-ME authorization={"x":["TEST-1","TEST-2"]} TAIL-ME"#,
+                "requestId": null
             }
         ],
         "sources": ["chat2api"],
@@ -191,6 +200,13 @@ fn history_rows_redact_complex_json_without_dropping_safe_fields() {
             assert!(text.contains(safe), "missing {safe}: {text}");
         }
         assert!(text.contains("[redacted]"), "{text}");
+    }
+    let inline = &view.rows[1];
+    for text in [&inline.text, &inline.detail] {
+        assert!(!text.contains("TEST-"), "{text}");
+        assert!(text.contains("KEEP-ME"), "{text}");
+        assert!(text.contains("TAIL-ME"), "{text}");
+        assert!(text.contains("authorization=[redacted]"), "{text}");
     }
 }
 

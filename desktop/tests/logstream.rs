@@ -731,6 +731,7 @@ fn complex_json_values_are_redacted_in_stream_text_and_detail() {
         "input_tokens": 123,
         "output_tokens": 45,
         "safe": "KEEP-ME",
+        "note": r#"{"nested":"{\"p\u0061ssword\":\"TEST-STREAM-NESTED\"}"}"#,
         "password": "first\"TEST-QUOTE",
         "authorization": "first,TEST-COMMA",
         "secret": {"nested": "TEST-SUB"},
@@ -758,6 +759,24 @@ fn complex_json_values_are_redacted_in_stream_text_and_detail() {
         format!("{raw}\n"),
         "redaction must never rewrite the service log"
     );
+}
+
+#[test]
+fn inline_authorization_containers_are_redacted_in_stream_text_and_detail() {
+    let dir = TempDir::new("logstream-inline-authorization");
+    let path = dir.path().join("service.log");
+    let raw = r#"KEEP-ME authorization={"x":["TEST-1","TEST-2"]} TAIL-ME"#;
+    append(&path, &format!("{raw}\n"));
+
+    let stream = LogStream::open(&path).expect("open log");
+    let line = &stream.lines()[0];
+    for text in [&line.entry.text, &line.detail] {
+        assert!(!text.contains("TEST-"), "{text}");
+        assert!(text.contains("KEEP-ME"), "{text}");
+        assert!(text.contains("TAIL-ME"), "{text}");
+        assert!(text.contains("authorization=[redacted]"), "{text}");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{raw}\n"));
 }
 
 #[cfg(windows)]
