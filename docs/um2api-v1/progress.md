@@ -135,10 +135,21 @@ Python 的既有 `HTTPError 404` 资源清理警告仍在。最终两轮日志�
 | Chat 流式结束 | `cbb0be3` | `67be86b` | 保留已写出的末帧和停机前已消费的明确上游错误，未写出内容不计成功。 |
 | 第三方组件 | `bff1dba` | `65f8004` | [许可核查记录](licensing.md)列出五个目标共 405 个第三方 Rust 包和 6 个本地包，随包材料尚待核对。 |
 | 图标反馈 | `8c5d776` | `2fef01f` | 按动作区分反馈，鼠标释放后复位按压状态。 |
+| 总览与请求趋势 | `77dc880` | `35dc304` | 降低深色主题中的图线亮度。总览按模型填色，柱体平时 68% 不透明，高亮时 84%。刷新时按模型名保持高亮，分项过多可滚动。 |
+| 请求详情 | `a9dc1b4` | `8bafb07` | 抽屉关闭动画结束前阻止底层长表接收滚轮，正常关闭后恢复列表与页面之间的滚动交接。 |
+| 启动与重启 | `18736f9` | `744ced6` | 网关还未确认运行时，核验和登录不会用上一次运行的状态发出请求。保留已加载的本机记录和重试入口。 |
 
 - 在 `s3-fin` 票枝根目录运行 `cargo test --locked --offline -j 2 --manifest-path rust/Cargo.toml -p um-gateway --lib` 并在同一命令中逐项附加 `--test <目标>`，末尾加 `-- --test-threads=1`。目标为 `chat_aliases`、`chat_budgets`、`chat_commit_gate`、`chat_completion`、`chat_disconnect`、`chat_forwarding`、`chat_ledger`、`chat_reasoning_commit`、`chat_retry`、`chat_stream_errors`、`client_errors`、`retry_cancel_matrix`、`stream_silent_disconnect`、`upstream_recovery_wait`、`messages_stream`、`responses_stream`。17 组通过 223 项，忽略 1 项。原有 `readonly.rs` 未使用导入警告仍在。命令和输出保留在 `tmp/um2api-phase3/resume1214/finReg56.log`。未用真实 UM，未重跑原生停机全过程。
 - 图标票在该票枝根目录按上面的桌面全套命令通过 653 项，忽略 4 项，记录为 `icon55bAll.log`。本次仅记录票枝结果，尚未在最终集成程序上验收。
 - 在 `2fef01f` 集成树根目录运行 `python scripts/check_docs_references.py` 与留存的 `python -B -X utf8 <证据目录>/guide56/check_current.py` 均通过。首轮临时检查只匹配旧标题而失败，保留失败记录，按实际部署顺序与中英文表述复核。许可计数依据锁文件与离线依赖树，未读取个人 Python 安装目录，也未核验最终分发包。发布、签名和推送均未执行。
+
+### 图表、详情与重启的组合复测
+
+2026-12-17，在各票枝根目录先运行 `python scripts/check_desktop_clipboard.py`，再运行 `CARGO_INCREMENTAL=0 cargo test --locked --offline -j 2 --manifest-path desktop/Cargo.toml --lib --tests -- --test-threads=1`。趋势、详情与重启票分别通过 660、603 和 621 项，各忽略 4 项。日志为证据目录 `tmp/um2api-phase3/resume1214/` 下的 `trendDelivery57All.log`、`wheelExit56All.log`、`startWait57All.log`。
+
+合入重启票时，总览刷新和测试辅助函数有重叠。保留按模型名定位、清除过期请求的重试计数，以及根据窗口高度或维护记录构建页面的测试入口。诊断复制按钮已删除，检查改为确认按钮缺席并核对屏幕上的诊断已脱敏。先在隔离副本运行总览和外壳两组测试，通过 103 项。随后核对正式合并的三个重叠文件与该副本逐字节相同。
+
+在本地集成树根目录对 `744ced6` 的合并内容运行剪贴板检查、`python scripts/check_desktop_ui.py` 和上述 Cargo 命令，将 `--lib --tests` 换为 `--lib --test overview_page --test gpui_shell --test settings_page --test gateway --test overview --test recent_issues`。7 组通过 306 项，忽略 4 项。日志为 `resume1214/startCompose57.log` 和 `batch-startup39/s3-startup-merge-18736f92.log`。这批测试未连接真实 UM，也没有替换[预览 03](stage5-preview-03.md) 或复跑安装版。端口被其他实例接管时的核对仍由后续测试覆盖。
 
 ## 恢复顺序
 
