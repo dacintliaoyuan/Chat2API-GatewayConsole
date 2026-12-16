@@ -791,6 +791,7 @@ pub struct RequestLogs {
     pub message: String,
     pub state: RequestLogsState,
     damaged_lines: usize,
+    empty_file: bool,
     window_truncated: bool,
     line_limit_reached: bool,
     previous_state: Option<RequestLogsState>,
@@ -803,6 +804,7 @@ impl RequestLogs {
             message: message.into(),
             state,
             damaged_lines: 0,
+            empty_file: false,
             window_truncated: false,
             line_limit_reached: false,
             previous_state: None,
@@ -865,8 +867,11 @@ impl RequestLogs {
             return format!("当前仍显示上次数据。{}", self.previous_damage_note());
         }
         match self.last_result_state() {
-            Some(RequestLogsState::Empty) => {
+            Some(RequestLogsState::Empty) if self.empty_file => {
                 "上次读取结果为空文件，当前没有可显示的旧行。".to_string()
+            }
+            Some(RequestLogsState::Empty) => {
+                "上次读取范围内没有完整记录，当前没有可显示的旧行。".to_string()
             }
             Some(RequestLogsState::NoMatch) => {
                 "上次读取没有匹配记录，当前没有可显示的旧行。".to_string()
@@ -1872,15 +1877,13 @@ pub fn read_request_logs(
         message: status,
         state,
         damaged_lines,
+        empty_file: !window.window_truncated && window.bytes.is_empty(),
         window_truncated: window.window_truncated,
         line_limit_reached,
         previous_state: None,
     };
     logs.message.push_str(&logs.scope_note());
-    RequestLogs {
-        message: logs.message,
-        ..logs
-    }
+    logs
 }
 
 /// One request's detail panel: the sectioned body plus the raw log disclosure.

@@ -1372,6 +1372,7 @@ fn whitespace_only_complete_lines_are_empty_not_no_match() {
         "\n",
         "   \n",
         "\n \n",
+        "{\"event\":\"unfinished\"",
         " \n{\"request_id\":\"f314e7d8c7526367baec95ac155b6406\",\"event\":\"unfinished\"",
     ] {
         std::fs::write(&log, content).unwrap();
@@ -1388,6 +1389,13 @@ fn whitespace_only_complete_lines_are_empty_not_no_match() {
             "content {content:?}: {}",
             logs.message
         );
+        let loading = logs.as_previous_loading();
+        let failed = loading.as_previous_after_failure("读取失败");
+        for state in [loading, failed.clone(), failed.as_previous_loading()] {
+            assert!(state.message.contains("没有完整记录"), "{}", state.message);
+            assert!(!state.message.contains("空文件"), "{}", state.message);
+            assert!(!state.message.contains("上次数据"), "{}", state.message);
+        }
     }
 
     write_rows(
