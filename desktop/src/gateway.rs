@@ -13,9 +13,11 @@
 //! Port changes first drain admitted model requests through the desktop-only
 //! control route. Explicit maintenance shares this admission mechanism.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_INSTANCE_PORT: u16 = 7999;
@@ -31,6 +33,49 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub const GATEWAY_BIN_ENV: &str = "UM_DESKTOP_GATEWAY_BIN";
 pub const LOGIN_HISTORY_ENV: &str = "CHAT2API_LOGIN_HISTORY_FILE";
+
+static STATUS_REVISIONS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn status_revisions() -> &'static Mutex<HashMap<String, u64>> {
+    STATUS_REVISIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn status_revision(base_url: &str) -> u64 {
+    status_revisions()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(base_url)
+        .copied()
+        .unwrap_or(1)
+}
+
+pub fn bump_status_revision(base_url: &str) -> u64 {
+    let mut revisions = status_revisions()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let revision = revisions.entry(base_url.to_string()).or_insert(1);
+    *revision = revision.saturating_add(1);
+    *revision
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectorySetupLocation {
+    Instance,
+    Profile,
+    SupervisionLog,
+}
+
+#[derive(Debug)]
+struct DirectorySetupError {
+    location: DirectorySetupLocation,
+    detail: String,
+}
+
+impl fmt::Display for DirectorySetupError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.detail)
+    }
+}
 
 /// Every writable runtime file of one app instance.
 ///
@@ -77,13 +122,29 @@ impl InstancePaths {
     }
 
     pub fn ensure_dirs(&self) -> Result<(), String> {
-        for directory in [&self.instance_dir, &self.profile_dir] {
-            std::fs::create_dir_all(directory)
-                .map_err(|error| format!("创建实例目录失败（{}）：{error}", directory.display()))?;
+        self.ensure_dirs_detailed()
+            .map_err(|error| error.to_string())
+    }
+
+    fn ensure_dirs_detailed(&self) -> Result<(), DirectorySetupError> {
+        for (directory, location) in [
+            (&self.instance_dir, DirectorySetupLocation::Instance),
+            (&self.profile_dir, DirectorySetupLocation::Profile),
+        ] {
+            let label = match location {
+                DirectorySetupLocation::Instance => "创建实例目录失败",
+                DirectorySetupLocation::Profile => "创建资料目录失败",
+                DirectorySetupLocation::SupervisionLog => "创建监督日志目录失败",
+            };
+            std::fs::create_dir_all(directory).map_err(|error| DirectorySetupError {
+                location,
+                detail: format!("{label}（{}）：{error}", directory.display()),
+            })?;
         }
         if let Some(parent) = self.supervision_log.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                format!("创建监督日志目录失败（{}）：{error}", parent.display())
+            std::fs::create_dir_all(parent).map_err(|error| DirectorySetupError {
+                location: DirectorySetupLocation::SupervisionLog,
+                detail: format!("创建监督日志目录失败（{}）：{error}", parent.display()),
             })?;
         }
         Ok(())
@@ -701,12 +762,22 @@ impl StopReason {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatewaySetupFailure {
+    InstanceDirectoryUnavailable,
+    ProfileDirectoryUnavailable,
     ProfilePathOccupied,
+    SupervisionLogDirectoryUnavailable,
     ControlPathOccupied,
+    ControlTokenUnavailable,
     MissingBinary,
     BinaryNotExecutable,
     ReservedPort,
-    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewayStartFailure {
+    SpawnFailed,
+    Exited { code: Option<i32> },
+    WaitFailed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -722,6 +793,7 @@ pub enum GatewayState {
     },
     StartFailed {
         reason: String,
+        kind: GatewayStartFailure,
     },
     HealthTimeout {
         reason: String,
@@ -746,13 +818,29 @@ impl GatewayState {
             Self::HealthTimeout { .. } => "启动未就绪",
             Self::StopFailed { .. } => "停止失败",
             Self::SetupFailed {
+                kind: GatewaySetupFailure::InstanceDirectoryUnavailable,
+                ..
+            } => "实例目录不可用",
+            Self::SetupFailed {
+                kind: GatewaySetupFailure::ProfileDirectoryUnavailable,
+                ..
+            } => "资料目录不可用",
+            Self::SetupFailed {
                 kind: GatewaySetupFailure::ProfilePathOccupied,
                 ..
             } => "资料目录不可用",
             Self::SetupFailed {
+                kind: GatewaySetupFailure::SupervisionLogDirectoryUnavailable,
+                ..
+            } => "日志目录不可用",
+            Self::SetupFailed {
                 kind: GatewaySetupFailure::ControlPathOccupied,
                 ..
             } => "控制文件路径不可用",
+            Self::SetupFailed {
+                kind: GatewaySetupFailure::ControlTokenUnavailable,
+                ..
+            } => "控制凭据不可用",
             Self::SetupFailed {
                 kind: GatewaySetupFailure::MissingBinary,
                 ..
@@ -765,7 +853,6 @@ impl GatewayState {
                 kind: GatewaySetupFailure::ReservedPort,
                 ..
             } => "端口不可用",
-            Self::SetupFailed { .. } => "监督不可用",
         }
     }
 
@@ -780,7 +867,7 @@ impl GatewayState {
                 ownership: Ownership::Attached,
             } => "接入已有实例，未重复启动".to_string(),
             Self::PortInUse { reason, .. }
-            | Self::StartFailed { reason }
+            | Self::StartFailed { reason, .. }
             | Self::HealthTimeout { reason }
             | Self::StopFailed { reason }
             | Self::SetupFailed { reason, .. } => reason.clone(),
@@ -797,19 +884,42 @@ impl GatewayState {
             Self::PortInUse { port, .. } => format!(
                 "127.0.0.1:{port} 已被其他程序监听。请在设置中更换端口，或确认占用程序后自行关闭。"
             ),
-            Self::StartFailed { .. } => {
-                "本机网关进程未能启动。查看运行日志中的启动错误，修复后重启网关。".to_string()
-            }
+            Self::StartFailed { kind, .. } => match kind {
+                GatewayStartFailure::SpawnFailed => {
+                    "本机网关进程未能创建。请检查程序权限后重启网关。".to_string()
+                }
+                GatewayStartFailure::Exited { code: Some(code) } => {
+                    format!("本机网关进程启动后退出，退出码 {code}。请查看运行日志后重启网关。")
+                }
+                GatewayStartFailure::Exited { code: None } => {
+                    "本机网关进程启动后退出。请查看运行日志后重启网关。".to_string()
+                }
+                GatewayStartFailure::WaitFailed => {
+                    "等待本机网关进程失败。请查看运行日志后重启网关。".to_string()
+                }
+            },
             Self::HealthTimeout { .. } => {
                 "健康检查在限定时间内未通过。稍后刷新，持续失败时查看运行日志。".to_string()
             }
             Self::StopFailed { .. } => "本机网关未确认停止。查看运行日志并重试停止。".to_string(),
             Self::SetupFailed { kind, .. } => match kind {
+                GatewaySetupFailure::InstanceDirectoryUnavailable => {
+                    "实例目录无法创建。请检查数据目录权限后重启网关。".to_string()
+                }
+                GatewaySetupFailure::ProfileDirectoryUnavailable => {
+                    "资料目录无法创建。请检查数据目录权限或现有资料目录后重启网关。".to_string()
+                }
                 GatewaySetupFailure::ProfilePathOccupied => {
                     "网关资料目录被同名文件占用。请将该文件改名后重启网关。".to_string()
                 }
+                GatewaySetupFailure::SupervisionLogDirectoryUnavailable => {
+                    "日志目录无法创建。请检查数据目录权限后重启网关。".to_string()
+                }
                 GatewaySetupFailure::ControlPathOccupied => {
                     "控制文件路径被同名目录占用。请将该目录改名后重启网关。".to_string()
+                }
+                GatewaySetupFailure::ControlTokenUnavailable => {
+                    "控制凭据不可用。请检查实例目录权限并保留现有控制文件后重启网关。".to_string()
                 }
                 GatewaySetupFailure::MissingBinary => {
                     "未找到网关程序。请检查安装目录或重新安装后重启网关。".to_string()
@@ -819,9 +929,6 @@ impl GatewayState {
                 }
                 GatewaySetupFailure::ReservedPort => {
                     "当前端口不可用于本机网关。请在设置中更换端口。".to_string()
-                }
-                GatewaySetupFailure::Other => {
-                    "本机网关准备失败。请查看运行日志并修复后重启网关。".to_string()
                 }
             },
         }
@@ -849,6 +956,13 @@ pub struct GatewayStatus {
 }
 
 impl GatewayStatus {
+    pub fn confirms_running_at(&self, base_url: &str) -> bool {
+        self.port != 0
+            && matches!(self.state, GatewayState::Running { .. })
+            && self.base_url == base_url
+            && self.base_url == format!("http://127.0.0.1:{}", self.port)
+    }
+
     pub fn card(&self) -> crate::overview::Card {
         crate::overview::Card {
             label: "网关监督",
@@ -922,6 +1036,7 @@ pub struct GatewaySupervisor {
     credentials: Option<crate::account::Credentials>,
     child: Option<Box<dyn ChildProcess>>,
     state: GatewayState,
+    resolve_program: Option<Box<dyn Fn() -> Result<GatewayProgram, BinaryError> + Send>>,
 }
 
 impl GatewaySupervisor {
@@ -946,7 +1061,15 @@ impl GatewaySupervisor {
             credentials: None,
             child: None,
             state: GatewayState::Stopped,
+            resolve_program: None,
         }
+    }
+
+    pub fn set_program_resolver(
+        &mut self,
+        resolver: impl Fn() -> Result<GatewayProgram, BinaryError> + Send + 'static,
+    ) {
+        self.resolve_program = Some(Box::new(resolver));
     }
 
     pub fn set_limits(&mut self, limits: um_gateway::config::DesktopLimits) {
@@ -982,6 +1105,7 @@ impl GatewaySupervisor {
             serde_json::json!({"exit":exit.describe(),"auto_recovery":enabled}),
         );
         self.state = GatewayState::Stopped;
+        bump_status_revision(&self.base_url());
         if !enabled {
             return Some(self.status());
         }
@@ -1023,6 +1147,10 @@ impl GatewaySupervisor {
 
     /// Attaches to a healthy instance or starts exactly one managed child.
     pub fn start_or_attach(&mut self) -> GatewayStatus {
+        bump_status_revision(&self.base_url());
+        if let Some(program) = self.resolve_program.as_ref().map(|resolve| resolve()) {
+            self.program = program;
+        }
         if desktop_port_reserved(self.port) {
             self.state = GatewayState::SetupFailed {
                 reason: format!("127.0.0.1:{} 为保留端口", self.port),
@@ -1036,15 +1164,28 @@ impl GatewaySupervisor {
                 reason: reason.clone(),
                 kind: GatewaySetupFailure::ProfilePathOccupied,
             };
-            self.append_log("setup_failed", serde_json::json!({ "reason": reason }));
+            self.append_log(
+                "setup_failed",
+                serde_json::json!({ "kind": "ProfilePathOccupied" }),
+            );
             return self.status();
         }
-        if let Err(error) = self.paths.ensure_dirs() {
-            self.state = GatewayState::SetupFailed {
-                reason: error.clone(),
-                kind: GatewaySetupFailure::Other,
+        if let Err(error) = self.paths.ensure_dirs_detailed() {
+            let kind = match error.location {
+                DirectorySetupLocation::Instance => {
+                    GatewaySetupFailure::InstanceDirectoryUnavailable
+                }
+                DirectorySetupLocation::Profile => GatewaySetupFailure::ProfileDirectoryUnavailable,
+                DirectorySetupLocation::SupervisionLog => {
+                    GatewaySetupFailure::SupervisionLogDirectoryUnavailable
+                }
             };
-            self.append_log("setup_failed", serde_json::json!({ "reason": error }));
+            let reason = error.to_string();
+            self.state = GatewayState::SetupFailed { reason, kind };
+            self.append_log(
+                "setup_failed",
+                serde_json::json!({ "kind": format!("{kind:?}") }),
+            );
             return self.status();
         }
         if self.child.is_some() {
@@ -1089,7 +1230,10 @@ impl GatewaySupervisor {
                     reason: reason.clone(),
                     kind,
                 };
-                self.append_log("setup_failed", serde_json::json!({ "reason": reason }));
+                self.append_log(
+                    "setup_failed",
+                    serde_json::json!({ "kind": format!("{kind:?}") }),
+                );
                 return self.status();
             }
         };
@@ -1099,7 +1243,10 @@ impl GatewaySupervisor {
                 reason: reason.clone(),
                 kind: GatewaySetupFailure::ControlPathOccupied,
             };
-            self.append_log("setup_failed", serde_json::json!({ "reason": reason }));
+            self.append_log(
+                "setup_failed",
+                serde_json::json!({ "kind": "ControlPathOccupied" }),
+            );
             return self.status();
         }
         let token = match ensure_control_token(&self.paths.control_token) {
@@ -1107,9 +1254,12 @@ impl GatewaySupervisor {
             Err(error) => {
                 self.state = GatewayState::SetupFailed {
                     reason: error.clone(),
-                    kind: GatewaySetupFailure::Other,
+                    kind: GatewaySetupFailure::ControlTokenUnavailable,
                 };
-                self.append_log("setup_failed", serde_json::json!({ "reason": error }));
+                self.append_log(
+                    "setup_failed",
+                    serde_json::json!({ "kind": "ControlTokenUnavailable" }),
+                );
                 return self.status();
             }
         };
@@ -1135,10 +1285,14 @@ impl GatewaySupervisor {
                 let reason = format!("启动本机网关进程失败：{error}");
                 self.state = GatewayState::StartFailed {
                     reason: reason.clone(),
+                    kind: GatewayStartFailure::SpawnFailed,
                 };
                 self.append_log(
                     "start_failed",
-                    serde_json::json!({ "port": self.port, "reason": reason }),
+                    serde_json::json!({
+                        "port": self.port,
+                        "kind": "SpawnFailed"
+                    }),
                 );
                 return self.status();
             }
@@ -1147,7 +1301,14 @@ impl GatewaySupervisor {
         self.state = GatewayState::Starting;
         self.append_log(
             "start",
-            serde_json::json!({ "port": self.port, "binary": program.program }),
+            serde_json::json!({
+                "port": self.port,
+                "binary": program
+                    .program
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "um-gateway".to_string())
+            }),
         );
         match self.wait_for_health(HEALTH_TIMEOUT) {
             HealthWait::Healthy => {
@@ -1165,10 +1326,15 @@ impl GatewaySupervisor {
                 );
                 self.state = GatewayState::StartFailed {
                     reason: reason.clone(),
+                    kind: GatewayStartFailure::Exited { code: exit.code },
                 };
                 self.append_log(
                     "start_failed",
-                    serde_json::json!({ "port": self.port, "reason": reason }),
+                    serde_json::json!({
+                        "port": self.port,
+                        "kind": "Exited",
+                        "exit_code": exit.code
+                    }),
                 );
             }
             HealthWait::Timeout => {
@@ -1185,10 +1351,14 @@ impl GatewaySupervisor {
                 let reason = format!("等待网关进程失败：{error}");
                 self.state = GatewayState::StartFailed {
                     reason: reason.clone(),
+                    kind: GatewayStartFailure::WaitFailed,
                 };
                 self.append_log(
                     "start_failed",
-                    serde_json::json!({ "port": self.port, "reason": reason }),
+                    serde_json::json!({
+                        "port": self.port,
+                        "kind": "WaitFailed"
+                    }),
                 );
             }
         }
@@ -1231,6 +1401,7 @@ impl GatewaySupervisor {
 
     /// Stops the instance, waiting for the child before killing it.
     pub fn stop(&mut self, reason: StopReason) -> GatewayStatus {
+        bump_status_revision(&self.base_url());
         let managed = self.child.is_some();
         let attached = matches!(
             self.state,
@@ -1530,6 +1701,7 @@ impl GatewaySupervisor {
         progress: &mut dyn FnMut(PortSwitchProgress),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
+        bump_status_revision(&self.base_url());
         let base = self.base_url();
         if self.child.is_none() && self.http.listener_down(&base) {
             self.state = GatewayState::Stopped;
@@ -1615,6 +1787,7 @@ impl GatewaySupervisor {
         config_restore: Result<(), String>,
         progress: &mut dyn FnMut(PortSwitchProgress),
     ) -> PortSwitch {
+        bump_status_revision(&self.base_url());
         progress(PortSwitchProgress::Restoring);
         if let Some(child) = self.child.as_mut() {
             // The listener can close before its process exits. Keep ownership

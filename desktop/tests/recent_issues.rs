@@ -415,6 +415,73 @@ fn a_login_round_read_failure_keeps_its_reason_instead_of_zero() {
 }
 
 #[test]
+fn a_skipped_login_read_is_unknown_without_becoming_a_failure() {
+    let tmp = common::TempDir::new("recent-issues-login-not-read");
+    let ledger = tmp.path().join("usage.jsonl");
+    write_rows(
+        &ledger,
+        &[ledger_row(
+            "2026-11-23T09:00:00+08:00",
+            "ok",
+            "alpha",
+            "11111111111111111111111111111111",
+        )],
+    );
+    let now = time("2026-11-23T19:00:00+08:00");
+    let login = LoginRounds::NotRead("本机网关未确认运行".to_string());
+    let service = running_service();
+    let catalog = clean_catalog();
+    let probe = clean_probe();
+
+    let issues = read(
+        &ledger,
+        now,
+        &login,
+        Some(&service),
+        Some(&catalog),
+        Some(&probe),
+    );
+    assert!(issues.rows.is_empty(), "{:?}", issues.rows);
+    assert!(issues.failures.is_empty(), "{:?}", issues.failures);
+    assert_eq!(issues.unread, ["登录轮次"]);
+    assert_eq!(issues.status, "近期问题未完整读取：登录轮次");
+    assert_eq!(issues.tone, Tone::Warn);
+}
+
+#[test]
+fn a_skipped_login_read_does_not_hide_existing_request_failures() {
+    let tmp = common::TempDir::new("recent-issues-login-not-read-with-failure");
+    let ledger = tmp.path().join("usage.jsonl");
+    write_rows(
+        &ledger,
+        &[ledger_row(
+            "2026-11-23T09:00:00+08:00",
+            "upstream_unavailable",
+            "alpha",
+            "11111111111111111111111111111111",
+        )],
+    );
+    let now = time("2026-11-23T19:00:00+08:00");
+    let login = LoginRounds::NotRead("本机网关未确认运行".to_string());
+    let service = running_service();
+    let catalog = clean_catalog();
+    let probe = clean_probe();
+
+    let issues = read(
+        &ledger,
+        now,
+        &login,
+        Some(&service),
+        Some(&catalog),
+        Some(&probe),
+    );
+    assert_eq!(issues.rows.len(), 1);
+    assert_eq!(issues.rows[0].title, "请求失败");
+    assert_eq!(issues.status, "近期问题 1 项 · 未读取：登录轮次");
+    assert_eq!(issues.tone, Tone::Bad);
+}
+
+#[test]
 fn a_login_round_payload_without_rounds_is_a_read_failure_not_zero() {
     let tmp = common::TempDir::new("recent-issues-login-shape");
     let ledger = tmp.path().join("usage.jsonl");

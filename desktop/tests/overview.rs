@@ -1,11 +1,15 @@
 use std::cell::RefCell;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use um_desktop::gateway::{GatewayState, GatewayStatus};
 use um_desktop::overview::{
-    read_fault_history, read_overview, read_overview_with_status, status_line, Card, Overview,
-    OverviewPoller, Probe, ProbeFailure, Tone,
+    read_fault_history, read_overview, read_overview_with_status, status_line, Card, HttpProbe,
+    Overview, OverviewPoller, Probe, ProbeFailure, Tone,
 };
 
 mod common;
@@ -315,6 +319,94 @@ fn running_health_failures_use_typed_results_without_echoing_body_text() {
         }),
     );
     assert!(overview.gateway.detail.contains("健康接口拒绝连接"));
+}
+
+#[test]
+fn running_status_must_match_the_address_and_port_before_probing() {
+    for (status, base_url) in [
+        (
+            {
+                let mut status = status(GatewayState::Running {
+                    ownership: um_desktop::gateway::Ownership::Managed,
+                });
+                status.port = 7998;
+                status
+            },
+            "http://127.0.0.1:7999",
+        ),
+        (
+            {
+                let mut status = status(GatewayState::Running {
+                    ownership: um_desktop::gateway::Ownership::Managed,
+                });
+                status.base_url = "http://192.0.2.1:7999".to_string();
+                status
+            },
+            "http://192.0.2.1:7999",
+        ),
+        (
+            {
+                let mut status = status(GatewayState::Running {
+                    ownership: um_desktop::gateway::Ownership::Managed,
+                });
+                status.port = 0;
+                status.base_url = "http://127.0.0.1:0".to_string();
+                status
+            },
+            "http://127.0.0.1:0",
+        ),
+    ] {
+        let probe = FakeProbe::new(Ok(gateway_health(
+            json!({"state": "valid"}),
+            json!({"state": "ok"}),
+        )));
+        let overview = read_overview_with_status(&probe, base_url, &status);
+        assert!(probe.urls.borrow().is_empty(), "{base_url}");
+        assert_eq!(overview.auth.value, "未知");
+        assert_eq!(overview.upstream.value, "未知");
+    }
+}
+
+#[test]
+fn http_probe_classifies_loopback_timeout_refusal_and_invalid_json() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("timeout listener");
+    let address = listener.local_addr().expect("timeout address");
+    let server = thread::spawn(move || {
+        let (_stream, _) = listener.accept().expect("timeout request");
+        thread::sleep(Duration::from_millis(250));
+    });
+    let probe = HttpProbe::with_timeout(Duration::from_millis(40));
+    assert_eq!(
+        probe.get_json_typed(&format!("http://{address}/health")),
+        Err(ProbeFailure::Timeout)
+    );
+    server.join().expect("timeout server");
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("refused listener");
+    let address = listener.local_addr().expect("refused address");
+    drop(listener);
+    let probe = HttpProbe::with_timeout(Duration::from_millis(100));
+    assert_eq!(
+        probe.get_json_typed(&format!("http://{address}/health")),
+        Err(ProbeFailure::ConnectionRefused)
+    );
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("invalid listener");
+    let address = listener.local_addr().expect("invalid address");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("invalid request");
+        let mut request = [0u8; 1024];
+        let _ = stream.read(&mut request);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{bad")
+            .expect("invalid response");
+    });
+    let probe = HttpProbe::with_timeout(Duration::from_millis(500));
+    assert_eq!(
+        probe.get_json_typed(&format!("http://{address}/health")),
+        Err(ProbeFailure::InvalidResponse)
+    );
+    server.join().expect("invalid server");
 }
 
 #[test]

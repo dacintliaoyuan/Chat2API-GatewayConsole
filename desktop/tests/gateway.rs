@@ -3,9 +3,9 @@ use std::path::Path;
 use um_desktop::account::Credentials;
 use um_desktop::config::DEFAULT_MODEL_API_PORT;
 use um_desktop::gateway::{
-    ensure_control_token, gateway_args, gateway_env, resolve_gateway_binary, BinaryError,
-    GatewayProgram, GatewaySetupFailure, InstancePaths, DEFAULT_INSTANCE_PORT, GOVERNED_PORTS,
-    TEST_INSTANCE_PORT, UPSTREAM_BASE_URL,
+    ensure_control_token, gateway_args, gateway_env, resolve_gateway_binary, status_revision,
+    BinaryError, GatewayProgram, GatewaySetupFailure, GatewayStartFailure, InstancePaths,
+    DEFAULT_INSTANCE_PORT, GOVERNED_PORTS, TEST_INSTANCE_PORT, UPSTREAM_BASE_URL,
 };
 
 mod common;
@@ -278,6 +278,99 @@ fn instance_directories_are_created_before_start() {
     assert!(paths.instance_dir.is_dir());
     assert!(paths.profile_dir.is_dir());
     assert!(paths.supervision_log.parent().unwrap().is_dir());
+}
+
+#[test]
+fn supervisor_status_reads_do_not_bump_the_revision() {
+    let dir = TempDir::new("gateway-status-revision");
+    let world = FakeWorld::new();
+    let mut supervisor = world.supervisor(&dir, 7997);
+    let before = status_revision("http://127.0.0.1:7997");
+    let other_before = status_revision("http://127.0.0.1:7996");
+    let _ = supervisor.status();
+    assert_eq!(status_revision("http://127.0.0.1:7997"), before);
+    let _ = supervisor.start_or_attach();
+    assert!(status_revision("http://127.0.0.1:7997") > before);
+    assert_eq!(status_revision("http://127.0.0.1:7996"), other_before);
+}
+
+#[test]
+fn only_a_running_status_at_the_same_address_confirms_the_listener() {
+    let dir = TempDir::new("gateway-running-address");
+    let world = FakeWorld::new();
+    let mut supervisor = world.supervisor(&dir, 7997);
+    let status = supervisor.start_or_attach();
+    assert!(status.confirms_running_at("http://127.0.0.1:7997"));
+    assert!(!status.confirms_running_at("http://127.0.0.1:7996"));
+    let mut mismatched_port = status.clone();
+    mismatched_port.port = 7998;
+    assert!(!mismatched_port.confirms_running_at("http://127.0.0.1:7997"));
+    let mut port_zero = status.clone();
+    port_zero.port = 0;
+    port_zero.base_url = "http://127.0.0.1:0".to_string();
+    assert!(!port_zero.confirms_running_at("http://127.0.0.1:0"));
+    let mut no_port = status.clone();
+    no_port.port = 0;
+    no_port.base_url = "http://127.0.0.1".to_string();
+    assert!(!no_port.confirms_running_at("http://127.0.0.1"));
+    let mut foreign = status.clone();
+    foreign.base_url = "http://192.0.2.1:7997".to_string();
+    assert!(!foreign.confirms_running_at("http://192.0.2.1:7997"));
+
+    let stopped = supervisor.stop(StopReason::UserRequested);
+    assert!(!stopped.confirms_running_at("http://127.0.0.1:7997"));
+}
+
+#[test]
+fn restart_after_missing_binary_resolves_the_installed_program() {
+    let dir = TempDir::new("gateway-resolve-recovery");
+    let world = FakeWorld::new();
+    let app_dir = TempDir::new("gateway-resolve-app");
+    let program = resolve_gateway_binary(None, app_dir.path());
+    assert!(matches!(&program, Err(BinaryError::NotFound { .. })));
+    let mut supervisor = world.supervisor_with_program(&dir, 7997, program);
+    let resolver_dir = app_dir.path().to_path_buf();
+    supervisor.set_program_resolver(move || resolve_gateway_binary(None, &resolver_dir));
+    let missing = supervisor.start_or_attach();
+    assert!(matches!(
+        missing.state,
+        GatewayState::SetupFailed {
+            kind: GatewaySetupFailure::MissingBinary,
+            ..
+        }
+    ));
+    assert_eq!(world.launcher.spawn_count(), 0);
+
+    let binary = app_dir.path().join("um-gateway.exe");
+    std::fs::write(&binary, b"fixture gateway").expect("install fixture binary");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+            .expect("executable fixture");
+    }
+
+    let recovered = supervisor.restart(StopReason::UserRequested);
+    assert_eq!(
+        recovered.state,
+        GatewayState::Running {
+            ownership: Ownership::Managed
+        }
+    );
+    assert_eq!(world.launcher.spawn_count(), 1);
+}
+
+#[test]
+fn a_profile_directory_file_reports_the_profile_directory_failure() {
+    let dir = TempDir::new("gateway-profile-directory-failure");
+    let paths = InstancePaths::under(dir.path());
+    std::fs::create_dir_all(&paths.instance_dir).expect("create instance directory");
+    std::fs::write(&paths.profile_dir, b"occupied").expect("occupy profile path");
+
+    let error = paths
+        .ensure_dirs()
+        .expect_err("profile directory must fail");
+    assert!(error.contains("创建资料目录失败"), "{error}");
 }
 
 #[cfg(windows)]
@@ -801,14 +894,17 @@ fn a_start_failure_reports_the_exit_and_the_stderr_tail() {
     world.launcher.fail_spawn_on(7997, 1);
     let mut supervisor = world.supervisor(&dir, 7997);
     let status = supervisor.start_or_attach();
-    match status.state {
-        GatewayState::StartFailed { reason } => {
+    match &status.state {
+        GatewayState::StartFailed { reason, kind } => {
+            assert_eq!(*kind, GatewayStartFailure::Exited { code: Some(1) });
             assert!(reason.contains("退出码 1"), "{reason}");
             assert!(reason.contains("fake gateway stderr"), "{reason}");
         }
         other => panic!("a failed start must be distinct, got {other:?}"),
     }
     assert_eq!(supervisor.child_count(), 0);
+    assert!(status.card().detail.contains("退出码 1"));
+    assert!(!status.card().detail.contains("fake gateway stderr"));
     let log = std::fs::read_to_string(&status.supervision_log).expect("supervision log");
     assert!(log.contains("\"event\":\"start_failed\""));
 }
@@ -926,6 +1022,28 @@ fn a_control_path_directory_is_reported_from_metadata_without_exposing_its_path(
 }
 
 #[test]
+fn an_instance_path_file_is_reported_as_the_failed_directory() {
+    let dir = TempDir::new("gateway-instance-directory-file");
+    let paths = InstancePaths::under(dir.path());
+    std::fs::write(&paths.instance_dir, b"occupied").expect("occupy instance path");
+    let world = FakeWorld::new();
+    let mut supervisor = world.supervisor(&dir, 7997);
+
+    let status = supervisor.start_or_attach();
+    match &status.state {
+        GatewayState::SetupFailed { reason, kind } => {
+            assert_eq!(*kind, GatewaySetupFailure::InstanceDirectoryUnavailable);
+            assert!(reason.contains("创建实例目录失败"), "{reason}");
+        }
+        other => panic!("expected an instance directory failure, got {other:?}"),
+    }
+    let root = dir.path().to_string_lossy().into_owned();
+    assert!(!status.card().detail.contains(&root));
+    assert!(status.card().detail.contains("实例目录"));
+    assert_eq!(world.launcher.spawn_count(), 0);
+}
+
+#[test]
 fn an_empty_control_token_keeps_its_error_but_the_card_hides_the_path() {
     let dir = TempDir::new("gateway-empty-control-token");
     let paths = InstancePaths::under(dir.path());
@@ -937,13 +1055,45 @@ fn an_empty_control_token_keeps_its_error_but_the_card_hides_the_path() {
     let status = supervisor.start_or_attach();
     match &status.state {
         GatewayState::SetupFailed { reason, kind } => {
-            assert_eq!(*kind, GatewaySetupFailure::Other);
+            assert_eq!(*kind, GatewaySetupFailure::ControlTokenUnavailable);
             assert!(reason.contains("控制令牌为空"), "{reason}");
         }
         other => panic!("an empty control token must stay a setup failure, got {other:?}"),
     }
     let root = dir.path().to_string_lossy().into_owned();
     assert!(!status.card().detail.contains(&root));
+    assert!(status.card().detail.contains("控制凭据"));
+    assert!(!status.card().detail.contains("删除"));
+    assert_eq!(world.launcher.spawn_count(), 0);
+}
+
+#[test]
+fn a_log_directory_file_has_its_own_safe_setup_failure() {
+    let dir = TempDir::new("gateway-log-directory-file");
+    let paths = InstancePaths::under(dir.path());
+    std::fs::create_dir_all(&paths.instance_dir).expect("instance directory");
+    std::fs::create_dir_all(&paths.profile_dir).expect("profile directory");
+    std::fs::write(
+        paths.supervision_log.parent().expect("log parent"),
+        b"occupied",
+    )
+    .expect("occupy log directory");
+    let world = FakeWorld::new();
+    let mut supervisor = world.supervisor(&dir, 7997);
+
+    let status = supervisor.start_or_attach();
+    match &status.state {
+        GatewayState::SetupFailed { kind, .. } => {
+            assert_eq!(
+                *kind,
+                GatewaySetupFailure::SupervisionLogDirectoryUnavailable
+            );
+        }
+        other => panic!("expected a log directory failure, got {other:?}"),
+    }
+    let root = dir.path().to_string_lossy().into_owned();
+    assert!(!status.card().detail.contains(&root));
+    assert!(status.card().detail.contains("日志目录"));
     assert_eq!(world.launcher.spawn_count(), 0);
 }
 
@@ -1915,7 +2065,8 @@ fn a_start_failure_redacts_the_saved_credentials_from_stderr_and_log() {
     world.launcher.fail_spawn_on(7997, 1);
     let status = supervisor.start_or_attach();
     match &status.state {
-        GatewayState::StartFailed { reason } => {
+        GatewayState::StartFailed { reason, kind } => {
+            assert_eq!(*kind, GatewayStartFailure::Exited { code: Some(1) });
             assert!(reason.contains("<redacted>"), "{reason}");
             assert!(!reason.contains("super-secret"), "{reason}");
             assert!(!reason.contains("someone@um.edu.mo"), "{reason}");

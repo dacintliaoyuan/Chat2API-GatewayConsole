@@ -127,24 +127,38 @@ struct ReadSnapshot {
     source: RequestSource,
     range: Range,
     service_epoch: u64,
+    status_revision: u64,
     base_url: String,
     gateway_status: crate::gateway::GatewayStatus,
 }
 
 impl ReadSnapshot {
-    fn current(services: &Services) -> Self {
-        let gateway_status = services
-            .gateway
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        Self {
-            source: services.request_source(),
-            range: Range::from_index(services.config_snapshot().settings.usage_range.index()),
-            service_epoch: services.refresh_epoch(),
-            base_url: services.base_url(),
-            gateway_status,
+    fn current(services: &Services) -> Option<Self> {
+        for _ in 0..3 {
+            let base_url = services.base_url();
+            let status_revision = crate::gateway::status_revision(&base_url);
+            let service_epoch = services.refresh_epoch();
+            let gateway_status = services
+                .gateway
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if status_revision == crate::gateway::status_revision(&base_url)
+                && service_epoch == services.refresh_epoch()
+            {
+                return Some(Self {
+                    source: services.request_source(),
+                    range: Range::from_index(
+                        services.config_snapshot().settings.usage_range.index(),
+                    ),
+                    service_epoch,
+                    status_revision,
+                    base_url,
+                    gateway_status,
+                });
+            }
         }
+        None
     }
 }
 
@@ -165,6 +179,7 @@ pub struct OverviewPage {
     last_refresh: Option<i64>,
     started: bool,
     reading: bool,
+    stale_retries: u8,
     pending: bool,
     loaded_once: bool,
     overview: Option<Overview>,
@@ -235,6 +250,7 @@ impl OverviewPage {
             last_refresh: None,
             started: false,
             reading: false,
+            stale_retries: 0,
             pending: false,
             loaded_once: false,
             overview: None,
@@ -298,6 +314,11 @@ impl OverviewPage {
             return;
         }
         self.started = true;
+        let initial_base_url = self.services.base_url();
+        let mut last_publication = Some((
+            initial_base_url.clone(),
+            crate::gateway::status_revision(&initial_base_url),
+        ));
         self.refresh_now(cx);
 
         let services = Arc::clone(&self.services);
@@ -320,9 +341,17 @@ impl OverviewPage {
                 let epoch = services.refresh_epoch();
                 let epoch_changed = last_epoch != Some(epoch);
                 last_epoch = Some(epoch);
+                let base_url = services.base_url();
+                let publication = (base_url.clone(), crate::gateway::status_revision(&base_url));
+                let status_changed = last_publication.as_ref() != Some(&publication);
+                last_publication = Some(publication);
+                let retry_pending = entity.update(cx, |page, _| page.pending && !page.reading);
                 let seconds = services.config_snapshot().settings.auto_refresh.seconds();
-                let due =
-                    was_paused || epoch_changed || (seconds > 0 && ticks >= seconds as u32 * 5);
+                let due = was_paused
+                    || epoch_changed
+                    || status_changed
+                    || retry_pending
+                    || (seconds > 0 && ticks >= seconds as u32 * 5);
                 if due {
                     was_paused = false;
                     ticks = 0;
@@ -351,6 +380,7 @@ impl OverviewPage {
             self.pending = true;
             return;
         }
+        self.stale_retries = 0;
         self.begin_read(now, cx);
     }
 
@@ -368,34 +398,56 @@ impl OverviewPage {
         self.pending = false;
         let services = Arc::clone(&self.services);
         let sources = self.sources.clone();
-        let snapshot = ReadSnapshot::current(&services);
+        let Some(snapshot) = ReadSnapshot::current(&services) else {
+            self.retry_stale_read(cx);
+            return;
+        };
         let base = snapshot.base_url.clone();
         self.sync_address_buttons(base.clone(), cx);
-        let token = services.control_token();
         let ledger = services.paths.usage_log.clone();
         let faults_path = services.paths.upstream_faults.clone();
         let range = snapshot.range;
         self.range = range;
         let source = snapshot.source;
-        let gateway_status = snapshot.gateway_status.clone();
+        let read_services = Arc::clone(&services);
 
         cx.spawn(async move |this, cx| {
             let read = cx
                 .background_spawn(async move {
+                    if ReadSnapshot::current(&read_services).as_ref() != Some(&snapshot) {
+                        return None;
+                    }
                     let probe = CapturingProbe::new(sources.probe.clone());
-                    let overview = read_overview_with_status(&probe, &base, &gateway_status);
+                    let overview =
+                        read_overview_with_status(&probe, &base, &snapshot.gateway_status);
                     let health = probe.last();
+                    if ReadSnapshot::current(&read_services).as_ref() != Some(&snapshot) {
+                        return None;
+                    }
                     let usage = scoped_usage(&ledger, range, now, source);
-                    let login = match &token {
-                        Ok(token) => {
+                    if ReadSnapshot::current(&read_services).as_ref() != Some(&snapshot) {
+                        return None;
+                    }
+                    let token = snapshot
+                        .gateway_status
+                        .confirms_running_at(&base)
+                        .then(|| read_services.control_token());
+                    if ReadSnapshot::current(&read_services).as_ref() != Some(&snapshot) {
+                        return None;
+                    }
+                    let login = match token.as_ref() {
+                        Some(Ok(token)) => {
                             read_login_rounds(&*sources.login_rounds, &base, token.expose())
                         }
-                        Err(reason) => LoginRounds::Unavailable(reason.clone()),
+                        Some(Err(reason)) => LoginRounds::Unavailable(reason.clone()),
+                        None => {
+                            LoginRounds::NotRead("本机网关未确认运行，未读取登录记录".to_string())
+                        }
                     };
                     let service = service_view(&overview);
                     let issues = read_issue_sources(&ledger, now, &login, Some(&service));
                     let faults = read_fault_history(&faults_path);
-                    OverviewRead {
+                    Some(OverviewRead {
                         now,
                         snapshot,
                         overview,
@@ -405,35 +457,66 @@ impl OverviewPage {
                             .summary,
                         issues,
                         faults,
-                    }
+                    })
                 })
                 .await;
-            this.update(cx, |page, cx| page.finish_read(read, cx)).ok();
+            this.update(cx, |page, cx| match read {
+                Some(read) => page.finish_read(read, cx),
+                None => page.cancel_stale_read(cx),
+            })
+            .ok();
         })
         .detach();
     }
 
-    fn finish_read(&mut self, read: OverviewRead, cx: &mut Context<Self>) {
-        if read.snapshot != ReadSnapshot::current(&self.services) {
-            self.pending = false;
+    fn cancel_stale_read(&mut self, cx: &mut Context<Self>) {
+        self.retry_stale_read(cx);
+    }
+
+    fn retry_stale_read(&mut self, cx: &mut Context<Self>) {
+        self.reading = false;
+        if self.stale_retries < 2 {
+            self.stale_retries = self.stale_retries.saturating_add(1);
             self.begin_read(self.now, cx);
+        } else {
+            self.pending = true;
+            cx.notify();
+        }
+    }
+
+    fn finish_read(&mut self, read: OverviewRead, cx: &mut Context<Self>) {
+        if ReadSnapshot::current(&self.services).as_ref() != Some(&read.snapshot) {
+            self.cancel_stale_read(cx);
             return;
         }
-        self.last_refresh = Some(read.now);
-        self.copy_diagnostic.update(cx, |copy, cx| {
-            copy.set_text(toolbar::diagnostic(&read.overview), cx);
-        });
-        self.overview = Some(read.overview);
-        self.health = read.health;
-        self.changed_usage = self
+        let OverviewRead {
+            now,
+            snapshot: _,
+            overview,
+            health,
+            usage,
+            scope,
+            issues,
+            faults,
+        } = read;
+        let diagnostic = toolbar::diagnostic(&overview);
+        let changed_usage = self
             .usage
             .as_ref()
-            .filter(|old| old.buckets != read.usage.buckets)
+            .filter(|old| old.buckets != usage.buckets)
             .map(|old| (std::time::Instant::now(), old.buckets.clone()));
-        self.usage = Some(read.usage);
-        self.scope = read.scope;
-        self.issues = Some(read.issues);
-        self.faults = Some(read.faults);
+        self.last_refresh = Some(now);
+        self.overview = Some(overview);
+        self.health = health;
+        self.changed_usage = changed_usage;
+        self.usage = Some(usage);
+        self.scope = scope;
+        self.issues = Some(issues);
+        self.faults = Some(faults);
+        self.copy_diagnostic.update(cx, |copy, cx| {
+            copy.set_text(diagnostic, cx);
+        });
+        self.stale_retries = 0;
         self.loaded_once = true;
         self.reading = false;
         if self.pending {
@@ -639,7 +722,14 @@ impl OverviewPage {
                     }),
             );
             if let Some(result) = page.maintenance_result.clone() {
-                body = body.child(div().text_xs().child(result));
+                body = body.child(
+                    div()
+                        .id("overview-maintenance-result")
+                        .test_support()
+                        .aria_label(result.clone())
+                        .text_xs()
+                        .child(result),
+                );
             }
             if page.records_open {
                 let status = page
@@ -707,6 +797,14 @@ impl OverviewPage {
                 .background_spawn(async move {
                     match action {
                         Action::Verify => match token {
+                            _ if !services
+                                .gateway
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .confirms_running_at(&base) =>
+                            {
+                                Err("本机网关未确认运行，未发送核验请求".to_string())
+                            }
                             Ok(token) => auth.verify(&base, &token).map(|report| {
                                 report
                                     .reason_label()
@@ -715,6 +813,14 @@ impl OverviewPage {
                             Err(error) => Err(error),
                         },
                         Action::Login => match token {
+                            _ if !services
+                                .gateway
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .confirms_running_at(&base) =>
+                            {
+                                Err("本机网关未确认运行，未发送登录请求".to_string())
+                            }
                             Ok(token) => {
                                 let status = auth.read_status(&base, &token).ok();
                                 if let Some(current) = status
@@ -754,11 +860,13 @@ impl OverviewPage {
                             *gateway
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
+                            crate::gateway::bump_status_revision(&status.base_url);
+                            services.bump_refresh();
                             let succeeded = matches!(status.state, GatewayState::Running { .. });
                             if succeeded {
                                 Ok(status.state.value().to_string())
                             } else {
-                                Err(status.state.detail())
+                                Err(status.card().detail)
                             }
                         }
                     }
@@ -766,6 +874,9 @@ impl OverviewPage {
                 .await;
             this.update(cx, |page, cx| {
                 page.maintenance_result = Some(action_result(action, outcome).status);
+                if action == Action::Start {
+                    page.refresh_now(cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -884,13 +995,28 @@ mod tests {
             source: RequestSource::All,
             range: Range::Today,
             service_epoch: 7,
+            status_revision: 11,
             base_url: "http://127.0.0.1:7999".to_string(),
             gateway_status: running,
         };
-        assert_eq!(current.clone(), current);
+        let same = ReadSnapshot {
+            source: RequestSource::All,
+            range: Range::Today,
+            service_epoch: 7,
+            status_revision: 11,
+            base_url: "http://127.0.0.1:7999".to_string(),
+            gateway_status: status(crate::gateway::GatewayState::Running {
+                ownership: crate::gateway::Ownership::Managed,
+            }),
+        };
+        assert_eq!(current, same);
 
         let mut changed = current.clone();
         changed.service_epoch = 8;
+        assert_ne!(changed, current);
+
+        let mut changed = current.clone();
+        changed.status_revision = 12;
         assert_ne!(changed, current);
 
         let mut changed = current.clone();
@@ -1216,6 +1342,12 @@ impl Render for OverviewPage {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let gateway_confirmed = self
+            .services
+            .gateway
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .confirms_running_at(&self.services.base_url());
         let (gateway_value, gateway_detail, gateway_tone) = match &self.overview {
             Some(overview) => (
                 overview.gateway.value.clone(),
@@ -1228,7 +1360,10 @@ impl Render for OverviewPage {
         let auth_card = match &self.overview {
             Some(overview) => {
                 let mut value = overview.auth.value.clone();
-                if matches!(credentials, LoadOutcome::Missing) && value == "未知" {
+                if gateway_confirmed
+                    && matches!(credentials, LoadOutcome::Missing)
+                    && value == "未知"
+                {
                     value = "尚未登录".to_string();
                 }
                 (value, overview.auth.detail.clone(), overview.auth.tone)

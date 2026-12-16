@@ -5,12 +5,13 @@
 //! "running", a missing model count never becomes 0. The supervision card comes
 //! from the process supervisor, not from the old 8001 console.
 
+use std::error::Error as _;
 use std::path::Path;
 use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::gateway::{GatewayState, GatewayStatus};
+use crate::gateway::GatewayStatus;
 
 /// Gates the background overview reader. The Slint auto-refresh timer owns the
 /// cadence and bumps the refresh epoch; the reader never polls on its own, stays
@@ -108,15 +109,29 @@ impl Probe for HttpProbe {
     fn get_json_typed(&self, url: &str) -> Result<Value, ProbeFailure> {
         let response = self.agent.get(url).call().map_err(|error| match error {
             ureq::Error::Status(status, _) => ProbeFailure::HttpStatus(status),
-            ureq::Error::Transport(transport) => match transport.kind() {
-                ureq::ErrorKind::ConnectionFailed => ProbeFailure::ConnectionRefused,
-                _ => ProbeFailure::Unavailable,
-            },
+            ureq::Error::Transport(transport) => transport_failure(&transport),
         })?;
         response
             .into_json::<Value>()
             .map_err(|_| ProbeFailure::InvalidResponse)
     }
+}
+
+fn transport_failure(transport: &ureq::Transport) -> ProbeFailure {
+    let mut source = transport.source();
+    while let Some(error) = source {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            return match io.kind() {
+                std::io::ErrorKind::ConnectionRefused => ProbeFailure::ConnectionRefused,
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                    ProbeFailure::Timeout
+                }
+                _ => ProbeFailure::Unavailable,
+            };
+        }
+        source = error.source();
+    }
+    ProbeFailure::Unavailable
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,22 +373,15 @@ pub fn read_overview_with_status(
     gateway_base: &str,
     status: &GatewayStatus,
 ) -> Overview {
+    if !status.confirms_running_at(gateway_base) {
+        return read_overview_without_probe(status);
+    }
     let gateway_url = format!("{}/health", gateway_base.trim_end_matches('/'));
     let health = probe.get_json_typed(&gateway_url);
     let gateway_body = health.clone().map_err(|failure| failure.summary());
-    let confirmed = !matches!(status.state, GatewayState::Running { .. });
     let supervision = status.card();
     let mut overview = read_overview_from_result(gateway_body, gateway_base, supervision);
-    if confirmed {
-        let card = status.card();
-        overview.failures = if card.tone == Tone::Bad {
-            vec![format!("{}。{}", card.value, card.detail)]
-        } else {
-            Vec::new()
-        };
-        overview.gateway = card.clone();
-        overview.supervision = card;
-    } else if let Some((summary, observed)) = running_health_failure(&health) {
+    if let Some((summary, observed)) = running_health_failure(&health) {
         let supervision = status.card();
         let detail = match observed {
             Some(observed) => format!(
@@ -395,6 +403,31 @@ pub fn read_overview_with_status(
         overview.supervision = supervision;
     }
     overview
+}
+
+fn read_overview_without_probe(status: &GatewayStatus) -> Overview {
+    let gateway = status.card();
+    let unknown = |label: &'static str, detail: &str| Card {
+        label,
+        value: "未知".to_string(),
+        detail: detail.to_string(),
+        tone: Tone::Warn,
+    };
+    let failures = if gateway.tone == Tone::Bad {
+        vec![format!("{}。{}", gateway.value, gateway.detail)]
+    } else {
+        Vec::new()
+    };
+    Overview {
+        gateway: gateway.clone(),
+        supervision: gateway,
+        auth: unknown("UM 认证", "本机网关未确认运行，未读取认证状态"),
+        upstream: unknown("上游", "本机网关未确认运行，未读取上游状态"),
+        account_label: "未知".to_string(),
+        account_detail: "本机网关未确认运行，未读取账号状态".to_string(),
+        account_tone: Tone::Warn,
+        failures,
+    }
 }
 
 fn running_health_failure(

@@ -8,6 +8,8 @@
 mod common;
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,15 +28,23 @@ use um_desktop::app::pages::overview::{OverviewPage, OverviewSources};
 use um_desktop::app::pages::Page;
 use um_desktop::app::services::Services;
 use um_desktop::app::{ConsoleApp, RequestPreset};
-use um_desktop::config::{DesktopConfig, RequestResult, TimeRange};
+use um_desktop::config::{AutoRefresh, DesktopConfig, RequestResult, TimeRange};
 use um_desktop::gateway::{
-    ControlToken, GatewaySetupFailure, GatewayState, GatewayStatus, InstancePaths, Ownership,
+    bump_status_revision, ensure_control_token, resolve_gateway_binary, status_revision,
+    BinaryError, ChildProcess, ControlToken, DrainAction, GatewayHttp, GatewayProgram,
+    GatewaySetupFailure, GatewayState, GatewayStatus, GatewaySupervisor, InstancePaths, Ownership,
+    ProcessExit, ProcessLauncher, ThreadSleeper,
 };
 use um_desktop::overview::Probe;
 use um_desktop::recent_issues::LoginRoundsReader;
 
 struct FakeProbe {
     health: Result<Value, String>,
+}
+
+struct CountingProbe {
+    health: Result<Value, String>,
+    calls: Arc<AtomicUsize>,
 }
 
 impl Probe for FakeProbe {
@@ -48,6 +58,17 @@ struct StateChangingProbe {
     calls: AtomicUsize,
 }
 
+struct SameStateProbe {
+    gateway: Arc<Mutex<GatewayStatus>>,
+    calls: AtomicUsize,
+}
+
+struct RecoveringPublicationProbe {
+    gateway: Arc<Mutex<GatewayStatus>>,
+    flapping_calls: usize,
+    calls: AtomicUsize,
+}
+
 struct PortChangingProbe {
     services: Arc<Services>,
     calls: AtomicUsize,
@@ -57,6 +78,15 @@ impl Probe for PortChangingProbe {
     fn get_json(&self, _url: &str) -> Result<Value, String> {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
             self.services.set_port(7996);
+            let mut gateway = self
+                .services
+                .gateway
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            gateway.port = 7996;
+            gateway.base_url = self.services.base_url();
+            drop(gateway);
+            bump_status_revision("http://127.0.0.1:7999");
             Ok(health(
                 json!({"state": "valid"}),
                 json!({"state": "idle"}),
@@ -93,6 +123,7 @@ impl Probe for StateChangingProbe {
                     .to_string(),
                 kind: GatewaySetupFailure::ProfilePathOccupied,
             };
+            bump_status_revision("http://127.0.0.1:7999");
             Err("连接被拒绝".into())
         } else {
             Ok(health(
@@ -104,7 +135,129 @@ impl Probe for StateChangingProbe {
     }
 }
 
+impl Probe for SameStateProbe {
+    fn get_json(&self, _url: &str) -> Result<Value, String> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            let mut gateway = self
+                .gateway
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *gateway = GatewayStatus {
+                state: GatewayState::Running {
+                    ownership: Ownership::Managed,
+                },
+                port: 7999,
+                base_url: "http://127.0.0.1:7999".to_string(),
+                supervision_log: gateway.supervision_log.clone(),
+            };
+            drop(gateway);
+            bump_status_revision("http://127.0.0.1:7999");
+        }
+        Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))
+    }
+}
+
+impl Probe for RecoveringPublicationProbe {
+    fn get_json(&self, _url: &str) -> Result<Value, String> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call < self.flapping_calls {
+            let mut gateway = self
+                .gateway
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            gateway.state = GatewayState::Running {
+                ownership: Ownership::Managed,
+            };
+            drop(gateway);
+            bump_status_revision("http://127.0.0.1:7999");
+            return Err("连接被拒绝".into());
+        }
+        Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))
+    }
+}
+
+impl Probe for CountingProbe {
+    fn get_json(&self, _url: &str) -> Result<Value, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.health.clone()
+    }
+}
+
 struct FakeAuth;
+
+struct RecoverableLauncher {
+    spawned: Arc<AtomicUsize>,
+}
+
+struct RecoverableChild;
+
+struct RecoverableGatewayHttp {
+    spawned: Arc<AtomicUsize>,
+}
+
+impl ProcessLauncher for RecoverableLauncher {
+    fn spawn(
+        &self,
+        _program: &GatewayProgram,
+        _args: &[OsString],
+        _envs: &[(OsString, OsString)],
+        _stderr_log: &Path,
+    ) -> Result<Box<dyn ChildProcess>, String> {
+        self.spawned.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(RecoverableChild))
+    }
+}
+
+impl ChildProcess for RecoverableChild {
+    fn id(&self) -> u32 {
+        1
+    }
+
+    fn try_wait(&mut self) -> Result<Option<ProcessExit>, String> {
+        Ok(None)
+    }
+
+    fn kill(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl GatewayHttp for RecoverableGatewayHttp {
+    fn health(&self, _base_url: &str) -> Result<(), String> {
+        if self.spawned.load(Ordering::SeqCst) > 0 {
+            Ok(())
+        } else {
+            Err("fixture: no listener".to_string())
+        }
+    }
+
+    fn shutdown(&self, _base_url: &str, _token: &ControlToken) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn port_switch_drain(
+        &self,
+        _base_url: &str,
+        _token: &ControlToken,
+        _lease: &str,
+        _action: DrainAction,
+    ) -> Result<usize, String> {
+        Err("fixture: no listener".to_string())
+    }
+
+    fn listener_down(&self, _base_url: &str) -> bool {
+        true
+    }
+}
 
 impl AuthAdmin for FakeAuth {
     fn read_status(&self, _base_url: &str, _token: &ControlToken) -> Result<AuthStatus, String> {
@@ -126,8 +279,19 @@ impl AuthAdmin for FakeAuth {
 
 struct FakeLoginRounds;
 
+struct CountingLoginRounds {
+    calls: Arc<AtomicUsize>,
+}
+
 impl LoginRoundsReader for FakeLoginRounds {
     fn read_rounds(&self, _base_url: &str, _token: &str) -> Result<Value, String> {
+        Ok(json!({"status": "ok", "rounds": []}))
+    }
+}
+
+impl LoginRoundsReader for CountingLoginRounds {
+    fn read_rounds(&self, _base_url: &str, _token: &str) -> Result<Value, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(json!({"status": "ok", "rounds": []}))
     }
 }
@@ -144,10 +308,33 @@ fn sources_with_probe(probe: Arc<dyn Probe + Send + Sync>) -> OverviewSources {
     }
 }
 
+fn counted_sources(
+    health: Result<Value, String>,
+) -> (OverviewSources, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let login_calls = Arc::new(AtomicUsize::new(0));
+    (
+        OverviewSources {
+            probe: Arc::new(CountingProbe {
+                health,
+                calls: Arc::clone(&probe_calls),
+            }),
+            auth: Arc::new(FakeAuth),
+            login_rounds: Arc::new(CountingLoginRounds {
+                calls: Arc::clone(&login_calls),
+            }),
+        },
+        probe_calls,
+        login_calls,
+    )
+}
+
 fn services(dir: &TempDir, credentials: LoadOutcome) -> Arc<Services> {
     let paths = InstancePaths::under(dir.path());
     let status = GatewayStatus {
-        state: GatewayState::Stopped,
+        state: GatewayState::Running {
+            ownership: Ownership::Managed,
+        },
         port: 7999,
         base_url: paths.base_url(7999),
         supervision_log: paths.supervision_log.clone(),
@@ -162,6 +349,48 @@ fn services(dir: &TempDir, credentials: LoadOutcome) -> Arc<Services> {
         credentials,
         Arc::new(Mutex::new(status)),
         Arc::new(Mutex::new(None)),
+    ))
+}
+
+fn services_with_missing_binary_supervisor(dir: &TempDir) -> Arc<Services> {
+    let paths = InstancePaths::under(dir.path());
+    let app_dir = dir.path().join("app");
+    std::fs::create_dir_all(&app_dir).expect("app directory");
+    let program = resolve_gateway_binary(None, &app_dir);
+    assert!(matches!(&program, Err(BinaryError::NotFound { .. })));
+    let status = GatewayStatus {
+        state: GatewayState::SetupFailed {
+            reason: "网关资料目录被同名文件占用".to_string(),
+            kind: GatewaySetupFailure::ProfilePathOccupied,
+        },
+        port: 7996,
+        base_url: paths.base_url(7996),
+        supervision_log: paths.supervision_log.clone(),
+    };
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let mut supervisor = GatewaySupervisor::new(
+        7996,
+        paths.clone(),
+        program,
+        Arc::new(RecoverableGatewayHttp {
+            spawned: Arc::clone(&spawned),
+        }),
+        Box::new(RecoverableLauncher { spawned }),
+        Box::new(ThreadSleeper),
+    );
+    let resolver_dir = app_dir.clone();
+    supervisor.set_program_resolver(move || resolve_gateway_binary(None, &resolver_dir));
+    Arc::new(Services::new(
+        paths,
+        None,
+        DesktopConfig {
+            intro_dismissed: true,
+            model_api_port: 7996,
+            ..Default::default()
+        },
+        LoadOutcome::Missing,
+        Arc::new(Mutex::new(status)),
+        Arc::new(Mutex::new(Some(supervisor))),
     ))
 }
 
@@ -379,6 +608,351 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn non_running_gateway_never_reads_an_unconfirmed_listener(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-non-running-no-network");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::PortInUse {
+        port: 7999,
+        reason: "fixture occupied".to_string(),
+    };
+    let health = health(
+        json!({"state": "valid"}),
+        json!({"state": "ok", "upstream_status": 200}),
+        json!({"rounds": 9}),
+    );
+    let (sources, probe_calls, login_calls) = counted_sources(Ok(health));
+    let (mut window, page) = open_page(cx, services, sources);
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("端口被占用")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("未知")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-upstream-value").as_deref(),
+        Some("未知")
+    );
+    assert_eq!(
+        label(&mut window, "overview-pulse-inflight").as_deref(),
+        Some("未知")
+    );
+    let auth_detail = label(&mut window, "overview-status-auth-detail").unwrap_or_default();
+    assert!(auth_detail.contains("未读取认证状态"), "{auth_detail}");
+    let issues = label(&mut window, "overview-issues-status").unwrap_or_default();
+    assert!(issues.contains("未读取：登录轮次"), "{issues}");
+    assert!(!issues.contains("登录轮次读取失败"), "{issues}");
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 0);
+}
+
+#[gpui_kit::test]
+fn port_zero_running_status_never_reads_health_or_login(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-port-zero-no-network");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    services.set_port(0);
+    {
+        let mut gateway = services
+            .gateway
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gateway.port = 0;
+        gateway.base_url = services.base_url();
+    }
+    let (sources, probe_calls, login_calls) = counted_sources(Ok(health(
+        json!({"state": "valid"}),
+        json!({"state": "ok", "upstream_status": 200}),
+        json!({"rounds": 9}),
+    )));
+    let (mut window, page) = open_page(cx, services, sources);
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("未知")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-upstream-value").as_deref(),
+        Some("未知")
+    );
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 0);
+}
+
+#[gpui_kit::test]
+fn stopped_gateway_keeps_health_and_management_reads_unknown(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-stopped-no-network");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Stopped;
+    let (sources, probe_calls, login_calls) = counted_sources(Ok(health(
+        json!({"state": "valid"}),
+        json!({"state": "ok", "upstream_status": 200}),
+        json!({"rounds": 2}),
+    )));
+    let (mut window, page) = open_page(cx, services, sources);
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("已停止")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("未知")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-upstream-value").as_deref(),
+        Some("未知")
+    );
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 0);
+}
+
+#[gpui_kit::test]
+fn non_running_to_running_only_reads_after_the_new_publication(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-non-running-to-running");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::PortInUse {
+        port: 7999,
+        reason: "fixture occupied".to_string(),
+    };
+    let health = health(
+        json!({"state": "valid"}),
+        json!({"state": "ok", "upstream_status": 200}),
+        json!({"rounds": 2}),
+    );
+    let (sources, probe_calls, login_calls) = counted_sources(Ok(health));
+    let (mut window, page) = open_page(cx, services.clone(), sources);
+    read(cx, &page);
+    render(&mut window);
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 0);
+
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    bump_status_revision("http://127.0.0.1:7999");
+    services.bump_refresh();
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("已登录")
+    );
+}
+
+#[gpui_kit::test]
+fn same_state_running_republication_discards_the_old_probe(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-same-state-republication");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    let probe = Arc::new(SameStateProbe {
+        gateway: Arc::clone(&services.gateway),
+        calls: AtomicUsize::new(0),
+    });
+    let (mut window, page) = open_page(cx, services, sources_with_probe(probe.clone()));
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("运行中")
+    );
+}
+
+#[gpui_kit::test]
+fn unstable_publication_recovers_after_the_bounded_retries(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-publication-recovers");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    let probe = Arc::new(RecoveringPublicationProbe {
+        gateway: Arc::clone(&services.gateway),
+        flapping_calls: 4,
+        calls: AtomicUsize::new(0),
+    });
+    let (mut window, page) = open_page(cx, services.clone(), sources_with_probe(probe.clone()));
+    page.update(cx, |page, cx| page.start(cx));
+    window.cx.run_until_parked();
+    window
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(200));
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("运行中")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("已登录")
+    );
+}
+
+#[gpui_kit::test]
+fn auto_refresh_off_still_observes_status_publication_revision(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-status-revision-auto-off");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Stopped;
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    let mut config = services.config_snapshot();
+    config.settings.auto_refresh = AutoRefresh::Off;
+    services.store_config(&config);
+    let (sources, probe_calls, _) = counted_sources(Ok(health(
+        json!({"state": "valid"}),
+        json!({"state": "idle"}),
+        json!({"rounds": 0}),
+    )));
+    let (window, page) = open_page(cx, services.clone(), sources);
+    page.update(cx, |page, cx| page.start(cx));
+    window.cx.run_until_parked();
+    window
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(200));
+    window.cx.run_until_parked();
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    window
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(200));
+    window.cx.run_until_parked();
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+
+    bump_status_revision("http://127.0.0.1:7999");
+    window
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(200));
+    window.cx.run_until_parked();
+
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+}
+
+#[gpui_kit::test]
+fn start_action_publishes_safe_failure_and_refreshes_with_auto_refresh_off(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-start-publishes-failure");
+    let services = services_with_missing_binary_supervisor(&dir);
+    let mut config = services.config_snapshot();
+    config.settings.auto_refresh = AutoRefresh::Off;
+    services.store_config(&config);
+    let (sources, probe_calls, login_calls) = counted_sources(Ok(health(
+        json!({"state": "valid"}),
+        json!({"state": "idle"}),
+        json!({"rounds": 0}),
+    )));
+    let (mut window, page) = open_page(cx, services.clone(), sources);
+    read(cx, &page);
+    render(&mut window);
+    let epoch_before = services.refresh_epoch();
+    let revision_before = status_revision("http://127.0.0.1:7996");
+
+    click(&mut window, "overview-maintenance-toggle-button");
+    render(&mut window);
+    click(&mut window, "overview-maintenance-action-2-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert!(services.refresh_epoch() > epoch_before);
+    assert!(status_revision("http://127.0.0.1:7996") > revision_before);
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("缺少网关程序")
+    );
+    let result = label(&mut window, "overview-maintenance-result").unwrap_or_default();
+    assert!(result.contains("未找到网关程序"), "{result}");
+    assert!(!result.contains("alice"), "{result}");
+    assert!(!result.contains(r"C:\"), "{result}");
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 0);
+
+    let binary = dir.path().join("app").join("um-gateway.exe");
+    std::fs::write(&binary, b"fixture gateway").expect("install fixture binary");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+            .expect("executable fixture");
+    }
+    click(&mut window, "overview-maintenance-action-2-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("运行中")
+    );
+    let result = label(&mut window, "overview-maintenance-result").unwrap_or_default();
+    assert_eq!(result, "启动已完成：运行中");
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 1);
+}
+
+#[gpui_kit::test]
 fn confirmed_profile_path_failure_outranks_the_derived_health_error(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-profile-path-failure");
@@ -544,11 +1118,29 @@ fn a_late_probe_cannot_overwrite_a_confirmed_startup_failure(cx: &mut TestAppCon
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-late-startup-failure");
     let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
     let probe = Arc::new(StateChangingProbe {
         gateway: Arc::clone(&services.gateway),
         calls: AtomicUsize::new(0),
     });
-    let (mut window, page) = open_page(cx, services.clone(), sources_with_probe(probe));
+    let login_calls = Arc::new(AtomicUsize::new(0));
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        OverviewSources {
+            probe: probe.clone(),
+            auth: Arc::new(FakeAuth),
+            login_rounds: Arc::new(CountingLoginRounds {
+                calls: Arc::clone(&login_calls),
+            }),
+        },
+    );
     read(cx, &page);
     render(&mut window);
 
@@ -560,6 +1152,8 @@ fn a_late_probe_cannot_overwrite_a_confirmed_startup_failure(cx: &mut TestAppCon
     assert!(detail.contains("改名"), "{detail}");
     assert!(!detail.contains("连接被拒绝"), "{detail}");
     assert!(!detail.contains("alice"), "{detail}");
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 0);
 }
 
 #[gpui_kit::test]
@@ -606,14 +1200,11 @@ fn recovery_clears_the_previous_startup_failure(cx: &mut TestAppContext) {
         kind: GatewaySetupFailure::ProfilePathOccupied,
     };
     let probe = Arc::new(SequenceProbe {
-        replies: Mutex::new(VecDeque::from([
-            Err("连接被拒绝".into()),
-            Ok(health(
-                json!({"state": "valid"}),
-                json!({"state": "idle"}),
-                json!({"rounds": 0}),
-            )),
-        ])),
+        replies: Mutex::new(VecDeque::from([Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))])),
     });
     let (mut window, page) = open_page(cx, services.clone(), sources_with_probe(probe));
     read(cx, &page);

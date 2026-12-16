@@ -128,7 +128,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let credentials_path = account::credentials_path(&app_data_root);
     let saved_credentials = account::load_from(&credentials_path);
 
-    let program = resolve_gateway_binary(gateway_bin_override(), &app_dir());
+    let app_dir = app_dir();
+    let program = resolve_gateway_binary(gateway_bin_override(), &app_dir);
     let mut supervisor = GatewaySupervisor::new(
         loaded_config.model_api_port,
         paths.clone(),
@@ -137,6 +138,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(SystemLauncher),
         Box::new(ThreadSleeper),
     );
+    let resolver_dir = app_dir;
+    supervisor.set_program_resolver(move || {
+        resolve_gateway_binary(gateway_bin_override(), &resolver_dir)
+    });
     supervisor.set_limits(loaded_config.settings.gateway_limits);
     supervisor.set_capture_retention_hours(loaded_config.retention.content_capture_hours);
     if let LoadOutcome::Loaded(credentials) = &saved_credentials {
@@ -183,9 +188,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ownership: Ownership::Attached
                     }
                 );
+                let next_base_url = next.base_url.clone();
                 *status
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+                gateway::bump_status_revision(&next_base_url);
                 services.bump_refresh();
                 if attached {
                     match gateway::load_control_token(&paths.control_token) {
