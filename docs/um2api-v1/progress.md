@@ -94,6 +94,18 @@ Python 的既有 `HTTPError 404` 资源清理警告仍在。最终两轮日志�
 - 在 `96d0bde` 票枝根提取工作流命令，8 组隔离脚本均按预期传回首个失败码或成功码。首次运行真实发布测试超过外层 120 秒。随后在该提交的临时副本根分别执行 `pwsh -NoProfile -NonInteractive -File tests/local-release.Tests.ps1` 与 `pwsh -NoProfile -NonInteractive -File tests/desktop-tray-menu.Tests.ps1`，前者 18 项通过，后者退出码 0。日志在主工作树 `tmp/um2api-phase3/resume1214/` 的 `valci43.log` 和 `ci43wide/`。尚未在 GitHub 托管运行器验证。
 - `c6eb108` 的 Chat 末行对照按最后一次检查前后分别核对。详见[正常短流与错误帧](stage3-streams.md#正常短流与错误帧)。新的异步交错用例与[历史缺陷](stage3-history.md)分开统计。
 
+## 请求详情与六页布局基线
+
+2026-12-16，`925b21e` 将请求详情重读修复合入本地集成分支。关闭抽屉、切换请求、读取正文与删除正文不再共用旧日志回调。缺文件、零字节、只有空白行、尾行尚未结束、损坏、无匹配和读取失败分开处理。旧记录仍可见时保留其读取范围。
+
+在 `codex/um2api-s3-detail` 票枝根，以 `a437449` 加新断言运行 `cargo test --offline --locked -j 2 --manifest-path desktop/Cargo.toml --test usage whitespace_only_complete_lines_are_empty_not_no_match -- --test-threads=1`，失败 1 项。加入修复后，`2ee01d9` 对应状态通过以下检查。日志在主工作树 `tmp/um2api-phase3/resume1214/` 的 `detred43.log`、`detgreen43.log`、`detfull43.log`。
+
+- `python scripts/check_desktop_clipboard.py` 通过。
+- `cargo test --offline --locked -j 2 --manifest-path desktop/Cargo.toml --test usage --test requests_page -- --test-threads=1` 通过 65 项。
+- `cargo test --offline --locked -j 2 --manifest-path desktop/Cargo.toml --lib --tests -- --test-threads=1` 通过 588 项，忽略 4 项。这是票枝的桌面结果，合并后仍需复测。
+
+[六页实机对照](stage5-layout.md)补齐四组窗口、导航和滚动基线。132 张图已逐张核对选中页面与文件摘要。账号入口高度和请求指标列宽仍为临时方案。
+
 ## 恢复顺序
 
 1. 核对当前仓库、远端名称、分支、HEAD、工作树与未提交改动。保留他人修改，避免重复更名。
