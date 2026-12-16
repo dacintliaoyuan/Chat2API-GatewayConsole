@@ -9,7 +9,10 @@ use std::sync::Arc;
 use chrono::{FixedOffset, TimeZone};
 use serde_json::Value;
 pub use um_console::local_um::RequestSource;
-use um_console::local_um::{scoped_requests, scoped_trend};
+use um_console::local_um::{
+    scoped_requests, scoped_trend, visit_request_export_rows, RequestExportCoverage,
+    RequestExportError,
+};
 
 use crate::logs::{parse_log_line, sanitize_text};
 use crate::logstream::{DEFAULT_MAX_LINES, DEFAULT_TAIL_BYTES};
@@ -636,9 +639,9 @@ impl RequestNav {
             .map(|page| (page.filters.clone(), page.now))
     }
 
-    /// Reads every page of the displayed filter, oldest cursor last, for the CSV
-    /// export. A failed read returns its reason instead of a partial list; the
-    /// bounded page count refuses an export that would silently stop early.
+    /// Exports every matching row of the displayed filter from one ledger
+    /// snapshot. A failed or partial read returns its reason instead of a partial
+    /// list.
     pub fn export_rows(&self, ledger: &Path) -> (Vec<RequestRow>, Option<String>) {
         match self.export_snapshot() {
             Some((filters, now)) => export_request_rows(ledger, &filters, now),
@@ -1277,7 +1280,7 @@ pub fn export_usage_csv_with_cancel(
     ))
 }
 
-/// Export a fixed query snapshot. Reject broken cursor chains.
+/// Export every matching row from one fixed ledger snapshot.
 pub fn export_request_rows(
     ledger: &Path,
     filters: &RequestFilters,
@@ -1295,47 +1298,70 @@ pub fn export_request_rows_with_cancel(
     now: i64,
     cancel: &ExportCancel,
 ) -> Result<Vec<RequestRow>, ExportError> {
+    collect_export_request_rows(ledger, filters, now, cancel, |_| Ok(()))
+}
+
+fn collect_export_request_rows(
+    ledger: &Path,
+    filters: &RequestFilters,
+    now: i64,
+    cancel: &ExportCancel,
+    mut on_row: impl FnMut(&RequestRow) -> Result<(), ExportError>,
+) -> Result<Vec<RequestRow>, ExportError> {
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
     let model = (!filters.model.is_empty()).then_some(filters.model.as_str());
+    let result = crate::config::RequestResult::from_index(filters.result).key();
     let mut rows = Vec::new();
-    let mut seen = HashSet::new();
-    let mut cursor: Option<String> = None;
-    let mut cursors = HashSet::new();
-    loop {
-        if cancel.is_cancelled() {
-            return Err(ExportError::Cancelled);
-        }
-        let page = read_scoped_requests(
-            ledger,
-            filters.range,
-            model,
-            filters.result,
-            &filters.keyword,
-            cursor.as_deref(),
-            now,
-            filters.source,
-        );
-        if cancel.is_cancelled() {
-            return Err(ExportError::Cancelled);
-        }
-        if matches!(page.coverage, Coverage::Unavailable | Coverage::Partial) {
+    let mut reported = 0usize;
+    let outcome = visit_request_export_rows(
+        ledger,
+        filters.range.key(),
+        model,
+        result,
+        &filters.keyword,
+        filters.range.query_time(now),
+        filters.source,
+        |value| {
+            if cancel.is_cancelled() {
+                return Err(ExportError::Cancelled);
+            }
+            let row = request_row(&value);
+            on_row(&row)?;
+            rows.push(row);
+            if rows.len() - reported >= 60 {
+                reported = rows.len();
+                cancel.report(reported);
+            }
+            Ok(())
+        },
+    );
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
+    let coverage = match outcome {
+        Ok(coverage) => coverage,
+        Err(RequestExportError::Query(error)) => {
             return Err(ExportError::Read(format!(
                 "导出未完成：{}",
-                crate::logs::diagnostic_text(&page.message)
+                crate::logs::diagnostic_text(&format!("无法读取所选请求：{error}"))
             )));
         }
-        let before = rows.len();
-        for row in page.rows {
-            if seen.insert(row.key.clone()) {
-                rows.push(row);
+        Err(RequestExportError::Visit(error)) => return Err(error),
+    };
+    match coverage {
+        RequestExportCoverage::Complete | RequestExportCoverage::Missing => {
+            if reported != rows.len() || rows.is_empty() {
+                cancel.report(rows.len());
             }
+            Ok(rows)
         }
-        cancel.report(rows.len());
-        match page.earlier {
-            Some(next) if rows.len() > before && cursors.insert(next.clone()) => {
-                cursor = Some(next)
-            }
-            Some(_) => return Err(ExportError::Read("导出未完成：分页游标未前进".into())),
-            None => return Ok(rows),
+        RequestExportCoverage::Partial(note) | RequestExportCoverage::Unavailable(note) => {
+            Err(ExportError::Read(format!(
+                "导出未完成：{}",
+                crate::logs::diagnostic_text(&note)
+            )))
         }
     }
 }
@@ -1992,4 +2018,59 @@ fn indent(text: &str) -> String {
         .map(|line| format!("  {line}"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn export_rows_stops_between_rows_when_cancelled() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let ledger = temp.path().join("usage.jsonl");
+        let mut text = String::new();
+        for index in 0..70u64 {
+            let row = json!({
+                "time": format!(
+                    "2026-11-17T10:{:02}:{:02}+08:00",
+                    1 + index / 60,
+                    index % 60
+                ),
+                "model": "fixture-model",
+                "status": "ok",
+                "input_tokens": 10 + index,
+                "output_tokens": 2,
+                "usage_source": "upstream",
+                "duration_ms": 900,
+                "request_id": format!("{:032x}", index + 1),
+            });
+            text.push_str(&row.to_string());
+            text.push('\n');
+        }
+        std::fs::write(&ledger, text).expect("write ledger");
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-17T19:00:00+08:00")
+            .expect("timestamp")
+            .timestamp_millis();
+        let filters = RequestFilters {
+            source: RequestSource::All,
+            range: Range::Today,
+            model: String::new(),
+            result: 0,
+            keyword: String::new(),
+        };
+        let cancel = ExportCancel::new();
+        let mut visited = 0usize;
+        let error = collect_export_request_rows(&ledger, &filters, now, &cancel, |_row| {
+            visited += 1;
+            if visited == 65 {
+                cancel.cancel();
+            }
+            Ok(())
+        })
+        .expect_err("midway cancellation must stop the export");
+        assert_eq!(error, ExportError::Cancelled);
+        assert_eq!(visited, 65);
+        assert_eq!(cancel.processed(), 60);
+    }
 }

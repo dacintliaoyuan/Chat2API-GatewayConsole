@@ -2113,34 +2113,39 @@ struct RequestPageSelection<'a> {
     earlier: Option<(i64, String)>,
 }
 
-fn select_request_page<'a>(
+fn visit_request_candidates<'a>(
     logical: &[&'a Event],
-    cursor: Option<&(i64, String)>,
-    limit: usize,
     mut include: impl FnMut(&'a Event) -> bool,
-) -> RequestPageSelection<'a> {
-    debug_assert!(limit > 0);
-    let capacity = limit.saturating_add(1);
-    let mut items = BinaryHeap::with_capacity(capacity);
+    mut visit: impl FnMut(RequestPageCandidate<'a>),
+) {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for &event in logical {
         let digest = row_digest(event);
         let occurrence = *counts.get(&digest).unwrap_or(&0);
-        let key = if include(event) {
-            Some(format!("chat2api:{digest}:{occurrence}"))
-        } else {
-            None
-        };
+        let key = include(event).then(|| format!("chat2api:{digest}:{occurrence}"));
         counts.insert(digest, occurrence + 1);
         let Some(key) = key else {
             continue;
         };
         let at = event.ms.map(|ms| ms.floor() as i64).unwrap_or(0);
-        let candidate = RequestPageCandidate { event, at, key };
+        visit(RequestPageCandidate { event, at, key });
+    }
+}
+
+fn select_request_page<'a>(
+    logical: &[&'a Event],
+    cursor: Option<&(i64, String)>,
+    limit: usize,
+    include: impl FnMut(&'a Event) -> bool,
+) -> RequestPageSelection<'a> {
+    debug_assert!(limit > 0);
+    let capacity = limit.saturating_add(1);
+    let mut items = BinaryHeap::with_capacity(capacity);
+    visit_request_candidates(logical, include, |candidate| {
         if cursor.is_some_and(|(cursor_at, cursor_key)| {
             candidate.order_key() <= request_order_key(*cursor_at, cursor_key)
         }) {
-            continue;
+            return;
         }
         if items.len() < capacity {
             items.push(candidate);
@@ -2149,7 +2154,7 @@ fn select_request_page<'a>(
                 *worst = candidate;
             }
         }
-    }
+    });
     let mut items = items.into_sorted_vec();
     let earlier = if items.len() > limit {
         let last = &items[limit - 1];
@@ -2329,6 +2334,19 @@ fn request_row(event: &Event, key: &str, retries: &[&Event]) -> Value {
     })
 }
 
+fn request_candidate_row(
+    candidate: &RequestPageCandidate<'_>,
+    retry_map: &HashMap<String, Vec<&Event>>,
+) -> Value {
+    let event_request_id = valid_request_id(candidate.event.request_id.as_deref());
+    let attached = event_request_id
+        .as_ref()
+        .and_then(|id| retry_map.get(id))
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    request_row(candidate.event, &candidate.key, attached)
+}
+
 fn decode_cursor(cursor: &str) -> Result<(i64, String), UmQueryError> {
     if cursor.is_empty() {
         return Err(UmQueryError("invalid cursor".to_string()));
@@ -2455,18 +2473,25 @@ pub fn scoped_requests(
     read_request_page(ledger,window,model,result,search,cursor,limit,now_ms,true,source)
 }
 
-fn read_request_page(
-    ledger: &Path,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestExportCoverage {
+    Complete,
+    Missing,
+    Partial(String),
+    Unavailable(String),
+}
+
+#[derive(Debug)]
+pub enum RequestExportError<E> {
+    Query(UmQueryError),
+    Visit(E),
+}
+
+fn validate_request_query(
     window: &str,
-    model: Option<&str>,
     result: &str,
-    search: &str,
-    cursor: Option<&str>,
-    limit: i64,
-    now_ms: f64,
     desktop_analytics: bool,
-    source: RequestSource,
-) -> Result<Value, UmQueryError> {
+) -> Result<bool, UmQueryError> {
     if !UM_WINDOWS.contains(&window) {
         return Err(UmQueryError(format!(
             "invalid window {window:?}: expected one of {}",
@@ -2480,9 +2505,14 @@ fn read_request_page(
             UM_RESULTS.join(", ")
         )));
     }
-    let search: String = search.chars().take(UM_MAX_SEARCH_CHARS).collect();
-    let limit = limit.clamp(1, UM_MAX_PAGE);
-    let cursor_at_key = cursor.map(decode_cursor).transpose()?;
+    Ok(retried)
+}
+
+fn read_request_snapshot(
+    ledger: &Path,
+    desktop_analytics: bool,
+    source: RequestSource,
+) -> (LedgerRead, &'static str, String) {
     let mut read = source.read_requests(ledger);
     if desktop_analytics {
         // 与 token_reading 一致，none 行的 0 是占位值。桌面汇总、图表和单条
@@ -2494,6 +2524,139 @@ fn read_request_page(
         }
     }
     let (status, note) = ledger_status(&read);
+    (read, status, note)
+}
+
+fn window_request_events<'a>(read: &'a LedgerRead, start: f64, end: f64) -> Vec<&'a Event> {
+    read.events
+        .iter()
+        .filter(|event| event.ms.is_some_and(|ms| start <= ms && ms < end))
+        .collect()
+}
+
+struct RequestFilter<'a> {
+    model: Option<&'a str>,
+    result: &'a str,
+    retried: bool,
+    search_lower: Option<&'a str>,
+    retry_map: &'a HashMap<String, Vec<&'a Event>>,
+}
+
+impl RequestFilter<'_> {
+    fn includes(&self, event: &Event) -> bool {
+        if self.model.is_some_and(|model| event.model != model) {
+            return false;
+        }
+        let result_details = (!self.retried && self.result != "all" || self.search_lower.is_some())
+            .then(|| result_of(event));
+        if !self.retried && self.result != "all" {
+            match result_details.as_ref() {
+                Some((row_result, _, _)) if *row_result == self.result => {}
+                _ => return false,
+            }
+        }
+        let event_request_id = if self.retried || self.search_lower.is_some() {
+            valid_request_id(event.request_id.as_deref())
+        } else {
+            None
+        };
+        if self.retried {
+            let attached = event_request_id
+                .as_ref()
+                .and_then(|id| self.retry_map.get(id));
+            if attached.is_none_or(Vec::is_empty)
+                && !event.desktop_trace.iter().any(|(_, stage)| stage == "retry")
+            {
+                return false;
+            }
+        }
+        if let Some(search_lower) = self.search_lower {
+            let haystack = format!(
+                "{} {} {} {}",
+                event.model,
+                event.status.as_ref().and_then(Value::as_str).unwrap_or(""),
+                event_request_id.as_deref().unwrap_or(""),
+                result_details
+                    .as_ref()
+                    .map(|(_, row_note, _)| row_note.as_str())
+                    .unwrap_or("")
+            );
+            if !haystack.to_lowercase().contains(search_lower) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub fn visit_request_export_rows<E>(
+    ledger: &Path,
+    window: &str,
+    model: Option<&str>,
+    result: &str,
+    search: &str,
+    now_ms: f64,
+    source: RequestSource,
+    mut visit: impl FnMut(Value) -> Result<(), E>,
+) -> Result<RequestExportCoverage, RequestExportError<E>> {
+    let retried = validate_request_query(window, result, true)
+        .map_err(RequestExportError::Query)?;
+    let search: String = search.chars().take(UM_MAX_SEARCH_CHARS).collect();
+    let (read, status, note) = read_request_snapshot(ledger, true, source);
+    match status {
+        "missing" => return Ok(RequestExportCoverage::Missing),
+        "unavailable" => return Ok(RequestExportCoverage::Unavailable(note)),
+        "partial" => return Ok(RequestExportCoverage::Partial(note)),
+        _ => {}
+    }
+    let (start, end, _) = window_bounds(window, now_ms)
+        .map_err(RequestExportError::Query)?;
+    let events = window_request_events(&read, start, end);
+    let logical: Vec<&Event> = events
+        .into_iter()
+        .filter(|event| !is_retry(event))
+        .collect();
+    let retry_map = retry_map(&read.events);
+    let search_lower = (!search.is_empty()).then(|| search.to_lowercase());
+    let filter = RequestFilter {
+        model,
+        result,
+        retried,
+        search_lower: search_lower.as_deref(),
+        retry_map: &retry_map,
+    };
+    let mut candidates = Vec::new();
+    visit_request_candidates(
+        &logical,
+        |event| filter.includes(event),
+        |candidate| candidates.push(candidate),
+    );
+    drop(logical);
+    candidates.sort();
+    for candidate in &candidates {
+        let row = request_candidate_row(candidate, &retry_map);
+        visit(row).map_err(RequestExportError::Visit)?;
+    }
+    Ok(RequestExportCoverage::Complete)
+}
+
+fn read_request_page(
+    ledger: &Path,
+    window: &str,
+    model: Option<&str>,
+    result: &str,
+    search: &str,
+    cursor: Option<&str>,
+    limit: i64,
+    now_ms: f64,
+    desktop_analytics: bool,
+    source: RequestSource,
+) -> Result<Value, UmQueryError> {
+    let retried = validate_request_query(window, result, desktop_analytics)?;
+    let search: String = search.chars().take(UM_MAX_SEARCH_CHARS).collect();
+    let limit = limit.clamp(1, UM_MAX_PAGE);
+    let cursor_at_key = cursor.map(decode_cursor).transpose()?;
+    let (read, status, note) = read_request_snapshot(ledger, desktop_analytics, source);
     let (start, end, label) = window_bounds(window, now_ms)?;
     let scope = if window == "all" {
         "全部时间的 UM 账本（chat2api）".to_string()
@@ -2546,11 +2709,7 @@ fn read_request_page(
         }
         return Ok(payload);
     }
-    let events: Vec<&Event> = read
-        .events
-        .iter()
-        .filter(|event| event.ms.is_some_and(|ms| start <= ms && ms < end))
-        .collect();
+    let events = window_request_events(&read, start, end);
     let undated = read.events.iter().filter(|event| event.ms.is_none()).count();
     let retries: Vec<&Event> = events.iter().copied().filter(|event| is_retry(event)).collect();
     let logical: Vec<&Event> = events.iter().copied().filter(|event| !is_retry(event)).collect();
@@ -2568,72 +2727,30 @@ fn read_request_page(
         .count();
     let mut filtered: Vec<&Event> = Vec::new();
     let search_lower = (!search.is_empty()).then(|| search.to_lowercase());
+    let filter = RequestFilter {
+        model,
+        result,
+        retried,
+        search_lower: search_lower.as_deref(),
+        retry_map: &retry_map,
+    };
     let selection = select_request_page(
         &logical,
         cursor_at_key.as_ref(),
         limit as usize,
         |event| {
-            if model.is_some_and(|model| event.model != model) {
-                return false;
-            }
-            let result_details =
-                (!retried && result != "all" || search_lower.is_some()).then(|| result_of(event));
-            if !retried && result != "all" {
-                match result_details.as_ref() {
-                    Some((row_result, _, _)) if *row_result == result => {}
-                    _ => return false,
-                }
-            }
-            let event_request_id = if retried || search_lower.is_some() {
-                valid_request_id(event.request_id.as_deref())
-            } else {
-                None
-            };
-            if retried {
-                let attached = event_request_id
-                    .as_ref()
-                    .and_then(|id| retry_map.get(id));
-                if attached.is_none_or(Vec::is_empty)
-                    && !event.desktop_trace.iter().any(|(_, stage)| stage == "retry")
-                {
-                    return false;
-                }
-            }
-            if let Some(search_lower) = search_lower.as_deref() {
-                let haystack = format!(
-                    "{} {} {} {}",
-                    event.model,
-                    event.status.as_ref().and_then(Value::as_str).unwrap_or(""),
-                    event_request_id.as_deref().unwrap_or(""),
-                    result_details
-                        .as_ref()
-                        .map(|(_, row_note, _)| row_note.as_str())
-                        .unwrap_or("")
-                );
-                if !haystack.to_lowercase().contains(search_lower) {
-                    return false;
-                }
-            }
-            if desktop_analytics {
+            let included = filter.includes(event);
+            if included && desktop_analytics {
                 filtered.push(event);
             }
-            true
+            included
         },
     );
     let RequestPageSelection { items, earlier } = selection;
     let earlier = earlier.map(|(at, key)| encode_cursor(at, &key));
     let rows = items
         .into_iter()
-        .map(|candidate| {
-            let event_request_id =
-                valid_request_id(candidate.event.request_id.as_deref());
-            let attached = event_request_id
-                .as_ref()
-                .and_then(|id| retry_map.get(id))
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            request_row(candidate.event, &candidate.key, attached)
-        })
+        .map(|candidate| request_candidate_row(&candidate, &retry_map))
         .collect::<Vec<_>>();
     let mut models: Vec<String> = events.iter().map(|event| event.model.clone()).collect();
     models.sort();
