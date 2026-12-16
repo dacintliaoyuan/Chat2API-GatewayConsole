@@ -1957,24 +1957,86 @@ fn um_log_row(category: &str, parsed: &ParsedLogLine, occurrence: usize) -> Valu
     })
 }
 
+fn push_json_field(json: &mut Vec<u8>, first: bool, key: &str) {
+    if !first {
+        json.extend_from_slice(b", ");
+    }
+    json.push(b'"');
+    json.extend_from_slice(key.as_bytes());
+    json.extend_from_slice(b"\": ");
+}
+
+fn push_json_i64(json: &mut Vec<u8>, value: Option<i64>) {
+    serde_json::to_writer(&mut *json, &value).expect("writing JSON to a byte buffer cannot fail");
+}
+
+fn push_json_f64(json: &mut Vec<u8>, value: Option<f64>) {
+    serde_json::to_writer(&mut *json, &value).expect("writing JSON to a byte buffer cannot fail");
+}
+
+fn push_json_bool(json: &mut Vec<u8>, value: bool) {
+    serde_json::to_writer(&mut *json, &value).expect("writing JSON to a byte buffer cannot fail");
+}
+
+fn push_json_string(json: &mut Vec<u8>, value: &str) {
+    serde_json::to_writer(&mut *json, value).expect("writing JSON to a byte buffer cannot fail");
+}
+
+fn push_json_optional_string(json: &mut Vec<u8>, value: Option<&str>) {
+    serde_json::to_writer(&mut *json, &value).expect("writing JSON to a byte buffer cannot fail");
+}
+
+fn push_json_status(json: &mut Vec<u8>, status: Option<&Value>) {
+    match status {
+        Some(Value::String(text)) => push_json_string(json, text),
+        Some(status) => json.extend_from_slice(python_json(status).as_bytes()),
+        None => json.extend_from_slice(b"null"),
+    }
+}
+
 fn row_digest(event: &Event) -> String {
-    let payload = json!({
-        "time": event.ms,
-        "model": event.model,
-        "status": event.status,
-        "input": event.input_tokens,
-        "output": event.output_tokens,
-        "cache": event.cache_tokens,
-        "cache_report_status": event.cache_report_status,
-        "reasoning": event.reasoning_tokens,
-        "duration": event.duration_ms,
-        "request_id": event.request_id,
-        "usage_source": event.usage_source,
-        "estimated": event.estimated,
-    });
+    let mut json = Vec::with_capacity(
+        256 + event.model.len()
+            + event.cache_report_status.as_ref().map_or(0, String::len)
+            + event.request_id.as_ref().map_or(0, String::len)
+            + event.usage_source.as_ref().map_or(0, String::len),
+    );
+    json.push(b'{');
+    push_json_field(&mut json, true, "cache");
+    push_json_i64(&mut json, event.cache_tokens);
+    push_json_field(&mut json, false, "cache_report_status");
+    push_json_optional_string(&mut json, event.cache_report_status.as_deref());
+    push_json_field(&mut json, false, "duration");
+    push_json_i64(&mut json, event.duration_ms);
+    push_json_field(&mut json, false, "estimated");
+    push_json_bool(&mut json, event.estimated);
+    push_json_field(&mut json, false, "input");
+    push_json_i64(&mut json, event.input_tokens);
+    push_json_field(&mut json, false, "model");
+    push_json_string(&mut json, &event.model);
+    push_json_field(&mut json, false, "output");
+    push_json_i64(&mut json, event.output_tokens);
+    push_json_field(&mut json, false, "reasoning");
+    push_json_i64(&mut json, event.reasoning_tokens);
+    push_json_field(&mut json, false, "request_id");
+    push_json_optional_string(&mut json, event.request_id.as_deref());
+    push_json_field(&mut json, false, "status");
+    push_json_status(&mut json, event.status.as_ref());
+    push_json_field(&mut json, false, "time");
+    push_json_f64(&mut json, event.ms);
+    push_json_field(&mut json, false, "usage_source");
+    push_json_optional_string(&mut json, event.usage_source.as_deref());
+    json.push(b'}');
     let mut hasher = Sha256::new();
-    hasher.update(python_json(&payload).as_bytes());
-    format!("{:x}", hasher.finalize())[..16].to_string()
+    hasher.update(&json);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = hasher.finalize();
+    let mut rendered = String::with_capacity(16);
+    for byte in &digest[..8] {
+        rendered.push(HEX[(byte >> 4) as usize] as char);
+        rendered.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    rendered
 }
 
 fn python_json(value: &Value) -> String {
