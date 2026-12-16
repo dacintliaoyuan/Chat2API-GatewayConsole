@@ -596,7 +596,28 @@ mod tests {
         let mut window = VisualTestContext::from_window(handle.into(), cx);
         let (picker, alpha) = window.update(|w, cx| {
             w.render_frame(cx);
+            assert!(w.find("page-settings").visible(), "真实窗口必须渲染设置页");
+            assert!(
+                w.find("settings-nav-appearance").visible(),
+                "设置页必须显示外观导航"
+            );
+            w.click("settings-nav-appearance", cx);
+            w.render_frame(cx);
+            let custom = w.find("look-custom");
+            assert!(custom.visible(), "外观页必须显示自定义强调色入口");
+            assert_eq!(custom.label(), Some("自定义强调色"));
+            assert!(
+                custom.bounds().size.width > px(0.) && custom.bounds().size.height > px(0.),
+                "自定义强调色入口必须有可点击区域"
+            );
             let picker = page.read(cx).appearance.picker.clone().expect("picker");
+            assert!(!picker.read(cx).is_open(), "选色器初始应关闭");
+            w.click("look-custom", cx);
+            w.render_frame(cx);
+            assert!(picker.read(cx).is_open(), "点击应打开选色器");
+            w.click("look-custom", cx);
+            w.render_frame(cx);
+            assert!(!picker.read(cx).is_open(), "再次点击应关闭选色器");
             picker.update(cx, |p, cx| p.sync_pending_value(w, cx));
             let alpha = picker.read(cx).sliders().alpha().clone();
             (picker, alpha)
@@ -644,12 +665,17 @@ mod tests {
             Some(theme::SWATCHES[2].2)
         );
         window.update(|w, cx| {
-            page.update(cx, |page, cx| {
-                page.choose_accent(AccentMode::Unified, Some(theme::SWATCHES[1].2), w, cx)
-            });
+            let swatch = w.find("look-swatch-indigo");
+            assert!(swatch.visible(), "预设色板按钮必须可见");
+            w.click("look-swatch-indigo", cx);
         });
         window.cx.run_until_parked();
-        window.update(|_, cx| {
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                services.config_snapshot().settings.look.accent_rgb,
+                Some(theme::SWATCHES[1].2)
+            );
             assert_eq!(
                 picker.read(cx).value().unwrap(),
                 theme::accent_color_from_argb(theme::SWATCHES[1].2)
