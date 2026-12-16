@@ -1,6 +1,8 @@
 //! Console appearance: Argus-inspired Windows 11 Fluent palette, system-following
 //! theme, Mica or opaque fallback, and the saved sidebar/auto-refresh defaults.
 
+pub mod backdrop;
+
 use gpui_kit::component::{Theme, ThemeMode as ComponentThemeMode};
 use gpui_kit::{App, Hsla, Rgba, Window, WindowBackgroundAppearance};
 
