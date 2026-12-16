@@ -14,13 +14,13 @@ if ($runDir.Parent.FullName -ne [IO.Path]::GetFullPath("$PSScriptRoot/../tmp/des
     $runDir.Name -notlike 'run-*' -or $runDir.LinkType) { throw '需要本轮临时目录' }
 
 # 只轮询本轮进程启动、窗口状态、托盘五秒自检及原生菜单选择等异步结果。
-function Wait-DesktopCondition([string]$Description, [scriptblock]$Condition, [int]$Seconds = 10) {
+function Wait-DesktopCondition([string]$Description, [scriptblock]$Condition, [double]$Seconds = 10) {
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     do {
         if (& $Condition) { return }
         Start-Sleep -Milliseconds 80
     } while ([DateTime]::UtcNow -lt $deadline)
-    throw "超时未满足条件 $Description"
+    throw [TimeoutException]::new("超时未满足条件 $Description")
 }
 
 function Get-PreviewListener {
@@ -193,11 +193,26 @@ $tray = [PreviewWindow]::Find($AppId, 'UmDesktopTrayWnd')
 function Step-PreviewMenu([IntPtr]$Handle, [int]$Key) {
     $previous = [PreviewWindow]::Highlighted($AppId, $Handle)
     if ($previous -lt 0) { return }
-    [PreviewWindow]::Post($AppId, $Handle, 256, $Key, 1)
-    [PreviewWindow]::Post($AppId, $Handle, 257, $Key, 0xc0000001L)
-    Wait-DesktopCondition "菜单离开位置 $previous" {
-        [PreviewWindow]::Highlighted($AppId, $Handle) -ne $previous
-    } 2
+    $deadline = [DateTime]::UtcNow.AddSeconds(2)
+    for ($sent = 0; $sent -lt 3; $sent++) {
+        $current = [PreviewWindow]::Highlighted($AppId, $Handle)
+        if ($current -ne $previous -or
+            [PreviewWindow]::Find($AppId, '#32768') -ne $Handle -or
+            [DateTime]::UtcNow -ge $deadline) { break }
+        [PreviewWindow]::Post($AppId, $Handle, 256, $Key, 1)
+        [PreviewWindow]::Post($AppId, $Handle, 257, $Key, 0xc0000001L)
+        $remaining = ($deadline - [DateTime]::UtcNow).TotalSeconds
+        if ($remaining -le 0) { break }
+        try {
+            Wait-DesktopCondition "菜单离开位置 $previous" {
+                [PreviewWindow]::Highlighted($AppId, $Handle) -ne $previous
+            } ([Math]::Min(0.5, $remaining))
+            return
+        } catch [TimeoutException] {}
+    }
+    $current = [PreviewWindow]::Highlighted($AppId, $Handle)
+    if ($current -ne $previous -or [PreviewWindow]::Find($AppId, '#32768') -ne $Handle) { return }
+    throw [TimeoutException]::new("超时未满足条件 菜单离开位置 $previous")
 }
 
 if ($Action -eq 'Quit') {
