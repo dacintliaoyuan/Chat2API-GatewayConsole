@@ -784,7 +784,7 @@ impl<'a> ModelDispatch<'a> {
 
     pub(crate) fn client_cancelled(&self) -> bool {
         self.client.as_ref().is_some_and(|stream| {
-            crate::http::peer_disconnected_preserving_timeout(stream)
+            crate::http::peer_disconnected_nonblocking_preserving_timeout(stream)
         })
     }
 
@@ -2346,7 +2346,7 @@ pub fn auth_mode(config: &GatewayConfig) -> AuthMode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::net::{Ipv4Addr, Shutdown};
 
     fn test_state_with(config: GatewayConfig) -> Arc<AppState> {
@@ -2436,6 +2436,26 @@ mod tests {
         );
 
         assert!(matches!(dispatch.authorize_send(), Ok(true)));
+    }
+
+    #[test]
+    fn client_cancellation_detects_unread_bytes_followed_by_half_close() {
+        let state = test_state();
+        let (stream, mut peer) = loopback_pair();
+        let request = request();
+        let dispatch = ModelDispatch::new(&state, &request, &stream);
+        peer.write_all(b"extra request bytes")
+            .expect("write unread bytes");
+        peer.shutdown(Shutdown::Write).expect("half-close client");
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !dispatch.client_cancelled() {
+            assert!(
+                Instant::now() < deadline,
+                "unread bytes followed by FIN must confirm cancellation"
+            );
+            thread::yield_now();
+        }
     }
 
     #[test]
