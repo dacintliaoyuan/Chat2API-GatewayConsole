@@ -482,13 +482,14 @@ pub fn read_ledger(path: &Path) -> LedgerRead {
     }
     let text = String::from_utf8_lossy(&data);
     let mut lines = text.lines();
-    let mut events = Vec::new();
-    let mut bad_lines = 0usize;
     if skip_partial_line {
         // Drop the first partial line when the window begins inside a record.
         let _ = lines.next();
     }
-    for line in lines {
+    let mut events = Vec::new();
+    let mut bad_lines = 0usize;
+    let mut omitted_valid_record = false;
+    for line in lines.rev() {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -497,16 +498,20 @@ pub fn read_ledger(path: &Path) -> LedgerRead {
             bad_lines += 1;
             continue;
         };
-        events.push(event_from_record(&record));
+        if events.len() < UM_LEDGER_RECORD_LIMIT {
+            events.push(event_from_record(&record));
+        } else {
+            omitted_valid_record = true;
+        }
     }
     let mut errors = Vec::new();
     if bad_lines > 0 {
         errors.push(json!({"type": "malformed_lines", "bad_lines": bad_lines}));
     }
-    if events.len() > UM_LEDGER_RECORD_LIMIT {
-        events.drain(0..events.len() - UM_LEDGER_RECORD_LIMIT);
+    if omitted_valid_record {
         truncated = true;
     }
+    events.reverse();
     events.sort_by(|left, right| {
         left.ms
             .unwrap_or(0.0)
