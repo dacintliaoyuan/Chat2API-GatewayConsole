@@ -713,10 +713,7 @@ fn forward_stream_inner(
         if outcome.status == StreamStatus::ClientDisconnected {
             record_stream_usage(context, &outcome);
             *recorded_final = true;
-            return ChatResult::Written {
-                close: true,
-                failed: false,
-            };
+            return ChatResult::ClientDisconnected;
         }
         if !outcome.committed
             && matches!(

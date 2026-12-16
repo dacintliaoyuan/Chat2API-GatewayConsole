@@ -7,6 +7,7 @@
 //! byte at a time, checks cancellation on every byte, closes the upstream socket
 //! in its own `finally`, and releases its reader slot exactly once.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -37,6 +38,8 @@ pub const UPSTREAM_QUEUE_MAX: usize = 256;
 pub const UPSTREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Non-stream body read cap, like Python's 600 second non-stream read cap.
 pub const NONSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(600);
+/// Maximum kernel wait for a nonblocking upstream read to become ready.
+const STREAM_READ_WAIT: Duration = Duration::from_millis(100);
 
 /// Why an upstream request could not produce a usable response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +126,9 @@ pub struct UpstreamBody {
     has_framed_end: bool,
     uses_tls: bool,
     end: BodyEndEvidence,
+    cancel: Option<Arc<AtomicBool>>,
+    silence_timeout: Option<Duration>,
+    read_error: Option<UpstreamFailure>,
 }
 
 /// Observations at the HTTP and transport boundaries. A consumer can stop
@@ -285,7 +291,18 @@ impl UpstreamBody {
 
     fn read_raw_byte(&mut self) -> Result<Option<u8>, UpstreamFailure> {
         let mut byte = [0u8; 1];
+        let mut wait_deadline = None;
         loop {
+            if let Some(error) = self.read_error.take() {
+                return Err(error);
+            }
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(|cancel| cancel.load(Ordering::SeqCst))
+            {
+                return Ok(None);
+            }
             match self.stream.read(&mut byte) {
                 Ok(0) => {
                     self.note_transport_end(if self.uses_tls { "tls_eof" } else { "tcp_eof" });
@@ -303,11 +320,31 @@ impl UpstreamBody {
                     });
                     return Ok(None);
                 }
-                Err(error)
-                    if error.kind() == io::ErrorKind::TimedOut
-                        || error.kind() == io::ErrorKind::WouldBlock =>
-                {
-                    return Err(UpstreamFailure::Timeout)
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let Some(timeout) = self.silence_timeout else {
+                        return Err(UpstreamFailure::Timeout);
+                    };
+                    let Some(_cancel) = self.cancel.as_ref() else {
+                        return Err(UpstreamFailure::Timeout);
+                    };
+                    let deadline = *wait_deadline
+                        .get_or_insert_with(|| Instant::now() + timeout);
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(UpstreamFailure::Timeout);
+                    }
+                    match self.stream.wait_readable(left.min(STREAM_READ_WAIT)) {
+                        Ok(()) => {}
+                        Err(wait)
+                            if wait.kind() == io::ErrorKind::TimedOut
+                                || wait.kind() == io::ErrorKind::WouldBlock
+                                || wait.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => return Err(UpstreamFailure::ConnectionError),
+                    }
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                    return Err(UpstreamFailure::Timeout);
                 }
                 Err(_) => return Err(UpstreamFailure::ConnectionError),
             }
@@ -503,6 +540,9 @@ pub(crate) fn post_compat(
             has_framed_end,
             uses_tls,
             end: BodyEndEvidence::default(),
+            cancel: None,
+            silence_timeout: streaming.then_some(config.socket_silence_timeout),
+            read_error: None,
         },
     }, credential))
 }
@@ -598,7 +638,7 @@ pub enum NextItem {
 
 /// Cancellable line producer over one upstream SSE body.
 pub struct StreamReader {
-    receiver: Receiver<StreamItem>,
+    receiver: RefCell<Option<Receiver<StreamItem>>>,
     finished: Arc<AtomicBool>,
     terminal: Arc<Mutex<StreamTerminal>>,
     cancel: Arc<AtomicBool>,
@@ -612,19 +652,32 @@ struct StreamTerminal {
 
 impl StreamReader {
     /// Start the producer; it owns `body` and closes it when it exits.
-    pub fn start(body: UpstreamBody) -> Self {
+    pub fn start(mut body: UpstreamBody) -> Self {
         let (sender, receiver) = sync_channel(UPSTREAM_QUEUE_MAX);
         let finished = Arc::new(AtomicBool::new(false));
         let terminal = Arc::new(Mutex::new(StreamTerminal::default()));
         let cancel = Arc::new(AtomicBool::new(false));
+        body.cancel = Some(Arc::clone(&cancel));
+        if let Ok(Some(timeout)) = body.stream.read_timeout() {
+            body.silence_timeout = Some(timeout);
+        }
+        if body.stream.set_nonblocking(true).is_err() {
+            body.read_error = Some(UpstreamFailure::ConnectionError);
+        }
         let worker_finished = Arc::clone(&finished);
         let worker_terminal = Arc::clone(&terminal);
         let worker_cancel = Arc::clone(&cancel);
         thread::spawn(move || {
-            produce(body, sender, worker_finished, worker_terminal, worker_cancel);
+            produce(
+                body,
+                sender,
+                worker_finished,
+                worker_terminal,
+                worker_cancel,
+            );
         });
         Self {
-            receiver,
+            receiver: RefCell::new(Some(receiver)),
             finished,
             terminal,
             cancel,
@@ -640,7 +693,14 @@ impl StreamReader {
                 return NextItem::Timeout;
             }
             let slice = (deadline - now).min(Duration::from_millis(50));
-            match self.receiver.recv_timeout(slice) {
+            let received = {
+                let mut receiver = self.receiver.borrow_mut();
+                receiver
+                    .as_mut()
+                    .map(|receiver| receiver.recv_timeout(slice))
+                    .unwrap_or(Err(RecvTimeoutError::Disconnected))
+            };
+            match received {
                 Ok(StreamItem::Line(line)) => return NextItem::Line(line),
                 Ok(StreamItem::End) => return NextItem::End,
                 Ok(StreamItem::Error(error)) => return NextItem::Error(error),
@@ -670,6 +730,7 @@ impl StreamReader {
     /// Stop at the next byte; the producer closes the upstream socket itself.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+        drop(self.receiver.borrow_mut().take());
     }
 
     /// Wait for the producer to close the upstream socket.
@@ -705,8 +766,16 @@ fn produce(
         }
         match body.read_byte() {
             Ok(None) => {
+                if cancel.load(Ordering::SeqCst) {
+                    break None;
+                }
                 if !pending.is_empty() {
-                    let _ = sender.send(StreamItem::Line(std::mem::take(&mut pending)));
+                    if sender
+                        .send(StreamItem::Line(std::mem::take(&mut pending)))
+                        .is_err()
+                    {
+                        break None;
+                    }
                 }
                 break None;
             }
@@ -726,6 +795,9 @@ fn produce(
                 }
             }
             Err(failure) => {
+                if cancel.load(Ordering::SeqCst) {
+                    break None;
+                }
                 break Some(StreamError {
                     name: failure.name(),
                     timed_out: failure == UpstreamFailure::Timeout,
@@ -733,12 +805,17 @@ fn produce(
             }
         }
     };
+    let body_end = if cancel.load(Ordering::SeqCst) {
+        BodyEndEvidence::default()
+    } else {
+        body.end
+    };
+    drop(body);
     *terminal.lock().expect("stream terminal poisoned") = StreamTerminal {
         error,
-        body: body.end,
+        body: body_end,
     };
     finished.store(true, Ordering::SeqCst);
-    drop(body);
 }
 
 fn remaining(deadline: Instant) -> Duration {
@@ -758,8 +835,11 @@ pub fn parse_json(body: &[u8]) -> Result<Value, serde_json::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
 
     struct TlsUnexpectedEof;
+
+    struct NonblockingFailure;
 
     impl Read for TlsUnexpectedEof {
         fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
@@ -781,6 +861,44 @@ mod tests {
         fn set_nonblocking(&self, _enabled: bool) -> io::Result<()> {
             Ok(())
         }
+
+        fn read_timeout(&self) -> io::Result<Option<Duration>> {
+            Ok(None)
+        }
+
+        fn wait_readable(&self, _timeout: Duration) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for NonblockingFailure {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            panic!("the worker must stop before reading")
+        }
+    }
+
+    impl Write for NonblockingFailure {
+        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+            unreachable!("nonblocking fixture is read-only")
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            unreachable!("nonblocking fixture is read-only")
+        }
+    }
+
+    impl tls::UpstreamIo for NonblockingFailure {
+        fn set_nonblocking(&self, _enabled: bool) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        }
+
+        fn read_timeout(&self) -> io::Result<Option<Duration>> {
+            Ok(None)
+        }
+
+        fn wait_readable(&self, _timeout: Duration) -> io::Result<()> {
+            unreachable!("a failed nonblocking setup must not enter readiness wait")
+        }
     }
 
     #[test]
@@ -793,10 +911,136 @@ mod tests {
             has_framed_end: true,
             uses_tls: true,
             end: BodyEndEvidence::default(),
+            cancel: None,
+            silence_timeout: None,
+            read_error: None,
         });
-        assert!(matches!(reader.next_item(Duration::from_secs(1)), NextItem::End));
+        assert!(matches!(
+            reader.next_item(Duration::from_secs(1)),
+            NextItem::End
+        ));
         let evidence = reader.body_end_evidence();
         assert_eq!(evidence.http_body, "truncated");
         assert_eq!(evidence.transport_end, "tls_unexpected_eof");
+    }
+
+    #[test]
+    fn cancelling_a_blocked_reader_finishes_the_worker() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind stream fixture");
+        let address = listener.local_addr().expect("stream fixture address");
+        let peer =
+            thread::spawn(move || TcpStream::connect(address).expect("connect stream fixture"));
+        let (socket, _) = listener.accept().expect("accept stream fixture");
+        let peer = peer.join().expect("stream fixture thread");
+        let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
+        let reader = StreamReader::start(UpstreamBody {
+            stream: Box::new(socket),
+            buffered: Vec::new(),
+            buffered_index: 0,
+            framing: Framing::Identity { remaining: None },
+            has_framed_end: false,
+            uses_tls: false,
+            end: BodyEndEvidence::default(),
+            cancel: None,
+            silence_timeout: Some(Duration::from_secs(10)),
+            read_error: None,
+        });
+
+        assert!(matches!(
+            reader.next_item(Duration::from_millis(50)),
+            NextItem::Timeout
+        ));
+        reader.cancel();
+        assert!(
+            reader.wait_finished(Duration::from_secs(1)),
+            "cancellation must end the bounded upstream read"
+        );
+        drop(peer);
+    }
+
+    #[test]
+    fn peer_hup_returns_the_real_transport_eof() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind eof fixture");
+        let address = listener.local_addr().expect("eof fixture address");
+        let peer = thread::spawn(move || TcpStream::connect(address).expect("connect eof fixture"));
+        let (socket, _) = listener.accept().expect("accept eof fixture");
+        let peer = peer.join().expect("eof fixture thread");
+        let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
+        let reader = StreamReader::start(UpstreamBody {
+            stream: Box::new(socket),
+            buffered: Vec::new(),
+            buffered_index: 0,
+            framing: Framing::Identity { remaining: None },
+            has_framed_end: false,
+            uses_tls: false,
+            end: BodyEndEvidence::default(),
+            cancel: None,
+            silence_timeout: Some(Duration::from_secs(10)),
+            read_error: None,
+        });
+        drop(peer);
+
+        assert!(matches!(
+            reader.next_item(Duration::from_secs(1)),
+            NextItem::End
+        ));
+        assert_eq!(reader.body_end_evidence().transport_end, "tcp_eof");
+    }
+
+    #[test]
+    fn a_discarded_error_probe_does_not_enter_the_producer_wait() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind error fixture");
+        let address = listener.local_addr().expect("error fixture address");
+        let peer =
+            thread::spawn(move || TcpStream::connect(address).expect("connect error fixture"));
+        let (socket, _) = listener.accept().expect("accept error fixture");
+        let peer = peer.join().expect("error fixture thread");
+        let mut response = UpstreamResponse {
+            status: 500,
+            headers: HashMap::new(),
+            body: UpstreamBody {
+                stream: Box::new(socket),
+                buffered: Vec::new(),
+                buffered_index: 0,
+                framing: Framing::Identity { remaining: None },
+                has_framed_end: false,
+                uses_tls: false,
+                end: BodyEndEvidence::default(),
+                cancel: None,
+                silence_timeout: Some(Duration::from_secs(10)),
+                read_error: None,
+            },
+            error_text: None,
+        };
+        let started = Instant::now();
+        assert_eq!(
+            response.read_discarded_error_text(),
+            Err(UpstreamFailure::Timeout)
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(peer);
+    }
+
+    #[test]
+    fn a_nonblocking_setup_failure_ends_as_a_read_error() {
+        let reader = StreamReader::start(UpstreamBody {
+            stream: Box::new(NonblockingFailure),
+            buffered: Vec::new(),
+            buffered_index: 0,
+            framing: Framing::Identity { remaining: None },
+            has_framed_end: false,
+            uses_tls: false,
+            end: BodyEndEvidence::default(),
+            cancel: None,
+            silence_timeout: Some(Duration::from_secs(10)),
+            read_error: None,
+        });
+        assert!(matches!(
+            reader.next_item(Duration::from_secs(1)),
+            NextItem::Error(StreamError {
+                name: "ConnectionError",
+                timed_out: false,
+            })
+        ));
     }
 }

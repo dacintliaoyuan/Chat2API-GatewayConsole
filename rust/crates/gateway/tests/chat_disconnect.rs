@@ -11,7 +11,7 @@
 
 mod support;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use um_gateway::Role;
@@ -424,6 +424,69 @@ fn a_post_commit_disconnect_closes_the_upstream() {
     let (status, _, _) = parse_raw_response(&raw);
     assert_eq!(status, 200);
     assert_eq!(stub.attempts(), 2);
+}
+
+#[test]
+fn a_silent_desktop_disconnect_interrupts_capture_and_wakes_the_reader() {
+    const OWNER: &str = "cccccccccccccccccccccccccccccccc";
+
+    let temp = TempDir::new("um-rust-chat-silent-disconnect-");
+    let stub = ChatStub::start();
+    stub.push(ChatAttempt::Sse {
+        chunks: vec![ChatChunk::now(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n"
+                .to_vec(),
+        )],
+        hold: Duration::from_secs(10),
+    });
+    let capture_dir = temp.path().join("capture");
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway = start_chat_gateway(&stub, &temp, false, |config| {
+        config.role = Role::Local;
+        config.desktop_instance = true;
+        config.capture_dir = Some(capture_dir);
+        config.usage_log = Some(ledger.clone());
+        config.request_total = Duration::from_secs(30);
+        config.first_byte_timeout = Duration::from_secs(2);
+        config.socket_silence_timeout = Duration::from_secs(10);
+        config.max_fast_retries = 0;
+        config.max_slow_retries = 0;
+    });
+    let started = support::client_request(
+        gateway.addr,
+        &ClientRequest::post(
+            "/admin/desktop/capture/start",
+            &json!({"minutes": 5}).to_string(),
+        )
+        .header("X-Admin-Control", CONTROL_TOKEN)
+        .header("X-Desktop-Capture-Instance", OWNER)
+        .header("Content-Type", "application/json"),
+    )
+    .expect("capture start");
+    assert_eq!(started.status, 200);
+
+    let mut client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
+    client
+        .read_until(b"\"content\":\"OK\"", Duration::from_secs(2))
+        .expect("first content");
+    let disconnected_at = Instant::now();
+    drop(client);
+
+    let record = wait_capture_record(&gateway, OWNER);
+    assert!(
+        disconnected_at.elapsed() < Duration::from_secs(2),
+        "the silent upstream must finish well before its 10 second silence timeout"
+    );
+    assert_eq!(record.state, "interrupted");
+    wait_until(Duration::from_secs(2), || stub.closed());
+    assert_eq!(stub.attempts(), 1, "a disconnect does not retry");
+
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1, "exactly one logical settlement");
+    assert_eq!(rows[0]["status"], json!("client_disconnected"));
+    assert_eq!(rows[0]["protocol"], json!("chat"));
+    assert_eq!(rows[0]["output_tokens"], json!(7));
+    assert_eq!(read_jsonl(&ledger).len(), 1);
 }
 
 #[test]

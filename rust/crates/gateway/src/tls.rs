@@ -8,6 +8,7 @@
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Once, OnceLock};
+use std::time::Duration;
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -48,11 +49,21 @@ pub fn wrap(stream: TcpStream, host: &str) -> io::Result<TlsStream> {
 /// A boxed upstream transport: plain TCP or TLS over TCP.
 pub trait UpstreamIo: Read + Write + Send {
     fn set_nonblocking(&self, enabled: bool) -> io::Result<()>;
+    fn read_timeout(&self) -> io::Result<Option<Duration>>;
+    fn wait_readable(&self, timeout: Duration) -> io::Result<()>;
 }
 
 impl UpstreamIo for TcpStream {
     fn set_nonblocking(&self, enabled: bool) -> io::Result<()> {
         TcpStream::set_nonblocking(self, enabled)
+    }
+
+    fn read_timeout(&self) -> io::Result<Option<Duration>> {
+        TcpStream::read_timeout(self)
+    }
+
+    fn wait_readable(&self, timeout: Duration) -> io::Result<()> {
+        wait_tcp_readable(self, timeout)
     }
 }
 
@@ -60,6 +71,78 @@ impl UpstreamIo for TlsStream {
     fn set_nonblocking(&self, enabled: bool) -> io::Result<()> {
         self.sock.set_nonblocking(enabled)
     }
+
+    fn read_timeout(&self) -> io::Result<Option<Duration>> {
+        self.sock.read_timeout()
+    }
+
+    fn wait_readable(&self, timeout: Duration) -> io::Result<()> {
+        wait_tcp_readable(&self.sock, timeout)
+    }
+}
+
+#[cfg(windows)]
+fn wait_tcp_readable(stream: &TcpStream, timeout: Duration) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+
+    #[repr(C)]
+    struct PollFd {
+        socket: usize,
+        events: i16,
+        revents: i16,
+    }
+
+    const POLLERR: i16 = 0x0001;
+    const POLLHUP: i16 = 0x0002;
+    const POLLNVAL: i16 = 0x0004;
+    const POLLRDNORM: i16 = 0x0100;
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAPoll(fds: *mut PollFd, count: u32, timeout: i32) -> i32;
+    }
+
+    let mut poll = PollFd {
+        socket: stream.as_raw_socket() as usize,
+        events: POLLRDNORM,
+        revents: 0,
+    };
+    let milliseconds = timeout.as_millis().max(1).min(i32::MAX as u128) as i32;
+    // SAFETY: `poll` points to one initialized WSAPOLLFD for this call. The
+    // socket remains owned by the caller and cannot be closed concurrently.
+    let ready = unsafe { WSAPoll(&mut poll, 1, milliseconds) };
+    if ready < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if ready == 0 {
+        return Err(io::Error::from(io::ErrorKind::TimedOut));
+    }
+    if poll.revents & (POLLRDNORM | POLLERR | POLLHUP | POLLNVAL) == 0 {
+        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn wait_tcp_readable(stream: &TcpStream, timeout: Duration) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    let mut poll = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let milliseconds = timeout.as_millis().max(1).min(i32::MAX as u128) as i32;
+    // SAFETY: `poll` points to one initialized pollfd for this call. The socket
+    // descriptor remains owned by the caller for the duration of `poll`.
+    let ready = unsafe { libc::poll(&mut poll, 1, milliseconds) };
+    if ready < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if ready == 0 {
+        return Err(io::Error::from(io::ErrorKind::TimedOut));
+    }
+    Ok(())
 }
 
 /// One upstream byte stream behind the transport seam.
