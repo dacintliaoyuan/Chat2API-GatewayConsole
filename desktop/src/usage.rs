@@ -13,7 +13,7 @@ use um_console::local_um::{scoped_requests, scoped_trend};
 
 use crate::logs::{parse_log_line, sanitize_text};
 use crate::logstream::{DEFAULT_MAX_LINES, DEFAULT_TAIL_BYTES};
-use crate::tail::read_tail;
+use crate::tail::{read_tail_window, TailReadError};
 
 #[derive(Clone, Debug, Default)]
 pub struct ExportCancel {
@@ -719,6 +719,17 @@ impl RequestNav {
         })
     }
 
+    pub fn reread_detail(&mut self) -> Option<RequestDetailRead> {
+        let (key, _) = self.selected.as_ref()?;
+        let row = self.rows().iter().find(|row| row.key == *key)?.clone();
+        self.detail_generation = self.detail_generation.wrapping_add(1);
+        self.selected = Some((key.clone(), self.detail_generation));
+        Some(RequestDetailRead {
+            row,
+            generation: self.detail_generation,
+        })
+    }
+
     pub fn close_detail(&mut self) {
         self.selected = None;
     }
@@ -772,10 +783,98 @@ impl RequestNav {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestLogsState {
+    NoRequestId,
+    InvalidRequestId,
+    Missing,
+    Empty,
+    NoMatch,
+    Ready,
+    Partial,
+    Corrupt,
+    Failed,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestLogs {
     pub lines: Vec<String>,
     pub message: String,
+    pub state: RequestLogsState,
+    damaged_lines: usize,
+    window_truncated: bool,
+    line_limit_reached: bool,
+    previous: bool,
+}
+
+impl RequestLogs {
+    pub fn can_reread(&self) -> bool {
+        !matches!(
+            self.state,
+            RequestLogsState::NoRequestId | RequestLogsState::InvalidRequestId
+        )
+    }
+
+    fn scope_note(&self) -> String {
+        let mut note =
+            "检查本实例运行日志最近 256 KiB 内最多 400 条完整行，最多显示最新 20 条匹配。"
+                .to_string();
+        if self.window_truncated {
+            note.push_str("文件较早内容未读取。");
+        }
+        if self.line_limit_reached {
+            note.push_str("较早完整行未读取。");
+        }
+        note
+    }
+
+    pub fn as_previous_loading(&self) -> Self {
+        let mut previous = self.clone();
+        previous.previous = true;
+        previous.message = format!(
+            "正在重新读取。当前显示上次读取结果。{}",
+            previous.scope_note()
+        );
+        previous
+    }
+
+    pub fn as_previous_after_failure(&self, reason: &str) -> Self {
+        let mut previous = self.clone();
+        previous.previous = true;
+        previous.state = RequestLogsState::Failed;
+        previous.message = format!(
+            "本次重新读取失败。{reason} 以下为上次读取结果。{}",
+            previous.scope_note()
+        );
+        previous
+    }
+
+    fn label(&self) -> String {
+        if self.previous && !self.lines.is_empty() {
+            return format!("原始日志（{} 条，上次数据）", self.lines.len());
+        }
+        match self.state {
+            RequestLogsState::Ready => format!("原始日志（{} 条）", self.lines.len()),
+            RequestLogsState::Partial => {
+                format!("原始日志（{} 条可确认）", self.lines.len())
+            }
+            RequestLogsState::Empty | RequestLogsState::NoMatch => "原始日志（0 条）".to_string(),
+            RequestLogsState::NoRequestId
+            | RequestLogsState::InvalidRequestId
+            | RequestLogsState::Missing
+            | RequestLogsState::Corrupt
+            | RequestLogsState::Failed => "原始日志".to_string(),
+        }
+    }
+}
+
+pub fn request_id_is_linkable(request_id: Option<&str>) -> bool {
+    request_id.is_some_and(|id| {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    })
 }
 
 fn text(value: &Value, fallback: &str) -> String {
@@ -1604,43 +1703,142 @@ pub fn read_request_logs(
     request_id: Option<&str>,
     _now_ms: i64,
 ) -> RequestLogs {
-    let Some(id) = request_id.filter(|id| {
-        id.len() == 32
-            && id
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    }) else {
+    if request_id.is_none() {
         return RequestLogs {
             lines: Vec::new(),
             message: "这条账本记录没有可关联的请求 ID。".into(),
+            state: RequestLogsState::NoRequestId,
+            damaged_lines: 0,
+            window_truncated: false,
+            line_limit_reached: false,
+            previous: false,
         };
-    };
-    let Ok(tail) = read_tail(service_log, DEFAULT_TAIL_BYTES) else {
+    }
+    let Some(id) = request_id.filter(|_| request_id_is_linkable(request_id)) else {
         return RequestLogs {
             lines: Vec::new(),
-            message: "本实例运行日志暂不可读。".into(),
+            message: "请求 ID 格式无效，无法关联本实例运行日志。".into(),
+            state: RequestLogsState::InvalidRequestId,
+            damaged_lines: 0,
+            window_truncated: false,
+            line_limit_reached: false,
+            previous: false,
         };
     };
-    let complete = tail.rsplit_once('\n').map_or("", |(complete, _)| complete);
-    let lines = complete
-        .lines()
-        .rev()
-        .take(DEFAULT_MAX_LINES)
-        .filter_map(|line| {
-            let value: Value = serde_json::from_str(line).ok()?;
-            (value["request_id"].as_str() == Some(id)).then(|| parse_log_line(line))
-        })
-        .take(20)
-        .map(|entry| format!("{}  {}", format_at(entry.at), entry.text))
-        .collect::<Vec<_>>();
-    let message = if lines.is_empty() {
-        "近期运行日志里没有匹配的记录。"
-    } else {
-        "仅列出近期运行日志中的匹配事件。"
+    let window = match read_tail_window(service_log, DEFAULT_TAIL_BYTES) {
+        Ok(window) => window,
+        Err(TailReadError::Missing) => {
+            return RequestLogs {
+                lines: Vec::new(),
+                message: "本实例运行日志尚未生成。".into(),
+                state: RequestLogsState::Missing,
+                damaged_lines: 0,
+                window_truncated: false,
+                line_limit_reached: false,
+                previous: false,
+            };
+        }
+        Err(error) => {
+            return RequestLogs {
+                lines: Vec::new(),
+                message: error.user_message(),
+                state: RequestLogsState::Failed,
+                damaged_lines: 0,
+                window_truncated: false,
+                line_limit_reached: false,
+                previous: false,
+            };
+        }
     };
-    RequestLogs {
+
+    let mut complete_lines = 0usize;
+    let mut readable_lines = 0usize;
+    let mut damaged_lines = 0usize;
+    let mut lines = Vec::new();
+    let mut line_limit_reached = false;
+    for (index, raw) in window
+        .bytes
+        .rsplit(|byte| *byte == b'\n')
+        .skip(1)
+        .enumerate()
+    {
+        if index == DEFAULT_MAX_LINES {
+            line_limit_reached = true;
+            break;
+        }
+        complete_lines += 1;
+        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if raw.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(raw) else {
+            damaged_lines += 1;
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            damaged_lines += 1;
+            continue;
+        };
+        readable_lines += 1;
+        if value["request_id"].as_str() != Some(id) {
+            continue;
+        }
+        if lines.len() == 20 {
+            continue;
+        }
+        let entry = parse_log_line(line);
+        lines.push(format!("{}  {}", format_at(entry.at), entry.text));
+    }
+
+    let (state, status) = if complete_lines == 0 {
+        (
+            RequestLogsState::Empty,
+            "最近读取窗口内还没有完整记录。".to_string(),
+        )
+    } else if readable_lines == 0 && damaged_lines > 0 {
+        (
+            RequestLogsState::Corrupt,
+            format!("读取范围内的 {damaged_lines} 条完整记录均无法解析，暂时无法确认是否匹配。"),
+        )
+    } else if damaged_lines > 0 && lines.is_empty() {
+        (
+            RequestLogsState::Partial,
+            format!(
+                "读取窗口内有 {readable_lines} 条可解析完整记录，其中没有匹配。另有 {damaged_lines} 条完整记录无法解析，结果可能不完整。"
+            ),
+        )
+    } else if damaged_lines > 0 {
+        (
+            RequestLogsState::Partial,
+            format!(
+                "读取到 {} 条可确认的匹配记录。另有 {damaged_lines} 条完整记录无法解析，结果可能不完整。",
+                lines.len()
+            ),
+        )
+    } else if lines.is_empty() {
+        (
+            RequestLogsState::NoMatch,
+            "最近读取范围内没有匹配记录。".to_string(),
+        )
+    } else {
+        (
+            RequestLogsState::Ready,
+            format!("读取到 {} 条匹配记录。", lines.len()),
+        )
+    };
+    let mut logs = RequestLogs {
         lines,
-        message: message.into(),
+        message: status,
+        state,
+        damaged_lines,
+        window_truncated: window.window_truncated,
+        line_limit_reached,
+        previous: false,
+    };
+    logs.message.push_str(&logs.scope_note());
+    RequestLogs {
+        message: logs.message,
+        ..logs
     }
 }
 
@@ -1730,11 +1928,7 @@ pub fn request_detail(row: &RequestRow, logs: Option<&RequestLogs>) -> RequestDe
         ));
     }
     let (log_label, log_note, log_text) = match logs {
-        Some(logs) => (
-            format!("原始日志（{} 条）", logs.lines.len()),
-            logs.message.clone(),
-            logs.lines.join("\n"),
-        ),
+        Some(logs) => (logs.label(), logs.message.clone(), logs.lines.join("\n")),
         None => (
             "原始日志".to_string(),
             "正在读取关联运行日志…".to_string(),

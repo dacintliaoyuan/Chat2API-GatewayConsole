@@ -10,7 +10,7 @@
 mod capture;
 mod filters;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,18 +43,21 @@ use crate::config::RequestResult;
 use crate::overview::Tone;
 use crate::usage::{
     export_request_rows_with_cancel, export_requests_csv_with_cancel, read_request_logs,
-    request_detail, Coverage, MetricCard, ModelSpeed, Range, RequestChart, RequestDetailRead,
-    RequestFilters, RequestLogs, RequestNav, RequestPage, RequestRead, RequestReadOutcome,
-    RequestRow, RequestSummary,
+    request_detail, request_id_is_linkable, Coverage, MetricCard, ModelSpeed, Range, RequestChart,
+    RequestDetailRead, RequestFilters, RequestLogs, RequestNav, RequestPage, RequestRead,
+    RequestReadOutcome, RequestRow, RequestSummary,
 };
 use gpui_kit::base::Disableable as _;
 
 /// The injected read sources. Production uses the instance ledger and service log;
 /// tests point both at a temp directory and may start with a prepared nav.
+pub type RequestLogReader = Arc<dyn Fn(&Path, Option<&str>, i64) -> RequestLogs + Send + Sync>;
+
 pub struct RequestSources {
     pub ledger: PathBuf,
     pub history_log: PathBuf,
     pub nav: RequestNav,
+    pub log_reader: Option<RequestLogReader>,
 }
 
 /// The page's view of the last query. `Failed` keeps the previous rows visible
@@ -71,6 +74,7 @@ struct DetailState {
     opened: std::time::Instant,
     read: Arc<RequestDetailRead>,
     logs: Option<RequestLogs>,
+    logs_loading: bool,
     captured: capture::Detail,
     copy: Option<Entity<CopyButton>>,
     diagnostic: Entity<CopyButton>,
@@ -381,6 +385,7 @@ impl RequestsPage {
                 ledger: paths.usage_log,
                 history_log: paths.service_log,
                 nav: RequestNav::default(),
+                log_reader: None,
             },
         )
     }
@@ -617,6 +622,24 @@ impl RequestsPage {
             .map(|logs| logs.lines.join("\n"))
     }
 
+    pub fn detail_log_message(&self) -> Option<&str> {
+        self.detail
+            .as_ref()
+            .and_then(|detail| detail.logs.as_ref())
+            .map(|logs| logs.message.as_str())
+    }
+
+    pub fn detail_logs_loading(&self) -> bool {
+        self.detail
+            .as_ref()
+            .is_some_and(|detail| detail.logs_loading)
+    }
+
+    pub fn detail_diagnostic_text(&self, cx: &App) -> Option<String> {
+        let diagnostic = self.detail.as_ref()?.diagnostic.clone();
+        Some(diagnostic.read(cx).text().to_string())
+    }
+
     /// Exports every request of the displayed filter, not only the loaded page.
     /// The read and the write run off the UI thread; the status line reports the
     /// real count or the reason the export was refused.
@@ -711,6 +734,7 @@ impl RequestsPage {
             opened: std::time::Instant::now(),
             read: Arc::clone(&read),
             logs: None,
+            logs_loading: true,
             captured: Default::default(),
             diagnostic: cx.new(|cx| {
                 CopyButton::new(
@@ -722,13 +746,49 @@ impl RequestsPage {
             }),
             copy,
         });
+        self.start_detail_log_read(read, cx);
+        cx.notify();
+    }
+
+    pub fn reread_detail_logs(&mut self, cx: &mut Context<Self>) {
+        if self
+            .detail
+            .as_ref()
+            .is_none_or(|detail| detail.logs_loading)
+        {
+            return;
+        }
+        let Some(read) = self.sources.nav.reread_detail() else {
+            return;
+        };
+        self.start_detail_log_read(Arc::new(read), cx);
+    }
+
+    fn start_detail_log_read(&mut self, read: Arc<RequestDetailRead>, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.as_mut() else {
+            return;
+        };
+        if !self.sources.nav.accepts_detail(&read) {
+            return;
+        }
+        detail.read = Arc::clone(&read);
+        detail.logs_loading = true;
+        if let Some(previous) = detail.logs.as_ref() {
+            detail.logs = Some(previous.as_previous_loading());
+        }
+        let diagnostic = detail.diagnostic.clone();
+        let display = detail.logs.clone();
+        diagnostic.update(cx, |button, cx| {
+            button.set_text(diagnostic_report(&read.row, display.as_ref()), cx)
+        });
         let log = self.sources.history_log.clone();
-        let log_request_id = request_id.clone();
+        let log_request_id = read.row.request_id.clone();
         let now = self.now;
+        let log_reader = self.sources.log_reader.clone();
         cx.spawn(async move |this, cx| {
             let logs = cx
                 .background_spawn(
-                    async move { read_request_logs(&log, log_request_id.as_deref(), now) },
+                    async move { load_detail_logs(log_reader, log, log_request_id, now) },
                 )
                 .await;
             this.update(cx, |this, cx| this.apply_detail_logs(&read, logs, cx))
@@ -865,10 +925,19 @@ impl RequestsPage {
             // started; the old request's events are dropped.
             return;
         }
+        detail.logs_loading = false;
+        let previous = detail.logs.clone();
+        let display = if logs.state == crate::usage::RequestLogsState::Failed {
+            previous
+                .map(|previous| previous.as_previous_after_failure(&logs.message))
+                .or(Some(logs))
+        } else {
+            Some(logs)
+        };
         detail.diagnostic.update(cx, |button, cx| {
-            button.set_text(diagnostic_report(&read.row, Some(&logs)), cx)
+            button.set_text(diagnostic_report(&read.row, display.as_ref()), cx)
         });
-        detail.logs = Some(logs);
+        detail.logs = display;
         cx.notify();
     }
 
@@ -1428,6 +1497,50 @@ impl RequestsPage {
             .into_any_element()
     }
 
+    fn detail_logs_header(
+        &self,
+        detail: &DetailState,
+        row: &RequestRow,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut header = h_flex()
+            .flex_wrap()
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .id("requests-drawer-logs-label")
+                    .test_support()
+                    .aria_label(label.clone())
+                    .text_sm()
+                    .font_medium()
+                    .child(label),
+            );
+        let can_reread = detail.logs.as_ref().map_or_else(
+            || request_id_is_linkable(row.request_id.as_deref()),
+            RequestLogs::can_reread,
+        );
+        if can_reread {
+            header = header.child(
+                Button::new("requests-detail-logs-reload")
+                    .small()
+                    .compact()
+                    .label(if detail.logs_loading {
+                        "读取中…"
+                    } else {
+                        "重新读取"
+                    })
+                    .disabled(detail.logs_loading)
+                    .on_click(cx.listener(|page, _, _, cx| {
+                        page.reread_detail_logs(cx);
+                    })),
+            );
+        }
+        header
+    }
+
     fn drawer(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (detail, id, exit) = if let Some(detail) = &self.detail {
             (detail, "requests-drawer", None)
@@ -1500,8 +1613,12 @@ impl RequestsPage {
                 .id("requests-drawer-logs")
                 .test_support()
                 .gap_2()
+                .child(self.detail_logs_header(detail, row, detail_view.log_label.clone(), cx))
                 .child(
                     div()
+                        .id("requests-drawer-logs-message")
+                        .test_support()
+                        .aria_label(logs.message.clone())
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(logs.message.clone()),
@@ -1518,11 +1635,15 @@ impl RequestsPage {
                 .id("requests-drawer-logs")
                 .test_support()
                 .gap_2()
+                .child(self.detail_logs_header(detail, row, detail_view.log_label.clone(), cx))
                 .child(
                     div()
+                        .id("requests-drawer-logs-message")
+                        .test_support()
+                        .aria_label(detail_view.log_note.clone())
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("正在读取关联运行日志…"),
+                        .child(detail_view.log_note),
                 ),
         };
         if exit.is_none() {
@@ -1546,6 +1667,18 @@ impl RequestsPage {
     }
 }
 
+fn load_detail_logs(
+    reader: Option<RequestLogReader>,
+    log: PathBuf,
+    request_id: Option<String>,
+    now: i64,
+) -> RequestLogs {
+    match reader {
+        Some(reader) => reader(&log, request_id.as_deref(), now),
+        None => read_request_logs(&log, request_id.as_deref(), now),
+    }
+}
+
 fn diagnostic_report(row: &RequestRow, logs: Option<&RequestLogs>) -> String {
     let clean = crate::logs::diagnostic_text;
     let mut report = format!(
@@ -1561,10 +1694,17 @@ fn diagnostic_report(row: &RequestRow, logs: Option<&RequestLogs>) -> String {
             .map(|v| v.len().to_string())
             .unwrap_or_else(|| "未知".into())
     );
-    if let Some(logs) = logs {
-        for line in &logs.lines {
-            report.push('\n');
-            report.push_str(&clean(line));
+    match logs {
+        Some(logs) => {
+            report.push_str("\n原始日志：");
+            report.push_str(&clean(&logs.message));
+            for line in &logs.lines {
+                report.push('\n');
+                report.push_str(&clean(line));
+            }
+        }
+        None => {
+            report.push_str("\n原始日志：正在读取，暂无本轮结果。");
         }
     }
     report
