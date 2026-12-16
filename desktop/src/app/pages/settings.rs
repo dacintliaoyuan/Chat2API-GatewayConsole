@@ -8,9 +8,9 @@
 //! a live gateway or the real startup registry.
 
 mod capture;
-mod navigation;
 mod limits;
 mod migration;
+mod navigation;
 mod retention;
 
 use navigation::Navigation;
@@ -44,7 +44,7 @@ use crate::app::components::{
     section_card::SectionCard,
 };
 use crate::app::notify;
-use crate::app::services::Services;
+use crate::app::services::{GatewayInstanceIdentity, GatewayReadTargetError, Services};
 use crate::app::theme;
 use crate::app::SettingsEvent;
 use crate::config::{self, AccentMode, AutoRefresh, SidebarMode, ThemeMode};
@@ -98,11 +98,22 @@ impl PortSwitchBackend for SupervisorPortSwitch {
             progress,
             &|| false,
         );
-        *self
-            .services
-            .gateway
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = supervisor.status();
+        let status = supervisor.status();
+        drop(guard);
+        let transition = matches!(
+            outcome,
+            PortSwitch::Switched { .. }
+                | PortSwitch::Restored { .. }
+                | PortSwitch::RestoreFailed { .. }
+        );
+        let changed = self.services.gateway_status() != status
+            || self.services.port.load(Ordering::SeqCst) != status.port;
+        if transition || changed {
+            self.services.publish_gateway_status(status);
+        }
+        if transition {
+            self.services.bump_refresh();
+        }
         outcome
     }
 }
@@ -176,6 +187,46 @@ fn save_message(applied: &str, result: Result<(), String>) -> (String, Tone) {
     }
 }
 
+fn access_unavailable(reason: String, tone: Tone) -> AccessInfoView {
+    AccessInfoView {
+        address: String::new(),
+        full_base_url: String::new(),
+        interface_type: "不可用（未确认本机网关）".to_string(),
+        hints: Vec::new(),
+        status: reason,
+        tone,
+        connected: false,
+        address_available: false,
+        address_note: String::new(),
+    }
+}
+
+fn access_not_running(reason: String, state: &str, detail: &str, port: u16) -> AccessInfoView {
+    let address = format!("http://127.0.0.1:{port}");
+    let (status, address_note) = if state == "已停止" && detail == "本机网关未运行" {
+        (
+            "网关未运行，接入信息未读取".to_string(),
+            "网关未运行，地址为当前配置".to_string(),
+        )
+    } else {
+        (
+            format!("网关未运行（{reason}）"),
+            format!("网关未运行，地址为当前配置；{reason}"),
+        )
+    };
+    AccessInfoView {
+        address: address.clone(),
+        full_base_url: format!("{address}/v1"),
+        interface_type: format!("不可用（本机网关{state}）"),
+        hints: Vec::new(),
+        status,
+        tone: Tone::Neutral,
+        connected: false,
+        address_available: true,
+        address_note,
+    }
+}
+
 pub struct SettingsPage {
     services: Arc<Services>,
     sources: SettingsSources,
@@ -187,13 +238,16 @@ pub struct SettingsPage {
     started: bool,
     saved: LoadOutcome,
     auth: Option<AuthRead>,
-    reading_auth: bool,
+    auth_generation: u64,
+    auth_read: Option<(u64, GatewayInstanceIdentity)>,
     account_message: Option<(String, Tone)>,
-    account_busy: bool,
+    account_generation: u64,
+    account_busy: Option<(u64, GatewayInstanceIdentity)>,
     clear_confirm: bool,
     access: Option<AccessInfoView>,
     copy_address: Entity<CopyButton>,
     access_generation: u64,
+    access_read: Option<(u64, GatewayInstanceIdentity)>,
     port_input: String,
     switching_port: bool,
     port_progress: Arc<Mutex<Option<PortSwitchProgress>>>,
@@ -244,15 +298,18 @@ impl SettingsPage {
             started: false,
             saved,
             auth: None,
-            reading_auth: false,
+            auth_generation: 0,
+            auth_read: None,
             account_message: None,
-            account_busy: false,
+            account_generation: 0,
+            account_busy: None,
             clear_confirm: false,
             access: None,
             copy_address: cx.new(|cx| {
                 CopyButton::new("settings-gateway-copy", "", cx).named("复制模型 API 地址")
             }),
             access_generation: 0,
+            access_read: None,
             port_input: port.to_string(),
             switching_port: false,
             port_progress: Arc::new(Mutex::new(None)),
@@ -373,7 +430,10 @@ impl SettingsPage {
         status: &crate::account::AuthStatus,
         cx: &mut Context<Self>,
     ) {
-        if !self.account_busy && !self.reading_auth {
+        if self.services.gateway_instance_running()
+            && self.account_busy.is_none()
+            && self.auth_read.is_none()
+        {
             self.auth = Some(AuthRead::Status(status.clone()));
             if status.state == crate::account::AuthState::Valid {
                 self.account_message = None;
@@ -383,30 +443,68 @@ impl SettingsPage {
     }
 
     fn refresh_auth(&mut self, cx: &mut Context<Self>) {
-        if self.reading_auth {
+        let current = self.services.gateway_instance_identity();
+        if self
+            .auth_read
+            .as_ref()
+            .is_some_and(|(_, identity)| Some(identity) == current.as_ref())
+        {
             return;
         }
-        let token = match self.services.control_token() {
-            Ok(token) => token,
-            Err(reason) => {
-                self.auth = Some(AuthRead::Unavailable(reason));
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        let generation = self.auth_generation;
+        self.auth = None;
+        self.auth_read = None;
+        let target = match self.services.gateway_read_target() {
+            Ok(target) => target,
+            Err(error) => {
+                self.auth = Some(AuthRead::Unavailable(error.reason("认证状态")));
                 cx.notify();
                 return;
             }
         };
-        self.reading_auth = true;
-        let base = self.services.base_url();
+        let token = target.token().clone();
+        let base = target.base_url().to_string();
         let auth = Arc::clone(&self.sources.auth);
+        let services = Arc::clone(&self.services);
+        let read_services = Arc::clone(&services);
+        let read_target = target.clone();
+        self.auth_read = Some((generation, target.identity().clone()));
         cx.spawn(async move |this, cx| {
             let read = cx
-                .background_spawn(async move { auth.read_status(&base, &token) })
+                .background_spawn(async move {
+                    if !read_services.gateway_read_target_is_current(&read_target) {
+                        return None;
+                    }
+                    let read = auth.read_status(&base, &token);
+                    read_services
+                        .gateway_read_target_is_current(&read_target)
+                        .then_some(read)
+                })
                 .await;
             this.update(cx, |page, cx| {
-                page.auth = Some(match read {
-                    Ok(status) => AuthRead::Status(status),
-                    Err(reason) => AuthRead::Unavailable(reason),
+                if page.auth_generation != generation {
+                    return;
+                }
+                let current = services.gateway_read_target_is_current(&target);
+                page.auth = Some(if !current {
+                    AuthRead::Unavailable("本机网关实例已变化，未读取认证状态".to_string())
+                } else {
+                    match read {
+                        Some(Ok(status)) => AuthRead::Status(status),
+                        Some(Err(reason)) => AuthRead::Unavailable(reason),
+                        None => {
+                            AuthRead::Unavailable("本机网关实例已变化，未读取认证状态".to_string())
+                        }
+                    }
                 });
-                page.reading_auth = false;
+                if page
+                    .auth_read
+                    .as_ref()
+                    .is_some_and(|(read_generation, _)| *read_generation == generation)
+                {
+                    page.auth_read = None;
+                }
                 cx.notify();
             })
             .ok();
@@ -423,38 +521,97 @@ impl SettingsPage {
     }
 
     fn refresh_access(&mut self, cx: &mut Context<Self>) {
+        let current = self.services.gateway_instance_identity();
+        if self
+            .access_read
+            .as_ref()
+            .is_some_and(|(_, identity)| Some(identity) == current.as_ref())
+        {
+            return;
+        }
         self.access_generation += 1;
         let generation = self.access_generation;
-        let port = self.services.port.load(Ordering::SeqCst);
-        let running = self.services.gateway_running();
-        let token = match self.services.control_token() {
-            Ok(token) => token,
-            Err(reason) => {
-                self.show_access(access_info::access_failure(reason, running, port), cx);
+        self.access_read = None;
+        self.access = None;
+        self.copy_address
+            .update(cx, |copy, cx| copy.set_text("", cx));
+        let target = match self.services.gateway_read_target() {
+            Ok(target) => target,
+            Err(error) => {
+                let view = self.access_target_error(&error);
+                self.show_access(view, cx);
                 return;
             }
         };
-        let base = self.services.base_url();
+        let token = target.token().clone();
+        let base = target.base_url().to_string();
+        let port = target.port();
         let reader = Arc::clone(&self.sources.access_info);
+        let services = Arc::clone(&self.services);
+        let read_services = Arc::clone(&services);
+        let read_target = target.clone();
+        self.access_read = Some((generation, target.identity().clone()));
         cx.spawn(async move |this, cx| {
             let read = cx
-                .background_spawn(
-                    async move { access_info::read_access_info(&*reader, &base, &token) },
-                )
+                .background_spawn(async move {
+                    if !read_services.gateway_read_target_is_current(&read_target) {
+                        return None;
+                    }
+                    let read = access_info::read_access_info(&*reader, &base, &token);
+                    read_services
+                        .gateway_read_target_is_current(&read_target)
+                        .then_some(read)
+                })
                 .await;
             this.update(cx, |page, cx| {
-                if page.access_generation != generation
-                    || page.services.port.load(Ordering::SeqCst) != port
-                {
+                if page.access_generation != generation {
                     return;
                 }
-                let view = read
-                    .unwrap_or_else(|reason| access_info::access_failure(reason, running, port));
+                let current = services.gateway_read_target_is_current(&target);
+                let view = if !current {
+                    access_unavailable("本机网关实例已变化，未读取接入信息".to_string(), Tone::Warn)
+                } else {
+                    match read {
+                        Some(Ok(view)) => view,
+                        Some(Err(reason)) => access_info::access_failure(reason, true, port),
+                        None => access_unavailable(
+                            "本机网关实例已变化，未读取接入信息".to_string(),
+                            Tone::Warn,
+                        ),
+                    }
+                };
                 page.show_access(view, cx);
+                if page
+                    .access_read
+                    .as_ref()
+                    .is_some_and(|(read_generation, _)| *read_generation == generation)
+                {
+                    page.access_read = None;
+                }
+                cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn access_target_error(&self, error: &GatewayReadTargetError) -> AccessInfoView {
+        let reason = error.reason("接入信息");
+        match error {
+            GatewayReadTargetError::NotRunning {
+                port,
+                state,
+                detail,
+            } => access_not_running(reason, state, detail, *port),
+            GatewayReadTargetError::Unconfirmed { .. }
+            | GatewayReadTargetError::InstanceChanged { .. } => {
+                access_unavailable(reason, Tone::Warn)
+            }
+            GatewayReadTargetError::TokenMissing { port, .. }
+            | GatewayReadTargetError::TokenUnreadable { port, .. } => {
+                access_info::access_failure(reason, true, *port)
+            }
+        }
     }
 
     fn refresh_launch(&mut self, cx: &mut Context<Self>) {
@@ -493,20 +650,18 @@ impl SettingsPage {
                             Some((format!("{applied}；本机网关监督不可用"), Tone::Warn));
                     }
                     Some(status) => {
-                        *page
-                            .services
-                            .gateway
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
-                        let running = matches!(status.state, GatewayState::Running { .. });
+                        let detail = status.state.detail();
+                        page.services.publish_gateway_status(status);
+                        let running = page.services.gateway_instance_running();
                         page.account_message = Some((
                             if running {
                                 format!("{applied}；本机网关已重启")
                             } else {
-                                format!("{applied}；网关重启失败：{}", status.state.detail())
+                                format!("{applied}；网关重启失败：{detail}")
                             },
                             if running { Tone::Good } else { Tone::Bad },
                         ));
+                        page.services.bump_refresh();
                         page.refresh_auth(cx);
                         page.refresh_access(cx);
                     }
@@ -553,33 +708,64 @@ impl SettingsPage {
     }
 
     fn on_demand_login(&mut self, cx: &mut Context<Self>) {
-        if self.account_busy {
+        if self.account_operation_busy() {
             return;
         }
-        let token = match self.services.control_token() {
-            Ok(token) => token,
-            Err(reason) => {
-                self.account_message = Some((format!("无法按需登录：{reason}"), Tone::Bad));
+        let target = match self.services.gateway_read_target() {
+            Ok(target) => target,
+            Err(error) => {
+                self.account_message = Some((
+                    format!("无法按需登录：{}", error.reason("认证状态")),
+                    Tone::Bad,
+                ));
                 cx.notify();
                 return;
             }
         };
+        let token = target.token().clone();
         let status = match &self.auth {
             Some(AuthRead::Status(status)) => Some(status.clone()),
             _ => None,
         };
-        let base = self.services.base_url();
+        let base = target.base_url().to_string();
         let auth = Arc::clone(&self.sources.auth);
-        self.account_busy = true;
+        let services = Arc::clone(&self.services);
+        self.account_generation = self.account_generation.wrapping_add(1);
+        let generation = self.account_generation;
+        self.account_busy = Some((generation, target.identity().clone()));
         self.account_message = Some(("正在核验当前凭据…".to_string(), Tone::Warn));
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
-                    account::on_demand_login(&*auth, &base, &token, status.as_ref())
+                    if !services.gateway_read_target_is_current(&target) {
+                        return None;
+                    }
+                    let outcome = account::on_demand_login(&*auth, &base, &token, status.as_ref());
+                    services
+                        .gateway_read_target_is_current(&target)
+                        .then_some(outcome)
                 })
                 .await;
             this.update(cx, |page, cx| {
-                page.account_busy = false;
+                if page
+                    .account_busy
+                    .as_ref()
+                    .is_some_and(|(busy, _)| *busy == generation)
+                {
+                    page.account_busy = None;
+                }
+                if page.account_generation != generation {
+                    return;
+                }
+                let Some(outcome) = outcome else {
+                    page.account_message = Some((
+                        "本机网关实例已变化，本次登录操作结果已丢弃".to_string(),
+                        Tone::Warn,
+                    ));
+                    page.refresh_auth(cx);
+                    cx.notify();
+                    return;
+                };
                 let (message, tone) = account::on_demand_message(&outcome);
                 page.account_message = Some((message, tone));
                 match &outcome {
@@ -603,27 +789,60 @@ impl SettingsPage {
     }
 
     fn manual_takeover(&mut self, cx: &mut Context<Self>) {
-        if self.account_busy {
+        if self.account_operation_busy() {
             return;
         }
-        let token = match self.services.control_token() {
-            Ok(token) => token,
-            Err(reason) => {
-                self.account_message = Some((format!("无法打开可见登录窗口：{reason}"), Tone::Bad));
+        let target = match self.services.gateway_read_target() {
+            Ok(target) => target,
+            Err(error) => {
+                self.account_message = Some((
+                    format!("无法打开可见登录窗口：{}", error.reason("认证状态")),
+                    Tone::Bad,
+                ));
                 cx.notify();
                 return;
             }
         };
-        let base = self.services.base_url();
+        let token = target.token().clone();
+        let base = target.base_url().to_string();
         let auth = Arc::clone(&self.sources.auth);
-        self.account_busy = true;
+        let services = Arc::clone(&self.services);
+        self.account_generation = self.account_generation.wrapping_add(1);
+        let generation = self.account_generation;
+        self.account_busy = Some((generation, target.identity().clone()));
         self.account_message = Some(("正在打开可见登录窗口…".to_string(), Tone::Warn));
         cx.spawn(async move |this, cx| {
             let read = cx
-                .background_spawn(async move { auth.start_visible_login(&base, &token) })
+                .background_spawn(async move {
+                    if !services.gateway_read_target_is_current(&target) {
+                        return None;
+                    }
+                    let read = auth.start_visible_login(&base, &token);
+                    services
+                        .gateway_read_target_is_current(&target)
+                        .then_some(read)
+                })
                 .await;
             this.update(cx, |page, cx| {
-                page.account_busy = false;
+                if page
+                    .account_busy
+                    .as_ref()
+                    .is_some_and(|(busy, _)| *busy == generation)
+                {
+                    page.account_busy = None;
+                }
+                if page.account_generation != generation {
+                    return;
+                }
+                let Some(read) = read else {
+                    page.account_message = Some((
+                        "本机网关实例已变化，本次登录操作结果已丢弃".to_string(),
+                        Tone::Warn,
+                    ));
+                    page.refresh_auth(cx);
+                    cx.notify();
+                    return;
+                };
                 page.account_message = Some(match read {
                     Ok(status) => {
                         page.auth = Some(AuthRead::Status(status));
@@ -637,6 +856,12 @@ impl SettingsPage {
         })
         .detach();
         cx.notify();
+    }
+
+    fn account_operation_busy(&self) -> bool {
+        self.account_busy.as_ref().is_some_and(|(_, identity)| {
+            self.services.gateway_instance_identity().as_ref() == Some(identity)
+        })
     }
 
     fn begin_port_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -736,18 +961,33 @@ impl SettingsPage {
             .port_progress
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        if let PortSwitch::Switched { to, .. } = &outcome {
-            self.services.set_port(*to);
+        if matches!(
+            outcome,
+            PortSwitch::Switched { .. }
+                | PortSwitch::Restored { .. }
+                | PortSwitch::RestoreFailed { .. }
+        ) {
+            let actual = match &outcome {
+                PortSwitch::Switched { to, .. } => *to,
+                PortSwitch::Restored { from, .. } => *from,
+                PortSwitch::RestoreFailed { .. } => self.services.port.load(Ordering::SeqCst),
+                _ => unreachable!(),
+            };
+            self.services.set_port(actual);
             self.access = None;
             self.copy_address
                 .update(cx, |copy, cx| copy.set_text("", cx));
-            self.port_input = to.to_string();
+            self.port_input = actual.to_string();
             if let Some(input) = &self.port_input_state {
                 input.update(cx, |input, cx| {
-                    input.set_value(to.to_string(), window, cx);
+                    input.set_value(actual.to_string(), window, cx);
                 });
             }
             self.services.bump_refresh();
+            self.refresh_auth(cx);
+            self.refresh_access(cx);
+        } else if matches!(outcome, PortSwitch::Rejected { .. }) {
+            self.refresh_auth(cx);
             self.refresh_access(cx);
         }
         self.port_status = Some(switch_message(&outcome));

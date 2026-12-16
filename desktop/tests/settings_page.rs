@@ -6,13 +6,15 @@
 //! config files live under a temp directory.
 
 mod common;
-#[path="common/retention_panel.rs"]
+#[path = "common/retention_panel.rs"]
 mod retention_panel;
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::TempDir;
 use gpui_kit::base::Root;
@@ -40,7 +42,9 @@ use um_desktop::config::{
     LoadOutcome as ConfigLoadOutcome, Settings, SidebarMode, ThemeMode, TimeRange,
 };
 use um_desktop::gateway::{
-    ControlToken, GatewayState, GatewayStatus, InstancePaths, PortSwitch, PortSwitchProgress,
+    ChildProcess, ControlToken, DrainAction, GatewayHttp, GatewayProgram, GatewayState,
+    GatewayStatus, GatewaySupervisor, InstancePaths, PortSwitch, PortSwitchProgress, ProcessExit,
+    ProcessLauncher, Sleeper,
 };
 use um_desktop::launch_at_login::LoginLaunch;
 use um_desktop::overview::Tone;
@@ -53,6 +57,8 @@ const PASSWORD: &str = "secret";
 struct FakeAuth {
     status: Mutex<Result<AuthStatus, String>>,
     verify: Mutex<Result<VerifyReport, String>>,
+    services: Option<Arc<Services>>,
+    read_calls: AtomicUsize,
     visible_calls: AtomicUsize,
     verify_calls: AtomicUsize,
 }
@@ -62,14 +68,36 @@ impl FakeAuth {
         Self {
             status: Mutex::new(status),
             verify: Mutex::new(verify),
+            services: None,
+            read_calls: AtomicUsize::new(0),
             visible_calls: AtomicUsize::new(0),
             verify_calls: AtomicUsize::new(0),
         }
+    }
+
+    fn checking_locks(mut self, services: Arc<Services>) -> Self {
+        self.services = Some(services);
+        self
+    }
+
+    fn set_status(&self, status: Result<AuthStatus, String>) {
+        *self.status.lock().unwrap() = status;
     }
 }
 
 impl AuthAdmin for FakeAuth {
     fn read_status(&self, _base_url: &str, _token: &ControlToken) -> Result<AuthStatus, String> {
+        if let Some(services) = &self.services {
+            assert!(
+                services.gateway.try_lock().is_ok(),
+                "读取认证状态时不得持有网关状态锁"
+            );
+            assert!(
+                services.supervisor.try_lock().is_ok(),
+                "读取认证状态时不得持有网关监督锁"
+            );
+        }
+        self.read_calls.fetch_add(1, Ordering::SeqCst);
         self.status.lock().unwrap().clone()
     }
 
@@ -98,6 +126,53 @@ impl AccessInfoReader for FakeAccess {
     }
 }
 
+struct CountingAccess {
+    payload: Result<Value, String>,
+    read_calls: AtomicUsize,
+}
+
+impl AccessInfoReader for CountingAccess {
+    fn read_connection(&self, _base_url: &str, _token: &ControlToken) -> Result<Value, String> {
+        self.read_calls.fetch_add(1, Ordering::SeqCst);
+        self.payload.clone()
+    }
+}
+
+struct EchoAccess;
+
+fn echo_connection(base_url: &str, token: &ControlToken) -> Result<Value, String> {
+    assert_eq!(token.expose().len(), 64, "接入信息读取必须携带控制令牌");
+    let port = base_url
+        .rsplit(':')
+        .next()
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or_else(|| format!("fixture: 无法解析端口 {base_url}"))?;
+    Ok(json!({
+        "base_url": format!("{base_url}/v1"),
+        "port": port,
+        "protocol": "openai-compatible",
+        "protocol_path": "/v1",
+        "hints": [],
+    }))
+}
+
+impl AccessInfoReader for EchoAccess {
+    fn read_connection(&self, base_url: &str, token: &ControlToken) -> Result<Value, String> {
+        echo_connection(base_url, token)
+    }
+}
+
+struct CountingEchoAccess {
+    read_calls: AtomicUsize,
+}
+
+impl AccessInfoReader for CountingEchoAccess {
+    fn read_connection(&self, base_url: &str, token: &ControlToken) -> Result<Value, String> {
+        self.read_calls.fetch_add(1, Ordering::SeqCst);
+        echo_connection(base_url, token)
+    }
+}
+
 struct FakePortProbe {
     occupied: HashSet<u16>,
 }
@@ -115,6 +190,7 @@ impl PortProbe for FakePortProbe {
 struct FakePortSwitch {
     outcome: Mutex<Option<PortSwitch>>,
     calls: AtomicUsize,
+    on_switch: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FakePortSwitch {
@@ -122,7 +198,13 @@ impl FakePortSwitch {
         Self {
             outcome: Mutex::new(Some(outcome)),
             calls: AtomicUsize::new(0),
+            on_switch: Mutex::new(None),
         }
+    }
+
+    fn with_on_switch(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
+        self.on_switch = Mutex::new(Some(Box::new(hook)));
+        self
     }
 
     fn calls(&self) -> usize {
@@ -135,6 +217,9 @@ impl PortSwitchBackend for FakePortSwitch {
         self.calls.fetch_add(1, Ordering::SeqCst);
         progress(PortSwitchProgress::Waiting { in_flight: 2 });
         progress(PortSwitchProgress::Switching);
+        if let Some(hook) = self.on_switch.lock().unwrap().take() {
+            hook();
+        }
         self.outcome
             .lock()
             .unwrap()
@@ -221,6 +306,18 @@ fn plain_status() -> AuthStatus {
     }
 }
 
+fn valid_status() -> AuthStatus {
+    AuthStatus {
+        round: None,
+        state: AuthState::Valid,
+        label: "认证有效".to_string(),
+        error: None,
+        manual_reason: None,
+        phase: None,
+        detail: None,
+    }
+}
+
 fn valid_report() -> VerifyReport {
     VerifyReport {
         verdict: VerifyVerdict::Valid,
@@ -271,6 +368,17 @@ fn services(
     ))
 }
 
+fn running_status(services: &Services, port: u16) -> GatewayStatus {
+    GatewayStatus {
+        state: GatewayState::Running {
+            ownership: um_desktop::gateway::Ownership::Managed,
+        },
+        port,
+        base_url: services.paths.base_url(port),
+        supervision_log: services.paths.supervision_log.clone(),
+    }
+}
+
 fn write_credentials(dir: &TempDir, account: &str, password: &str) {
     account::save_to(
         &account::credentials_path(dir.path()),
@@ -286,6 +394,210 @@ fn write_control_token(dir: &TempDir) {
     let path = dir.path().join("instance").join("admin-control-token");
     std::fs::create_dir_all(path.parent().unwrap()).expect("create instance dir");
     std::fs::write(path, format!("{}\n", "a".repeat(64))).expect("write token");
+}
+
+fn port_of(base_url: &str) -> u16 {
+    base_url
+        .rsplit(':')
+        .next()
+        .and_then(|value| value.trim_end_matches('/').parse().ok())
+        .unwrap_or(0)
+}
+
+#[derive(Default)]
+struct FakeChildState {
+    exit: Option<ProcessExit>,
+}
+
+struct FakeChildProcess {
+    state: Arc<Mutex<FakeChildState>>,
+}
+
+impl ChildProcess for FakeChildProcess {
+    fn id(&self) -> u32 {
+        1
+    }
+
+    fn try_wait(&mut self) -> Result<Option<ProcessExit>, String> {
+        Ok(self.state.lock().unwrap().exit)
+    }
+
+    fn kill(&mut self) -> Result<(), String> {
+        self.state.lock().unwrap().exit = Some(ProcessExit { code: Some(-1) });
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct FakeGatewayState {
+    healthy_ports: Mutex<HashSet<u16>>,
+    fail_ports: Mutex<HashSet<u16>>,
+    sabotage_on_health: Mutex<Option<PathBuf>>,
+    sabotage_observed: Mutex<Option<(u16, String)>>,
+    shutdown_calls: Mutex<Vec<u16>>,
+    children: Mutex<Vec<Arc<Mutex<FakeChildState>>>>,
+    spawns: Mutex<Vec<(u16, Vec<(String, String)>)>>,
+}
+
+impl FakeGatewayState {
+    fn fail_port(&self, port: u16) {
+        self.fail_ports.lock().unwrap().insert(port);
+    }
+
+    fn sabotage_config_when_health_checks(&self, path: PathBuf) {
+        *self.sabotage_on_health.lock().unwrap() = Some(path);
+    }
+}
+
+struct FakeGatewayHttp {
+    state: Arc<FakeGatewayState>,
+}
+
+impl GatewayHttp for FakeGatewayHttp {
+    fn health(&self, base_url: &str) -> Result<(), String> {
+        let port = port_of(base_url);
+        if self.state.fail_ports.lock().unwrap().contains(&port) {
+            if let Some(path) = self.state.sabotage_on_health.lock().unwrap().take() {
+                let persisted: Value =
+                    serde_json::from_slice(&std::fs::read(&path).expect("read persisted config"))
+                        .expect("persisted config JSON");
+                *self.state.sabotage_observed.lock().unwrap() = Some((
+                    persisted["model_api_port"].as_u64().unwrap_or_default() as u16,
+                    persisted["theme"].as_str().unwrap_or_default().to_string(),
+                ));
+                std::fs::remove_file(&path).expect("remove persisted config");
+                std::fs::create_dir(&path).expect("replace persisted config with directory");
+            }
+            return Err(format!("127.0.0.1:{port}: fixture start failure"));
+        }
+        if self.state.healthy_ports.lock().unwrap().contains(&port) {
+            Ok(())
+        } else {
+            Err(format!("127.0.0.1:{port}: fixture stopped"))
+        }
+    }
+
+    fn shutdown(&self, base_url: &str, token: &ControlToken) -> Result<(), String> {
+        assert_eq!(token.expose().len(), 64);
+        let port = port_of(base_url);
+        self.state.shutdown_calls.lock().unwrap().push(port);
+        self.state.healthy_ports.lock().unwrap().remove(&port);
+        for child in self.state.children.lock().unwrap().iter() {
+            child.lock().unwrap().exit = Some(ProcessExit { code: Some(0) });
+        }
+        Ok(())
+    }
+
+    fn port_switch_drain(
+        &self,
+        base_url: &str,
+        token: &ControlToken,
+        lease: &str,
+        action: DrainAction,
+    ) -> Result<usize, String> {
+        assert_eq!(lease.len(), 32);
+        match action {
+            DrainAction::Commit => self.shutdown(base_url, token).map(|()| 0),
+            DrainAction::Wait | DrainAction::Cancel => Ok(0),
+        }
+    }
+
+    fn listener_down(&self, base_url: &str) -> bool {
+        !self
+            .state
+            .healthy_ports
+            .lock()
+            .unwrap()
+            .contains(&port_of(base_url))
+    }
+}
+
+struct FakeGatewayLauncher {
+    state: Arc<FakeGatewayState>,
+}
+
+impl ProcessLauncher for FakeGatewayLauncher {
+    fn spawn(
+        &self,
+        _program: &GatewayProgram,
+        args: &[OsString],
+        envs: &[(OsString, OsString)],
+        _stderr_log: &Path,
+    ) -> Result<Box<dyn ChildProcess>, String> {
+        let rendered: Vec<String> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let port = rendered
+            .windows(2)
+            .find(|pair| pair[0] == "--port")
+            .and_then(|pair| pair[1].parse::<u16>().ok())
+            .unwrap_or(0);
+        let envs: Vec<(String, String)> = envs
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        self.state.spawns.lock().unwrap().push((port, envs));
+        let exit = self
+            .state
+            .fail_ports
+            .lock()
+            .unwrap()
+            .contains(&port)
+            .then_some(ProcessExit { code: Some(1) });
+        if exit.is_none() {
+            self.state.healthy_ports.lock().unwrap().insert(port);
+        }
+        let child = Arc::new(Mutex::new(FakeChildState { exit }));
+        self.state.children.lock().unwrap().push(Arc::clone(&child));
+        Ok(Box::new(FakeChildProcess { state: child }))
+    }
+}
+
+struct NoSleep;
+
+impl Sleeper for NoSleep {
+    fn sleep(&self, _duration: Duration) {}
+}
+
+fn supervised_services(
+    dir: &TempDir,
+    config: DesktopConfig,
+    config_path: Option<PathBuf>,
+) -> (Arc<Services>, Arc<FakeGatewayState>) {
+    let paths = InstancePaths::under(dir.path());
+    paths.ensure_dirs().expect("create fixture instance dirs");
+    let port = config.model_api_port;
+    let state = Arc::new(FakeGatewayState::default());
+    let http: Arc<dyn GatewayHttp> = Arc::new(FakeGatewayHttp {
+        state: Arc::clone(&state),
+    });
+    let mut supervisor = GatewaySupervisor::new(
+        port,
+        paths.clone(),
+        Ok(GatewayProgram::plain("fake-gateway.exe")),
+        http,
+        Box::new(FakeGatewayLauncher {
+            state: Arc::clone(&state),
+        }),
+        Box::new(NoSleep),
+    );
+    let status = supervisor.start_or_attach();
+    assert!(matches!(status.state, GatewayState::Running { .. }));
+    let services = Arc::new(Services::new(
+        paths,
+        config_path,
+        config,
+        LoadOutcome::Missing,
+        Arc::new(Mutex::new(status)),
+        Arc::new(Mutex::new(Some(supervisor))),
+    ));
+    (services, state)
 }
 
 fn open_page(
@@ -638,6 +950,7 @@ fn duo_wait_is_calm_and_has_no_manual_takeover(cx: &mut TestAppContext) {
             password: PASSWORD.to_string(),
         }),
     );
+    services.publish_gateway_status(running_status(&services, 7999));
     let (mut window, page) = open_page(
         cx,
         services,
@@ -693,6 +1006,7 @@ fn manual_takeover_opens_the_visible_window(cx: &mut TestAppContext) {
             password: PASSWORD.to_string(),
         }),
     );
+    services.publish_gateway_status(running_status(&services, 7999));
     let auth = Arc::new(FakeAuth::new(
         Ok(auth_status("umpass_prefill_missing", None)),
         Ok(valid_report()),
@@ -743,6 +1057,7 @@ fn on_demand_login_verifies_before_opening_the_visible_window(cx: &mut TestAppCo
             password: PASSWORD.to_string(),
         }),
     );
+    services.publish_gateway_status(running_status(&services, 7999));
     let auth = Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report())));
     let (mut window, _page) = open_page(
         cx,
@@ -860,6 +1175,893 @@ fn a_running_gateway_with_unknown_access_never_copies_a_guessed_address(cx: &mut
 }
 
 #[gpui_kit::test]
+fn a_stopped_gateway_never_calls_admin_reads(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-stopped-admin-read");
+    write_control_token(&dir);
+    let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    let auth = Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report())));
+    let access = Arc::new(CountingAccess {
+        payload: Ok(json!({
+            "base_url": "http://127.0.0.1:7999/v1",
+            "port": 7999,
+            "protocol": "openai-compatible",
+            "protocol_path": "/v1",
+            "hints": [],
+        })),
+        read_calls: AtomicUsize::new(0),
+    });
+    let (mut window, page) = open_page(
+        cx,
+        services,
+        sources(
+            auth.clone(),
+            access.clone(),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    click(&mut window, "settings-nav-login");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(
+        auth.read_calls.load(Ordering::SeqCst),
+        0,
+        "停止的网关不得调用认证管理接口"
+    );
+    assert_eq!(
+        access.read_calls.load(Ordering::SeqCst),
+        0,
+        "停止的网关不得调用接入管理接口"
+    );
+    assert!(window
+        .cx
+        .update(|cx| page.read(cx).auth().cloned())
+        .is_some_and(|read| match read {
+            AuthRead::Unavailable(reason) => reason.contains("已停止"),
+            AuthRead::Status(_) => false,
+        }));
+
+    click(&mut window, "settings-nav-gateway");
+    render(&mut window);
+    assert!(label(&mut window, "settings-access-status")
+        .unwrap_or_default()
+        .contains("网关未运行"));
+}
+
+#[gpui_kit::test]
+fn a_mismatched_gateway_snapshot_never_calls_admin_reads(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-mismatched-admin-read");
+    write_control_token(&dir);
+    let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    services.publish_gateway_status(running_status(&services, 8000));
+    services.set_port(7999);
+    let auth = Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report())));
+    let access = Arc::new(CountingAccess {
+        payload: Ok(json!({
+            "base_url": "http://127.0.0.1:8000/v1",
+            "port": 8000,
+            "protocol": "openai-compatible",
+            "protocol_path": "/v1",
+            "hints": [],
+        })),
+        read_calls: AtomicUsize::new(0),
+    });
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            auth.clone(),
+            access.clone(),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    click(&mut window, "settings-nav-login");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(auth.read_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(access.read_calls.load(Ordering::SeqCst), 0);
+    assert!(window
+        .cx
+        .update(|cx| page.read(cx).auth().cloned())
+        .is_some_and(|read| match read {
+            AuthRead::Unavailable(reason) => reason.contains("端口或地址不一致"),
+            AuthRead::Status(_) => false,
+        }));
+
+    services.publish_gateway_status(running_status(&services, 7999));
+    window
+        .cx
+        .update(|cx| page.update(cx, |page, cx| page.refresh_now(cx)));
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(auth.read_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(access.read_calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        window.cx.update(|cx| page.read(cx).auth().cloned()),
+        Some(AuthRead::Status(_))
+    ));
+}
+
+#[gpui_kit::test]
+fn a_missing_control_token_is_distinct_and_retryable(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-missing-control-token");
+    let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    services.publish_gateway_status(running_status(&services, 7999));
+    let auth = Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report())));
+    let access = Arc::new(CountingAccess {
+        payload: Ok(json!({
+            "base_url": "http://127.0.0.1:7999/v1",
+            "port": 7999,
+            "protocol": "openai-compatible",
+            "protocol_path": "/v1",
+            "hints": [],
+        })),
+        read_calls: AtomicUsize::new(0),
+    });
+    let (mut window, page) = open_page(
+        cx,
+        services,
+        sources(
+            auth.clone(),
+            access.clone(),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    click(&mut window, "settings-nav-login");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(auth.read_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(access.read_calls.load(Ordering::SeqCst), 0);
+    assert!(window
+        .cx
+        .update(|cx| page.read(cx).auth().cloned())
+        .is_some_and(|read| match read {
+            AuthRead::Unavailable(reason) => reason.contains("控制令牌尚未就绪"),
+            AuthRead::Status(_) => false,
+        }));
+    assert!(window
+        .cx
+        .update(|cx| page.read(cx).access().cloned())
+        .is_some_and(|view| view.status.contains("控制令牌尚未就绪")));
+
+    write_control_token(&dir);
+    window
+        .cx
+        .update(|cx| page.update(cx, |page, cx| page.refresh_now(cx)));
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(auth.read_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(access.read_calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        window.cx.update(|cx| page.read(cx).auth().cloned()),
+        Some(AuthRead::Status(_))
+    ));
+}
+
+#[gpui_kit::test]
+fn token_missing_read_failure_and_port_in_use_stay_distinct(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-token-vs-read-failure");
+    let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    services.publish_gateway_status(running_status(&services, 7999));
+    let auth = Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report())));
+    let access = Arc::new(CountingAccess {
+        payload: Err("HTTP 500 接入读取失败".to_string()),
+        read_calls: AtomicUsize::new(0),
+    });
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            auth.clone(),
+            access.clone(),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    click(&mut window, "settings-nav-login");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(auth.read_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(access.read_calls.load(Ordering::SeqCst), 0);
+    assert!(window
+        .cx
+        .update(|cx| page.read(cx).auth().cloned())
+        .is_some_and(|read| match read {
+            AuthRead::Unavailable(reason) =>
+                reason.contains("控制令牌尚未就绪") && !reason.contains("HTTP 500"),
+            AuthRead::Status(_) => false,
+        }));
+    assert!(window
+        .cx
+        .update(|cx| page.read(cx).access().cloned())
+        .is_some_and(|view| view.status.contains("控制令牌尚未就绪")));
+
+    write_control_token(&dir);
+    auth.set_status(Err("HTTP 500 认证读取失败".to_string()));
+    window
+        .cx
+        .update(|cx| page.update(cx, |page, cx| page.refresh_now(cx)));
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(auth.read_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(access.read_calls.load(Ordering::SeqCst), 1);
+    assert!(window
+        .cx
+        .update(|cx| page.read(cx).auth().cloned())
+        .is_some_and(|read| match read {
+            AuthRead::Unavailable(reason) =>
+                reason.contains("HTTP 500 认证读取失败") && !reason.contains("控制令牌"),
+            AuthRead::Status(_) => false,
+        }));
+    assert!(window
+        .cx
+        .update(|cx| page.read(cx).access().cloned())
+        .is_some_and(|view| {
+            !view.address_available
+                && view.status.contains("读取接入信息失败")
+                && view.status.contains("HTTP 500 接入读取失败")
+        }));
+
+    services.publish_gateway_status(GatewayStatus {
+        state: GatewayState::PortInUse {
+            port: 7999,
+            reason: "端口被占用".to_string(),
+        },
+        port: 7999,
+        base_url: services.paths.base_url(7999),
+        supervision_log: services.paths.supervision_log.clone(),
+    });
+    window
+        .cx
+        .update(|cx| page.update(cx, |page, cx| page.refresh_now(cx)));
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(auth.read_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(access.read_calls.load(Ordering::SeqCst), 1);
+    assert!(window
+        .cx
+        .update(|cx| page.read(cx).auth().cloned())
+        .is_some_and(|read| match read {
+            AuthRead::Unavailable(reason) => reason.contains("端口被占用"),
+            AuthRead::Status(_) => false,
+        }));
+    assert!(window
+        .cx
+        .update(|cx| page.read(cx).access().cloned())
+        .is_some_and(|view| {
+            view.address_available
+                && view.address == "http://127.0.0.1:7999"
+                && view.address_note.contains("端口被占用")
+        }));
+}
+
+#[gpui_kit::test]
+fn ordinary_refresh_coalesces_and_reads_without_holding_gateway_locks(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-refresh-coalesce");
+    write_control_token(&dir);
+    let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    services.publish_gateway_status(running_status(&services, 7999));
+    let auth = Arc::new(
+        FakeAuth::new(Ok(plain_status()), Ok(valid_report())).checking_locks(services.clone()),
+    );
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            auth.clone(),
+            Arc::new(EchoAccess),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    assert_eq!(auth.read_calls.load(Ordering::SeqCst), 1);
+
+    window.cx.update(|cx| {
+        page.update(cx, |page, cx| {
+            page.refresh_now(cx);
+            services.bump_refresh();
+            services.bump_refresh();
+            page.refresh_now(cx);
+        });
+    });
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(
+        auth.read_calls.load(Ordering::SeqCst),
+        2,
+        "同实例连续 bump_refresh 与普通刷新应合并，不能饿死正在进行的慢读"
+    );
+    assert!(matches!(
+        window.cx.update(|cx| page.read(cx).auth().cloned()),
+        Some(AuthRead::Status(_))
+    ));
+    assert!(window
+        .cx
+        .update(|cx| page.read(cx).access().cloned())
+        .is_some_and(|view| view.address == "http://127.0.0.1:7999"));
+}
+
+#[gpui_kit::test]
+fn read_writeback_rechecks_the_instance_after_background_returns(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-read-writeback");
+    write_control_token(&dir);
+    let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    services.publish_gateway_status(running_status(&services, 7999));
+    let auth = Arc::new(
+        FakeAuth::new(Ok(valid_status()), Ok(valid_report())).checking_locks(services.clone()),
+    );
+    let access = Arc::new(CountingEchoAccess {
+        read_calls: AtomicUsize::new(0),
+    });
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            auth.clone(),
+            access.clone(),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    assert_eq!(auth.read_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(access.read_calls.load(Ordering::SeqCst), 1);
+
+    auth.set_status(Ok(plain_status()));
+    window
+        .cx
+        .update(|cx| page.update(cx, |page, cx| page.refresh_now(cx)));
+    let mut ticks = 0;
+    while auth.read_calls.load(Ordering::SeqCst) < 2
+        && access.read_calls.load(Ordering::SeqCst) < 2
+        && ticks < 32
+    {
+        assert!(window.cx.executor().tick());
+        ticks += 1;
+    }
+    assert!(
+        auth.read_calls.load(Ordering::SeqCst) >= 2
+            || access.read_calls.load(Ordering::SeqCst) >= 2
+    );
+
+    services.publish_gateway_status(running_status(&services, 7999));
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert!(window
+        .cx
+        .update(|cx| page.read(cx).auth().cloned())
+        .is_some_and(|read| match read {
+            AuthRead::Unavailable(reason) => reason.contains("实例已变化"),
+            AuthRead::Status(_) => false,
+        }));
+    assert!(window
+        .cx
+        .update(|cx| page.read(cx).access().cloned())
+        .is_some_and(|view| !view.address_available && view.address.is_empty()));
+}
+
+#[gpui_kit::test]
+fn stale_reads_across_restart_and_account_switch_do_not_win(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-stale-reads");
+    write_control_token(&dir);
+    let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    services.publish_gateway_status(running_status(&services, 7999));
+    let auth = Arc::new(
+        FakeAuth::new(Ok(plain_status()), Ok(valid_report())).checking_locks(services.clone()),
+    );
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            auth.clone(),
+            Arc::new(EchoAccess),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    assert_eq!(auth.read_calls.load(Ordering::SeqCst), 1);
+
+    auth.set_status(Ok(valid_status()));
+    window
+        .cx
+        .update(|cx| page.update(cx, |page, cx| page.refresh_now(cx)));
+    services.publish_gateway_status(running_status(&services, 7999));
+    auth.set_status(Ok(plain_status()));
+    window
+        .cx
+        .update(|cx| page.update(cx, |page, cx| page.refresh_now(cx)));
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(
+        auth.read_calls.load(Ordering::SeqCst),
+        2,
+        "同端口重启后的旧读必须被丢弃，且不得挡住新读"
+    );
+    assert!(window
+        .cx
+        .update(|cx| page.read(cx).auth().cloned())
+        .is_some_and(|read| match read {
+            AuthRead::Status(status) => status.state == AuthState::NeedsLogin,
+            AuthRead::Unavailable(_) => false,
+        }));
+
+    auth.set_status(Ok(valid_status()));
+    window
+        .cx
+        .update(|cx| page.update(cx, |page, cx| page.refresh_now(cx)));
+    services.set_credentials(LoadOutcome::Loaded(Credentials {
+        account: ACCOUNT.to_string(),
+        password: PASSWORD.to_string(),
+    }));
+    auth.set_status(Ok(plain_status()));
+    window
+        .cx
+        .update(|cx| page.update(cx, |page, cx| page.refresh_now(cx)));
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(
+        auth.read_calls.load(Ordering::SeqCst),
+        3,
+        "同端口换账号后的旧读必须被丢弃，且不得挡住新读"
+    );
+    assert!(window
+        .cx
+        .update(|cx| page.read(cx).auth().cloned())
+        .is_some_and(|read| match read {
+            AuthRead::Status(status) => status.state == AuthState::NeedsLogin,
+            AuthRead::Unavailable(_) => false,
+        }));
+}
+
+#[gpui_kit::test]
+fn restored_and_restore_failed_follow_the_published_actual_port(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-port-restored");
+    let free = free_port();
+    write_control_token(&dir);
+    let restored = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    restored.publish_gateway_status(running_status(&restored, 7999));
+    let switch_services = Arc::clone(&restored);
+    let switch = Arc::new(
+        FakePortSwitch::new(PortSwitch::Restored {
+            from: 7999,
+            to: free,
+            reason: "fixture: 新端口不可用".to_string(),
+        })
+        .with_on_switch(move || {
+            switch_services.publish_gateway_status(running_status(&switch_services, 7999));
+        }),
+    );
+    let (mut window, page) = open_page(
+        cx,
+        restored.clone(),
+        sources(
+            Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report()))),
+            Arc::new(EchoAccess),
+            switch.clone(),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    click(&mut window, "settings-nav-gateway");
+    render(&mut window);
+    click(&mut window, "settings-port-input");
+    window.update(|window, cx| window.press("ctrl-a", cx));
+    window.update(|window, cx| window.input(&free.to_string(), cx));
+    let before_epoch = restored.refresh_epoch();
+    click(&mut window, "settings-port-switch");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(switch.calls(), 1);
+    assert_eq!(restored.port.load(Ordering::SeqCst), 7999);
+    assert!(restored.gateway_running());
+    assert!(restored.refresh_epoch() > before_epoch);
+    assert_eq!(
+        window
+            .cx
+            .update(|cx| page.read(cx).port_input().to_string()),
+        "7999"
+    );
+    assert!(port_status(&mut window, &page).contains("已恢复 7999"));
+    assert!(matches!(
+        window.cx.update(|cx| page.read(cx).auth().cloned()),
+        Some(AuthRead::Status(_))
+    ));
+    assert_eq!(
+        window
+            .cx
+            .update(|cx| page.read(cx).access().cloned())
+            .map(|view| view.address),
+        Some("http://127.0.0.1:7999".to_string())
+    );
+
+    let dir = TempDir::new("settings-port-restore-failed");
+    let free = free_port();
+    write_control_token(&dir);
+    let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    let switch_services = Arc::clone(&services);
+    let switch = Arc::new(
+        FakePortSwitch::new(PortSwitch::RestoreFailed {
+            from: 7999,
+            to: free,
+            reason: "fixture: 新端口启动失败".to_string(),
+            restore_error: "fixture: 旧网关停止失败".to_string(),
+        })
+        .with_on_switch(move || {
+            switch_services.publish_gateway_status(GatewayStatus {
+                state: GatewayState::StopFailed {
+                    reason: "fixture: 旧网关停止失败".to_string(),
+                },
+                port: free,
+                base_url: switch_services.paths.base_url(free),
+                supervision_log: switch_services.paths.supervision_log.clone(),
+            });
+        }),
+    );
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report()))),
+            Arc::new(EchoAccess),
+            switch.clone(),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    click(&mut window, "settings-nav-gateway");
+    render(&mut window);
+    click(&mut window, "settings-port-input");
+    window.update(|window, cx| window.press("ctrl-a", cx));
+    window.update(|window, cx| window.input(&free.to_string(), cx));
+    let before_epoch = services.refresh_epoch();
+    click(&mut window, "settings-port-switch");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(switch.calls(), 1);
+    assert_eq!(services.port.load(Ordering::SeqCst), free);
+    assert_eq!(services.gateway_status().port, free);
+    assert!(!services.gateway_running());
+    assert!(services.refresh_epoch() > before_epoch);
+    assert_eq!(
+        window
+            .cx
+            .update(|cx| page.read(cx).port_input().to_string()),
+        free.to_string()
+    );
+    assert!(port_status(&mut window, &page).contains("恢复 7999 失败"));
+    assert!(
+        window
+            .cx
+            .update(|cx| page.read(cx).access().cloned())
+            .is_some_and(|view| {
+                view.address_available
+                    && view.address == format!("http://127.0.0.1:{free}")
+                    && view.address_note.contains("旧网关停止失败")
+            }),
+        "{:?}",
+        window.cx.update(|cx| page.read(cx).access().cloned())
+    );
+    click(&mut window, "settings-gateway-copy");
+    render(&mut window);
+    assert_eq!(
+        window.update(|_, cx| cx.read_from_clipboard().and_then(|v| v.text())),
+        Some(format!("http://127.0.0.1:{free}"))
+    );
+}
+
+#[gpui_kit::test]
+fn unchanged_and_rejected_never_fake_a_running_instance(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    for (dir_name, outcome) in [
+        (
+            "settings-port-rejected",
+            PortSwitch::Rejected {
+                from: 7999,
+                to: free_port(),
+                reason: "fixture: 端口冲突".to_string(),
+            },
+        ),
+        (
+            "settings-port-unchanged",
+            PortSwitch::Unchanged { port: 7999 },
+        ),
+    ] {
+        let dir = TempDir::new(dir_name);
+        write_control_token(&dir);
+        let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+        let switch = Arc::new(FakePortSwitch::new(outcome));
+        let (mut window, page) = open_page(
+            cx,
+            services.clone(),
+            sources(
+                Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report()))),
+                Arc::new(EchoAccess),
+                switch.clone(),
+                Arc::new(FakePortProbe {
+                    occupied: HashSet::new(),
+                }),
+                Arc::new(FakeLoginLaunch::new(false)),
+            ),
+        );
+        render(&mut window);
+        click(&mut window, "settings-nav-gateway");
+        render(&mut window);
+        let attempted = free_port();
+        click(&mut window, "settings-port-input");
+        window.update(|window, cx| window.press("ctrl-a", cx));
+        window.update(|window, cx| window.input(&attempted.to_string(), cx));
+        let before_epoch = services.refresh_epoch();
+        click(&mut window, "settings-port-switch");
+        window.cx.run_until_parked();
+        render(&mut window);
+
+        assert_eq!(switch.calls(), 1, "{dir_name}");
+        assert_eq!(services.port.load(Ordering::SeqCst), 7999, "{dir_name}");
+        assert!(!services.gateway_running(), "{dir_name}");
+        assert_eq!(services.refresh_epoch(), before_epoch, "{dir_name}");
+        assert_eq!(
+            window
+                .cx
+                .update(|cx| page.read(cx).access().cloned())
+                .map(|view| view.address),
+            Some("http://127.0.0.1:7999".to_string()),
+            "{dir_name}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn clear_account_same_port_restart_publishes_status_and_refreshes(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-clear-restart");
+    write_credentials(&dir, ACCOUNT, PASSWORD);
+    write_control_token(&dir);
+    let port = free_port();
+    let config = DesktopConfig {
+        model_api_port: port,
+        theme: ThemeMode::Dark,
+        ..Default::default()
+    };
+    let config_path = dir.path().join("desktop.json");
+    config::save_to(&config_path, &config).expect("seed config");
+    let (services, state) = supervised_services(&dir, config, Some(config_path));
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report()))),
+            Arc::new(EchoAccess),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    click(&mut window, "settings-nav-login");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(matches!(
+        window.cx.update(|cx| page.read(cx).auth().cloned()),
+        Some(AuthRead::Status(_))
+    ));
+
+    click(&mut window, "settings-account-clear");
+    render(&mut window);
+    assert!(visible(&mut window, "settings-account-clear-confirm"));
+    assert!(account::credentials_path(dir.path()).exists());
+
+    let before_epoch = services.refresh_epoch();
+    click(&mut window, "settings-account-clear-confirm-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert!(!account::credentials_path(dir.path()).exists());
+    assert_eq!(
+        window.cx.update(|cx| page.read(cx).saved().clone()),
+        LoadOutcome::Missing
+    );
+    assert_eq!(services.port.load(Ordering::SeqCst), port);
+    assert!(services.gateway_running());
+    assert!(services.refresh_epoch() > before_epoch);
+    assert!(matches!(
+        window.cx.update(|cx| page.read(cx).auth().cloned()),
+        Some(AuthRead::Status(_))
+    ));
+    assert_eq!(
+        window
+            .cx
+            .update(|cx| page.read(cx).access().cloned())
+            .map(|view| view.address),
+        Some(format!("http://127.0.0.1:{port}"))
+    );
+    let spawns = state.spawns.lock().unwrap();
+    let (_, envs) = spawns
+        .last()
+        .expect("restart must spawn the cleaned gateway");
+    assert!(!envs
+        .iter()
+        .any(|(key, _)| key == "CHAT2API_UM_ACCOUNT" || key == "CHAT2API_UM_PASSWORD"));
+}
+
+#[gpui_kit::test]
+fn supervisor_port_switch_keeps_memory_port_and_preferences_on_failures(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("supervisor-port-switch-ok");
+    let old = free_port();
+    let new = free_port();
+    let config_path = dir.path().join("desktop.json");
+    let config = DesktopConfig {
+        model_api_port: old,
+        theme: ThemeMode::Dark,
+        ..Default::default()
+    };
+    config::save_to(&config_path, &config).expect("seed config");
+    let (services, _) = supervised_services(&dir, config.clone(), Some(config_path.clone()));
+    let backend = SettingsSources::production(services.clone()).port_switch;
+    let before_epoch = services.refresh_epoch();
+    let outcome = backend.switch_port(new, &mut |_| {});
+    assert!(matches!(
+        outcome,
+        PortSwitch::Switched { from, to } if from == old && to == new
+    ));
+    assert_eq!(services.port.load(Ordering::SeqCst), new);
+    assert!(services.gateway_running());
+    assert_eq!(services.gateway_status().port, new);
+    assert!(services.refresh_epoch() > before_epoch);
+    let saved = services.config_snapshot();
+    assert_eq!(saved.model_api_port, new);
+    assert_eq!(saved.theme, ThemeMode::Dark);
+    match config::load_from(&config_path) {
+        ConfigLoadOutcome::Loaded(saved) => {
+            assert_eq!(saved.model_api_port, new);
+            assert_eq!(saved.theme, ThemeMode::Dark);
+        }
+        other => panic!("switched config must load, got {other:?}"),
+    }
+    let before_epoch = services.refresh_epoch();
+    let outcome = backend.switch_port(new, &mut |_| {});
+    assert!(matches!(outcome, PortSwitch::Unchanged { port } if port == new));
+    assert_eq!(services.port.load(Ordering::SeqCst), new);
+    assert!(services.gateway_running());
+    assert_eq!(services.refresh_epoch(), before_epoch);
+    let (occupied, _listener) = occupied_port();
+    let outcome = backend.switch_port(occupied, &mut |_| {});
+    assert!(matches!(
+        outcome,
+        PortSwitch::Rejected { from, to, .. } if from == new && to == occupied
+    ));
+    assert_eq!(services.port.load(Ordering::SeqCst), new);
+    assert!(services.gateway_running());
+    assert_eq!(services.refresh_epoch(), before_epoch);
+
+    let dir = TempDir::new("supervisor-port-switch-write-failed");
+    let old = free_port();
+    let new = free_port();
+    let invalid_path = dir.path().join("desktop.json");
+    std::fs::create_dir(&invalid_path).expect("directory blocks config save");
+    let config = DesktopConfig {
+        model_api_port: old,
+        theme: ThemeMode::Dark,
+        ..Default::default()
+    };
+    let (services, _) = supervised_services(&dir, config, Some(invalid_path));
+    let backend = SettingsSources::production(services.clone()).port_switch;
+    let before_epoch = services.refresh_epoch();
+    let outcome = backend.switch_port(new, &mut |_| {});
+    assert!(matches!(
+        outcome,
+        PortSwitch::Restored { from, to, .. } if from == old && to == new
+    ));
+    assert_eq!(services.port.load(Ordering::SeqCst), old);
+    assert!(services.gateway_running());
+    assert_eq!(services.gateway_status().port, old);
+    assert!(services.refresh_epoch() > before_epoch);
+    let saved = services.config_snapshot();
+    assert_eq!(saved.model_api_port, old);
+    assert_eq!(saved.theme, ThemeMode::Dark);
+
+    let dir = TempDir::new("supervisor-port-switch-rollback-failed");
+    let old = free_port();
+    let new = free_port();
+    let config_path = dir.path().join("desktop.json");
+    let config = DesktopConfig {
+        model_api_port: old,
+        theme: ThemeMode::Dark,
+        ..Default::default()
+    };
+    config::save_to(&config_path, &config).expect("seed config");
+    let (services, state) = supervised_services(&dir, config, Some(config_path.clone()));
+    state.fail_port(new);
+    state.sabotage_config_when_health_checks(config_path.clone());
+    let backend = SettingsSources::production(services.clone()).port_switch;
+    let before_epoch = services.refresh_epoch();
+    let outcome = backend.switch_port(new, &mut |_| {});
+    assert!(matches!(
+        outcome,
+        PortSwitch::RestoreFailed { from, to, .. } if from == old && to == new
+    ));
+    assert_eq!(services.port.load(Ordering::SeqCst), old);
+    assert_eq!(services.gateway_status().port, old);
+    assert!(services.gateway_running());
+    assert!(services.refresh_epoch() > before_epoch);
+    let saved = services.config_snapshot();
+    assert_eq!(saved.model_api_port, new);
+    assert_eq!(saved.theme, ThemeMode::Dark);
+    assert_eq!(
+        *state.sabotage_observed.lock().unwrap(),
+        Some((new, "dark".to_string())),
+        "新端口必须先落盘，再执行回滚"
+    );
+}
+
+#[gpui_kit::test]
 fn an_invalid_port_is_explained_before_the_switch(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(true));
@@ -906,33 +2108,30 @@ fn switching_a_port_updates_the_address_and_keeps_a_conflict_on_the_old_port(
     cx.update(|cx| cx.set_reduce_motion(true));
     let dir = TempDir::new("settings-port-switch");
     let free = free_port();
-    let switch = Arc::new(FakePortSwitch::new(PortSwitch::Switched {
-        from: 7999,
-        to: free,
-    }));
+    write_control_token(&dir);
+    let auth = Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report())));
     let services = services(
         &dir,
         Some(dir.path().join("desktop.json")),
         DesktopConfig::default(),
         LoadOutcome::Missing,
     );
+    let switch_services = Arc::clone(&services);
+    let switch = Arc::new(
+        FakePortSwitch::new(PortSwitch::Switched {
+            from: 7999,
+            to: free,
+        })
+        .with_on_switch(move || {
+            switch_services.publish_gateway_status(running_status(&switch_services, free));
+        }),
+    );
     let (mut window, page) = open_page(
         cx,
         services.clone(),
         sources(
-            Arc::new(FakeAuth::new(
-                Err("fixture: 认证状态不参与本测试".into()),
-                Err("fixture: 核验不参与本测试".into()),
-            )),
-            Arc::new(FakeAccess {
-                payload: Ok(json!({
-                    "base_url": "http://127.0.0.1:7999/v1",
-                    "port": 7999,
-                    "protocol": "openai-compatible",
-                    "protocol_path": "/v1",
-                    "hints": [],
-                })),
-            }),
+            auth.clone(),
+            Arc::new(EchoAccess),
             switch.clone(),
             Arc::new(FakePortProbe {
                 occupied: HashSet::new(),
@@ -947,12 +2146,15 @@ fn switching_a_port_updates_the_address_and_keeps_a_conflict_on_the_old_port(
     click(&mut window, "settings-port-input");
     window.update(|window, cx| window.press("ctrl-a", cx));
     window.update(|window, cx| window.input(&free.to_string(), cx));
+    let before_epoch = services.refresh_epoch();
     click(&mut window, "settings-port-switch");
     window.cx.run_until_parked();
     render(&mut window);
 
     assert_eq!(switch.calls(), 1);
     assert_eq!(services.port.load(Ordering::SeqCst), free);
+    assert!(services.gateway_running());
+    assert!(services.refresh_epoch() > before_epoch);
     assert_eq!(
         window
             .cx
@@ -960,23 +2162,37 @@ fn switching_a_port_updates_the_address_and_keeps_a_conflict_on_the_old_port(
         free.to_string()
     );
     assert!(port_status(&mut window, &page).contains("已从 7999 切换到"));
+    assert!(matches!(
+        window.cx.update(|cx| page.read(cx).auth().cloned()),
+        Some(AuthRead::Status(_))
+    ));
+    assert_eq!(
+        window
+            .cx
+            .update(|cx| page.read(cx).access().cloned())
+            .and_then(|view| view.address_available.then_some(view.address)),
+        Some(format!("http://127.0.0.1:{free}"))
+    );
+    click(&mut window, "settings-gateway-copy");
+    render(&mut window);
+    assert_eq!(
+        window.update(|_, cx| cx.read_from_clipboard().and_then(|v| v.text())),
+        Some(format!("http://127.0.0.1:{free}"))
+    );
 
+    services.publish_gateway_status(running_status(&services, free));
+    let another = free_port();
     let rejected = Arc::new(FakePortSwitch::new(PortSwitch::Rejected {
         from: free,
-        to: 8001,
+        to: another,
         reason: "fixture: 端口冲突".to_string(),
     }));
     let (mut window, page) = open_page(
         cx,
         services.clone(),
         sources(
-            Arc::new(FakeAuth::new(
-                Err("fixture: 认证状态不参与本测试".into()),
-                Err("fixture: 核验不参与本测试".into()),
-            )),
-            Arc::new(FakeAccess {
-                payload: Err("fixture: 接入信息不参与本测试".into()),
-            }),
+            auth,
+            Arc::new(EchoAccess),
             rejected.clone(),
             Arc::new(FakePortProbe {
                 occupied: HashSet::new(),
@@ -987,7 +2203,6 @@ fn switching_a_port_updates_the_address_and_keeps_a_conflict_on_the_old_port(
     render(&mut window);
     click(&mut window, "settings-nav-gateway");
     render(&mut window);
-    let another = free_port();
     click(&mut window, "settings-port-input");
     window.update(|window, cx| window.press("ctrl-a", cx));
     window.update(|window, cx| window.input(&another.to_string(), cx));
@@ -1001,6 +2216,7 @@ fn switching_a_port_updates_the_address_and_keeps_a_conflict_on_the_old_port(
         free,
         "冲突时必须保留原端口"
     );
+    assert!(services.gateway_running());
     assert!(port_status(&mut window, &page).contains("端口冲突"));
 }
 
@@ -1110,22 +2326,25 @@ fn the_inline_access_modal_follows_a_switched_port(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let dir = TempDir::new("settings-access-port");
     let free = free_port();
+    write_control_token(&dir);
     let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
+    let switch_services = Arc::clone(&services);
+    let switch = Arc::new(
+        FakePortSwitch::new(PortSwitch::Switched {
+            from: 7999,
+            to: free,
+        })
+        .with_on_switch(move || {
+            switch_services.publish_gateway_status(running_status(&switch_services, free));
+        }),
+    );
     let (mut window, _page) = open_page(
         cx,
         services.clone(),
         sources(
-            Arc::new(FakeAuth::new(
-                Err("fixture: 认证状态不参与本测试".into()),
-                Err("fixture: 核验不参与本测试".into()),
-            )),
-            Arc::new(FakeAccess {
-                payload: Err("fixture: 接入信息不参与本测试".into()),
-            }),
-            Arc::new(FakePortSwitch::new(PortSwitch::Switched {
-                from: 7999,
-                to: free,
-            })),
+            Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report()))),
+            Arc::new(EchoAccess),
+            switch,
             Arc::new(FakePortProbe {
                 occupied: HashSet::new(),
             }),
