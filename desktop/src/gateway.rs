@@ -445,7 +445,7 @@ impl HttpGateway {
 
     pub fn with_timeout(timeout: Duration) -> Self {
         Self {
-            agent: ureq::AgentBuilder::new().timeout(timeout).build(),
+            agent: crate::local_http::agent(timeout),
         }
     }
 }
@@ -619,7 +619,10 @@ impl ProcessLauncher for SystemLauncher {
         })?;
         let mut command = Command::new(&program.program);
         command.args(&program.prefix_args).args(args);
-        command.env_remove(crate::account::ACCOUNT_ENV).env_remove(crate::account::PASSWORD_ENV).env_remove("CHAT2API_UPSTREAM_TOKEN");
+        command
+            .env_remove(crate::account::ACCOUNT_ENV)
+            .env_remove(crate::account::PASSWORD_ENV)
+            .env_remove("CHAT2API_UPSTREAM_TOKEN");
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -866,7 +869,7 @@ impl GatewaySupervisor {
             http,
             launcher,
             sleeper,
-            limits:Default::default(),
+            limits: Default::default(),
             capture_retention_hours: 24,
             token: None,
             credentials: None,
@@ -875,7 +878,9 @@ impl GatewaySupervisor {
         }
     }
 
-    pub fn set_limits(&mut self,limits:um_gateway::config::DesktopLimits){self.limits=limits;}
+    pub fn set_limits(&mut self, limits: um_gateway::config::DesktopLimits) {
+        self.limits = limits;
+    }
 
     /// #197 supplies `DesktopConfig.retention.content_capture_hours`.
     pub fn set_capture_retention_hours(&mut self, hours: u32) {
@@ -883,20 +888,32 @@ impl GatewaySupervisor {
     }
 
     /// Only a confirmed exit of our managed child permits one recovery attempt.
-    pub fn monitor_exit(&mut self,enabled:bool)->Option<GatewayStatus>{
-        if !matches!(self.state,GatewayState::Running{ownership:Ownership::Managed}) {return None;}
-        let exit=match self.child.as_mut()?.try_wait(){
-            Ok(Some(exit))=>exit,
-            Ok(None)=>return None,
-            Err(e)=>{
-                self.append_log("wait_failed",serde_json::json!({"reason":e}));
+    pub fn monitor_exit(&mut self, enabled: bool) -> Option<GatewayStatus> {
+        if !matches!(
+            self.state,
+            GatewayState::Running {
+                ownership: Ownership::Managed
+            }
+        ) {
+            return None;
+        }
+        let exit = match self.child.as_mut()?.try_wait() {
+            Ok(Some(exit)) => exit,
+            Ok(None) => return None,
+            Err(e) => {
+                self.append_log("wait_failed", serde_json::json!({"reason":e}));
                 return None;
             }
         };
-        self.child=None;
-        self.append_log("unexpected_exit",serde_json::json!({"exit":exit.describe(),"auto_recovery":enabled}));
-        self.state=GatewayState::Stopped;
-        if !enabled {return Some(self.status());}
+        self.child = None;
+        self.append_log(
+            "unexpected_exit",
+            serde_json::json!({"exit":exit.describe(),"auto_recovery":enabled}),
+        );
+        self.state = GatewayState::Stopped;
+        if !enabled {
+            return Some(self.status());
+        }
         Some(self.start_or_attach())
     }
 
@@ -1004,7 +1021,11 @@ impl GatewaySupervisor {
             self.capture_retention_hours,
         );
         args.push("--desktop-limits".into());
-        args.push(serde_json::to_string(&self.limits).expect("numeric limits").into());
+        args.push(
+            serde_json::to_string(&self.limits)
+                .expect("numeric limits")
+                .into(),
+        );
         let envs = gateway_env(&self.paths, self.credentials.as_ref());
         let child = match self
             .launcher

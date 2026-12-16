@@ -1195,7 +1195,9 @@ fn switch_port_restores_the_old_port_when_the_drain_fails() {
     let _ = supervisor.start_or_attach();
     // The old listener is already gone but the drain/stop wait reported failure.
     world.http.healthy.lock().unwrap().insert(7997, false);
-    world.http.fail_drain("无法确认当前请求已经结束：网关没有响应");
+    world
+        .http
+        .fail_drain("无法确认当前请求已经结束：网关没有响应");
     let mut saved = Vec::new();
     let outcome = supervisor.switch_port(7996, &mut |port| {
         saved.push(port);
@@ -1244,11 +1246,17 @@ fn switch_port_does_not_replace_a_child_whose_exit_is_unconfirmed() {
         PortSwitch::RestoreFailed { ref restore_error, .. }
             if restore_error.contains("fixture: process cannot be stopped")
     ));
-    assert!(matches!(supervisor.status().state, GatewayState::StopFailed { .. }));
+    assert!(matches!(
+        supervisor.status().state,
+        GatewayState::StopFailed { .. }
+    ));
     assert_eq!(world.launcher.spawn_count(), 1);
     let child = world.launcher.process(0);
     child.lock().unwrap().kill_fails = false;
-    assert_eq!(supervisor.stop(StopReason::UserRequested).state, GatewayState::Stopped);
+    assert_eq!(
+        supervisor.stop(StopReason::UserRequested).state,
+        GatewayState::Stopped
+    );
     assert!(child.lock().unwrap().exit.is_some());
 }
 
@@ -1503,6 +1511,33 @@ fn http_gateway_requires_the_gateway_health_contract() {
     assert!(http.health(&base).is_err(), "a non-gateway must not attach");
     assert!(http.health(&base).is_ok(), "the gateway health must attach");
     server.join().expect("health server");
+}
+
+#[path = "common/redirect.rs"]
+mod redirect;
+
+#[test]
+fn http_gateway_rejects_redirects_without_contacting_the_target() {
+    use std::time::Duration;
+    use um_desktop::gateway::{GatewayHttp, HttpGateway};
+    let body = r#"{"chat2api_version":"fixture","status":"ok","error":{"message":"redirect-body-marker"}}"#;
+    redirect::assert_rejected("/health", "status code", true, body, |base| {
+        HttpGateway::with_timeout(Duration::from_secs(1))
+            .health(base)
+            .expect_err("a redirect must never be a healthy gateway")
+    });
+}
+
+#[test]
+fn http_gateway_rejects_a_redirect_without_location_and_a_valid_body() {
+    use std::time::Duration;
+    use um_desktop::gateway::{GatewayHttp, HttpGateway};
+    let body = r#"{"chat2api_version":"fixture","status":"ok"}"#;
+    redirect::assert_rejected("/health", "status code", false, body, |base| {
+        HttpGateway::with_timeout(Duration::from_secs(1))
+            .health(base)
+            .expect_err("a redirect must not satisfy the health contract")
+    });
 }
 
 #[path = "gateway/loopback.rs"]
@@ -1825,26 +1860,42 @@ fn a_start_failure_redacts_the_saved_credentials_from_stderr_and_log() {
 mod maintenance;
 
 #[test]
-fn configured_capacity_reaches_the_child_and_only_unexpected_exit_recovers(){
-    let dir=TempDir::new("limits-spawn");
-    let world=FakeWorld::new();
-    let mut supervisor=world.supervisor(&dir,7997);
-    let limits=um_gateway::config::DesktopLimits{concurrency:3,queue:8,first:15,silence:25,total:120};
+fn configured_capacity_reaches_the_child_and_only_unexpected_exit_recovers() {
+    let dir = TempDir::new("limits-spawn");
+    let world = FakeWorld::new();
+    let mut supervisor = world.supervisor(&dir, 7997);
+    let limits = um_gateway::config::DesktopLimits {
+        concurrency: 3,
+        queue: 8,
+        first: 15,
+        silence: 25,
+        total: 120,
+    };
     supervisor.set_limits(limits);
     supervisor.start_or_attach();
-    let record=world.launcher.record(0);
-    let args=record.args.windows(2).find(|p|p[0]=="--desktop-limits").unwrap();
-    let sent:um_gateway::config::DesktopLimits=serde_json::from_str(&args[1]).unwrap();
-    assert_eq!(sent,limits);
-    world.launcher.process(0).lock().unwrap().exit=Some(ProcessExit{code:Some(31)});
-    world.http.healthy.lock().unwrap().insert(7997,false);
-    assert!(matches!(supervisor.monitor_exit(true).unwrap().state,GatewayState::Running{..}));
-    assert_eq!(world.launcher.spawn_count(),2);
+    let record = world.launcher.record(0);
+    let args = record
+        .args
+        .windows(2)
+        .find(|p| p[0] == "--desktop-limits")
+        .unwrap();
+    let sent: um_gateway::config::DesktopLimits = serde_json::from_str(&args[1]).unwrap();
+    assert_eq!(sent, limits);
+    world.launcher.process(0).lock().unwrap().exit = Some(ProcessExit { code: Some(31) });
+    world.http.healthy.lock().unwrap().insert(7997, false);
+    assert!(matches!(
+        supervisor.monitor_exit(true).unwrap().state,
+        GatewayState::Running { .. }
+    ));
+    assert_eq!(world.launcher.spawn_count(), 2);
     supervisor.stop(StopReason::UserRequested);
     assert!(supervisor.monitor_exit(true).is_none());
-    assert_eq!(world.launcher.spawn_count(),2);
+    assert_eq!(world.launcher.spawn_count(), 2);
     supervisor.start_or_attach();
-    world.launcher.process(2).lock().unwrap().exit=Some(ProcessExit{code:Some(31)});
-    assert_eq!(supervisor.monitor_exit(false).unwrap().state,GatewayState::Stopped);
-    assert_eq!(world.launcher.spawn_count(),3);
+    world.launcher.process(2).lock().unwrap().exit = Some(ProcessExit { code: Some(31) });
+    assert_eq!(
+        supervisor.monitor_exit(false).unwrap().state,
+        GatewayState::Stopped
+    );
+    assert_eq!(world.launcher.spawn_count(), 3);
 }

@@ -123,10 +123,7 @@ impl CaptureClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token: control_token,
             instance_id: current_instance_id().to_string(),
-            agent: ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout(std::time::Duration::from_secs(5))
-                .build(),
+            agent: crate::local_http::agent(std::time::Duration::from_secs(5)),
         }
     }
 
@@ -141,10 +138,7 @@ impl CaptureClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token: control_token,
             instance_id,
-            agent: ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout(std::time::Duration::from_secs(5))
-                .build(),
+            agent: crate::local_http::agent(std::time::Duration::from_secs(5)),
         })
     }
 

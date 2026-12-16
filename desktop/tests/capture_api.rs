@@ -992,3 +992,48 @@ fn attached_gateway_ends_the_old_recording_before_the_saved_retention_is_applied
     attached.reconcile_with_retention(&startup, None);
     assert_eq!(attached.state().unwrap().retention_hours, 48);
 }
+
+#[path = "common/redirect.rs"]
+mod redirect;
+
+#[test]
+fn capture_client_rejects_redirects_without_contacting_the_target() {
+    let body = r#"{"error":{"message":"redirect-body-marker"}}"#;
+    redirect::assert_rejected("/admin/desktop/capture", "HTTP", true, body, |base| {
+        CaptureClient::with_instance_id(
+            base.to_owned(),
+            ControlToken::parse(CONTROL_TOKEN).expect("control token"),
+            INSTANCE_A,
+        )
+        .expect("capture client")
+        .status()
+        .expect_err("a redirect must never be a capture status")
+    });
+}
+
+#[test]
+fn capture_client_rejects_a_redirect_without_location_and_a_valid_body() {
+    let body = json!({
+        "active": false,
+        "minutes": null,
+        "started_at_ms": null,
+        "expires_at_ms": null,
+        "remaining_seconds": null,
+        "retention_hours": 24,
+        "record_count": 0,
+        "total_bytes": 0,
+        "records": [],
+        "storage_error": null
+    });
+    let body = serde_json::to_string(&body).expect("capture status JSON");
+    redirect::assert_rejected("/admin/desktop/capture", "HTTP", false, &body, |base| {
+        CaptureClient::with_instance_id(
+            base.to_owned(),
+            ControlToken::parse(CONTROL_TOKEN).expect("control token"),
+            INSTANCE_A,
+        )
+        .expect("capture client")
+        .status()
+        .expect_err("a redirect without a destination must be rejected")
+    });
+}

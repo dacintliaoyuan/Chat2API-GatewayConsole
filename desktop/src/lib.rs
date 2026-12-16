@@ -9,14 +9,15 @@
 pub mod access_info;
 pub mod account;
 pub mod app;
-pub mod clipboard;
 pub mod capture;
+pub mod clipboard;
 pub mod config;
 pub mod config_migration;
 pub mod dwm;
 pub mod gateway;
 pub mod instance;
 pub mod launch_at_login;
+pub(crate) mod local_http;
 pub mod log_history;
 pub mod login_rounds;
 pub mod logs;
