@@ -1,0 +1,92 @@
+# 静默上游、响应结束与资源回收
+
+2026-12-16 · [上一批取消与计量](stage3.md) · [规则和假设](../invariants/stream-cancellation.md)
+
+用户取消请求后，账本已经显示结束，后台仍可能有一个线程守着上游连接。另一类问题出现在正常短回答，客户端看到了 `[DONE]`，仍在等正文结束。这两类等待要分别测量。
+
+## 取消时释放了什么
+
+在 Windows 本机隔离实例中，模拟上游接到一个请求后暂停发送。分别在首段之前和之后断开客户端。另一路保持连接，等待 1,550 ms 后恢复发送。全部使用合成数据和回环连接。
+
+| 网关版本与场景 | 取消到账本记录 | 取消到上游观察到关闭 | 还有多少请求停在模拟上游 |
+|---|---:|---:|---:|
+| `285dc3a` 对应网关，首段前 | 11.7 ms | 观察期内未关闭 | 1 |
+| 同版，首段后 | 74.7 ms | 观察期内未关闭 | 1 |
+| `130580e`，首段前 | 11.3 ms | 112.1 ms | 0 |
+| 同版，首段后 | 64.1 ms | 101.4 ms | 0 |
+
+表中是逐次观察，不能用来承诺固定时限。四次都只发出一个 POST，下一请求都成功。即使下个请求成功，旧连接仍可能没有回收。基线程序的 SHA256 前缀为 `3605de808b3e`，修复程序为 `19c74e1a1f4e`。
+
+进一步把并发容量限制为 1。保持连接时第二个请求收到 503，取消后再发成功。首段前后分别在 102.2 和 112.4 ms 观察到上游关闭。保持连接的对照能继续收到完整正文和结束标记。另做 3 轮，每轮并发取消 12 条请求，36 个不同 ID 各有一次 POST 和一条断开记录，端口可重新绑定。
+
+隔离源码副本还观察了实际读线程、正文释放和 TCP 对端。修复前 TCP、TLS 两组分别等到 504、501 ms，三者仍未完成。只尝试唤醒对端的实验能让对端看到关闭，但本地线程和正文仍未释放。改用有界等待读取和主动取消后，两组分别在 52、62 ms 内完成三个观察。保留连接、满队列取消对照也通过。该改动由 `46557b8` 合入。
+
+## 结束状态不能抢在最后一条内容之前
+
+在 `130580e` 的测试副本中，让上游恰好在接收者超时和检查状态之间送出最后一条内容并结束。旧行为丢掉了尾部内容。改用通道自身的接收结果后，正常结束和读取失败两种对照都先交付排队内容，再返回对应终态。`0bfc4cc` 验证通过，由 `65c39e1` 合入。
+
+`queue_model.py` 对两种规则各检查 72 组参数、3,324 个可达状态。旧规则有 64 组出现反例，共 408 个出错状态。新规则在同一边界内没有反例。每组只包含一个发送者和一个接收者，条数 0–8，容量 1–8。
+
+## 正常短流与错误帧
+
+在每个版本用相同的回环模拟请求各采集 100 个网关样本，直接连接模拟上游另有 100 个对照样本。下表单位为毫秒，各列按 P50、P95、P99 顺序列出。`tail_ms` 从客户端读到结束标志计到正文结束。
+
+| 测量对象 | 首段到达 | 正文尾部等待 |
+|---|---|---|
+| `285dc3a` 对应网关 | 18.968 / 29.729 / 31.062 | 87.037 / 93.989 / 97.267 |
+| `130580e`，仅修复静默读取 | 20.924 / 30.455 / 32.086 | 89.674 / 96.805 / 99.484 |
+| `6c4bf66`，Chat 结束候选 | 18.721 / 31.824 / 32.909 | 1.262 / 2.270 / 2.801 |
+| `f519ee4`，收紧错误帧与服务器结算测试后 | 11.108 / 31.601 / 32.832 | 1.742 / 2.762 / 10.933 |
+
+该候选在 Chat 已决定关闭的响应上，先完成抓取、容量与恢复许可结算，再结束写方向。首段到达时间没有一致的改善。这些局部数字不能代表真实 UM 推理速度。对比不同源码副本时需要独立构建目录或刷新副本源码时间戳，避免 Cargo 复用另一个版本的本地库。
+
+在临时源码副本中，待上游错误已确定后，分别让客户端重置连接、注入写超时、保持正常接收。另有普通取消和恢复试用。旧版 `328f9e3` 的两个错误帧投递失败用例丢失原业务失败摘要。`6c4bf66` 的 Windows、Linux 各 7 项通过。投递失败保留原始用量 11 / 7 和一次业务失败，抓取为中断，失败的投递没有让恢复试用成功。
+
+### 交付提交的独立复测
+
+`f519ee4` 的原版 Windows 发行构建 SHA256 前缀为 `d75ae8293cd4`。下表将原版、插入同步观察点的源码副本和隔离证书副本分开记录。
+
+| 观察方式 | 结果 |
+|---|---|
+| Windows 原版，`fin_matrix.py` 只选 Chat | 11 项全部通过。首段前后均有 FIN、重置和额外字节对照。客户端只多发字节并保持写方向时收到了完整结束标志 |
+| Windows 原版，`stubborn.py`、`stubborn2.py`、`segmented.py`、`eof_long.py` | 两组各 36 次并发取消，账本和 POST 次数逐个核对通过。12 条分段静默后恢复正常。两轮长流共 24 条，正常快读、慢读和主动断开各 8 条 |
+| Windows 隔离证书副本，`tls_cross.py`、`parallel_stubborn.py`、`segmented.py` | 三协议各覆盖两种断开时刻和保持连接。另有 24 次并发取消和 12 次静默恢复，全部通过 |
+| Windows 与 Linux，错误帧写入前同步 | 各 7 项通过。重置和写超时各有一次失败摘要、一次结算、一次失败投递，试用成功数为 0。正常送达错误帧保留业务失败 |
+| Linux 原版定向测试与单独的半关闭副本 | 原版 14 组共 78 项通过，1 项忽略。副本验证等待中的 12 组和最后一次检查后的 34 组，其中 8 组延迟发包，全部通过 |
+
+复核日志在同一目录的 `f519smoke-*`、`tlsf519check-*`、`writetestf519`、`strictcheckf519` 与 `linux/linf519-run`、`linux/linlatef519-run`、`linux/linwritef519-run`。构建对应的票枝工作树为 `codex/um2api-s3-fin`。Linux 原版编译记录的首行版本字段未正确展开，已用编译前的同树构建版本、Git 引用变更时间和编译后干净工作树复核。
+
+## 确认断开的边界
+
+`6c4bf66` 下每种协议 11 项，共 33 项。Chat 全部通过。Messages 与 Responses 各有 4 项失败，均是客户端还有多余字节并关闭写方向。首段前有再次发送，首段后会把取消记成上游意外结束。仅多发字节却保持连接的对照仍可继续接收。
+
+使用临时副本，让三个协议和聚合读循环直接检查连接的同一种就绪信号，同时覆盖恢复等待、退避和入口转发。33 项全部通过。另在转发、静默读取及重试矩阵中将普通断开换成发送额外字节后半关闭，原断言不变，Windows、Linux 各 15 项通过。该副本仅用于选择方案，正式提交另验。
+
+## 如何复核
+
+在对应 Windows 工作树根编译和复测。常规回归和外部观察分开执行。独立网关占用测试端口的项目串行运行，不重启日常服务。
+
+```powershell
+cargo build --offline --locked --release -j 2 --manifest-path rust/Cargo.toml -p um-gateway --bin um-gateway-candidate
+cargo test --offline --locked -j 2 --manifest-path rust/Cargo.toml -p um-gateway --lib upstream::tests:: -- --test-threads=1
+cargo test --offline --locked -j 2 --manifest-path rust/Cargo.toml -p um-gateway --test stream_silent_disconnect --test chat_disconnect --test retry_cancel_matrix -- --test-threads=1
+python -X utf8 scripts/measure_chat_stream.py --gateway rust/target/release/um-gateway-candidate.exe --rounds 50
+```
+
+外部观察在集成工作树根运行，`$s` 指主工作树 `tmp/um2api-phase3/silent3`。`$gateway` 指对应版本复制出的二进制。TLS 观察只在独立副本加入测试根，不修改系统证书。Linux 测试在 Windows 交叉编译 `x86_64-unknown-linux-musl` 后，在 WSL 临时目录用空白环境串行执行。
+
+```powershell
+python -B -X utf8 "$s/capacity.py" $gateway limited plain
+python -B -X utf8 "$s/stubborn.py" $gateway 3
+python -B -X utf8 "$s/stubborn2.py" $gateway 3 split cpu
+python -B -X utf8 "$s/segmented.py" $gateway split
+python -B -X utf8 "$s/eof_long.py" $gateway 2
+python -B -X utf8 "$s/tls_cross.py" $tlsFixture limited
+python -B -X utf8 "$s/parallel_stubborn.py" $tlsFixture 2 split tls cpu
+python -B -X utf8 "$s/segmented.py" $tlsFixture split tls
+python -B -X utf8 "$s/queue_model.py"
+python -B -X utf8 "$s/fin_matrix.py" $gateway
+python -B -X utf8 "$s/fin_matrix.py" $gateway all
+```
+
+证据按本机文件前缀检索。容量和读取观察见 `capacity-base`、`sil1305-*`、`strict-baseline`、`strict1305`。队列见 `queuered1305`、`queue0bfc` 和 `queue_model`。短流见 `base285-1`、`measure1305`、`measuref6c4`。错误帧见 `writemore328`、`writemore6c4`、`linux/linwritemore6c4-run`。三协议对照见 `redfin42-fin_matrix`、`greenproto42-fin_matrix`、`winproto42` 和 `linux/linuxproto42-run`。未使用真实账号，也未验证外部服务的计费或终止推理行为。
