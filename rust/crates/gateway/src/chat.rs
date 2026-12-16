@@ -58,7 +58,8 @@ pub enum ChatResult {
     /// The route wrote the response itself; `close` ends the connection and
     /// `failed` marks an in-band error as a final failure for the event log.
     Written { close: bool, failed: bool },
-    /// The client disconnected before the route could write a response.
+    /// The client disconnected. Before commit no response was written; after
+    /// commit the open stream ended without being treated as a route failure.
     ClientDisconnected,
 }
 

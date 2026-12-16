@@ -1467,6 +1467,111 @@ pub fn start_chat_gateway(
     )
 }
 
+pub fn start_desktop_capture_gateway(
+    stub: &ChatStub,
+    temp: &TempDir,
+    capture_dir: PathBuf,
+    usage_log: PathBuf,
+    configure: impl FnOnce(&mut GatewayConfig),
+) -> Gateway {
+    start_chat_gateway(stub, temp, false, |config| {
+        config.role = Role::Local;
+        config.desktop_instance = true;
+        config.capture_dir = Some(capture_dir);
+        config.usage_log = Some(usage_log);
+        configure(config);
+    })
+}
+
+pub fn start_stream_gateway(
+    stub: &ChatStub,
+    temp: &TempDir,
+    usage_log: PathBuf,
+    configure: impl FnOnce(&mut GatewayConfig),
+) -> Gateway {
+    start_chat_gateway(stub, temp, true, |config| {
+        config.usage_log = Some(usage_log);
+        configure(config);
+    })
+}
+
+pub fn start_desktop_capture(gateway: &Gateway, owner: &str) {
+    let response = client_request(
+        gateway.addr,
+        &ClientRequest::post(
+            "/admin/desktop/capture/start",
+            &json!({"minutes": 5}).to_string(),
+        )
+        .header("X-Admin-Control", CONTROL_TOKEN)
+        .header("X-Desktop-Capture-Instance", owner)
+        .header("Content-Type", "application/json"),
+    )
+    .expect("capture start");
+    assert_eq!(response.status, 200);
+}
+
+pub fn wait_capture_record(
+    gateway: &Gateway,
+    owner: &str,
+) -> um_gateway::capture::CaptureRecord {
+    let store = gateway
+        .server
+        .state()
+        .capture
+        .as_ref()
+        .expect("capture store")
+        .clone();
+    let mut record_id = None;
+    wait_until(Duration::from_secs(2), || {
+        let status = client_request(
+            gateway.addr,
+            &ClientRequest::get("/admin/desktop/capture")
+                .header("X-Admin-Control", CONTROL_TOKEN)
+                .header("X-Desktop-Capture-Instance", owner),
+        )
+        .expect("capture status")
+        .json();
+        record_id = status["records"]
+            .as_array()
+            .and_then(|records| records.first())
+            .and_then(|record| record["id"].as_str())
+            .map(str::to_string);
+        record_id.is_some()
+    });
+    let record_id = record_id.expect("capture record id");
+    wait_until(Duration::from_secs(2), || {
+        store
+            .read(owner, &record_id, um_gateway::capture::now_ms())
+            .is_ok_and(|record| record.finished_at_ms.is_some())
+    });
+    store
+        .read(owner, &record_id, um_gateway::capture::now_ms())
+        .expect("capture record")
+}
+
+pub fn wait_interrupted_capture(
+    gateway: &Gateway,
+    owner: &str,
+) -> um_gateway::capture::CaptureRecord {
+    let record = wait_capture_record(gateway, owner);
+    assert_eq!(record.state, "interrupted");
+    record
+}
+
+pub fn assert_upstream_usage(row: &Value, input_tokens: u64, output_tokens: u64) {
+    assert_eq!(row["input_tokens"], json!(input_tokens));
+    assert_eq!(row["output_tokens"], json!(output_tokens));
+    assert_eq!(row["estimated"], json!(false));
+    assert_eq!(row["usage_source"], json!("upstream"));
+}
+
+pub fn assert_estimated_usage(row: &Value, input_tokens: u64, output_tokens: u64) {
+    assert_eq!(row["input_tokens"], json!(input_tokens));
+    assert_eq!(row["output_tokens"], json!(output_tokens));
+    assert_eq!(row["estimated"], json!(true));
+    assert_eq!(row["usage_source"], json!("estimated"));
+}
+
 pub fn start_chat_gateway_with_reauth(
     stub: &ChatStub,
     temp: &TempDir,

@@ -5,7 +5,7 @@
 //! bearer), decodes `Content-Length`, chunked and close-delimited bodies, and
 //! exposes a cancellable SSE line producer. The producer reads the upstream one
 //! byte at a time, checks cancellation on every byte, closes the upstream socket
-//! in its own `finally`, and releases its reader slot exactly once.
+//! in its own `finally`, and publishes one terminal outcome.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -128,7 +128,6 @@ pub struct UpstreamBody {
     end: BodyEndEvidence,
     cancel: Option<Arc<AtomicBool>>,
     silence_timeout: Option<Duration>,
-    read_error: Option<UpstreamFailure>,
 }
 
 /// Observations at the HTTP and transport boundaries. A consumer can stop
@@ -293,9 +292,6 @@ impl UpstreamBody {
         let mut byte = [0u8; 1];
         let mut wait_deadline = None;
         loop {
-            if let Some(error) = self.read_error.take() {
-                return Err(error);
-            }
             if self
                 .cancel
                 .as_ref()
@@ -542,7 +538,6 @@ pub(crate) fn post_compat(
             end: BodyEndEvidence::default(),
             cancel: None,
             silence_timeout: streaming.then_some(config.socket_silence_timeout),
-            read_error: None,
         },
     }, credential))
 }
@@ -658,12 +653,7 @@ impl StreamReader {
         let terminal = Arc::new(Mutex::new(StreamTerminal::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         body.cancel = Some(Arc::clone(&cancel));
-        if let Ok(Some(timeout)) = body.stream.read_timeout() {
-            body.silence_timeout = Some(timeout);
-        }
-        if body.stream.set_nonblocking(true).is_err() {
-            body.read_error = Some(UpstreamFailure::ConnectionError);
-        }
+        let startup_error = prepare_stream(&mut body);
         let worker_finished = Arc::clone(&finished);
         let worker_terminal = Arc::clone(&terminal);
         let worker_cancel = Arc::clone(&cancel);
@@ -674,6 +664,7 @@ impl StreamReader {
                 worker_finished,
                 worker_terminal,
                 worker_cancel,
+                startup_error,
             );
         });
         Self {
@@ -746,6 +737,17 @@ impl StreamReader {
     }
 }
 
+fn prepare_stream(body: &mut UpstreamBody) -> Option<UpstreamFailure> {
+    body.stream
+        .read_timeout()
+        .and_then(|timeout| {
+            body.silence_timeout = timeout.or(body.silence_timeout);
+            body.stream.set_nonblocking(true)
+        })
+        .err()
+        .map(|_| UpstreamFailure::ConnectionError)
+}
+
 impl Drop for StreamReader {
     fn drop(&mut self) {
         self.cancel();
@@ -758,50 +760,57 @@ fn produce(
     finished: Arc<AtomicBool>,
     terminal: Arc<Mutex<StreamTerminal>>,
     cancel: Arc<AtomicBool>,
+    startup_error: Option<UpstreamFailure>,
 ) {
     let mut pending = Vec::new();
-    let error = loop {
-        if cancel.load(Ordering::SeqCst) {
-            break None;
-        }
-        match body.read_byte() {
-            Ok(None) => {
-                if cancel.load(Ordering::SeqCst) {
-                    break None;
-                }
-                if !pending.is_empty() {
-                    if sender
-                        .send(StreamItem::Line(std::mem::take(&mut pending)))
-                        .is_err()
+    let error = if let Some(failure) = startup_error {
+        Some(StreamError {
+            name: failure.name(),
+            timed_out: failure == UpstreamFailure::Timeout,
+        })
+    } else {
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                break None;
+            }
+            match body.read_byte() {
+                Ok(None) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        break None;
+                    }
+                    if !pending.is_empty()
+                        && sender
+                            .send(StreamItem::Line(std::mem::take(&mut pending)))
+                            .is_err()
                     {
                         break None;
                     }
-                }
-                break None;
-            }
-            Ok(Some(byte)) => {
-                pending.push(byte);
-                if pending.len() > MAX_UPSTREAM_LINE_BYTES {
-                    break Some(StreamError {
-                        name: "ValueError",
-                        timed_out: false,
-                    });
-                }
-                if byte == b'\n' {
-                    let line = std::mem::take(&mut pending);
-                    if sender.send(StreamItem::Line(line)).is_err() {
-                        break None;
-                    }
-                }
-            }
-            Err(failure) => {
-                if cancel.load(Ordering::SeqCst) {
                     break None;
                 }
-                break Some(StreamError {
-                    name: failure.name(),
-                    timed_out: failure == UpstreamFailure::Timeout,
-                });
+                Ok(Some(byte)) => {
+                    pending.push(byte);
+                    if pending.len() > MAX_UPSTREAM_LINE_BYTES {
+                        break Some(StreamError {
+                            name: "ValueError",
+                            timed_out: false,
+                        });
+                    }
+                    if byte == b'\n' {
+                        let line = std::mem::take(&mut pending);
+                        if sender.send(StreamItem::Line(line)).is_err() {
+                            break None;
+                        }
+                    }
+                }
+                Err(failure) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        break None;
+                    }
+                    break Some(StreamError {
+                        name: failure.name(),
+                        timed_out: failure == UpstreamFailure::Timeout,
+                    });
+                }
             }
         }
     };
@@ -836,85 +845,146 @@ pub fn parse_json(body: &[u8]) -> Result<Value, serde_json::Error> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
 
-    struct TlsUnexpectedEof;
+    enum TransportFixture {
+        Tcp(TcpStream),
+        TlsUnexpectedEof,
+        NonblockingSetupFailure,
+        ReadTimeoutQueryFailure,
+        ConfiguredSilence { waits: Arc<AtomicUsize> },
+        QueueFilling {
+            reached_257: mpsc::Sender<()>,
+            reads: AtomicUsize,
+        },
+    }
 
-    struct NonblockingFailure;
-
-    impl Read for TlsUnexpectedEof {
-        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
-            Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+    impl TransportFixture {
+        fn uses_tls(&self) -> bool {
+            matches!(self, Self::TlsUnexpectedEof)
         }
     }
 
-    impl Write for TlsUnexpectedEof {
-        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
-            unreachable!("response body fixture is read-only")
+    impl Read for TransportFixture {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            match self {
+                Self::Tcp(stream) => stream.read(buffer),
+                Self::TlsUnexpectedEof => {
+                    Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+                }
+                Self::ConfiguredSilence { .. } => {
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                }
+                Self::QueueFilling {
+                    reached_257,
+                    reads,
+                } => {
+                    let read = reads.fetch_add(1, Ordering::SeqCst) + 1;
+                    buffer[0] = b'\n';
+                    if read == UPSTREAM_QUEUE_MAX + 1 {
+                        let _ = reached_257.send(());
+                    }
+                    Ok(1)
+                }
+                Self::NonblockingSetupFailure | Self::ReadTimeoutQueryFailure => {
+                    panic!("the worker must stop before reading")
+                }
+            }
+        }
+    }
+
+    impl Write for TransportFixture {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            match self {
+                Self::Tcp(stream) => stream.write(buffer),
+                _ => unreachable!("transport fixture is read-only"),
+            }
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            unreachable!("response body fixture is read-only")
+            match self {
+                Self::Tcp(stream) => stream.flush(),
+                _ => unreachable!("transport fixture is read-only"),
+            }
         }
     }
 
-    impl tls::UpstreamIo for TlsUnexpectedEof {
-        fn set_nonblocking(&self, _enabled: bool) -> io::Result<()> {
-            Ok(())
+    impl tls::UpstreamIo for TransportFixture {
+        fn set_nonblocking(&self, enabled: bool) -> io::Result<()> {
+            match self {
+                Self::Tcp(stream) => stream.set_nonblocking(enabled),
+                Self::NonblockingSetupFailure => {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                }
+                Self::ReadTimeoutQueryFailure => {
+                    unreachable!("a failed read-timeout query must stop before nonblocking setup")
+                }
+                Self::TlsUnexpectedEof
+                | Self::ConfiguredSilence { .. }
+                | Self::QueueFilling { .. } => Ok(()),
+            }
         }
 
         fn read_timeout(&self) -> io::Result<Option<Duration>> {
-            Ok(None)
+            match self {
+                Self::Tcp(stream) => stream.read_timeout(),
+                Self::ReadTimeoutQueryFailure => {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                }
+                Self::QueueFilling { .. } => Ok(Some(Duration::from_secs(10))),
+                Self::TlsUnexpectedEof | Self::ConfiguredSilence { .. } => Ok(None),
+                Self::NonblockingSetupFailure => Ok(None),
+            }
         }
 
-        fn wait_readable(&self, _timeout: Duration) -> io::Result<()> {
-            Ok(())
+        fn wait_readable(&self, timeout: Duration) -> io::Result<()> {
+            match self {
+                Self::Tcp(stream) => tls::UpstreamIo::wait_readable(stream, timeout),
+                Self::TlsUnexpectedEof => Ok(()),
+                Self::ConfiguredSilence { waits } => {
+                    waits.fetch_add(1, Ordering::SeqCst);
+                    Err(io::Error::from(io::ErrorKind::TimedOut))
+                }
+                Self::NonblockingSetupFailure => {
+                    unreachable!("a failed nonblocking setup must not enter readiness wait")
+                }
+                Self::ReadTimeoutQueryFailure => {
+                    unreachable!("a failed read-timeout query must not enter readiness wait")
+                }
+                Self::QueueFilling { .. } => {
+                    unreachable!("queue-filling fixture never returns WouldBlock")
+                }
+            }
         }
     }
 
-    impl Read for NonblockingFailure {
-        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
-            panic!("the worker must stop before reading")
-        }
-    }
-
-    impl Write for NonblockingFailure {
-        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
-            unreachable!("nonblocking fixture is read-only")
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            unreachable!("nonblocking fixture is read-only")
-        }
-    }
-
-    impl tls::UpstreamIo for NonblockingFailure {
-        fn set_nonblocking(&self, _enabled: bool) -> io::Result<()> {
-            Err(io::Error::from(io::ErrorKind::PermissionDenied))
-        }
-
-        fn read_timeout(&self) -> io::Result<Option<Duration>> {
-            Ok(None)
-        }
-
-        fn wait_readable(&self, _timeout: Duration) -> io::Result<()> {
-            unreachable!("a failed nonblocking setup must not enter readiness wait")
+    fn upstream_body(
+        stream: TransportFixture,
+        silence_timeout: Option<Duration>,
+    ) -> UpstreamBody {
+        let uses_tls = stream.uses_tls();
+        UpstreamBody {
+            stream: Box::new(stream),
+            buffered: Vec::new(),
+            buffered_index: 0,
+            framing: Framing::Identity {
+                remaining: uses_tls.then_some(7),
+            },
+            has_framed_end: uses_tls,
+            uses_tls,
+            end: BodyEndEvidence::default(),
+            cancel: None,
+            silence_timeout,
         }
     }
 
     #[test]
     fn rustls_unexpected_eof_keeps_the_eof_contract_and_reports_transport_evidence() {
-        let reader = StreamReader::start(UpstreamBody {
-            stream: Box::new(TlsUnexpectedEof),
-            buffered: Vec::new(),
-            buffered_index: 0,
-            framing: Framing::Identity { remaining: Some(7) },
-            has_framed_end: true,
-            uses_tls: true,
-            end: BodyEndEvidence::default(),
-            cancel: None,
-            silence_timeout: None,
-            read_error: None,
-        });
+        let reader = StreamReader::start(upstream_body(
+            TransportFixture::TlsUnexpectedEof,
+            None,
+        ));
         assert!(matches!(
             reader.next_item(Duration::from_secs(1)),
             NextItem::End
@@ -933,18 +1003,10 @@ mod tests {
         let (socket, _) = listener.accept().expect("accept stream fixture");
         let peer = peer.join().expect("stream fixture thread");
         let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
-        let reader = StreamReader::start(UpstreamBody {
-            stream: Box::new(socket),
-            buffered: Vec::new(),
-            buffered_index: 0,
-            framing: Framing::Identity { remaining: None },
-            has_framed_end: false,
-            uses_tls: false,
-            end: BodyEndEvidence::default(),
-            cancel: None,
-            silence_timeout: Some(Duration::from_secs(10)),
-            read_error: None,
-        });
+        let reader = StreamReader::start(upstream_body(
+            TransportFixture::Tcp(socket),
+            Some(Duration::from_secs(10)),
+        ));
 
         assert!(matches!(
             reader.next_item(Duration::from_millis(50)),
@@ -966,18 +1028,10 @@ mod tests {
         let (socket, _) = listener.accept().expect("accept eof fixture");
         let peer = peer.join().expect("eof fixture thread");
         let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
-        let reader = StreamReader::start(UpstreamBody {
-            stream: Box::new(socket),
-            buffered: Vec::new(),
-            buffered_index: 0,
-            framing: Framing::Identity { remaining: None },
-            has_framed_end: false,
-            uses_tls: false,
-            end: BodyEndEvidence::default(),
-            cancel: None,
-            silence_timeout: Some(Duration::from_secs(10)),
-            read_error: None,
-        });
+        let reader = StreamReader::start(upstream_body(
+            TransportFixture::Tcp(socket),
+            Some(Duration::from_secs(10)),
+        ));
         drop(peer);
 
         assert!(matches!(
@@ -998,18 +1052,10 @@ mod tests {
         let mut response = UpstreamResponse {
             status: 500,
             headers: HashMap::new(),
-            body: UpstreamBody {
-                stream: Box::new(socket),
-                buffered: Vec::new(),
-                buffered_index: 0,
-                framing: Framing::Identity { remaining: None },
-                has_framed_end: false,
-                uses_tls: false,
-                end: BodyEndEvidence::default(),
-                cancel: None,
-                silence_timeout: Some(Duration::from_secs(10)),
-                read_error: None,
-            },
+            body: upstream_body(
+                TransportFixture::Tcp(socket),
+                Some(Duration::from_secs(10)),
+            ),
             error_text: None,
         };
         let started = Instant::now();
@@ -1023,18 +1069,10 @@ mod tests {
 
     #[test]
     fn a_nonblocking_setup_failure_ends_as_a_read_error() {
-        let reader = StreamReader::start(UpstreamBody {
-            stream: Box::new(NonblockingFailure),
-            buffered: Vec::new(),
-            buffered_index: 0,
-            framing: Framing::Identity { remaining: None },
-            has_framed_end: false,
-            uses_tls: false,
-            end: BodyEndEvidence::default(),
-            cancel: None,
-            silence_timeout: Some(Duration::from_secs(10)),
-            read_error: None,
-        });
+        let reader = StreamReader::start(upstream_body(
+            TransportFixture::NonblockingSetupFailure,
+            Some(Duration::from_secs(10)),
+        ));
         assert!(matches!(
             reader.next_item(Duration::from_secs(1)),
             NextItem::Error(StreamError {
@@ -1042,5 +1080,65 @@ mod tests {
                 timed_out: false,
             })
         ));
+    }
+
+    #[test]
+    fn a_read_timeout_query_failure_ends_as_a_connection_error() {
+        let reader = StreamReader::start(upstream_body(
+            TransportFixture::ReadTimeoutQueryFailure,
+            Some(Duration::from_secs(10)),
+        ));
+        assert!(matches!(
+            reader.next_item(Duration::from_secs(1)),
+            NextItem::Error(StreamError {
+                name: "ConnectionError",
+                timed_out: false,
+            })
+        ));
+    }
+
+    #[test]
+    fn a_legal_missing_read_timeout_preserves_the_configured_silence_budget() {
+        let waits = Arc::new(AtomicUsize::new(0));
+        let reader = StreamReader::start(upstream_body(
+            TransportFixture::ConfiguredSilence {
+                waits: Arc::clone(&waits),
+            },
+            Some(Duration::from_millis(25)),
+        ));
+        assert!(matches!(
+            reader.next_item(Duration::from_secs(1)),
+            NextItem::Error(StreamError {
+                name: "Timeout",
+                timed_out: true,
+            })
+        ));
+        assert!(
+            waits.load(Ordering::SeqCst) > 0,
+            "the configured silence budget must drive readiness waits"
+        );
+    }
+
+    #[test]
+    fn cancelling_twice_finishes_a_worker_blocked_on_a_full_queue() {
+        let (reached_257, queue_full) = mpsc::channel();
+        let reader = StreamReader::start(upstream_body(
+            TransportFixture::QueueFilling {
+                reached_257,
+                reads: AtomicUsize::new(0),
+            },
+            Some(Duration::from_secs(10)),
+        ));
+        queue_full
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker must reach the 257th line and block on the full queue");
+
+        reader.cancel();
+        reader.cancel();
+
+        assert!(
+            reader.wait_finished(Duration::from_secs(1)),
+            "dropping the receiver must release a worker blocked on the full queue"
+        );
     }
 }
