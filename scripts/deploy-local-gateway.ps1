@@ -10,7 +10,7 @@ param(
     [switch]$SkipShortcut,
     [switch]$NoOpen,
     [string]$Resume,
-    [ValidateNotNullOrEmpty()][string]$Model = 'DeepSeek-V4.1-Flash-1017'
+    [ValidateNotNullOrEmpty()][string]$Model = 'DeepSeek-V4.1-Flash-1214'
 )
 
 Set-StrictMode -Version 3.0
