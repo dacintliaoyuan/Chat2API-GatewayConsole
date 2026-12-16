@@ -6,6 +6,9 @@
 //! instead of a full-page spinner. The restart confirmation runs on the test
 //! scheduler's clock; the background restart reuses `GatewaySupervisor::restart`.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,7 +29,7 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
-use crate::account::{AuthAdmin, HttpAuthAdmin, LoadOutcome};
+use crate::account::{AuthAdmin, AuthStatus, HttpAuthAdmin, LoadOutcome, VerifyReport};
 use crate::app::components::{
     access_modal::{AccessModal, HttpConnectivityProbe},
     copy_button::CopyButton,
@@ -39,10 +42,12 @@ use crate::app::components::{
 use crate::app::services::Services;
 use crate::app::RequestPreset;
 use crate::config::{RequestResult, TimeRange};
+use crate::gateway::ControlToken;
 use crate::gateway::{GatewayState, StopReason};
 use crate::maintenance::{action_result, read_records, Action, MenuState, RecordsView};
 use crate::overview::{
-    read_fault_history, read_overview, status_line, FaultHistory, Overview, Probe, Tone,
+    read_fault_history, read_overview_with_status, status_line, FaultHistory, Overview, Probe,
+    ProbeFailure, Tone,
 };
 use crate::recent_issues::{
     read_issue_sources, read_login_rounds, HttpLoginRoundsReader, IssueSources, LoginRounds,
@@ -73,9 +78,32 @@ pub struct OverviewSources {
     pub login_rounds: Arc<dyn LoginRoundsReader>,
 }
 
+pub trait MaintenanceRecordsReader: Send + Sync {
+    fn read(
+        &self,
+        base_url: String,
+        token: String,
+    ) -> Pin<Box<dyn Future<Output = RecordsView> + Send>>;
+}
+
+struct HttpMaintenanceRecordsReader;
+
+impl MaintenanceRecordsReader for HttpMaintenanceRecordsReader {
+    fn read(
+        &self,
+        base_url: String,
+        token: String,
+    ) -> Pin<Box<dyn Future<Output = RecordsView> + Send>> {
+        Box::pin(async move {
+            let api = crate::maintenance::HttpRecordsApi::new();
+            read_records(&api, &base_url, &token)
+        })
+    }
+}
+
 struct CapturingProbe {
     inner: Arc<dyn Probe + Send + Sync>,
-    last: Mutex<Option<Result<Value, String>>>,
+    last: Mutex<Option<Result<Value, ProbeFailure>>>,
 }
 
 impl CapturingProbe {
@@ -91,13 +119,17 @@ impl CapturingProbe {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
-            .and_then(|result| result.clone().ok())
+            .and_then(|result| result.as_ref().ok().cloned())
     }
 }
 
 impl Probe for CapturingProbe {
     fn get_json(&self, url: &str) -> Result<Value, String> {
-        let result = self.inner.get_json(url);
+        self.inner.get_json(url)
+    }
+
+    fn get_json_typed(&self, url: &str) -> Result<Value, ProbeFailure> {
+        let result = self.inner.get_json_typed(url);
         *self
             .last
             .lock()
@@ -108,13 +140,126 @@ impl Probe for CapturingProbe {
 
 struct OverviewRead {
     now: i64,
+    snapshot: ReadSnapshot,
     overview: Overview,
     health: Option<Value>,
     usage: UsageView,
-    source: RequestSource,
     scope: RequestSummary,
     issues: IssueSources,
     faults: FaultHistory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReadSnapshot {
+    source: RequestSource,
+    range: Range,
+    service_epoch: u64,
+    status_revision: u64,
+    base_url: String,
+    gateway_status: crate::gateway::GatewayStatus,
+}
+
+impl ReadSnapshot {
+    fn same_instance(&self, services: &Services) -> bool {
+        self.base_url == services.base_url()
+            && self.gateway_status.confirms_running_at(&self.base_url)
+            && *services.gateway.lock().unwrap_or_else(|p| p.into_inner()) == self.gateway_status
+            && self.status_revision == crate::gateway::status_revision(&self.base_url)
+    }
+
+    fn for_maintenance(services: &Services) -> Option<Self> {
+        // A restart advances the revision before it publishes Running. Never
+        // pair that new revision with the previous status or wait on the UI.
+        let _owner = services.supervisor.try_lock().ok()?;
+        Self::current(services).filter(|s| s.gateway_status.confirms_running_at(&s.base_url))
+    }
+
+    fn current(services: &Services) -> Option<Self> {
+        for _ in 0..3 {
+            let base_url = services.base_url();
+            let status_revision = crate::gateway::status_revision(&base_url);
+            let service_epoch = services.refresh_epoch();
+            let gateway_status = services
+                .gateway
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if services.base_url() == base_url
+                && status_revision == crate::gateway::status_revision(&base_url)
+                && service_epoch == services.refresh_epoch()
+                && services
+                    .gateway
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                    == gateway_status
+            {
+                return Some(Self {
+                    source: services.request_source(),
+                    range: Range::from_index(
+                        services.config_snapshot().settings.usage_range.index(),
+                    ),
+                    service_epoch,
+                    status_revision,
+                    base_url,
+                    gateway_status,
+                });
+            }
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+struct MaintenanceStatus {
+    sequence: Arc<AtomicU64>,
+    message: Option<String>,
+}
+
+impl MaintenanceStatus {
+    fn begin(&mut self, action: Action) -> u64 {
+        self.message = Some(format!("{}：正在执行…", action.label()));
+        self.sequence.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    }
+
+    fn finish(&mut self, request: u64, message: String) {
+        if self.sequence.load(Ordering::SeqCst) == request {
+            self.message = Some(message);
+        }
+    }
+}
+
+// 按需登录可能从核验继续到登录或重读状态，每次调用都要确认原实例和操作仍有效。
+struct MaintenanceAuth<'a> {
+    inner: &'a dyn AuthAdmin,
+    current: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl MaintenanceAuth<'_> {
+    fn check(&self) -> Result<(), String> {
+        if (self.current)() {
+            Ok(())
+        } else {
+            Err("本机网关或维护操作已变化".into())
+        }
+    }
+}
+
+impl AuthAdmin for MaintenanceAuth<'_> {
+    fn read_status(&self, base: &str, token: &ControlToken) -> Result<AuthStatus, String> {
+        self.check()?;
+        self.inner.read_status(base, token)
+    }
+
+    fn verify(&self, base: &str, token: &ControlToken) -> Result<VerifyReport, String> {
+        self.check()?;
+        self.inner.verify(base, token)
+    }
+
+    fn start_visible_login(&self, base: &str, token: &ControlToken) -> Result<AuthStatus, String> {
+        self.check()?;
+        self.inner.start_visible_login(base, token)
+    }
 }
 
 enum RestartState {
@@ -136,6 +281,7 @@ pub struct OverviewPage {
     last_refresh: Option<i64>,
     started: bool,
     reading: bool,
+    stale_retries: u8,
     pending: bool,
     loaded_once: bool,
     overview: Option<Overview>,
@@ -164,9 +310,12 @@ pub struct OverviewPage {
     maintenance_open: bool,
     maintenance_confirm: Option<i32>,
     manual_refresh: bool,
-    maintenance_result: Option<String>,
+    maintenance: MaintenanceStatus,
     records_open: bool,
     records: Option<RecordsView>,
+    records_reader: Arc<dyn MaintenanceRecordsReader>,
+    records_request: u64,
+    records_pending: Option<u64>,
 }
 
 impl OverviewPage {
@@ -183,6 +332,20 @@ impl OverviewPage {
         cx: &mut Context<Self>,
         services: Arc<Services>,
         sources: OverviewSources,
+    ) -> Self {
+        Self::new_with_sources_and_records(
+            cx,
+            services,
+            sources,
+            Arc::new(HttpMaintenanceRecordsReader),
+        )
+    }
+
+    pub fn new_with_sources_and_records(
+        cx: &mut Context<Self>,
+        services: Arc<Services>,
+        sources: OverviewSources,
+        records_reader: Arc<dyn MaintenanceRecordsReader>,
     ) -> Self {
         let base = services.base_url();
         let v1 = format!("{base}/v1");
@@ -207,6 +370,7 @@ impl OverviewPage {
             last_refresh: None,
             started: false,
             reading: false,
+            stale_retries: 0,
             pending: false,
             loaded_once: false,
             overview: None,
@@ -235,9 +399,12 @@ impl OverviewPage {
             maintenance_open: false,
             maintenance_confirm: None,
             manual_refresh: false,
-            maintenance_result: None,
+            maintenance: MaintenanceStatus::default(),
             records_open: false,
             records: None,
+            records_reader,
+            records_request: 0,
+            records_pending: None,
         }
     }
 
@@ -270,6 +437,11 @@ impl OverviewPage {
             return;
         }
         self.started = true;
+        let initial_base_url = self.services.base_url();
+        let mut last_publication = Some((
+            initial_base_url.clone(),
+            crate::gateway::status_revision(&initial_base_url),
+        ));
         self.refresh_now(cx);
 
         let services = Arc::clone(&self.services);
@@ -292,9 +464,17 @@ impl OverviewPage {
                 let epoch = services.refresh_epoch();
                 let epoch_changed = last_epoch != Some(epoch);
                 last_epoch = Some(epoch);
+                let base_url = services.base_url();
+                let publication = (base_url.clone(), crate::gateway::status_revision(&base_url));
+                let status_changed = last_publication.as_ref() != Some(&publication);
+                last_publication = Some(publication);
+                let retry_pending = entity.update(cx, |page, _| page.pending && !page.reading);
                 let seconds = services.config_snapshot().settings.auto_refresh.seconds();
-                let due =
-                    was_paused || epoch_changed || (seconds > 0 && ticks >= seconds as u32 * 5);
+                let due = was_paused
+                    || epoch_changed
+                    || status_changed
+                    || retry_pending
+                    || (seconds > 0 && ticks >= seconds as u32 * 5);
                 if due {
                     was_paused = false;
                     ticks = 0;
@@ -318,17 +498,22 @@ impl OverviewPage {
     pub fn refresh_at(&mut self, now: i64, cx: &mut Context<Self>) {
         self.now = now;
         let base = self.services.base_url();
+        if self.reading {
+            self.sync_address_buttons(base, cx);
+            self.pending = true;
+            return;
+        }
+        self.stale_retries = 0;
+        self.begin_read(now, cx);
+    }
+
+    fn sync_address_buttons(&mut self, base: String, cx: &mut Context<Self>) {
         self.copy_base.update(cx, |button, cx| {
             button.set_text(base.clone(), cx);
         });
         self.copy_v1.update(cx, |button, cx| {
             button.set_text(format!("{base}/v1"), cx);
         });
-        if self.reading {
-            self.pending = true;
-            return;
-        }
-        self.begin_read(now, cx);
     }
 
     fn begin_read(&mut self, now: i64, cx: &mut Context<Self>) {
@@ -336,63 +521,95 @@ impl OverviewPage {
         self.pending = false;
         let services = Arc::clone(&self.services);
         let sources = self.sources.clone();
-        let base = services.base_url();
-        let token = services.control_token();
+        let Some(snapshot) = ReadSnapshot::current(&services) else {
+            self.retry_stale_read(cx);
+            return;
+        };
+        let base = snapshot.base_url.clone();
+        self.sync_address_buttons(base.clone(), cx);
         let ledger = services.paths.usage_log.clone();
         let faults_path = services.paths.upstream_faults.clone();
-        let range = Range::from_index(services.config_snapshot().settings.usage_range.index());
+        let range = snapshot.range;
         self.range = range;
-        let source = self.source;
-        let supervision = services
-            .gateway
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .card();
+        let source = snapshot.source;
+        let read_services = Arc::clone(&services);
 
         cx.spawn(async move |this, cx| {
             let read = cx
                 .background_spawn(async move {
+                    if ReadSnapshot::current(&read_services).as_ref() != Some(&snapshot) {
+                        return None;
+                    }
                     let probe = CapturingProbe::new(sources.probe.clone());
-                    let overview = read_overview(&probe, &base, supervision);
+                    let overview =
+                        read_overview_with_status(&probe, &base, &snapshot.gateway_status);
                     let health = probe.last();
+                    if ReadSnapshot::current(&read_services).as_ref() != Some(&snapshot) {
+                        return None;
+                    }
                     let usage = scoped_usage(&ledger, range, now, source);
-                    let login = match &token {
-                        Ok(token) => {
+                    if ReadSnapshot::current(&read_services).as_ref() != Some(&snapshot) {
+                        return None;
+                    }
+                    let token = snapshot
+                        .gateway_status
+                        .confirms_running_at(&base)
+                        .then(|| read_services.control_token());
+                    if ReadSnapshot::current(&read_services).as_ref() != Some(&snapshot) {
+                        return None;
+                    }
+                    let login = match token.as_ref() {
+                        Some(Ok(token)) => {
                             read_login_rounds(&*sources.login_rounds, &base, token.expose())
                         }
-                        Err(reason) => LoginRounds::Unavailable(reason.clone()),
+                        Some(Err(reason)) => LoginRounds::Unavailable(reason.clone()),
+                        None => {
+                            LoginRounds::NotRead("本机网关未确认运行，未读取登录记录".to_string())
+                        }
                     };
                     let service = service_view(&overview);
                     let issues = read_issue_sources(&ledger, now, &login, Some(&service));
                     let faults = read_fault_history(&faults_path);
-                    OverviewRead {
+                    Some(OverviewRead {
                         now,
+                        snapshot,
                         overview,
                         health,
                         usage,
-                        source,
                         scope: read_scoped_requests(&ledger, range, None, 0, "", None, now, source)
                             .summary,
                         issues,
                         faults,
-                    }
+                    })
                 })
                 .await;
-            this.update(cx, |page, cx| page.finish_read(read, cx)).ok();
+            this.update(cx, |page, cx| match read {
+                Some(read) => page.finish_read(read, cx),
+                None => page.cancel_stale_read(cx),
+            })
+            .ok();
         })
         .detach();
     }
 
-    fn finish_read(&mut self, read: OverviewRead, cx: &mut Context<Self>) {
-        if self.source != read.source
-            || self.pending
-                && self.range
-                    != Range::from_index(
-                        self.services.config_snapshot().settings.usage_range.index(),
-                    )
-        {
-            self.pending = false;
+    fn cancel_stale_read(&mut self, cx: &mut Context<Self>) {
+        self.retry_stale_read(cx);
+    }
+
+    fn retry_stale_read(&mut self, cx: &mut Context<Self>) {
+        self.reading = false;
+        if self.stale_retries < 2 {
+            self.stale_retries = self.stale_retries.saturating_add(1);
             self.begin_read(self.now, cx);
+        } else {
+            self.pending = true;
+            cx.notify();
+        }
+    }
+
+    fn finish_read(&mut self, read: OverviewRead, cx: &mut Context<Self>) {
+        if ReadSnapshot::current(&self.services).as_ref() != Some(&read.snapshot) {
+            self.cancel_stale_read(cx);
             return;
         }
         self.last_refresh = Some(read.now);
@@ -435,6 +652,7 @@ impl OverviewPage {
         self.scope = read.scope;
         self.issues = Some(read.issues);
         self.faults = Some(read.faults);
+        self.stale_retries = 0;
         self.loaded_once = true;
         self.reading = false;
         if self.pending {
@@ -639,15 +857,25 @@ impl OverviewPage {
                         }
                     }),
             );
-            if let Some(result) = page.maintenance_result.clone() {
-                body = body.child(div().text_xs().child(result));
+            if let Some(result) = page.maintenance.message.clone() {
+                body = body.child(
+                    div()
+                        .id("overview-maintenance-result")
+                        .test_support()
+                        .aria_label(result.clone())
+                        .text_xs()
+                        .child(result),
+                );
             }
             if page.records_open {
-                let status = page
-                    .records
-                    .as_ref()
-                    .map(|records| records.status.clone())
-                    .unwrap_or_else(|| "正在读取维护记录…".to_string());
+                let status = if page.records_pending.is_some() {
+                    "正在读取维护记录…".to_string()
+                } else {
+                    page.records
+                        .as_ref()
+                        .map(|records| records.status.clone())
+                        .unwrap_or_else(|| "尚未读取维护记录".to_string())
+                };
                 let mut panel = v_flex()
                     .id("overview-maintenance-records-panel")
                     .test_support()
@@ -698,49 +926,70 @@ impl OverviewPage {
 
     fn execute_maintenance(&mut self, action: Action, cx: &mut Context<Self>) {
         self.maintenance_confirm = None;
-        self.maintenance_result = Some(format!("{}：正在执行…", action.label()));
+        let request = self.maintenance.begin(action);
+        let sequence = Arc::clone(&self.maintenance.sequence);
         let services = Arc::clone(&self.services);
         let auth = Arc::clone(&self.sources.auth);
-        let token = services.control_token();
-        let base = services.base_url();
+        let original = if matches!(action, Action::Verify | Action::Login) {
+            let Some(snapshot) = ReadSnapshot::for_maintenance(&services) else {
+                self.maintenance.finish(
+                    request,
+                    action_result(action, Err("本机网关未确认运行，未发送请求".into())).status,
+                );
+                cx.notify();
+                return;
+            };
+            Some(snapshot)
+        } else {
+            None
+        };
         cx.spawn(async move |this, cx| {
+            let target = original.clone();
             let outcome = cx
                 .background_spawn(async move {
                     match action {
-                        Action::Verify => match token {
-                            Ok(token) => auth.verify(&base, &token).map(|report| {
-                                report
-                                    .reason_label()
-                                    .unwrap_or_else(|| "核验完成".to_string())
-                            }),
-                            Err(error) => Err(error),
-                        },
-                        Action::Login => match token {
-                            Ok(token) => {
-                                let status = auth.read_status(&base, &token).ok();
-                                if let Some(current) = status
-                                    .as_ref()
-                                    .filter(|s| s.state == crate::account::AuthState::LoggingIn)
-                                {
-                                    Ok(current.label.clone())
-                                } else {
-                                    let outcome = crate::account::on_demand_login(
-                                        &*auth,
-                                        &base,
-                                        &token,
-                                        status.as_ref(),
-                                    );
-                                    let (message, tone) =
-                                        crate::account::on_demand_message(&outcome);
-                                    if tone == Tone::Bad {
-                                        Err(message)
-                                    } else {
-                                        Ok(message)
-                                    }
-                                }
+                        Action::Verify | Action::Login => {
+                            let Some(snapshot) = target else {
+                                return Err("本机网关未确认运行，未发送请求".to_string());
+                            };
+                            let base = &snapshot.base_url;
+                            let current = || {
+                                sequence.load(Ordering::SeqCst) == request
+                                    && snapshot.same_instance(&services)
+                            };
+                            let guarded = MaintenanceAuth {
+                                inner: &*auth,
+                                current: &current,
+                            };
+                            guarded.check()?;
+                            let token = services.control_token()?;
+                            if action == Action::Verify {
+                                return guarded.verify(base, &token).map(|report| {
+                                    report
+                                        .reason_label()
+                                        .unwrap_or_else(|| "核验完成".to_string())
+                                });
                             }
-                            Err(error) => Err(error),
-                        },
+                            let status = guarded.read_status(base, &token).ok();
+                            if let Some(active) = status
+                                .as_ref()
+                                .filter(|s| s.state == crate::account::AuthState::LoggingIn)
+                            {
+                                return Ok(active.label.clone());
+                            }
+                            let login = crate::account::on_demand_login(
+                                &guarded,
+                                base,
+                                &token,
+                                status.as_ref(),
+                            );
+                            let (message, tone) = crate::account::on_demand_message(&login);
+                            if tone == Tone::Bad {
+                                Err(message)
+                            } else {
+                                Ok(message)
+                            }
+                        }
                         Action::Stop | Action::Restart => Err("请使用在途请求保护操作".into()),
                         Action::Start => {
                             let supervisor = Arc::clone(&services.supervisor);
@@ -755,18 +1004,31 @@ impl OverviewPage {
                             *gateway
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
+                            crate::gateway::bump_status_revision(&status.base_url);
+                            services.bump_refresh();
                             let succeeded = matches!(status.state, GatewayState::Running { .. });
                             if succeeded {
                                 Ok(status.state.value().to_string())
                             } else {
-                                Err(status.state.detail())
+                                Err(status.card().detail)
                             }
                         }
                     }
                 })
                 .await;
             this.update(cx, |page, cx| {
-                page.maintenance_result = Some(action_result(action, outcome).status);
+                let message = if original
+                    .as_ref()
+                    .is_some_and(|s| !s.same_instance(&page.services))
+                {
+                    "本机网关已变化，已忽略上一次操作的结果".to_string()
+                } else {
+                    action_result(action, outcome).status
+                };
+                page.maintenance.finish(request, message);
+                if action == Action::Start {
+                    page.refresh_now(cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -777,33 +1039,82 @@ impl OverviewPage {
 
     fn toggle_records(&mut self, cx: &mut Context<Self>) {
         self.records_open = !self.records_open;
-        if self.records_open && self.records.is_none() {
+        if self.records_open {
             self.read_maintenance_records(cx);
         }
         cx.notify();
     }
 
     fn read_maintenance_records(&mut self, cx: &mut Context<Self>) {
-        let base = self.services.base_url();
-        let records_api = Arc::new(crate::maintenance::HttpRecordsApi::new());
-        let token = self.services.control_token();
-        self.records = Some(crate::maintenance::records());
+        self.records_request = self.records_request.wrapping_add(1);
+        let request = self.records_request;
+        let Some(snapshot) = ReadSnapshot::current(&self.services) else {
+            self.records_pending = None;
+            self.records = Some(records_unconfirmed());
+            cx.notify();
+            return;
+        };
+        if !snapshot
+            .gateway_status
+            .confirms_running_at(&snapshot.base_url)
+        {
+            self.records_pending = None;
+            self.records = Some(records_unconfirmed());
+            cx.notify();
+            return;
+        }
+        self.records_pending = Some(request);
+        self.records = None;
+        let services = Arc::clone(&self.services);
+        let reader = Arc::clone(&self.records_reader);
         cx.spawn(async move |this, cx| {
             let view = cx
                 .background_spawn(async move {
-                    match token {
-                        Ok(token) => read_records(&*records_api, &base, token.expose()),
-                        Err(error) => RecordsView::failure(error),
+                    if !confirms_current_gateway(&services, &snapshot) {
+                        return None;
                     }
+                    let token = match services.control_token() {
+                        Ok(token) => token,
+                        Err(error) => {
+                            if !confirms_current_gateway(&services, &snapshot) {
+                                return None;
+                            }
+                            return Some((snapshot, RecordsView::failure(error)));
+                        }
+                    };
+                    if !confirms_current_gateway(&services, &snapshot) {
+                        return None;
+                    }
+                    let view = reader
+                        .read(snapshot.base_url.clone(), token.expose().to_string())
+                        .await;
+                    Some((snapshot, view))
                 })
                 .await;
             this.update(cx, |page, cx| {
-                page.records = Some(view);
-                cx.notify();
+                page.finish_maintenance_records(request, view, cx);
             })
             .ok();
         })
         .detach();
+        cx.notify();
+    }
+
+    fn finish_maintenance_records(
+        &mut self,
+        request: u64,
+        outcome: Option<(ReadSnapshot, RecordsView)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.records_pending != Some(request) {
+            return;
+        }
+        self.records_pending = None;
+        self.records = Some(match outcome {
+            Some((snapshot, view)) if confirms_current_gateway(&self.services, &snapshot) => view,
+            _ => records_unconfirmed(),
+        });
+        cx.notify();
     }
 
     pub(crate) fn update_model_issues(&mut self, issues: ModelIssues, cx: &mut Context<Self>) {
@@ -811,6 +1122,25 @@ impl OverviewPage {
             self.model_issues = issues;
             cx.notify();
         }
+    }
+}
+
+fn confirms_current_gateway(services: &Services, snapshot: &ReadSnapshot) -> bool {
+    snapshot
+        .gateway_status
+        .confirms_running_at(&snapshot.base_url)
+        && ReadSnapshot::current(services).as_ref() == Some(snapshot)
+}
+
+fn records_unconfirmed() -> RecordsView {
+    RecordsView {
+        status: "本机网关未确认运行，未读取维护记录".to_string(),
+        tone: Tone::Warn,
+        not_applicable: false,
+        empty: false,
+        failed: false,
+        detail: String::new(),
+        rows: Vec::new(),
     }
 }
 
@@ -860,6 +1190,90 @@ fn health_field<'a>(health: Option<&'a Value>, path: &[&str]) -> Option<&'a Valu
         value = value.get(*key)?;
     }
     Some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn status(state: crate::gateway::GatewayState) -> crate::gateway::GatewayStatus {
+        crate::gateway::GatewayStatus {
+            state,
+            port: 7999,
+            base_url: "http://127.0.0.1:7999".to_string(),
+            supervision_log: PathBuf::from("desktop.log"),
+        }
+    }
+
+    #[test]
+    fn old_maintenance_results_keep_newer_pending_success_and_failure() {
+        for newer in [
+            None,
+            Some(Ok("新操作完成".to_string())),
+            Some(Err("新操作失败".to_string())),
+        ] {
+            let mut status = MaintenanceStatus::default();
+            let stale = status.begin(Action::Verify);
+            let latest = status.begin(Action::Login);
+            if let Some(outcome) = newer {
+                status.finish(latest, action_result(Action::Login, outcome).status);
+            }
+            let expected = status.message.clone();
+            status.finish(stale, "旧操作的结果".into());
+            assert_eq!(status.message, expected);
+        }
+    }
+
+    #[test]
+    fn only_substantive_snapshot_changes_invalidate_a_read() {
+        let running = status(crate::gateway::GatewayState::Running {
+            ownership: crate::gateway::Ownership::Managed,
+        });
+        let current = ReadSnapshot {
+            source: RequestSource::All,
+            range: Range::Today,
+            service_epoch: 7,
+            status_revision: 11,
+            base_url: "http://127.0.0.1:7999".to_string(),
+            gateway_status: running,
+        };
+        let same = ReadSnapshot {
+            source: RequestSource::All,
+            range: Range::Today,
+            service_epoch: 7,
+            status_revision: 11,
+            base_url: "http://127.0.0.1:7999".to_string(),
+            gateway_status: status(crate::gateway::GatewayState::Running {
+                ownership: crate::gateway::Ownership::Managed,
+            }),
+        };
+        assert_eq!(current, same);
+
+        let mut changed = current.clone();
+        changed.service_epoch = 8;
+        assert_ne!(changed, current);
+
+        let mut changed = current.clone();
+        changed.status_revision = 12;
+        assert_ne!(changed, current);
+
+        let mut changed = current.clone();
+        changed.source = RequestSource::Daily;
+        assert_ne!(changed, current);
+
+        let mut changed = current.clone();
+        changed.range = Range::Week;
+        assert_ne!(changed, current);
+
+        let mut changed = current.clone();
+        changed.base_url = "http://127.0.0.1:7996".to_string();
+        assert_ne!(changed, current);
+
+        let mut changed = current.clone();
+        changed.gateway_status = status(crate::gateway::GatewayState::Stopped);
+        assert_ne!(changed, current);
+    }
 }
 
 fn pulse_metric(
@@ -1131,15 +1545,16 @@ impl OverviewPage {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let gateway_confirmed = self
+            .services
+            .gateway
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .confirms_running_at(&self.services.base_url());
         let (gateway_value, gateway_detail, gateway_tone) = match &self.overview {
             Some(overview) => (
                 overview.gateway.value.clone(),
-                format!(
-                    "{} · 监督：{}（{}）",
-                    overview.gateway.detail,
-                    overview.supervision.value,
-                    overview.supervision.detail
-                ),
+                overview.gateway.detail.clone(),
                 overview.gateway.tone,
             ),
             None => (String::new(), String::new(), Tone::Neutral),
@@ -1148,17 +1563,19 @@ impl OverviewPage {
         let auth_card = match &self.overview {
             Some(overview) => {
                 let mut value = overview.auth.value.clone();
-                if matches!(credentials, LoadOutcome::Missing) && value == "未知" {
+                if gateway_confirmed
+                    && matches!(credentials, LoadOutcome::Missing)
+                    && value == "未知"
+                {
                     value = "尚未登录".to_string();
                 }
                 (value, overview.auth.detail.clone(), overview.auth.tone)
             }
-            None if matches!(credentials, LoadOutcome::Missing) => (
-                "尚未登录".to_string(),
-                "首次启动已跳过登录；配置 UM 账号后由本机网关自动登录。".to_string(),
+            None => (
+                "未知".to_string(),
+                "尚未读取认证状态".to_string(),
                 Tone::Warn,
             ),
-            None => (String::new(), String::new(), Tone::Neutral),
         };
 
         let (upstream_value, upstream_detail, upstream_tone) = match &self.overview {
@@ -1170,8 +1587,8 @@ impl OverviewPage {
             None => (String::new(), String::new(), Tone::Neutral),
         };
 
-        let show_configure =
-            matches!(credentials, LoadOutcome::Missing) && auth_card.0 == "尚未登录";
+        let show_configure = matches!(credentials, LoadOutcome::Missing)
+            && (self.overview.is_none() || auth_card.0 == "尚未登录");
 
         let refresh_failure = self
             .overview

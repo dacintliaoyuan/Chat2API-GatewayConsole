@@ -90,6 +90,15 @@ impl Upstream {
             GatewayServer::start_with_login(config, Arc::new(Factory(edge)), Arc::new(probe))
                 .unwrap();
         svc.set_port(server.addr().port());
+        {
+            let mut status = svc.gateway.lock().unwrap();
+            status.state = um_desktop::gateway::GatewayState::Running {
+                ownership: um_desktop::gateway::Ownership::Managed,
+            };
+            status.port = server.addr().port();
+            status.base_url = svc.base_url();
+        }
+        um_desktop::gateway::bump_status_revision(&svc.base_url());
         server
     }
 }

@@ -447,7 +447,7 @@ fn account_dialog_first_open_skip_and_both_entries(cx: &mut TestAppContext) {
         assert!(window.try_find("login-dialog").is_none());
         let login = window.find("overview-login-dot");
         assert!(login.visible());
-        assert_eq!(login.label(), Some("尚未登录"));
+        assert_eq!(login.label(), Some("未知"));
         let configure = window.find("overview-configure-account");
         assert!(configure.visible());
         assert_eq!(configure.label(), Some("配置账号"));

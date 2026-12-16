@@ -58,6 +58,8 @@ pub struct RecentIssues {
     pub total: i64,
     /// Read faces that failed or were not available; the status line keeps them.
     pub failures: Vec<String>,
+    /// Sources intentionally not read in this state. They are neither failures nor empty.
+    pub unread: Vec<String>,
     /// Today's failed request count, independent of the other issue classes.
     /// `None` means the ledger could not be read; a legal empty ledger is `Some(0)`
     /// so the overview can hide the failure signal without claiming zero.
@@ -69,6 +71,8 @@ pub struct RecentIssues {
 pub enum LoginRounds {
     /// The gateway answered with the `/admin/um/login-rounds` payload.
     Rounds(Value),
+    /// The current instance was not confirmed, so no management read was attempted.
+    NotRead(String),
     /// The gateway was not ready or the read failed; the reason stays visible.
     Unavailable(String),
 }
@@ -169,6 +173,7 @@ pub fn read_recent_issues(
 pub(crate) struct IssueSources {
     rows: Vec<IssueRow>,
     failures: Vec<String>,
+    unread: Vec<String>,
     failure_count: Option<i64>,
 }
 
@@ -180,12 +185,14 @@ pub(crate) fn read_issue_sources(
 ) -> IssueSources {
     let mut rows = Vec::new();
     let mut failures = Vec::new();
+    let mut unread = Vec::new();
     let failure_count = request_issues(ledger, now_ms, &mut rows, &mut failures);
-    login_issue(login, &mut rows, &mut failures);
+    login_issue(login, &mut rows, &mut failures, &mut unread);
     service_issue(service, &mut rows, &mut failures);
     IssueSources {
         rows,
         failures,
+        unread,
         failure_count,
     }
 }
@@ -210,19 +217,32 @@ impl IssueSources {
         let Self {
             mut rows,
             mut failures,
+            unread,
             failure_count,
         } = self.clone();
         rows.extend_from_slice(&models.rows);
         failures.extend_from_slice(&models.failures);
         let total = rows.iter().map(IssueRow::count_number).sum();
+        let unread_suffix = if unread.is_empty() {
+            String::new()
+        } else {
+            format!(" · 未读取：{}", unread.join("；"))
+        };
         let status = if !failures.is_empty() {
             if total == 0 {
-                format!("近期问题读取不完整：{}", failures.join("；"))
+                format!("近期问题读取不完整：{}{unread_suffix}", failures.join("；"))
             } else {
-                format!("近期问题 {total} 项 · 读取不完整：{}", failures.join("；"))
+                format!(
+                    "近期问题 {total} 项 · 读取不完整：{}{unread_suffix}",
+                    failures.join("；")
+                )
             }
+        } else if rows.is_empty() && !unread.is_empty() {
+            format!("近期问题未完整读取：{}", unread.join("；"))
         } else if rows.is_empty() {
             "近期无问题".to_string()
+        } else if !unread.is_empty() {
+            format!("近期问题 {total} 项{unread_suffix}")
         } else {
             format!("近期问题 {total} 项")
         };
@@ -230,7 +250,9 @@ impl IssueSources {
             || rows.is_empty() && !failures.is_empty()
         {
             Tone::Bad
-        } else if rows.iter().any(|row| row.tone == Tone::Warn) {
+        } else if rows.iter().any(|row| row.tone == Tone::Warn)
+            || rows.is_empty() && !unread.is_empty()
+        {
             Tone::Warn
         } else if rows.is_empty() {
             Tone::Good
@@ -243,6 +265,7 @@ impl IssueSources {
             rows,
             total,
             failures,
+            unread,
             failure_count,
         }
     }
@@ -384,9 +407,18 @@ fn request_issues(
     Some(failed)
 }
 
-fn login_issue(login: &LoginRounds, rows: &mut Vec<IssueRow>, failures: &mut Vec<String>) {
+fn login_issue(
+    login: &LoginRounds,
+    rows: &mut Vec<IssueRow>,
+    failures: &mut Vec<String>,
+    unread: &mut Vec<String>,
+) {
     let payload = match login {
         LoginRounds::Rounds(payload) => payload,
+        LoginRounds::NotRead(_) => {
+            unread.push("登录轮次".to_string());
+            return;
+        }
         LoginRounds::Unavailable(reason) => {
             failures.push("登录轮次读取失败".to_string());
             rows.push(IssueRow::unavailable(

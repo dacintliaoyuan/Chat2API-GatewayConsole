@@ -5,10 +5,13 @@
 //! "running", a missing model count never becomes 0. The supervision card comes
 //! from the process supervisor, not from the old 8001 console.
 
+use std::error::Error as _;
 use std::path::Path;
 use std::time::Duration;
 
 use serde_json::Value;
+
+use crate::gateway::{GatewayState, GatewayStatus};
 
 /// Gates the background overview reader. The Slint auto-refresh timer owns the
 /// cadence and bumps the refresh epoch; the reader never polls on its own, stays
@@ -44,6 +47,31 @@ impl OverviewPoller {
 
 pub trait Probe {
     fn get_json(&self, url: &str) -> Result<Value, String>;
+
+    fn get_json_typed(&self, url: &str) -> Result<Value, ProbeFailure> {
+        self.get_json(url).map_err(|_| ProbeFailure::Unavailable)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeFailure {
+    ConnectionRefused,
+    Timeout,
+    HttpStatus(u16),
+    InvalidResponse,
+    Unavailable,
+}
+
+impl ProbeFailure {
+    fn summary(&self) -> String {
+        match self {
+            Self::ConnectionRefused => "健康接口拒绝连接".to_string(),
+            Self::Timeout => "健康接口读取超时".to_string(),
+            Self::HttpStatus(status) => format!("健康接口返回 HTTP {status}"),
+            Self::InvalidResponse => "健康接口返回无效响应".to_string(),
+            Self::Unavailable => "健康接口不可用".to_string(),
+        }
+    }
 }
 
 pub struct HttpProbe {
@@ -77,6 +105,33 @@ impl Probe for HttpProbe {
             .into_json::<Value>()
             .map_err(|error| format!("{url}: {error}"))
     }
+
+    fn get_json_typed(&self, url: &str) -> Result<Value, ProbeFailure> {
+        let response = self.agent.get(url).call().map_err(|error| match error {
+            ureq::Error::Status(status, _) => ProbeFailure::HttpStatus(status),
+            ureq::Error::Transport(transport) => transport_failure(&transport),
+        })?;
+        response
+            .into_json::<Value>()
+            .map_err(|_| ProbeFailure::InvalidResponse)
+    }
+}
+
+fn transport_failure(transport: &ureq::Transport) -> ProbeFailure {
+    let mut source = transport.source();
+    while let Some(error) = source {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            return match io.kind() {
+                std::io::ErrorKind::ConnectionRefused => ProbeFailure::ConnectionRefused,
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                    ProbeFailure::Timeout
+                }
+                _ => ProbeFailure::Unavailable,
+            };
+        }
+        source = error.source();
+    }
+    ProbeFailure::Unavailable
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +165,14 @@ pub struct Overview {
 pub fn read_overview(probe: &dyn Probe, gateway_base: &str, supervision: Card) -> Overview {
     let gateway_url = format!("{}/health", gateway_base.trim_end_matches('/'));
     let gateway_body = probe.get_json(&gateway_url);
+    read_overview_from_result(gateway_body, gateway_base, supervision)
+}
+
+fn read_overview_from_result(
+    gateway_body: Result<Value, String>,
+    gateway_base: &str,
+    supervision: Card,
+) -> Overview {
     let mut failures = Vec::new();
 
     let gateway = match &gateway_body {
@@ -302,6 +365,98 @@ pub fn read_overview(probe: &dyn Probe, gateway_base: &str, supervision: Card) -
         account_detail,
         account_tone,
         failures,
+    }
+}
+
+pub fn read_overview_with_status(
+    probe: &dyn Probe,
+    gateway_base: &str,
+    status: &GatewayStatus,
+) -> Overview {
+    if !status.confirms_running_at(gateway_base) {
+        return read_overview_without_probe(status, gateway_base);
+    }
+    let gateway_url = format!("{}/health", gateway_base.trim_end_matches('/'));
+    let health = probe.get_json_typed(&gateway_url);
+    let gateway_body = health.clone().map_err(|failure| failure.summary());
+    let supervision = status.card();
+    let mut overview = read_overview_from_result(gateway_body, gateway_base, supervision);
+    if let Some((summary, observed)) = running_health_failure(&health) {
+        let supervision = status.card();
+        let detail = match observed {
+            Some(observed) => format!(
+                "监督器报告网关仍在运行，{}。{summary}。接口读数：{observed}。稍后刷新，持续失败时查看运行日志。",
+                supervision.detail
+            ),
+            None => format!(
+                "监督器报告网关仍在运行，{}。{summary}。稍后刷新，持续失败时查看运行日志。",
+                supervision.detail
+            ),
+        };
+        overview.failures = vec![format!("本机网关{summary}")];
+        overview.gateway = Card {
+            label: "本机网关",
+            value: "健康接口失败".to_string(),
+            detail,
+            tone: Tone::Bad,
+        };
+        overview.supervision = supervision;
+    }
+    overview
+}
+
+fn read_overview_without_probe(status: &GatewayStatus, gateway_base: &str) -> Overview {
+    let supervision = status.card();
+    let mismatched_running = matches!(status.state, GatewayState::Running { .. });
+    let gateway = if mismatched_running {
+        Card {
+            label: "本机网关",
+            value: "未知".to_string(),
+            detail: format!(
+                "监督器报告的运行地址或端口无效或与当前目标 {gateway_base} 不一致，未确认运行"
+            ),
+            tone: Tone::Warn,
+        }
+    } else {
+        supervision.clone()
+    };
+    let unknown = |label: &'static str, detail: &str| Card {
+        label,
+        value: "未知".to_string(),
+        detail: detail.to_string(),
+        tone: Tone::Warn,
+    };
+    let mut failures = if gateway.tone == Tone::Bad {
+        vec![format!("{}。{}", gateway.value, gateway.detail)]
+    } else {
+        Vec::new()
+    };
+    if mismatched_running {
+        failures.push(format!("本机网关未确认运行：{}", gateway.detail));
+    }
+    Overview {
+        gateway: gateway.clone(),
+        supervision,
+        auth: unknown("UM 认证", "本机网关未确认运行，未读取认证状态"),
+        upstream: unknown("上游", "本机网关未确认运行，未读取上游状态"),
+        account_label: "未知".to_string(),
+        account_detail: "本机网关未确认运行，未读取账号状态".to_string(),
+        account_tone: Tone::Warn,
+        failures,
+    }
+}
+
+fn running_health_failure(
+    health: &Result<Value, ProbeFailure>,
+) -> Option<(String, Option<&'static str>)> {
+    match health {
+        Ok(body) => match body.get("status").and_then(Value::as_str) {
+            Some("ok") => None,
+            Some("degraded") => Some(("健康接口返回异常状态".to_string(), Some("degraded"))),
+            Some(_) => Some(("健康接口返回异常状态".to_string(), None)),
+            None => Some(("健康接口未返回有效状态".to_string(), None)),
+        },
+        Err(failure) => Some((failure.summary(), None)),
     }
 }
 

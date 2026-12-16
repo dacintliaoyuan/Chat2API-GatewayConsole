@@ -7,6 +7,13 @@
 
 mod common;
 
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::future::Future;
+use std::net::TcpListener;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,17 +27,28 @@ use gpui_kit::{
 use serde_json::{json, Value};
 
 use um_desktop::account::{AuthAdmin, AuthStatus, Credentials, LoadOutcome, VerifyReport};
-use um_desktop::app::pages::overview::{OverviewPage, OverviewSources};
+use um_desktop::app::pages::overview::{MaintenanceRecordsReader, OverviewPage, OverviewSources};
 use um_desktop::app::pages::Page;
 use um_desktop::app::services::Services;
 use um_desktop::app::{ConsoleApp, RequestPreset};
-use um_desktop::config::{DesktopConfig, RequestResult, TimeRange};
-use um_desktop::gateway::{ControlToken, GatewayState, GatewayStatus, InstancePaths, Ownership};
+use um_desktop::config::{AutoRefresh, DesktopConfig, RequestResult, TimeRange};
+use um_desktop::gateway::{
+    bump_status_revision, ensure_control_token, resolve_gateway_binary, status_revision,
+    BinaryError, ChildProcess, ControlToken, DrainAction, GatewayHttp, GatewayProgram,
+    GatewaySetupFailure, GatewayState, GatewayStatus, GatewaySupervisor, InstancePaths, Ownership,
+    ProcessExit, ProcessLauncher, ThreadSleeper,
+};
+use um_desktop::maintenance::{self, RecordsView};
 use um_desktop::overview::Probe;
 use um_desktop::recent_issues::LoginRoundsReader;
 
 struct FakeProbe {
     health: Result<Value, String>,
+}
+
+struct CountingProbe {
+    health: Result<Value, String>,
+    calls: Arc<AtomicUsize>,
 }
 
 impl Probe for FakeProbe {
@@ -39,7 +57,215 @@ impl Probe for FakeProbe {
     }
 }
 
+struct StateChangingProbe {
+    gateway: Arc<Mutex<GatewayStatus>>,
+    calls: AtomicUsize,
+}
+
+struct SameStateProbe {
+    gateway: Arc<Mutex<GatewayStatus>>,
+    calls: AtomicUsize,
+}
+
+struct RecoveringPublicationProbe {
+    gateway: Arc<Mutex<GatewayStatus>>,
+    flapping_calls: usize,
+    calls: AtomicUsize,
+}
+
+struct PortChangingProbe {
+    services: Arc<Services>,
+    calls: AtomicUsize,
+}
+
+impl Probe for PortChangingProbe {
+    fn get_json(&self, _url: &str) -> Result<Value, String> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.services.set_port(7996);
+            let mut gateway = self
+                .services
+                .gateway
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            gateway.port = 7996;
+            gateway.base_url = self.services.base_url();
+            drop(gateway);
+            bump_status_revision("http://127.0.0.1:7999");
+            Ok(health(
+                json!({"state": "valid"}),
+                json!({"state": "idle"}),
+                json!({"rounds": 0}),
+            ))
+        } else {
+            Err("连接被拒绝".into())
+        }
+    }
+}
+
+struct SequenceProbe {
+    replies: Mutex<VecDeque<Result<Value, String>>>,
+}
+
+impl Probe for SequenceProbe {
+    fn get_json(&self, _url: &str) -> Result<Value, String> {
+        self.replies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
+            .expect("a probe reply")
+    }
+}
+
+impl Probe for StateChangingProbe {
+    fn get_json(&self, _url: &str) -> Result<Value, String> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.gateway
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .state = GatewayState::SetupFailed {
+                reason: r"创建实例目录失败（C:\Users\alice\AppData\Local\Chat2API\instance\profile）：同名文件占用"
+                    .to_string(),
+                kind: GatewaySetupFailure::ProfilePathOccupied,
+            };
+            bump_status_revision("http://127.0.0.1:7999");
+            Err("连接被拒绝".into())
+        } else {
+            Ok(health(
+                json!({"state": "valid"}),
+                json!({"state": "idle"}),
+                json!({"rounds": 0}),
+            ))
+        }
+    }
+}
+
+impl Probe for SameStateProbe {
+    fn get_json(&self, _url: &str) -> Result<Value, String> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            let mut gateway = self
+                .gateway
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *gateway = GatewayStatus {
+                state: GatewayState::Running {
+                    ownership: Ownership::Managed,
+                },
+                port: 7999,
+                base_url: "http://127.0.0.1:7999".to_string(),
+                supervision_log: gateway.supervision_log.clone(),
+            };
+            drop(gateway);
+            bump_status_revision("http://127.0.0.1:7999");
+        }
+        Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))
+    }
+}
+
+impl Probe for RecoveringPublicationProbe {
+    fn get_json(&self, _url: &str) -> Result<Value, String> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call < self.flapping_calls {
+            let mut gateway = self
+                .gateway
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            gateway.state = GatewayState::Running {
+                ownership: Ownership::Managed,
+            };
+            drop(gateway);
+            bump_status_revision("http://127.0.0.1:7999");
+            return Err("连接被拒绝".into());
+        }
+        Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))
+    }
+}
+
+impl Probe for CountingProbe {
+    fn get_json(&self, _url: &str) -> Result<Value, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.health.clone()
+    }
+}
+
 struct FakeAuth;
+
+struct CountingAuth {
+    calls: Arc<AtomicUsize>,
+}
+
+struct RecoverableLauncher {
+    spawned: Arc<AtomicUsize>,
+}
+
+struct RecoverableChild;
+
+struct RecoverableGatewayHttp {
+    spawned: Arc<AtomicUsize>,
+}
+
+impl ProcessLauncher for RecoverableLauncher {
+    fn spawn(
+        &self,
+        _program: &GatewayProgram,
+        _args: &[OsString],
+        _envs: &[(OsString, OsString)],
+        _stderr_log: &Path,
+    ) -> Result<Box<dyn ChildProcess>, String> {
+        self.spawned.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(RecoverableChild))
+    }
+}
+
+impl ChildProcess for RecoverableChild {
+    fn id(&self) -> u32 {
+        1
+    }
+
+    fn try_wait(&mut self) -> Result<Option<ProcessExit>, String> {
+        Ok(None)
+    }
+
+    fn kill(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl GatewayHttp for RecoverableGatewayHttp {
+    fn health(&self, _base_url: &str) -> Result<(), String> {
+        if self.spawned.load(Ordering::SeqCst) > 0 {
+            Ok(())
+        } else {
+            Err("fixture: no listener".to_string())
+        }
+    }
+
+    fn shutdown(&self, _base_url: &str, _token: &ControlToken) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn port_switch_drain(
+        &self,
+        _base_url: &str,
+        _token: &ControlToken,
+        _lease: &str,
+        _action: DrainAction,
+    ) -> Result<usize, String> {
+        Err("fixture: no listener".to_string())
+    }
+
+    fn listener_down(&self, _base_url: &str) -> bool {
+        true
+    }
+}
 
 impl AuthAdmin for FakeAuth {
     fn read_status(&self, _base_url: &str, _token: &ControlToken) -> Result<AuthStatus, String> {
@@ -59,7 +285,87 @@ impl AuthAdmin for FakeAuth {
     }
 }
 
+impl AuthAdmin for CountingAuth {
+    fn read_status(&self, _base_url: &str, _token: &ControlToken) -> Result<AuthStatus, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err("fixture: 未确认运行不得读取认证状态".to_string())
+    }
+
+    fn verify(&self, _base_url: &str, _token: &ControlToken) -> Result<VerifyReport, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err("fixture: 未确认运行不得核验".to_string())
+    }
+
+    fn start_visible_login(
+        &self,
+        _base_url: &str,
+        _token: &ControlToken,
+    ) -> Result<AuthStatus, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err("fixture: 未确认运行不得登录".to_string())
+    }
+}
+
 struct FakeLoginRounds;
+
+struct CountingLoginRounds {
+    calls: Arc<AtomicUsize>,
+}
+
+struct ScriptedRecordsReader {
+    responses: Mutex<VecDeque<async_channel::Receiver<RecordsView>>>,
+    calls: AtomicUsize,
+    requests: Mutex<Vec<(String, String)>>,
+}
+
+impl ScriptedRecordsReader {
+    fn new(responses: Vec<async_channel::Receiver<RecordsView>>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into()),
+            calls: AtomicUsize::new(0),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn requests(&self) -> Vec<(String, String)> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl MaintenanceRecordsReader for ScriptedRecordsReader {
+    fn read(
+        &self,
+        base_url: String,
+        token: String,
+    ) -> Pin<Box<dyn Future<Output = RecordsView> + Send>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((base_url, token));
+        let response = self
+            .responses
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front();
+        Box::pin(async move {
+            match response {
+                Some(receiver) => receiver
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| RecordsView::failure("fixture 读取通道关闭")),
+                None => RecordsView::failure("fixture 未预期读取维护记录"),
+            }
+        })
+    }
+}
 
 impl LoginRoundsReader for FakeLoginRounds {
     fn read_rounds(&self, _base_url: &str, _token: &str) -> Result<Value, String> {
@@ -67,18 +373,52 @@ impl LoginRoundsReader for FakeLoginRounds {
     }
 }
 
+impl LoginRoundsReader for CountingLoginRounds {
+    fn read_rounds(&self, _base_url: &str, _token: &str) -> Result<Value, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({"status": "ok", "rounds": []}))
+    }
+}
+
 fn sources(health: Result<Value, String>) -> OverviewSources {
+    sources_with_probe(Arc::new(FakeProbe { health }))
+}
+
+fn sources_with_probe(probe: Arc<dyn Probe + Send + Sync>) -> OverviewSources {
     OverviewSources {
-        probe: Arc::new(FakeProbe { health }),
+        probe,
         auth: Arc::new(FakeAuth),
         login_rounds: Arc::new(FakeLoginRounds),
     }
 }
 
+fn counted_sources(
+    health: Result<Value, String>,
+) -> (OverviewSources, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let login_calls = Arc::new(AtomicUsize::new(0));
+    (
+        OverviewSources {
+            probe: Arc::new(CountingProbe {
+                health,
+                calls: Arc::clone(&probe_calls),
+            }),
+            auth: Arc::new(FakeAuth),
+            login_rounds: Arc::new(CountingLoginRounds {
+                calls: Arc::clone(&login_calls),
+            }),
+        },
+        probe_calls,
+        login_calls,
+    )
+}
+
 fn services(dir: &TempDir, credentials: LoadOutcome) -> Arc<Services> {
     let paths = InstancePaths::under(dir.path());
     let status = GatewayStatus {
-        state: GatewayState::Stopped,
+        state: GatewayState::Running {
+            ownership: Ownership::Managed,
+        },
         port: 7999,
         base_url: paths.base_url(7999),
         supervision_log: paths.supervision_log.clone(),
@@ -96,6 +436,48 @@ fn services(dir: &TempDir, credentials: LoadOutcome) -> Arc<Services> {
     ))
 }
 
+fn services_with_missing_binary_supervisor(dir: &TempDir) -> Arc<Services> {
+    let paths = InstancePaths::under(dir.path());
+    let app_dir = dir.path().join("app");
+    std::fs::create_dir_all(&app_dir).expect("app directory");
+    let program = resolve_gateway_binary(None, &app_dir);
+    assert!(matches!(&program, Err(BinaryError::NotFound { .. })));
+    let status = GatewayStatus {
+        state: GatewayState::SetupFailed {
+            reason: "网关资料目录被同名文件占用".to_string(),
+            kind: GatewaySetupFailure::ProfilePathOccupied,
+        },
+        port: 7996,
+        base_url: paths.base_url(7996),
+        supervision_log: paths.supervision_log.clone(),
+    };
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let mut supervisor = GatewaySupervisor::new(
+        7996,
+        paths.clone(),
+        program,
+        Arc::new(RecoverableGatewayHttp {
+            spawned: Arc::clone(&spawned),
+        }),
+        Box::new(RecoverableLauncher { spawned }),
+        Box::new(ThreadSleeper),
+    );
+    let resolver_dir = app_dir.clone();
+    supervisor.set_program_resolver(move || resolve_gateway_binary(None, &resolver_dir));
+    Arc::new(Services::new(
+        paths,
+        None,
+        DesktopConfig {
+            intro_dismissed: true,
+            model_api_port: 7996,
+            ..Default::default()
+        },
+        LoadOutcome::Missing,
+        Arc::new(Mutex::new(status)),
+        Arc::new(Mutex::new(Some(supervisor))),
+    ))
+}
+
 fn open_page(
     cx: &mut TestAppContext,
     services: Arc<Services>,
@@ -110,18 +492,58 @@ fn open_page_at_height(
     sources: OverviewSources,
     height: f32,
 ) -> (VisualTestContext, Entity<OverviewPage>) {
-    let mut page = None;
-    let build = |window: &mut Window, cx: &mut Context<Root>| {
-        let entity = cx.new(|cx| OverviewPage::new_with_sources(cx, services.clone(), sources));
-        page = Some(entity.clone());
+    open_page_with(
+        cx,
+        services,
+        move |cx, services, sources| OverviewPage::new_with_sources(cx, services, sources),
+        sources,
+        height,
+    )
+}
+
+fn open_page_with_records(
+    cx: &mut TestAppContext,
+    services: Arc<Services>,
+    sources: OverviewSources,
+    records_reader: Arc<dyn MaintenanceRecordsReader>,
+) -> (VisualTestContext, Entity<OverviewPage>) {
+    open_page_with(
+        cx,
+        services,
+        move |cx, services, sources| {
+            OverviewPage::new_with_sources_and_records(cx, services, sources, records_reader)
+        },
+        sources,
+        1600.,
+    )
+}
+
+fn open_page_with(
+    cx: &mut TestAppContext,
+    services: Arc<Services>,
+    build_page: impl FnOnce(&mut Context<OverviewPage>, Arc<Services>, OverviewSources) -> OverviewPage,
+    sources: OverviewSources,
+    height: f32,
+) -> (VisualTestContext, Entity<OverviewPage>) {
+    let page = Arc::new(Mutex::new(None));
+    let page_slot = Arc::clone(&page);
+    let mut build_page = Some(build_page);
+    let build = move |window: &mut Window, cx: &mut Context<Root>| {
+        let build_page = build_page.take().expect("page builder runs once");
+        let entity = cx.new(|cx| build_page(cx, services.clone(), sources));
+        *page_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(entity.clone());
         Root::new(entity, window, cx)
     };
     let window = cx.open_window(size(px(1060.), px(height)), build);
     let handle: AnyWindowHandle = window.into();
-    (
-        VisualTestContext::from_window(handle, cx),
-        page.expect("the window ran its page builder"),
-    )
+    let page = page
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .expect("the window ran its page builder");
+    (VisualTestContext::from_window(handle, cx), page)
 }
 
 fn open_console(
@@ -199,6 +621,50 @@ fn health(authentication: Value, recovery: Value, watch: Value) -> Value {
     })
 }
 
+fn records_success_view() -> RecordsView {
+    maintenance::records_from(&json!({
+        "scope": "最近 1 条维护操作记录",
+        "rows": [{
+            "key": "record-1",
+            "at": 1_765_000_000_000i64,
+            "action": "account.um_verify",
+            "state": "succeeded",
+            "result": "核验通过",
+            "steps": []
+        }]
+    }))
+}
+
+fn records_empty_view() -> RecordsView {
+    maintenance::records_from(&json!({"rows": []}))
+}
+
+fn records_channel(view: RecordsView) -> async_channel::Receiver<RecordsView> {
+    let (sender, receiver) = async_channel::bounded(1);
+    sender.try_send(view).expect("queue records response");
+    receiver
+}
+
+fn open_records_panel(window: &mut VisualTestContext) {
+    click(window, "overview-maintenance-toggle-button");
+    render(window);
+    click(window, "overview-maintenance-records-button");
+    window.cx.run_until_parked();
+    render(window);
+}
+
+fn reopen_records_panel(window: &mut VisualTestContext) {
+    click(window, "overview-maintenance-records-button");
+    render(window);
+    click(window, "overview-maintenance-records-button");
+    window.cx.run_until_parked();
+    render(window);
+}
+
+fn records_status(window: &mut VisualTestContext) -> String {
+    label(window, "overview-maintenance-records-panel").unwrap_or_default()
+}
+
 fn ledger_row(at: &str, status: &str, model: &str, request_id: &str) -> Value {
     json!({
         "time": at,
@@ -239,6 +705,13 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-cards");
     let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
     let success = health(
         json!({"state": "valid", "label": "someone@um.edu.mo"}),
         json!({"state": "idle"}),
@@ -274,7 +747,7 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
     render(&mut window);
     assert_eq!(
         label(&mut window, "overview-status-gateway-value").as_deref(),
-        Some("不可用")
+        Some("健康接口失败")
     );
     assert_eq!(
         label(&mut window, "overview-status-auth-value").as_deref(),
@@ -287,7 +760,7 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
     assert!(
         label(&mut window, "overview-status-gateway-detail")
             .unwrap_or_default()
-            .contains("连接被拒绝"),
+            .contains("健康接口不可用"),
         "网关失败原因必须留在卡片上"
     );
     assert!(visible(&mut window, "overview-restart-gateway"));
@@ -341,6 +814,694 @@ fn toolbar_uses_space_available_to_the_page_without_subtracting_an_absent_sideba
             }
         });
     }
+}
+
+#[gpui_kit::test]
+fn non_running_gateway_never_reads_an_unconfirmed_listener(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-non-running-no-network");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::PortInUse {
+        port: 7999,
+        reason: "fixture occupied".to_string(),
+    };
+    let health = health(
+        json!({"state": "valid"}),
+        json!({"state": "ok", "upstream_status": 200}),
+        json!({"rounds": 9}),
+    );
+    let (sources, probe_calls, login_calls) = counted_sources(Ok(health));
+    let (mut window, page) = open_page(cx, services, sources);
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("端口被占用")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("未知")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-upstream-value").as_deref(),
+        Some("未知")
+    );
+    assert_eq!(
+        label(&mut window, "overview-pulse-inflight").as_deref(),
+        Some("未知")
+    );
+    let auth_detail = label(&mut window, "overview-status-auth-detail").unwrap_or_default();
+    assert!(auth_detail.contains("未读取认证状态"), "{auth_detail}");
+    let issues = label(&mut window, "overview-issues-status").unwrap_or_default();
+    assert!(issues.contains("未读取：登录轮次"), "{issues}");
+    assert!(!issues.contains("登录轮次读取失败"), "{issues}");
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 0);
+}
+
+#[gpui_kit::test]
+fn port_zero_running_status_never_reads_health_or_login(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-port-zero-no-network");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    services.set_port(0);
+    {
+        let mut gateway = services
+            .gateway
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gateway.port = 0;
+        gateway.base_url = services.base_url();
+    }
+    let (sources, probe_calls, login_calls) = counted_sources(Ok(health(
+        json!({"state": "valid"}),
+        json!({"state": "ok", "upstream_status": 200}),
+        json!({"rounds": 9}),
+    )));
+    let (mut window, page) = open_page(cx, services, sources);
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("未知")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-upstream-value").as_deref(),
+        Some("未知")
+    );
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 0);
+}
+
+#[gpui_kit::test]
+fn stopped_gateway_keeps_health_and_management_reads_unknown(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-stopped-no-network");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Stopped;
+    let (sources, probe_calls, login_calls) = counted_sources(Ok(health(
+        json!({"state": "valid"}),
+        json!({"state": "ok", "upstream_status": 200}),
+        json!({"rounds": 2}),
+    )));
+    let (mut window, page) = open_page(cx, services, sources);
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("已停止")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("未知")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-upstream-value").as_deref(),
+        Some("未知")
+    );
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 0);
+}
+
+#[gpui_kit::test]
+fn mismatched_running_status_never_shows_running_for_the_current_address(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    for (name, status_port, status_base, services_port) in [
+        ("port", 7998u16, None::<&str>, 7999u16),
+        ("address", 7999u16, Some("http://192.0.2.1:7999"), 7999u16),
+    ] {
+        let dir = TempDir::new(&format!("overview-mismatch-{name}"));
+        let services = services(&dir, LoadOutcome::Missing);
+        services.paths.ensure_dirs().expect("instance directories");
+        ensure_control_token(&services.paths.control_token).expect("control token");
+        services.set_port(services_port);
+        {
+            let mut gateway = services
+                .gateway
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            gateway.port = status_port;
+            gateway.base_url = status_base
+                .map(str::to_string)
+                .unwrap_or_else(|| services.paths.base_url(status_port));
+        }
+        let (sources, probe_calls, login_calls) = counted_sources(Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "ok", "upstream_status": 200}),
+            json!({"rounds": 2}),
+        )));
+        let (mut window, page) = open_page(cx, services, sources);
+        read(cx, &page);
+        render(&mut window);
+
+        assert_eq!(
+            label(&mut window, "overview-status-gateway-value").as_deref(),
+            Some("未知"),
+            "{name}"
+        );
+        assert_ne!(
+            label(&mut window, "overview-status-gateway-value").as_deref(),
+            Some("运行中"),
+            "{name}"
+        );
+        let detail = label(&mut window, "overview-status-gateway-detail").unwrap_or_default();
+        assert!(detail.contains("不一致"), "{name}: {detail}");
+        assert_eq!(
+            label(&mut window, "overview-status-auth-value").as_deref(),
+            Some("未知"),
+            "{name}"
+        );
+        assert_eq!(
+            label(&mut window, "overview-status-upstream-value").as_deref(),
+            Some("未知"),
+            "{name}"
+        );
+        assert_eq!(
+            label(&mut window, "overview-address-base").as_deref(),
+            Some("http://127.0.0.1:7999"),
+            "{name}"
+        );
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0, "{name}");
+        assert_eq!(login_calls.load(Ordering::SeqCst), 0, "{name}");
+    }
+}
+
+#[gpui_kit::test]
+fn non_running_to_running_only_reads_after_the_new_publication(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-non-running-to-running");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::PortInUse {
+        port: 7999,
+        reason: "fixture occupied".to_string(),
+    };
+    let health = health(
+        json!({"state": "valid"}),
+        json!({"state": "ok", "upstream_status": 200}),
+        json!({"rounds": 2}),
+    );
+    let (sources, probe_calls, login_calls) = counted_sources(Ok(health));
+    let (mut window, page) = open_page(cx, services.clone(), sources);
+    read(cx, &page);
+    render(&mut window);
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 0);
+
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    bump_status_revision("http://127.0.0.1:7999");
+    services.bump_refresh();
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("已登录")
+    );
+}
+
+#[gpui_kit::test]
+fn same_state_running_republication_discards_the_old_probe(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-same-state-republication");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    let probe = Arc::new(SameStateProbe {
+        gateway: Arc::clone(&services.gateway),
+        calls: AtomicUsize::new(0),
+    });
+    let (mut window, page) = open_page(cx, services, sources_with_probe(probe.clone()));
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("运行中")
+    );
+}
+
+#[gpui_kit::test]
+fn unstable_publication_recovers_after_the_bounded_retries(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-publication-recovers");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    let probe = Arc::new(RecoveringPublicationProbe {
+        gateway: Arc::clone(&services.gateway),
+        flapping_calls: 4,
+        calls: AtomicUsize::new(0),
+    });
+    let (mut window, page) = open_page(cx, services.clone(), sources_with_probe(probe.clone()));
+    page.update(cx, |page, cx| page.start(cx));
+    window.cx.run_until_parked();
+    window
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(200));
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("运行中")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("已登录")
+    );
+}
+
+#[gpui_kit::test]
+fn auto_refresh_off_still_observes_status_publication_revision(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-status-revision-auto-off");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Stopped;
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    let mut config = services.config_snapshot();
+    config.settings.auto_refresh = AutoRefresh::Off;
+    services.store_config(&config);
+    let (sources, probe_calls, _) = counted_sources(Ok(health(
+        json!({"state": "valid"}),
+        json!({"state": "idle"}),
+        json!({"rounds": 0}),
+    )));
+    let (window, page) = open_page(cx, services.clone(), sources);
+    page.update(cx, |page, cx| page.start(cx));
+    window.cx.run_until_parked();
+    window
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(200));
+    window.cx.run_until_parked();
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    window
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(200));
+    window.cx.run_until_parked();
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+
+    bump_status_revision("http://127.0.0.1:7999");
+    window
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(200));
+    window.cx.run_until_parked();
+
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+}
+
+#[gpui_kit::test]
+fn start_action_publishes_safe_failure_and_refreshes_with_auto_refresh_off(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-start-publishes-failure");
+    let services = services_with_missing_binary_supervisor(&dir);
+    let mut config = services.config_snapshot();
+    config.settings.auto_refresh = AutoRefresh::Off;
+    services.store_config(&config);
+    let (sources, probe_calls, login_calls) = counted_sources(Ok(health(
+        json!({"state": "valid"}),
+        json!({"state": "idle"}),
+        json!({"rounds": 0}),
+    )));
+    let (mut window, page) = open_page(cx, services.clone(), sources);
+    read(cx, &page);
+    render(&mut window);
+    let epoch_before = services.refresh_epoch();
+    let revision_before = status_revision("http://127.0.0.1:7996");
+
+    click(&mut window, "overview-maintenance-toggle-button");
+    render(&mut window);
+    click(&mut window, "overview-maintenance-action-2-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert!(services.refresh_epoch() > epoch_before);
+    assert!(status_revision("http://127.0.0.1:7996") > revision_before);
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("缺少网关程序")
+    );
+    let result = label(&mut window, "overview-maintenance-result").unwrap_or_default();
+    assert!(result.contains("未找到网关程序"), "{result}");
+    assert!(!result.contains("alice"), "{result}");
+    assert!(!result.contains(r"C:\"), "{result}");
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 0);
+
+    let binary = dir.path().join("app").join("um-gateway.exe");
+    std::fs::write(&binary, b"fixture gateway").expect("install fixture binary");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+            .expect("executable fixture");
+    }
+    click(&mut window, "overview-maintenance-action-2-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("运行中")
+    );
+    let result = label(&mut window, "overview-maintenance-result").unwrap_or_default();
+    assert_eq!(result, "启动已完成：运行中");
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 1);
+}
+
+#[gpui_kit::test]
+fn confirmed_profile_path_failure_outranks_the_derived_health_error(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-profile-path-failure");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::SetupFailed {
+        reason: r"创建实例目录失败（C:\Users\alice\AppData\Local\Chat2API\instance\profile）：同名文件占用"
+            .to_string(),
+        kind: GatewaySetupFailure::ProfilePathOccupied,
+    };
+    let (mut window, page) = open_page(cx, services, sources(Err("连接被拒绝".into())));
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("资料目录不可用")
+    );
+    let detail = label(&mut window, "overview-status-gateway-detail").unwrap_or_default();
+    assert!(detail.contains("同名文件占用"), "{detail}");
+    assert!(detail.contains("改名"), "{detail}");
+    assert!(!detail.contains("alice"), "{detail}");
+    assert!(!detail.contains(r"C:\"), "{detail}");
+    assert!(!detail.contains("连接被拒绝"), "{detail}");
+
+    // Only the on-screen diagnosis remains. A failure must neither expose
+    // the private path nor bring back the removed diagnostic copy action.
+    window.update(|w, _| assert!(w.try_find("copy-service-diagnostic-button").is_none()));
+    let title = label(&mut window, "overview-status-gateway-value").expect("gateway diagnosis");
+    let diagnostic = format!("{title} {detail}");
+    assert!(diagnostic.contains("资料目录不可用"), "{diagnostic}");
+    assert!(!diagnostic.contains("alice"), "{diagnostic}");
+    assert!(!diagnostic.contains(r"C:\"), "{diagnostic}");
+}
+
+#[gpui_kit::test]
+fn confirmed_control_path_directory_outranks_the_derived_health_error(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-control-path-failure");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::SetupFailed {
+        reason: r"读取控制令牌失败（C:\Users\alice\AppData\Local\Chat2API\instance\admin-control-token）：拒绝访问"
+            .to_string(),
+        kind: GatewaySetupFailure::ControlPathOccupied,
+    };
+    let (mut window, page) = open_page(cx, services, sources(Err("连接被拒绝".into())));
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("控制文件路径不可用")
+    );
+    let detail = label(&mut window, "overview-status-gateway-detail").unwrap_or_default();
+    assert!(detail.contains("目录占用"), "{detail}");
+    assert!(detail.contains("改名"), "{detail}");
+    assert!(!detail.contains("alice"), "{detail}");
+    assert!(!detail.contains(r"C:\"), "{detail}");
+    assert!(!detail.contains("连接被拒绝"), "{detail}");
+}
+
+#[gpui_kit::test]
+fn missing_gateway_binary_has_a_distinct_install_action(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-missing-gateway");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::SetupFailed {
+        reason: r"未找到网关二进制；已尝试：C:\Users\alice\AppData\Local\Chat2API\um-gateway.exe"
+            .to_string(),
+        kind: GatewaySetupFailure::MissingBinary,
+    };
+    let (mut window, page) = open_page(cx, services, sources(Err("连接被拒绝".into())));
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("缺少网关程序")
+    );
+    let detail = label(&mut window, "overview-status-gateway-detail").unwrap_or_default();
+    assert!(detail.contains("安装目录"), "{detail}");
+    assert!(detail.contains("重新安装"), "{detail}");
+    assert!(!detail.contains("alice"), "{detail}");
+    assert!(!detail.contains(r"C:\"), "{detail}");
+    assert!(!detail.contains("连接被拒绝"), "{detail}");
+}
+
+#[gpui_kit::test]
+fn running_gateway_with_a_failed_health_probe_is_not_reported_as_stopped(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-running-health-failure");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    let (mut window, page) = open_page(cx, services, sources(Err("连接被拒绝".into())));
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("健康接口失败")
+    );
+    let detail = label(&mut window, "overview-status-gateway-detail").unwrap_or_default();
+    assert!(detail.contains("监督器"), "{detail}");
+    assert!(detail.contains("仍在运行"), "{detail}");
+    assert!(detail.contains("稍后刷新"), "{detail}");
+    assert!(!detail.contains("端口被占用"), "{detail}");
+    assert!(!detail.contains("缺少网关"), "{detail}");
+}
+
+#[gpui_kit::test]
+fn running_gateway_with_an_unhealthy_health_body_keeps_the_supervision_detail(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-running-unhealthy-body");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    let mut unhealthy = health(
+        json!({"state": "valid"}),
+        json!({"state": "idle"}),
+        json!({"rounds": 0}),
+    );
+    unhealthy["status"] = json!("degraded");
+    let (mut window, page) = open_page(cx, services, sources(Ok(unhealthy)));
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("健康接口失败")
+    );
+    let detail = label(&mut window, "overview-status-gateway-detail").unwrap_or_default();
+    assert!(detail.contains("监督器"), "{detail}");
+    assert!(detail.contains("接口读数"), "{detail}");
+    assert!(detail.contains("degraded"), "{detail}");
+    assert!(detail.contains("稍后刷新"), "{detail}");
+}
+
+#[gpui_kit::test]
+fn a_late_probe_cannot_overwrite_a_confirmed_startup_failure(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-late-startup-failure");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    let probe = Arc::new(StateChangingProbe {
+        gateway: Arc::clone(&services.gateway),
+        calls: AtomicUsize::new(0),
+    });
+    let login_calls = Arc::new(AtomicUsize::new(0));
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        OverviewSources {
+            probe: probe.clone(),
+            auth: Arc::new(FakeAuth),
+            login_rounds: Arc::new(CountingLoginRounds {
+                calls: Arc::clone(&login_calls),
+            }),
+        },
+    );
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("资料目录不可用")
+    );
+    let detail = label(&mut window, "overview-status-gateway-detail").unwrap_or_default();
+    assert!(detail.contains("改名"), "{detail}");
+    assert!(!detail.contains("连接被拒绝"), "{detail}");
+    assert!(!detail.contains("alice"), "{detail}");
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 0);
+}
+
+#[gpui_kit::test]
+fn a_late_probe_from_the_old_address_is_not_counted_for_the_new_address(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-late-old-address");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    let probe = Arc::new(PortChangingProbe {
+        services: Arc::clone(&services),
+        calls: AtomicUsize::new(0),
+    });
+    let (mut window, page) = open_page(cx, services, sources_with_probe(probe));
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-address-base").as_deref(),
+        Some("http://127.0.0.1:7996")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("健康接口失败")
+    );
+}
+
+#[gpui_kit::test]
+fn recovery_clears_the_previous_startup_failure(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-startup-recovered");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::SetupFailed {
+        reason: "网关资料目录被同名文件占用".to_string(),
+        kind: GatewaySetupFailure::ProfilePathOccupied,
+    };
+    let probe = Arc::new(SequenceProbe {
+        replies: Mutex::new(VecDeque::from([Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))])),
+    });
+    let (mut window, page) = open_page(cx, services.clone(), sources_with_probe(probe));
+    read(cx, &page);
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("资料目录不可用")
+    );
+
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("运行中")
+    );
+    assert!(window.update(|window, _| window.try_find("overview-status-gateway-detail").is_none()));
 }
 
 #[gpui_kit::test]
@@ -521,6 +1682,8 @@ fn the_maintenance_menu_confirms_destructive_actions_and_opens_records(cx: &mut 
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-maintenance");
     let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
     services
         .gateway
         .lock()
@@ -533,7 +1696,14 @@ fn the_maintenance_menu_confirms_destructive_actions_and_opens_records(cx: &mut 
         json!({"state": "idle"}),
         json!({"rounds": 0}),
     );
-    let (mut window, page) = open_page(cx, services, sources(Ok(health)));
+    let reader = Arc::new(ScriptedRecordsReader::new(vec![records_channel(
+        maintenance::records_from(&json!({
+            "status": "unavailable",
+            "reason": "fixture 本机实例没有维护记录来源"
+        })),
+    )]));
+    let (mut window, page) =
+        open_page_with_records(cx, services, sources(Ok(health)), reader.clone());
     read(cx, &page);
     render(&mut window);
 
@@ -562,6 +1732,688 @@ fn the_maintenance_menu_confirms_destructive_actions_and_opens_records(cx: &mut 
             .is_some()),
         "维护记录面板必须能打开"
     );
+    assert_eq!(reader.calls(), 1);
+    assert_eq!(
+        records_status(&mut window),
+        maintenance::RECORDS_NOT_APPLICABLE
+    );
+}
+
+#[gpui_kit::test]
+fn maintenance_records_never_contact_an_unconfirmed_gateway(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("fixture listener");
+    let port = listener.local_addr().expect("fixture address").port();
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+
+    let dir = TempDir::new("overview-maintenance-records-unconfirmed");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    services.set_port(port);
+    {
+        let mut status = services.gateway.lock().unwrap();
+        status.state = GatewayState::Stopped;
+        status.port = port;
+        status.base_url = services.paths.base_url(port);
+    }
+    assert_eq!(services.base_url(), services.paths.base_url(port));
+    let (mut window, page) = open_page(
+        cx,
+        services,
+        sources(Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+
+    click(&mut window, "overview-maintenance-toggle-button");
+    render(&mut window);
+    click(&mut window, "overview-maintenance-records-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    let status = label(&mut window, "overview-maintenance-records-panel").unwrap_or_default();
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "未确认运行的本机网关不得收到维护记录请求"
+    );
+    assert!(status.contains("未确认运行"), "{status}");
+    assert!(!status.contains("读取失败"), "{status}");
+    assert!(!status.contains("没有维护操作记录"), "{status}");
+}
+
+#[gpui_kit::test]
+fn maintenance_records_require_confirmed_running_at_exact_address_and_port(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let cases: Vec<(&str, GatewayState, u16, Option<&str>, u16)> = vec![
+        ("stopped", GatewayState::Stopped, 7999, None, 7999),
+        (
+            "port-in-use",
+            GatewayState::PortInUse {
+                port: 7999,
+                reason: "fixture occupied".to_string(),
+            },
+            7999,
+            None,
+            7999,
+        ),
+        (
+            "status-port-mismatch",
+            GatewayState::Running {
+                ownership: Ownership::Managed,
+            },
+            7998,
+            None,
+            7999,
+        ),
+        (
+            "status-address-mismatch",
+            GatewayState::Running {
+                ownership: Ownership::Managed,
+            },
+            7999,
+            Some("http://192.0.2.1:7999"),
+            7999,
+        ),
+        (
+            "services-port-mismatch",
+            GatewayState::Running {
+                ownership: Ownership::Managed,
+            },
+            7999,
+            None,
+            7998,
+        ),
+        (
+            "port-zero",
+            GatewayState::Running {
+                ownership: Ownership::Managed,
+            },
+            0,
+            None,
+            7999,
+        ),
+    ];
+    for (name, state, status_port, status_base, services_port) in cases {
+        let dir = TempDir::new(&format!("overview-records-unconfirmed-{name}"));
+        let services = services(&dir, LoadOutcome::Missing);
+        services.paths.ensure_dirs().expect("instance directories");
+        ensure_control_token(&services.paths.control_token).expect("control token");
+        services.set_port(services_port);
+        {
+            let mut gateway = services
+                .gateway
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            gateway.state = state;
+            gateway.port = status_port;
+            gateway.base_url = status_base
+                .map(str::to_string)
+                .unwrap_or_else(|| services.paths.base_url(status_port));
+        }
+        let reader = Arc::new(ScriptedRecordsReader::new(Vec::new()));
+        let (mut window, page) = open_page_with_records(
+            cx,
+            services,
+            sources(Ok(health(
+                json!({"state": "valid"}),
+                json!({"state": "idle"}),
+                json!({"rounds": 0}),
+            ))),
+            reader.clone(),
+        );
+        read(cx, &page);
+        render(&mut window);
+        open_records_panel(&mut window);
+
+        let status = records_status(&mut window);
+        assert_eq!(reader.calls(), 0, "{name}");
+        assert!(status.contains("未确认运行"), "{name}: {status}");
+        assert!(!status.contains("读取失败"), "{name}: {status}");
+        assert!(!status.contains("没有维护操作记录"), "{name}: {status}");
+        assert!(!status.contains("不适用"), "{name}: {status}");
+    }
+}
+
+#[gpui_kit::test]
+fn maintenance_records_distinguish_empty_failure_and_success(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-records-results");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    let (empty_tx, empty_rx) = async_channel::bounded(1);
+    let (failure_tx, failure_rx) = async_channel::bounded(1);
+    let (success_tx, success_rx) = async_channel::bounded(1);
+    let reader = Arc::new(ScriptedRecordsReader::new(vec![
+        empty_rx, failure_rx, success_rx,
+    ]));
+    let (mut window, page) = open_page_with_records(
+        cx,
+        services.clone(),
+        sources(Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))),
+        reader.clone(),
+    );
+    read(cx, &page);
+    render(&mut window);
+
+    open_records_panel(&mut window);
+    assert_eq!(reader.calls(), 1);
+    assert_eq!(records_status(&mut window), "正在读取维护记录…");
+    let requests = reader.requests();
+    assert_eq!(requests[0].0, "http://127.0.0.1:7999");
+    let expected_token = services.control_token().expect("control token");
+    assert_eq!(requests[0].1, expected_token.expose());
+
+    empty_tx
+        .try_send(records_empty_view())
+        .expect("empty records");
+    window.cx.run_until_parked();
+    render(&mut window);
+    let empty_status = records_status(&mut window);
+    assert_eq!(empty_status, "读取范围内没有维护操作记录。");
+    assert!(!empty_status.contains("读取失败"));
+    assert!(!empty_status.contains("未确认运行"));
+
+    reopen_records_panel(&mut window);
+    assert_eq!(reader.calls(), 2);
+    assert_eq!(records_status(&mut window), "正在读取维护记录…");
+    failure_tx
+        .try_send(RecordsView::failure("fixture 连接被拒绝"))
+        .expect("failure records");
+    window.cx.run_until_parked();
+    render(&mut window);
+    let failure_status = records_status(&mut window);
+    assert_eq!(failure_status, "维护记录读取失败：fixture 连接被拒绝");
+    assert!(!failure_status.contains("没有维护操作记录"));
+    assert!(!failure_status.contains("未确认运行"));
+
+    reopen_records_panel(&mut window);
+    assert_eq!(reader.calls(), 3);
+    assert_eq!(records_status(&mut window), "正在读取维护记录…");
+    success_tx
+        .try_send(records_success_view())
+        .expect("success records");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(records_status(&mut window), "最近 1 条维护操作记录");
+    assert_eq!(
+        window.update(|window, _| window
+            .find("overview-maintenance-record-0")
+            .label()
+            .map(str::to_string)),
+        Some("核验登录".to_string())
+    );
+}
+
+#[gpui_kit::test]
+fn maintenance_records_stale_completion_keeps_newer_busy_success_and_failure(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-records-reread-race");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    let mut senders = Vec::new();
+    let mut receivers = Vec::new();
+    for _ in 0..6 {
+        let (sender, receiver) = async_channel::bounded(1);
+        senders.push(sender);
+        receivers.push(receiver);
+    }
+    let reader = Arc::new(ScriptedRecordsReader::new(receivers));
+    let (mut window, page) = open_page_with_records(
+        cx,
+        services,
+        sources(Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))),
+        reader.clone(),
+    );
+    read(cx, &page);
+    render(&mut window);
+
+    open_records_panel(&mut window);
+    assert_eq!(reader.calls(), 1);
+    reopen_records_panel(&mut window);
+    assert_eq!(reader.calls(), 2);
+    assert_eq!(records_status(&mut window), "正在读取维护记录…");
+    senders[0]
+        .try_send(records_success_view())
+        .expect("old success");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        records_status(&mut window),
+        "正在读取维护记录…",
+        "旧任务完成不得清掉新任务的忙态"
+    );
+    senders[1]
+        .try_send(records_success_view())
+        .expect("new success");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(records_status(&mut window), "最近 1 条维护操作记录");
+
+    reopen_records_panel(&mut window);
+    reopen_records_panel(&mut window);
+    assert_eq!(reader.calls(), 4);
+    senders[3]
+        .try_send(records_success_view())
+        .expect("newer success");
+    window.cx.run_until_parked();
+    render(&mut window);
+    senders[2]
+        .try_send(RecordsView::failure("fixture 旧失败"))
+        .expect("old failure");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        records_status(&mut window),
+        "最近 1 条维护操作记录",
+        "旧失败不得覆盖新成功"
+    );
+
+    reopen_records_panel(&mut window);
+    reopen_records_panel(&mut window);
+    assert_eq!(reader.calls(), 6);
+    senders[5]
+        .try_send(RecordsView::failure("fixture 新失败"))
+        .expect("newer failure");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        records_status(&mut window),
+        "维护记录读取失败：fixture 新失败"
+    );
+    senders[4]
+        .try_send(records_success_view())
+        .expect("old success");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        records_status(&mut window),
+        "维护记录读取失败：fixture 新失败",
+        "旧成功不得覆盖新失败"
+    );
+}
+
+#[gpui_kit::test]
+fn maintenance_records_from_the_old_port_cannot_overwrite_a_new_port_read(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-records-port-switch");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    let (old_tx, old_rx) = async_channel::bounded(1);
+    let (new_tx, new_rx) = async_channel::bounded(1);
+    let reader = Arc::new(ScriptedRecordsReader::new(vec![old_rx, new_rx]));
+    let (mut window, page) = open_page_with_records(
+        cx,
+        services.clone(),
+        sources(Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))),
+        reader.clone(),
+    );
+    read(cx, &page);
+    render(&mut window);
+    open_records_panel(&mut window);
+    assert_eq!(reader.calls(), 1);
+
+    services.set_port(7998);
+    {
+        let mut gateway = services
+            .gateway
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gateway.port = 7998;
+        gateway.base_url = services.base_url();
+    }
+    bump_status_revision("http://127.0.0.1:7999");
+    bump_status_revision("http://127.0.0.1:7998");
+    reopen_records_panel(&mut window);
+    assert_eq!(reader.calls(), 2);
+    let requests = reader.requests();
+    assert_eq!(requests[0].0, "http://127.0.0.1:7999");
+    assert_eq!(requests[1].0, "http://127.0.0.1:7998");
+
+    new_tx
+        .try_send(records_success_view())
+        .expect("new port success");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(records_status(&mut window), "最近 1 条维护操作记录");
+    old_tx
+        .try_send(records_empty_view())
+        .expect("old port empty");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        records_status(&mut window),
+        "最近 1 条维护操作记录",
+        "旧端口回包不得覆盖新端口结果"
+    );
+}
+
+#[gpui_kit::test]
+fn maintenance_records_from_before_a_same_port_restart_keep_the_newer_state(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-records-same-port-restart");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    let (old_tx, old_rx) = async_channel::bounded(1);
+    let (new_tx, new_rx) = async_channel::bounded(1);
+    let reader = Arc::new(ScriptedRecordsReader::new(vec![old_rx, new_rx]));
+    let (mut window, page) = open_page_with_records(
+        cx,
+        services.clone(),
+        sources(Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))),
+        reader.clone(),
+    );
+    read(cx, &page);
+    render(&mut window);
+    open_records_panel(&mut window);
+    assert_eq!(reader.calls(), 1);
+
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Stopped;
+    bump_status_revision("http://127.0.0.1:7999");
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    bump_status_revision("http://127.0.0.1:7999");
+
+    reopen_records_panel(&mut window);
+    assert_eq!(reader.calls(), 2);
+    assert_eq!(records_status(&mut window), "正在读取维护记录…");
+    old_tx
+        .try_send(records_success_view())
+        .expect("pre-restart success");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        records_status(&mut window),
+        "正在读取维护记录…",
+        "同端口重启前的回包不得清掉新任务忙态"
+    );
+    new_tx
+        .try_send(records_empty_view())
+        .expect("post-restart empty");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(records_status(&mut window), "读取范围内没有维护操作记录。");
+    let requests = reader.requests();
+    assert_eq!(requests[0].0, "http://127.0.0.1:7999");
+    assert_eq!(requests[1].0, "http://127.0.0.1:7999");
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Replacement {
+    SwitchPort,
+    RestartDuringVerify,
+    RestartDuringLogin,
+}
+
+struct ReplacedDuringVerification {
+    services: Arc<Services>,
+    replacement: Replacement,
+    login_attempts: AtomicUsize,
+}
+
+impl AuthAdmin for ReplacedDuringVerification {
+    fn read_status(&self, _: &str, _: &ControlToken) -> Result<AuthStatus, String> {
+        Err("模拟状态不可用".into())
+    }
+
+    fn verify(&self, base: &str, _: &ControlToken) -> Result<VerifyReport, String> {
+        if self.replacement == Replacement::RestartDuringVerify {
+            bump_status_revision(base);
+        } else if self.replacement == Replacement::SwitchPort {
+            let mut gateway = self.services.gateway.lock().expect("gateway");
+            gateway.port = 7998;
+            gateway.base_url = self.services.paths.base_url(7998);
+        }
+        VerifyReport::parse(&json!({"verify": "needs_login", "checked_epoch": 1}))
+    }
+
+    fn start_visible_login(&self, base: &str, _: &ControlToken) -> Result<AuthStatus, String> {
+        self.login_attempts.fetch_add(1, Ordering::SeqCst);
+        if self.replacement == Replacement::RestartDuringLogin {
+            bump_status_revision(base);
+        }
+        Err("原实例登录未完成".into())
+    }
+}
+
+fn maintenance_while_restarting(cx: &mut TestAppContext, action: &'static str) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-maintenance-during-restart");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut sources = sources(Ok(health(
+        json!({"state": "valid"}),
+        json!({"state": "idle"}),
+        json!({"rounds": 0}),
+    )));
+    sources.auth = Arc::new(CountingAuth {
+        calls: Arc::clone(&calls),
+    });
+    let (mut window, page) = open_page_with_records(
+        cx,
+        Arc::clone(&services),
+        sources,
+        Arc::new(ScriptedRecordsReader::new(Vec::new())),
+    );
+    read(cx, &page);
+    render(&mut window);
+    click(&mut window, "overview-maintenance-toggle-button");
+    render(&mut window);
+
+    // start_or_attach has advanced the revision, but the previous Running
+    // status is still visible until the same-port replacement is ready.
+    let replacing = services.supervisor.lock().expect("supervisor");
+    let previous = services.gateway.lock().expect("running").clone();
+    bump_status_revision(&services.base_url());
+    click(&mut window, action);
+    *services.gateway.lock().expect("replacement") = previous;
+    drop(replacing);
+    window.cx.run_until_parked();
+    render(&mut window);
+    let status = label(&mut window, "overview-maintenance-result").unwrap_or_default();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "{status}");
+    assert!(status.contains("未确认运行"), "{status}");
+
+    // A new, explicit action after publication may use the replacement.
+    click(&mut window, action);
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(calls.load(Ordering::SeqCst) > 0);
+}
+
+#[gpui_kit::test]
+fn maintenance_while_restarting_cannot_verify_an_unpublished_instance(cx: &mut TestAppContext) {
+    maintenance_while_restarting(cx, "overview-maintenance-action-0-button");
+}
+
+#[gpui_kit::test]
+fn maintenance_while_restarting_cannot_use_old_status_to_log_in(cx: &mut TestAppContext) {
+    maintenance_while_restarting(cx, "overview-maintenance-action-1-button");
+}
+
+fn maintenance_across_replacement(
+    cx: &mut TestAppContext,
+    replacement: Replacement,
+    action: &'static str,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-verification-replacement");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    let auth = Arc::new(ReplacedDuringVerification {
+        services: Arc::clone(&services),
+        replacement,
+        login_attempts: AtomicUsize::new(0),
+    });
+    let mut sources = sources(Ok(health(
+        json!({"state": "valid"}),
+        json!({"state": "idle"}),
+        json!({"rounds": 0}),
+    )));
+    sources.auth = auth.clone();
+    let (mut window, page) = open_page_with_records(
+        cx,
+        services,
+        sources,
+        Arc::new(ScriptedRecordsReader::new(Vec::new())),
+    );
+    read(cx, &page);
+    render(&mut window);
+    click(&mut window, "overview-maintenance-toggle-button");
+    render(&mut window);
+    click(&mut window, action);
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        auth.login_attempts.load(Ordering::SeqCst),
+        usize::from(replacement == Replacement::RestartDuringLogin)
+    );
+    let status = label(&mut window, "overview-maintenance-result").unwrap_or_default();
+    assert!(
+        status.contains("网关") && status.contains("已变化"),
+        "{status}"
+    );
+    assert!(
+        !status.contains("已完成") && !status.contains("正在执行"),
+        "{status}"
+    );
+}
+
+#[gpui_kit::test]
+fn maintenance_verify_drops_result_after_port_change(cx: &mut TestAppContext) {
+    maintenance_across_replacement(
+        cx,
+        Replacement::SwitchPort,
+        "overview-maintenance-action-0-button",
+    );
+}
+
+#[gpui_kit::test]
+fn maintenance_login_never_acts_on_verification_from_replaced_instance(cx: &mut TestAppContext) {
+    maintenance_across_replacement(
+        cx,
+        Replacement::RestartDuringVerify,
+        "overview-maintenance-action-1-button",
+    );
+}
+
+#[gpui_kit::test]
+fn maintenance_login_discards_result_from_replaced_instance(cx: &mut TestAppContext) {
+    maintenance_across_replacement(
+        cx,
+        Replacement::RestartDuringLogin,
+        "overview-maintenance-action-1-button",
+    );
+}
+
+#[gpui_kit::test]
+fn mismatched_running_status_never_reads_login_rounds_or_runs_maintenance_login(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-mismatch-login");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    {
+        let mut gateway = services
+            .gateway
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gateway.port = 7998;
+        gateway.base_url = services.paths.base_url(7998);
+    }
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let login_calls = Arc::new(AtomicUsize::new(0));
+    let auth_calls = Arc::new(AtomicUsize::new(0));
+    let sources = OverviewSources {
+        probe: Arc::new(CountingProbe {
+            health: Ok(health(
+                json!({"state": "valid"}),
+                json!({"state": "ok", "upstream_status": 200}),
+                json!({"rounds": 2}),
+            )),
+            calls: Arc::clone(&probe_calls),
+        }),
+        auth: Arc::new(CountingAuth {
+            calls: Arc::clone(&auth_calls),
+        }),
+        login_rounds: Arc::new(CountingLoginRounds {
+            calls: Arc::clone(&login_calls),
+        }),
+    };
+    let reader = Arc::new(ScriptedRecordsReader::new(Vec::new()));
+    let (mut window, page) = open_page_with_records(cx, services, sources, reader.clone());
+    read(cx, &page);
+    render(&mut window);
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 0);
+
+    click(&mut window, "overview-maintenance-toggle-button");
+    render(&mut window);
+    click(&mut window, "overview-maintenance-action-0-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+    let verify_result = label(&mut window, "overview-maintenance-result").unwrap_or_default();
+    assert!(verify_result.contains("未确认运行"), "{verify_result}");
+    assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
+
+    click(&mut window, "overview-maintenance-action-1-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+    let login_result = label(&mut window, "overview-maintenance-result").unwrap_or_default();
+    assert!(login_result.contains("未确认运行"), "{login_result}");
+    assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
+
+    click(&mut window, "overview-maintenance-records-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(reader.calls(), 0);
+    assert!(records_status(&mut window).contains("未确认运行"));
 }
 
 #[gpui_kit::test]
@@ -601,6 +2453,13 @@ fn gateway_restart_needs_a_second_click_and_cancels_after_three_seconds(cx: &mut
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-restart");
     let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
     let (mut window, page) = open_page(cx, services, sources(Err("连接被拒绝".into())));
     read(cx, &page);
     render(&mut window);
@@ -989,6 +2848,18 @@ fn the_first_read_shows_skeletons_instead_of_a_full_page_spinner(cx: &mut TestAp
         label(&mut window, "overview-status-gateway-skeleton").as_deref(),
         Some("正在读取…")
     );
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("未知")
+    );
+    assert_eq!(
+        label(&mut window, "overview-login-dot").as_deref(),
+        Some("未知")
+    );
+    assert_ne!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("尚未登录")
+    );
     assert!(
         window.update(|window, _| window.try_find("page-overview-spinner").is_none()),
         "首次加载不应整页转圈"
@@ -999,6 +2870,14 @@ fn the_first_read_shows_skeletons_instead_of_a_full_page_spinner(cx: &mut TestAp
     assert!(window.update(|window, _| window
         .try_find("overview-status-gateway-skeleton")
         .is_none()));
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("已登录")
+    );
+    assert_eq!(
+        label(&mut window, "overview-login-dot").as_deref(),
+        Some("已登录")
+    );
 }
 
 #[gpui_kit::test]
