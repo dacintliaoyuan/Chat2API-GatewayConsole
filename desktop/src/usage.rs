@@ -154,6 +154,8 @@ pub enum Coverage {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bucket {
+    pub token_kind: AmountKind,
+    pub request_kind: AmountKind,
     pub label: String,
     pub tokens: String,
     pub requests: String,
@@ -161,8 +163,37 @@ pub struct Bucket {
     pub request_count: Option<i64>,
 }
 
+/// The numeric signal is separate from its localized presentation. None
+/// in the amount itself still denotes unavailable or missing data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmountKind {
+    Reported,
+    Estimate,
+    AtLeast,
+}
+
+impl AmountKind {
+    fn from_reading(reading: &Value) -> Self {
+        match reading["kind"].as_str() {
+            Some("estimate") => Self::Estimate,
+            Some("atLeast") => Self::AtLeast,
+            _ => Self::Reported,
+        }
+    }
+
+    pub(crate) fn prefix(self) -> &'static str {
+        match self {
+            Self::Reported => "",
+            Self::Estimate => "约 ",
+            Self::AtLeast => "≥ ",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelUsage {
+    pub token_kind: AmountKind,
+    pub request_kind: AmountKind,
     pub model: String,
     pub token_count: Option<i64>,
     pub request_count: Option<i64>,
@@ -979,11 +1010,7 @@ fn display(reading: &Value) -> String {
     let Some(value) = amount(reading) else {
         return "—".to_string();
     };
-    let prefix = match reading["kind"].as_str() {
-        Some("estimate") => "约 ",
-        Some("atLeast") => "≥ ",
-        _ => "",
-    };
+    let prefix = AmountKind::from_reading(reading).prefix();
     format!("{prefix}{value}")
 }
 
@@ -994,11 +1021,7 @@ fn amount_display(reading: &Value) -> String {
     let Some(value) = amount(reading) else {
         return "—".to_string();
     };
-    let prefix = match reading["kind"].as_str() {
-        Some("estimate") => "约 ",
-        Some("atLeast") => "≥ ",
-        _ => "",
-    };
+    let prefix = AmountKind::from_reading(reading).prefix();
     format!("{prefix}{}", grouped(value))
 }
 
@@ -1210,6 +1233,8 @@ pub fn scoped_usage(ledger: &Path, range: Range, now_ms: i64, source: RequestSou
     let buckets = rows
         .iter()
         .map(|row| Bucket {
+            token_kind: AmountKind::from_reading(&row["tokens"]),
+            request_kind: AmountKind::from_reading(&row["requests"]),
             label: text(&row["label"], "—"),
             tokens: amount_display(&row["tokens"]),
             requests: amount_display(&row["requests"]),
@@ -1226,6 +1251,8 @@ pub fn scoped_usage(ledger: &Path, range: Range, now_ms: i64, source: RequestSou
                 .unwrap_or_default()
                 .iter()
                 .map(|model| ModelUsage {
+                    token_kind: AmountKind::from_reading(&model["tokens"]),
+                    request_kind: AmountKind::from_reading(&model["requests"]),
                     model: text(&model["model"], "未知模型"),
                     token_count: amount(&model["tokens"]),
                     request_count: amount(&model["requests"]),

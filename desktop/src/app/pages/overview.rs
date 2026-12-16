@@ -130,7 +130,9 @@ pub struct OverviewPage {
     sources: OverviewSources,
     /// The page clock; a test pins it with [`Self::refresh_at`].
     now: i64,
-    changed_usage: Option<(std::time::Instant, Vec<crate::usage::Bucket>)>,
+    projection: Option<std::rc::Rc<usage_chart::Projection>>,
+    expand_models: bool,
+    spotlight: Option<usize>,
     last_refresh: Option<i64>,
     started: bool,
     reading: bool,
@@ -199,7 +201,9 @@ impl OverviewPage {
             services,
             sources,
             now: chrono::Utc::now().timestamp_millis(),
-            changed_usage: None,
+            projection: None,
+            expand_models: false,
+            spotlight: None,
             last_refresh: None,
             started: false,
             reading: false,
@@ -248,6 +252,9 @@ impl OverviewPage {
             self.pinned = None;
             self.hovered = None;
             self.hidden_models.clear();
+            self.expand_models = false;
+            self.projection = None;
+            self.spotlight = None;
             self.refresh_at(self.now, cx);
         }
     }
@@ -391,11 +398,39 @@ impl OverviewPage {
         self.last_refresh = Some(read.now);
         self.overview = Some(read.overview);
         self.health = read.health;
-        self.changed_usage = self
-            .usage
-            .as_ref()
-            .filter(|old| old.buckets != read.usage.buckets)
-            .map(|old| (std::time::Instant::now(), old.buckets.clone()));
+        // A stationary mouse does not re-enter its legend row on refresh.
+        // Follow the model even if a new sample changes its rank.
+        let updated = std::rc::Rc::new(usage_chart::Projection::new(
+            &read.usage.by_model,
+            self.metric,
+            &self.hidden_models,
+            self.expand_models,
+        ));
+        self.spotlight = self.spotlight.and_then(|i| {
+            let old = self.projection.as_ref()?.series.get(i)?;
+            updated
+                .visible()
+                .find_map(|(index, candidate)| candidate.same_model(old).then_some(index))
+        });
+        if !self.hidden_models.is_empty() {
+            let present: std::collections::HashSet<_> = updated
+                .series
+                .iter()
+                .flat_map(|series| series.members.iter().map(String::as_str))
+                .collect();
+            self.hidden_models
+                .retain(|name| present.contains(name.as_str()));
+        }
+        self.projection = Some(updated);
+        if self.pinned.is_some_and(|i| {
+            !read
+                .usage
+                .buckets
+                .get(i)
+                .is_some_and(|b| usage_chart::has_sample(b, self.metric))
+        }) {
+            self.pinned = None;
+        }
         self.usage = Some(read.usage);
         self.scope = read.scope;
         self.issues = Some(read.issues);
@@ -869,75 +904,6 @@ fn pulse_metric(
         )
 }
 
-fn metric_pill(
-    id: &'static str,
-    label: &'static str,
-    dot_color: gpui_kit::Hsla,
-    selected: bool,
-    cx: &mut Context<OverviewPage>,
-    on_click: impl Fn(&mut OverviewPage, &mut Context<OverviewPage>) + 'static,
-) -> impl IntoElement {
-    let active_bg = dot_color.opacity(if cx.theme().is_dark() { 0.18 } else { 0.10 });
-    let active_border = dot_color.opacity(if cx.theme().is_dark() { 0.55 } else { 0.40 });
-    h_flex()
-        .id(id)
-        .test_support()
-        .aria_label(label)
-        .h(px(26.))
-        .px(px(10.))
-        .gap(px(6.))
-        .items_center()
-        .rounded_md()
-        .border_1()
-        .border_color(if selected {
-            active_border
-        } else {
-            cx.theme().border
-        })
-        .bg(if selected {
-            active_bg
-        } else {
-            gpui_kit::transparent_black()
-        })
-        .cursor_pointer()
-        .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
-        .child(div().size(px(7.)).rounded_full().bg(dot_color))
-        .child(
-            div()
-                .id(format!("{id}-button"))
-                .test_support()
-                .aria_label(label)
-                .text_xs()
-                .when(selected, |t| t.font_semibold())
-                .text_color(if selected {
-                    cx.theme().foreground
-                } else {
-                    cx.theme().muted_foreground
-                })
-                .child(label),
-        )
-}
-
-fn chart_toggle(
-    id: &'static str,
-    label: &'static str,
-    selected: bool,
-    cx: &mut Context<OverviewPage>,
-    on_click: impl Fn(&mut OverviewPage, &mut Context<OverviewPage>) + 'static,
-) -> impl IntoElement {
-    let mut button = Button::new(format!("{id}-button")).compact().label(label);
-    if selected {
-        button = button.primary();
-    } else {
-        button = button.ghost();
-    }
-    div()
-        .id(id)
-        .test_support()
-        .aria_label(label)
-        .child(button.on_click(cx.listener(move |this, _, _, cx| on_click(this, cx))))
-}
-
 fn restart_controls(state: &RestartState, cx: &mut Context<OverviewPage>) -> AnyElement {
     match state {
         RestartState::Idle => div()
@@ -1286,112 +1252,35 @@ impl OverviewPage {
         };
 
         let c_tokens = cx.theme().chart_1;
-        let c_requests = cx.theme().chart_2;
         let c_speed = cx.theme().chart_3;
         let c_ttft = cx.theme().chart_4;
 
-        let chart_controls = h_flex()
-            .gap(px(6.))
-            .items_center()
-            .flex_wrap()
-            .child(metric_pill(
-                "overview-chart-metric-tokens",
-                "Token",
-                c_tokens,
-                self.metric == ChartMetric::Tokens,
-                cx,
-                |this, cx| {
-                    this.metric = ChartMetric::Tokens;
-                    if this.pinned.is_some_and(|i| {
-                        !this
-                            .usage
-                            .as_ref()
-                            .and_then(|u| u.buckets.get(i))
-                            .is_some_and(|b| usage_chart::has_sample(b, this.metric))
-                    }) {
-                        this.pinned = None;
-                    }
-                    cx.notify();
-                },
-            ))
-            .child(metric_pill(
-                "overview-chart-metric-requests",
-                "请求",
-                c_requests,
-                self.metric == ChartMetric::Requests,
-                cx,
-                |this, cx| {
-                    this.metric = ChartMetric::Requests;
-                    if this.pinned.is_some_and(|i| {
-                        !this
-                            .usage
-                            .as_ref()
-                            .and_then(|u| u.buckets.get(i))
-                            .is_some_and(|b| usage_chart::has_sample(b, this.metric))
-                    }) {
-                        this.pinned = None;
-                    }
-                    cx.notify();
-                },
-            ))
-            .child(div().w(px(6.)))
-            .child(
-                h_flex()
-                    .gap(px(2.))
-                    .p(px(2.))
-                    .rounded_md()
-                    .bg(cx.theme().background.opacity(0.65))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(chart_toggle(
-                        "overview-chart-mode-bar",
-                        "柱状",
-                        self.mode == ChartMode::Bar,
-                        cx,
-                        |this, cx| {
-                            this.mode = ChartMode::Bar;
-                            cx.notify();
-                        },
-                    ))
-                    .child(chart_toggle(
-                        "overview-chart-mode-line",
-                        "折线",
-                        self.mode == ChartMode::Line,
-                        cx,
-                        |this, cx| {
-                            this.mode = ChartMode::Line;
-                            cx.notify();
-                        },
-                    )),
-            );
-
-        let mut plotted = usage_buckets.clone();
-        if let Some((started, old)) = &self.changed_usage {
-            let t = crate::app::theme::progress(Some(*started), 200, window, cx);
-            if t < 1. {
-                for bucket in &mut plotted {
-                    if let Some(prev) = old.iter().find(|b| b.label == bucket.label) {
-                        for (val, from) in [
-                            (&mut bucket.token_count, prev.token_count),
-                            (&mut bucket.request_count, prev.request_count),
-                        ] {
-                            if let (Some(v), Some(a)) = (val, from) {
-                                *v = (a as f64 + (*v as f64 - a as f64) * t as f64).round() as i64;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let chart_controls = self.chart_controls(cx);
+        let models = self
+            .projection
+            .get_or_insert_with(|| {
+                std::rc::Rc::new(usage_chart::Projection::new(
+                    self.usage
+                        .as_ref()
+                        .map(|v| v.by_model.as_slice())
+                        .unwrap_or_default(),
+                    self.metric,
+                    &self.hidden_models,
+                    self.expand_models,
+                ))
+            })
+            .clone();
         let chart = UsageChart::new(
             "overview-chart",
-            plotted,
+            usage_buckets,
+            models.clone(),
             self.metric,
             self.mode,
             self.pinned,
             self.hovered,
             self.chart_focus.clone(),
         )
+        .spotlight(self.spotlight)
         .on_hover(
             cx.listener(|this, &(index, inside): &(usize, bool), _, cx| {
                 // A previous interval can receive its leave after the new interval's enter.
@@ -1699,7 +1588,7 @@ impl OverviewPage {
                                                             .aria_label(pinned.clone())
                                                             .font_family(mono.clone())
                                                             .text_xs()
-                                                            .text_color(cx.theme().primary)
+                                                            .text_color(cx.theme().foreground)
                                                             .child(pinned),
                                                     )
                                                     .child(
@@ -1729,23 +1618,11 @@ impl OverviewPage {
                                                     .child(chart_readout),
                                             )
                                         });
-                                    this.child(
-                                        h_flex()
-                                            .w_full()
-                                            .gap_3()
-                                            .items_stretch()
-                                            .when(narrow, |r| r.flex_col())
-                                            .child(
-                                                v_flex()
-                                                    .gap_2()
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .when(narrow, |d| d.flex_none().w_full())
-                                                    .child(chart)
-                                                    .child(readings),
-                                            )
-                                            .child(self.model_share(narrow, cx)),
-                                    )
+                                    this.child(v_flex().gap_2().min_w_0().w_full()
+                                        .child(chart)
+                                        .child(readings)
+                                        .children(self.pinned_models(&models,cx))
+                                        .child(self.model_legend(&models,cx)))
                                 })
                                 .when_some(usage_message, |this, message| {
                                     this.child(
