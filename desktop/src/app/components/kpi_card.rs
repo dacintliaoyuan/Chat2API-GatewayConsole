@@ -62,6 +62,13 @@ impl RenderOnce for KpiCard {
         let hint = format!("{} · {}\n{}", self.card.label, value, detail);
         // 保留完整的读数供提示使用，屏幕上按数字和单位分别排版。
         let (number, unit) = reading_parts(&value);
+        let (prefix, digits) = match number.split_once(' ') {
+            Some((prefix @ ("约" | "≥"), rest)) => (Some(prefix), rest),
+            _ => (None, number),
+        };
+        let value_id = format!("{}-value", self.id);
+        let prefix_id = format!("{}-prefix", self.id);
+        let digits_id = format!("{}-digits", self.id);
         v_flex()
             .id(self.id)
             .test_support()
@@ -105,7 +112,34 @@ impl RenderOnce for KpiCard {
                     .items_end()
                     .flex_wrap()
                     .gap_x(px(3.))
-                    .child(number.to_owned())
+                    .child(
+                        div()
+                            .id(value_id)
+                            .test_support()
+                            .flex()
+                            .items_center()
+                            .flex_none()
+                            .gap_x(px(3.))
+                            .whitespace_nowrap()
+                            .when_some(prefix, |row, prefix| {
+                                row.child(
+                                    div()
+                                        .id(prefix_id)
+                                        .test_support()
+                                        .font_family(cx.theme().font_family.clone())
+                                        .text_sm()
+                                        .font_medium()
+                                        .child(prefix.to_owned()),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(digits_id)
+                                    .test_support()
+                                    .whitespace_nowrap()
+                                    .child(digits.to_owned()),
+                            ),
+                    )
                     .when(!unit.is_empty(), |row| {
                         row.child(
                             div()
@@ -157,6 +191,8 @@ mod tests {
                     ("estimate", "约 1,234", 124.),
                     ("partial", "≥ 1 万", 124.),
                     ("missing", "—", 124.),
+                    ("long-estimate", "约 9999.99 万", 125.),
+                    ("long-lower", "≥ 9999.99 亿", 125.),
                 ]
                 .map(|(id, value, width)| {
                     div().w(px(width)).child(KpiCard::new(
@@ -186,6 +222,19 @@ mod tests {
         let mut w = VisualTestContext::from_window(window.into(), cx);
         w.update(|w, cx| {
             w.render_frame(cx);
+            for id in ["long-estimate", "long-lower"] {
+                let card = w.find(id).bounds();
+                let value = w.find(format!("{id}-value")).bounds();
+                let prefix = w.find(format!("{id}-prefix")).bounds();
+                let digits = w.find(format!("{id}-digits")).bounds();
+                assert!(digits.size.height <= w.find("short-value").bounds().size.height);
+                assert!(prefix.right() <= digits.left() && prefix.bottom() > digits.top());
+                assert!(value.left() >= card.left() && value.right() <= card.right());
+                assert!(
+                    digits.right() <= card.right(),
+                    "{id} {digits:?} in {card:?}"
+                );
+            }
             let max = w.find("short").bounds().size.height;
             for id in [
                 "count", "latency", "speed", "estimate", "partial", "missing",
