@@ -15,8 +15,8 @@ use common::TempDir;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    px, size, AnyWindowHandle, AppContext as _, Context, Entity, TestAppContext, VisualTestContext,
-    Window,
+    point, px, size, AnyWindowHandle, AppContext as _, Context, Entity, InputEvent as _, Pixels,
+    Point, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, Window,
 };
 use serde_json::{json, Value};
 
@@ -155,6 +155,490 @@ fn refresh(window: &mut VisualTestContext, page: &Entity<RequestsPage>) {
 fn click(window: &mut VisualTestContext, id: &'static str) {
     window.update(|window, cx| window.click(id, cx));
     window.update(|window, cx| window.render_frame(cx));
+}
+
+fn scroll_at(window: &mut VisualTestContext, position: Point<Pixels>, delta: ScrollDelta) {
+    window.update(|window, cx| {
+        window.dispatch_event(
+            ScrollEvent {
+                position,
+                delta,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    });
+}
+
+fn write_many_requests(ledger: &Path, count: usize) {
+    let now = noon_ms();
+    let rows = (0..count)
+        .map(|index| {
+            ledger_row(
+                &beijing(now, index as i64 + 1),
+                "fixture-model",
+                "ok",
+                &format!("{:032x}", index + 1),
+            )
+        })
+        .collect::<Vec<_>>();
+    write_rows(ledger, &rows);
+}
+
+fn table_top(window: &mut VisualTestContext) -> Pixels {
+    window.update(|window, _| window.find("requests-table").bounds().top())
+}
+
+fn table_body_center(window: &mut VisualTestContext) -> Point<Pixels> {
+    let bounds = window.update(|window, _| window.find("requests-table").bounds());
+    point(bounds.center().x, bounds.top() + px(160.))
+}
+
+fn row_offset_in_table(window: &mut VisualTestContext, row: usize) -> Pixels {
+    window.update(|window, _| window.find(format!("requests-row-{row}")).bounds().top())
+        - table_top(window)
+}
+
+fn cell_left_in_table(window: &mut VisualTestContext, row: usize, col: usize) -> Pixels {
+    window.update(|window, _| {
+        window
+            .find(format!("requests-cell-{row}-{col}"))
+            .bounds()
+            .left()
+    }) - window.update(|window, _| window.find("requests-table").bounds().left())
+}
+
+fn open_table_page(
+    cx: &mut TestAppContext,
+    dir: &TempDir,
+    height: f32,
+    rows: usize,
+) -> (VisualTestContext, Entity<RequestsPage>) {
+    let services = services(dir);
+    let data = sources(dir);
+    write_many_requests(&data.ledger, rows);
+    let (mut window, page, handle) = open_page(cx, services, data);
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(1060.), px(height)));
+    refresh(&mut window, &page);
+    render(&mut window);
+    (window, page)
+}
+
+#[gpui_kit::test]
+fn request_table_hands_vertical_wheel_to_the_page_at_its_bottom_edge(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-wheel-bottom");
+    let (mut window, _page) = open_table_page(cx, &dir, 900., 60);
+
+    let initial_top = table_top(&mut window);
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-120.))),
+    );
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        initial_top,
+        "内层滚动到边界前不应带动外层"
+    );
+    assert!(
+        window.update(|window, _| window.find("requests-row-55").visible()),
+        "超大步后内层应到达底部"
+    );
+
+    let row_before = row_offset_in_table(&mut window, 55);
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-60.))),
+    );
+    let after_top = table_top(&mut window);
+    assert_eq!(
+        after_top,
+        initial_top - px(60.),
+        "内层已到底时，竖向滚轮应转给外层页面"
+    );
+    assert_eq!(
+        row_offset_in_table(&mut window, 55),
+        row_before,
+        "同一事件不应同时滚动内层与外层"
+    );
+}
+
+#[gpui_kit::test]
+fn request_table_hands_vertical_wheel_to_the_page_at_its_top_edge(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-wheel-top");
+    let (mut window, _page) = open_table_page(cx, &dir, 900., 60);
+
+    let initial_top = table_top(&mut window);
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+    );
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-60.))),
+    );
+    assert_eq!(table_top(&mut window), initial_top - px(60.));
+
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(5000.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        initial_top - px(60.),
+        "内层还能向上滚动时不应带动外层"
+    );
+    assert!(window.update(|window, _| window.find("requests-row-0").visible()));
+    let row_before = row_offset_in_table(&mut window, 0);
+
+    let line_height = window.update(|window, _| window.line_height());
+    let lines = (px(60.) / line_height).ceil();
+    let center = table_body_center(&mut window);
+    scroll_at(&mut window, center, ScrollDelta::Lines(point(0., lines)));
+    assert_eq!(
+        table_top(&mut window),
+        initial_top,
+        "内层已在顶部时，竖向滚轮应转给外层页面"
+    );
+    assert_eq!(
+        row_offset_in_table(&mut window, 0),
+        row_before,
+        "同一事件不应同时滚动内层与外层"
+    );
+
+    let center = table_body_center(&mut window);
+    scroll_at(&mut window, center, ScrollDelta::Lines(point(0., lines)));
+    assert_eq!(
+        table_top(&mut window),
+        initial_top,
+        "外层已在顶部时不得过界"
+    );
+    assert_eq!(row_offset_in_table(&mut window, 0), row_before);
+}
+
+#[gpui_kit::test]
+fn request_table_keeps_a_large_wheel_step_inside_until_it_reaches_the_edge(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-wheel-large");
+    let (mut window, _page) = open_table_page(cx, &dir, 900., 60);
+
+    let initial_top = table_top(&mut window);
+    let summary = window.update(|window, _| window.find("requests-summary").bounds().center());
+    scroll_at(
+        &mut window,
+        summary,
+        ScrollDelta::Pixels(point(px(0.), px(-60.))),
+    );
+    let outer_top = table_top(&mut window);
+    assert_eq!(outer_top, initial_top - px(60.));
+
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        outer_top,
+        "大步到达内层边界时只让内层滚"
+    );
+    assert!(window.update(|window, _| window.find("requests-row-55").visible()));
+
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(5000.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        outer_top,
+        "大步回到内层顶部时只让内层滚"
+    );
+    assert!(window.update(|window, _| window.find("requests-row-0").visible()));
+}
+
+#[gpui_kit::test]
+fn request_table_keeps_horizontal_and_zero_vertical_wheel_out_of_the_page(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-wheel-horizontal");
+    let (mut window, _page) = open_table_page(cx, &dir, 900., 60);
+
+    let table_bounds = window.update(|window, _| window.find("requests-table").bounds());
+    let header = point(table_bounds.center().x, table_bounds.top() + px(16.));
+    scroll_at(
+        &mut window,
+        header,
+        ScrollDelta::Pixels(point(px(0.), px(-60.))),
+    );
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+    );
+    let outer_top = table_top(&mut window);
+    let row_offset = row_offset_in_table(&mut window, 55);
+    let cell_left = cell_left_in_table(&mut window, 55, 7);
+
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(-40.), px(-10.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        outer_top,
+        "横向为主的滚轮不得转给外层"
+    );
+    assert_eq!(
+        row_offset_in_table(&mut window, 55),
+        row_offset,
+        "横向为主的滚轮不得改动内层纵向偏移"
+    );
+    assert_eq!(
+        cell_left_in_table(&mut window, 55, 7),
+        cell_left - px(40.),
+        "横向滚动偏移不得丢失"
+    );
+
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(-20.), px(0.))),
+    );
+    assert_eq!(table_top(&mut window), outer_top, "无竖量时不得转给外层");
+    assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+    assert_eq!(
+        cell_left_in_table(&mut window, 55, 7),
+        cell_left - px(60.),
+        "纯水平滚动偏移不得丢失"
+    );
+
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(0.))),
+    );
+    assert_eq!(table_top(&mut window), outer_top);
+    assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+    assert_eq!(cell_left_in_table(&mut window, 55, 7), cell_left - px(60.));
+}
+
+#[gpui_kit::test]
+fn request_table_does_not_hand_off_when_the_page_cannot_move(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-wheel-immobile");
+    let (mut window, _page) = open_table_page(cx, &dir, 900., 60);
+
+    let initial_top = table_top(&mut window);
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(60.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        initial_top,
+        "内层和外层都在顶部时不得过界"
+    );
+    assert_eq!(row_offset_in_table(&mut window, 0), px(32.));
+
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+    );
+    let table_bounds = window.update(|window, _| window.find("requests-table").bounds());
+    let header = point(table_bounds.center().x, table_bounds.top() + px(16.));
+    scroll_at(
+        &mut window,
+        header,
+        ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+    );
+    let outer_top = table_top(&mut window);
+    let row_offset = row_offset_in_table(&mut window, 55);
+
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-60.))),
+    );
+    assert_eq!(table_top(&mut window), outer_top, "外层已到底时不得过界");
+    assert_eq!(
+        row_offset_in_table(&mut window, 55),
+        row_offset,
+        "外层已到底时内层不得被带动"
+    );
+}
+
+#[gpui_kit::test]
+fn request_table_does_not_hijack_wheel_over_the_header_or_outside_it(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-wheel-outside");
+    let (mut window, _page) = open_table_page(cx, &dir, 900., 60);
+
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+    );
+    let initial_top = table_top(&mut window);
+    let row_offset = row_offset_in_table(&mut window, 55);
+
+    let table_bounds = window.update(|window, _| window.find("requests-table").bounds());
+    let header = point(table_bounds.center().x, table_bounds.top() + px(16.));
+    scroll_at(
+        &mut window,
+        header,
+        ScrollDelta::Pixels(point(px(0.), px(-40.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        initial_top - px(40.),
+        "表头不在可滚动主体内，应由外层正常滚动"
+    );
+    assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+
+    let summary = window.update(|window, _| window.find("requests-summary").bounds().center());
+    scroll_at(
+        &mut window,
+        summary,
+        ScrollDelta::Pixels(point(px(0.), px(-40.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        initial_top - px(80.),
+        "表格外部区域应由外层正常滚动"
+    );
+    assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+}
+
+#[gpui_kit::test]
+fn request_table_does_not_hijack_wheel_under_the_detail_drawer(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-wheel-drawer");
+    let (mut window, _page) = open_table_page(cx, &dir, 900., 60);
+
+    let table_bounds = window.update(|window, _| window.find("requests-table").bounds());
+    let header = point(table_bounds.center().x, table_bounds.top() + px(16.));
+    scroll_at(
+        &mut window,
+        header,
+        ScrollDelta::Pixels(point(px(0.), px(-40.))),
+    );
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+    );
+    click(&mut window, "requests-row-55");
+    render(&mut window);
+    assert!(window.update(|window, _| window.find("requests-drawer").visible()));
+
+    let drawer_id = window.update(|window, _| {
+        window
+            .find("requests-drawer-request-id")
+            .bounds()
+            .center()
+            .x
+    });
+    let drawer_bounds = window.update(|window, _| window.find("requests-drawer").bounds());
+    let table_bounds = window.update(|window, _| window.find("requests-table").bounds());
+    let overlap = point(drawer_id, table_bounds.top() + px(160.));
+    assert!(drawer_bounds.contains(&overlap), "测试点必须在抽屉内");
+    assert!(table_bounds.contains(&overlap), "测试点必须与表格主体重叠");
+    let outer_top = table_top(&mut window);
+    let row_offset = row_offset_in_table(&mut window, 55);
+    scroll_at(
+        &mut window,
+        overlap,
+        ScrollDelta::Pixels(point(px(0.), px(-40.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        outer_top,
+        "抽屉遮盖表格时不得把滚轮转给外层"
+    );
+    assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+}
+
+#[gpui_kit::test]
+fn request_table_empty_state_leaves_the_page_scrolling(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-wheel-empty");
+    let (mut window, _page) = open_table_page(cx, &dir, 600., 0);
+    assert!(
+        window.update(|window, _| window.try_find("requests-table").is_none()),
+        "空表不渲染表格主体"
+    );
+    let summary_top = |window: &mut VisualTestContext| {
+        window.update(|window, _| window.find("requests-summary").bounds().top())
+    };
+    let before = summary_top(&mut window);
+    scroll_at(
+        &mut window,
+        point(px(530.), px(320.)),
+        ScrollDelta::Pixels(point(px(0.), px(-40.))),
+    );
+    assert_eq!(
+        summary_top(&mut window),
+        before - px(40.),
+        "空表时外层页面应正常滚动"
+    );
+}
+
+#[gpui_kit::test]
+fn request_table_without_inner_overflow_still_scrolls_the_page(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-wheel-short");
+    let (mut window, _page) = open_table_page(cx, &dir, 900., 3);
+    assert!(window.update(|window, _| window.find("requests-table").visible()));
+
+    let initial_top = table_top(&mut window);
+    let row_before = row_offset_in_table(&mut window, 0);
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-60.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        initial_top - px(60.),
+        "内层没有可滚动内容时，竖向滚轮应转给外层页面"
+    );
+    assert_eq!(row_offset_in_table(&mut window, 0), row_before);
 }
 
 #[gpui_kit::test]

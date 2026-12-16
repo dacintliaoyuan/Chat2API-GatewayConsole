@@ -23,13 +23,13 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::v_flex;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::{ActiveTheme as _, IconName};
+use gpui_kit::component::{ActiveTheme as _, IconName, Size as ComponentSize};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, linear_color_stop, linear_gradient, point, px, AnyElement, App, Context, Div, Entity,
-    IntoElement, ParentElement, Render, ScrollHandle, SharedString, Stateful, Styled, Subscription,
-    Task, Window,
+    div, linear_color_stop, linear_gradient, point, px, AnyElement, App, Bounds, Context, Div,
+    Entity, HitboxBehavior, IntoElement, ParentElement, Pixels, Point, Render, ScrollEvent,
+    ScrollHandle, SharedString, Stateful, Styled, Subscription, Task, Window,
 };
 
 use crate::app::components::{
@@ -344,6 +344,38 @@ const RESULTS: [(RequestResult, &str, &str); 8] = [
     (RequestResult::Cancelled, "已取消", "cancelled"),
     (RequestResult::Unknown, "未知", "unknown"),
 ];
+
+fn table_wheel_handoff(
+    inner_bounds: Bounds<Pixels>,
+    inner_offset: Point<Pixels>,
+    inner_max: Point<Pixels>,
+    outer_offset: Point<Pixels>,
+    outer_max: Point<Pixels>,
+    pointer: Point<Pixels>,
+    delta: Point<Pixels>,
+) -> Option<Point<Pixels>> {
+    if delta.y == px(0.) || delta.x.abs() > delta.y.abs() {
+        return None;
+    }
+    if !inner_bounds.contains(&pointer) {
+        return None;
+    }
+    let inner_max_y = inner_max.y.max(px(0.));
+    let inner_y = inner_offset.y.clamp(-inner_max_y, px(0.));
+    if (inner_y + delta.y).clamp(-inner_max_y, px(0.)) != inner_y {
+        return None;
+    }
+    let outer_max_y = outer_max.y.max(px(0.));
+    let outer_y = outer_offset.y.clamp(-outer_max_y, px(0.));
+    let next_y = (outer_y + delta.y).clamp(-outer_max_y, px(0.));
+    if next_y == outer_y {
+        return None;
+    }
+    Some(Point {
+        x: outer_offset.x,
+        y: next_y,
+    })
+}
 
 pub struct RequestsPage {
     services: Arc<Services>,
@@ -1383,17 +1415,64 @@ impl RequestsPage {
         if rows.is_empty() {
             card = card.child(self.empty_state(cx));
         } else if let Some(table) = &self.table {
+            let outer = self.scroll_handle.clone();
+            let table_for_canvas = table.clone();
             card = card.child(
                 div()
                     .id("requests-table")
                     .test_support()
+                    .relative()
                     .h(px(320.))
                     .w_full()
+                    .child(
+                        gpui_kit::canvas(
+                            |bounds, window, _| {
+                                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                            },
+                            move |_, hitbox, window, cx| {
+                                let view = window.current_view();
+                                let inner = table_for_canvas
+                                    .read(cx)
+                                    .vertical_scroll_handle
+                                    .0
+                                    .borrow()
+                                    .base_handle
+                                    .clone();
+                                let outer = outer.clone();
+                                window.on_mouse_event(
+                                    move |event: &ScrollEvent, phase, window, cx| {
+                                        if !phase.capture() || !hitbox.should_handle_scroll(window)
+                                        {
+                                            return;
+                                        }
+                                        let delta = event.delta.pixel_delta(window.line_height());
+                                        if let Some(offset) = table_wheel_handoff(
+                                            inner.bounds(),
+                                            inner.offset(),
+                                            inner.max_offset(),
+                                            outer.offset(),
+                                            outer.max_offset(),
+                                            event.position,
+                                            delta,
+                                        ) {
+                                            outer.set_offset(offset);
+                                            cx.notify(view);
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                );
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .child(
                         DataTable::new(table)
                             .stripe(true)
                             .bordered(false)
                             .scroll_bounce(false)
+                            .with_size(ComponentSize::Size(px(34.)))
+                            .header_row_height(px(32.))
                             .accessibility_label("请求列表"),
                     ),
             );
@@ -1720,6 +1799,195 @@ fn empty_page() -> RequestPage {
         model_speeds: Vec::new(),
         chart: RequestChart::default(),
         models: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::size;
+
+    fn bounds() -> Bounds<Pixels> {
+        Bounds::new(point(px(100.), px(200.)), size(px(400.), px(300.)))
+    }
+
+    #[test]
+    fn wheel_handoff_moves_outer_only_at_the_matching_inner_edge() {
+        let inside = point(px(200.), px(300.));
+        let inner_max = point(px(0.), px(600.));
+        let outer_max = point(px(0.), px(200.));
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                point(px(0.), px(0.)),
+                inner_max,
+                point(px(0.), px(-40.)),
+                outer_max,
+                inside,
+                point(px(0.), px(60.)),
+            ),
+            Some(point(px(0.), px(0.)))
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                point(px(0.), px(-600.)),
+                inner_max,
+                point(px(0.), px(-40.)),
+                outer_max,
+                inside,
+                point(px(0.), px(-60.)),
+            ),
+            Some(point(px(0.), px(-100.)))
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                point(px(0.), px(-600.)),
+                inner_max,
+                point(px(0.), px(-180.)),
+                outer_max,
+                inside,
+                point(px(0.), px(-60.)),
+            ),
+            Some(point(px(0.), px(-200.)))
+        );
+    }
+
+    #[test]
+    fn wheel_handoff_leaves_inner_movement_including_a_large_step_to_the_edge() {
+        let inside = point(px(200.), px(300.));
+        let inner_max = point(px(0.), px(600.));
+        let outer_max = point(px(0.), px(200.));
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                point(px(0.), px(0.)),
+                inner_max,
+                point(px(0.), px(-40.)),
+                outer_max,
+                inside,
+                point(px(0.), px(-6000.)),
+            ),
+            None
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                point(px(0.), px(-600.)),
+                inner_max,
+                point(px(0.), px(-40.)),
+                outer_max,
+                inside,
+                point(px(0.), px(6000.)),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn wheel_handoff_ignores_horizontal_zero_immobile_outside_and_overscroll() {
+        let inside = point(px(200.), px(300.));
+        let at_bottom = point(px(0.), px(-600.));
+        let inner_max = point(px(0.), px(600.));
+        let outer = point(px(-24.), px(-40.));
+        let outer_max = point(px(0.), px(200.));
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                at_bottom,
+                inner_max,
+                outer,
+                outer_max,
+                inside,
+                point(px(-80.), px(-20.)),
+            ),
+            None
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                at_bottom,
+                inner_max,
+                outer,
+                outer_max,
+                inside,
+                point(px(0.), px(0.)),
+            ),
+            None
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                at_bottom,
+                inner_max,
+                outer,
+                outer_max,
+                inside,
+                point(px(-80.), px(0.)),
+            ),
+            None
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                at_bottom,
+                inner_max,
+                point(px(0.), px(0.)),
+                outer_max,
+                inside,
+                point(px(0.), px(60.)),
+            ),
+            None
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                at_bottom,
+                inner_max,
+                point(px(0.), px(-200.)),
+                outer_max,
+                inside,
+                point(px(0.), px(-60.)),
+            ),
+            None
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                at_bottom,
+                inner_max,
+                outer,
+                outer_max,
+                point(px(50.), px(300.)),
+                point(px(0.), px(-60.)),
+            ),
+            None
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                point(px(0.), px(0.)),
+                point(px(0.), px(0.)),
+                outer,
+                outer_max,
+                inside,
+                point(px(0.), px(-60.)),
+            ),
+            Some(point(px(-24.), px(-100.)))
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                point(px(0.), px(-660.)),
+                inner_max,
+                outer,
+                outer_max,
+                inside,
+                point(px(0.), px(-60.)),
+            ),
+            Some(point(px(-24.), px(-100.)))
+        );
     }
 }
 
