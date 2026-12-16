@@ -205,6 +205,9 @@ pub fn catalog_failure(reason: String, previous: Option<&CatalogView>) -> Catalo
 fn catalog_error(url: &str, error: ureq::Error) -> String {
     match error {
         ureq::Error::Status(code, response) => {
+            if (300..400).contains(&code) {
+                return crate::local_http::redirect_error(code);
+            }
             let detail = response
                 .into_json::<Value>()
                 .ok()

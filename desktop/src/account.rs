@@ -1277,6 +1277,9 @@ impl LoginCredentialAdmin for HttpAuthAdmin {
 fn credential_admin_error(url: &str, error: ureq::Error) -> LoginCredentialSyncError {
     match error {
         ureq::Error::Status(code, response) => {
+            if (300..400).contains(&code) {
+                return LoginCredentialSyncError::Gateway(crate::local_http::redirect_error(code));
+            }
             let reason = response
                 .into_json::<Value>()
                 .ok()
@@ -1326,6 +1329,9 @@ fn credential_admin_error(url: &str, error: ureq::Error) -> LoginCredentialSyncE
 fn admin_error(url: &str, error: ureq::Error) -> String {
     match error {
         ureq::Error::Status(code, response) => {
+            if (300..400).contains(&code) {
+                return crate::local_http::redirect_error(code);
+            }
             let detail = response
                 .into_json::<Value>()
                 .ok()

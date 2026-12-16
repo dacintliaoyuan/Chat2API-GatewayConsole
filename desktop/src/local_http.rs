@@ -21,3 +21,14 @@ pub(crate) fn agent(timeout: Duration) -> ureq::Agent {
         })
         .build()
 }
+
+pub(crate) fn redirect_error(status: u16) -> String {
+    format!("已拒绝重定向（HTTP {status}）")
+}
+
+pub(crate) fn request_error(url: &str, error: ureq::Error) -> String {
+    match error {
+        ureq::Error::Status(status, _) if (300..400).contains(&status) => redirect_error(status),
+        error => format!("{url}: {error}"),
+    }
+}

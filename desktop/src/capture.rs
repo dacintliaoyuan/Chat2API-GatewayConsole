@@ -292,6 +292,9 @@ impl CaptureClient {
 
     fn error(&self, error: ureq::Error) -> String {
         match error {
+            ureq::Error::Status(status, _) if (300..400).contains(&status) => {
+                crate::local_http::redirect_error(status)
+            }
             ureq::Error::Status(401 | 403, _) => "本机网关未能验证当前实例。".into(),
             ureq::Error::Status(404, _) => "当前网关不支持临时正文，请重启网关后重试。".into(),
             ureq::Error::Status(status, _) => {

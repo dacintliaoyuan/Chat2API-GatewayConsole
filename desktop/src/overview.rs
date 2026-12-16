@@ -73,7 +73,7 @@ impl Probe for HttpProbe {
         self.agent
             .get(url)
             .call()
-            .map_err(|error| format!("{url}: {error}"))?
+            .map_err(|error| crate::local_http::request_error(url, error))?
             .into_json::<Value>()
             .map_err(|error| format!("{url}: {error}"))
     }

@@ -1521,7 +1521,7 @@ fn http_gateway_rejects_redirects_without_contacting_the_target() {
     use std::time::Duration;
     use um_desktop::gateway::{GatewayHttp, HttpGateway};
     let body = r#"{"chat2api_version":"fixture","status":"ok","error":{"message":"redirect-body-marker"}}"#;
-    redirect::assert_rejected("/health", "status code", true, body, |base| {
+    redirect::assert_rejected("/health", true, body, |base| {
         HttpGateway::with_timeout(Duration::from_secs(1))
             .health(base)
             .expect_err("a redirect must never be a healthy gateway")
@@ -1533,10 +1533,24 @@ fn http_gateway_rejects_a_redirect_without_location_and_a_valid_body() {
     use std::time::Duration;
     use um_desktop::gateway::{GatewayHttp, HttpGateway};
     let body = r#"{"chat2api_version":"fixture","status":"ok"}"#;
-    redirect::assert_rejected("/health", "status code", false, body, |base| {
+    redirect::assert_rejected("/health", false, body, |base| {
         HttpGateway::with_timeout(Duration::from_secs(1))
             .health(base)
             .expect_err("a redirect must not satisfy the health contract")
+    });
+}
+
+#[test]
+fn http_gateway_shutdown_rejects_redirects_without_leaking_the_control_token() {
+    use std::time::Duration;
+    use um_desktop::gateway::{ControlToken, GatewayHttp, HttpGateway};
+    let token = ControlToken::parse(&"cd".repeat(32)).expect("token");
+    let token_text = token.expose().to_string();
+    let body = r#"{"status":"ok","error":{"message":"redirect-body-marker"}}"#;
+    redirect::assert_post_rejected("/admin/shutdown", &token_text, true, body, |base| {
+        HttpGateway::with_timeout(Duration::from_secs(1))
+            .shutdown(base, &token)
+            .expect_err("a redirect must never shut down the gateway")
     });
 }
 

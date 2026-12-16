@@ -6,10 +6,31 @@ use std::time::{Duration, Instant};
 
 pub fn assert_rejected(
     route: &str,
-    status_label: &str,
     with_location: bool,
     body: &str,
     fetch_error: impl Fn(&str) -> String,
+) {
+    assert_rejected_with("GET", route, with_location, body, fetch_error, &[]);
+}
+
+#[allow(dead_code)]
+pub fn assert_post_rejected(
+    route: &str,
+    secret: &str,
+    with_location: bool,
+    body: &str,
+    fetch_error: impl Fn(&str) -> String,
+) {
+    assert_rejected_with("POST", route, with_location, body, fetch_error, &[secret]);
+}
+
+fn assert_rejected_with(
+    method: &str,
+    route: &str,
+    with_location: bool,
+    body: &str,
+    fetch_error: impl Fn(&str) -> String,
+    extra_forbidden: &[&str],
 ) {
     for code in [300, 301, 302, 303, 304, 307, 308, 399] {
         let target = listener();
@@ -29,15 +50,32 @@ pub fn assert_rejected(
         );
         let server = thread::spawn(move || reply(origin, wire));
         let error = fetch_error(&base);
-        assert_eq!(server.join().unwrap(), format!("GET {route} HTTP/1.1"));
+        assert_eq!(server.join().unwrap(), format!("{method} {route} HTTP/1.1"));
         // A synchronous redirect must have connected by now. Inspect the
         // pending queue directly, with no background polling race.
         assert!(
             matches!(target.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock),
             "{code} must not contact the Location target"
         );
-        assert!(error.contains(&format!("{status_label} {code}")), "{error}");
-        for marker in ["redirect-body-marker", "must-not-be-contacted", "Location"] {
+        assert!(error.contains("拒绝重定向"), "{error}");
+        assert!(error.contains(&format!("HTTP {code}")), "{error}");
+        let mut forbidden = vec![
+            "example.com",
+            "127.0.0.1",
+            "http://",
+            "https://",
+            "must-not-be-contacted",
+            "Location",
+            "Content-Type",
+            "redirect-body-marker",
+            "status code",
+            "地址",
+            "路径",
+            route,
+            base.as_str(),
+        ];
+        forbidden.extend_from_slice(extra_forbidden);
+        for marker in forbidden {
             assert!(!error.contains(marker), "{error}");
         }
     }

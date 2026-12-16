@@ -999,7 +999,7 @@ mod redirect;
 #[test]
 fn capture_client_rejects_redirects_without_contacting_the_target() {
     let body = r#"{"error":{"message":"redirect-body-marker"}}"#;
-    redirect::assert_rejected("/admin/desktop/capture", "HTTP", true, body, |base| {
+    redirect::assert_rejected("/admin/desktop/capture", true, body, |base| {
         CaptureClient::with_instance_id(
             base.to_owned(),
             ControlToken::parse(CONTROL_TOKEN).expect("control token"),
@@ -1026,7 +1026,7 @@ fn capture_client_rejects_a_redirect_without_location_and_a_valid_body() {
         "storage_error": null
     });
     let body = serde_json::to_string(&body).expect("capture status JSON");
-    redirect::assert_rejected("/admin/desktop/capture", "HTTP", false, &body, |base| {
+    redirect::assert_rejected("/admin/desktop/capture", false, &body, |base| {
         CaptureClient::with_instance_id(
             base.to_owned(),
             ControlToken::parse(CONTROL_TOKEN).expect("control token"),

@@ -113,7 +113,7 @@ impl LoginRoundsReader for HttpLoginRoundsReader {
             .get(&url)
             .set("X-Admin-Control", token)
             .call()
-            .map_err(|error| format!("{url}: {error}"))?;
+            .map_err(|error| crate::local_http::request_error(&url, error))?;
         response
             .into_json::<Value>()
             .map_err(|error| format!("{url}: 登录轮次不是有效 JSON：{error}"))

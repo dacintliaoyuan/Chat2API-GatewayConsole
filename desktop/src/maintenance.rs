@@ -551,7 +551,7 @@ impl RecordsApi for HttpRecordsApi {
             .get(url)
             .set("X-Admin-Control", token)
             .call()
-            .map_err(|error| format!("{url}: {error}"))?;
+            .map_err(|error| crate::local_http::request_error(url, error))?;
         response
             .into_json::<Value>()
             .map_err(|error| format!("{url}: 维护记录不是有效 JSON：{error}"))
