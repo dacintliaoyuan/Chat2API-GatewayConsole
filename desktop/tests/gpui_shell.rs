@@ -2,9 +2,9 @@
 
 #[path = "common/account_dialog.rs"]
 mod account_dialog;
+mod common;
 #[path = "common/import_live.rs"]
 mod import_live;
-mod common;
 
 use std::sync::{Arc, Mutex};
 
@@ -218,6 +218,90 @@ fn reduced_transparency_uses_opaque_and_default_uses_mica() {
         1.0,
         "降低透明度必须回到不透明主题背景"
     );
+}
+
+#[gpui_kit::test]
+fn navigation_keeps_neutral_surfaces_and_an_accent_indicator(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("gpui-nav-colors");
+    let (mut window, _, _) = open_window(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        size(px(1060.), px(720.)),
+    );
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        window.update(|w, cx| theme::apply_theme_mode(mode, Some(w), cx));
+        window.simulate_mouse_move(gpui_kit::point(px(450.), px(14.)), None, Default::default());
+        let row = window.update(|w, cx| {
+            w.render_frame(cx);
+            w.find("nav-overview").bounds()
+        });
+        let surface = |v: &mut VisualTestContext| {
+            v.update(|w, cx| {
+                w.render_frame(cx);
+                let bounds = row.scale(w.scale_factor());
+                let quads = w.painted_quads();
+                let color = quads
+                    .iter()
+                    .find(|quad| quad.bounds == bounds)
+                    .and_then(|quad| quad.background.as_solid())
+                    .expect("selected row has a surface");
+                assert!(color.s < 0.01 && color.a > 0., "{mode:?} / {color:?}");
+                assert!(quads.iter().any(|quad| {
+                    bounds.contains(&quad.bounds.center())
+                        && quad.bounds.size.width == px(3.).scale(w.scale_factor())
+                        && quad.background.as_solid() == Some(Theme::global(cx).primary)
+                }));
+                color
+            })
+        };
+        let idle = surface(&mut window);
+        assert!(idle.l < 1. || idle.a < 1.);
+        window.simulate_mouse_move(row.center(), None, Default::default());
+        let hover = surface(&mut window);
+        assert_ne!(idle, hover);
+        window.simulate_mouse_down(
+            row.center(),
+            gpui_kit::MouseButton::Left,
+            Default::default(),
+        );
+        assert_ne!(surface(&mut window), hover);
+        window.simulate_mouse_up(
+            row.center(),
+            gpui_kit::MouseButton::Left,
+            Default::default(),
+        );
+        assert_eq!(surface(&mut window), hover);
+
+        let other = window.update(|w, _| w.find("nav-requests").bounds());
+        window.simulate_mouse_move(other.center(), None, Default::default());
+        let other_fill = |v: &mut VisualTestContext| {
+            v.update(|w, cx| {
+                w.render_frame(cx);
+                let bounds = other.scale(w.scale_factor());
+                let fill = w
+                    .painted_quads()
+                    .iter()
+                    .find(|quad| quad.bounds == bounds)
+                    .and_then(|quad| quad.background.as_solid())
+                    .expect("the pointer gives feedback on an inactive row");
+                assert!(fill.s < 0.01 && fill.a > 0.);
+                fill
+            })
+        };
+        let other_hover = other_fill(&mut window);
+        window.simulate_mouse_down(
+            other.center(),
+            gpui_kit::MouseButton::Left,
+            Default::default(),
+        );
+        assert_ne!(other_fill(&mut window), other_hover);
+        window.simulate_mouse_up(
+            row.center(),
+            gpui_kit::MouseButton::Left,
+            Default::default(),
+        );
+    }
 }
 
 #[gpui_kit::test]

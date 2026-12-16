@@ -52,12 +52,27 @@ pub fn heat_tint(tone: Tone, theme: &Theme) -> Hsla {
     }
 }
 
-/// Floating selected-nav surface (crisp white card in light, elevated slate in dark).
+/// Navigation uses neutral fills. Only the position marker takes the accent.
 pub fn nav_selected_surface(theme: &Theme) -> Hsla {
     if theme.is_dark() {
-        hex(0x2b2d34)
+        hex(0x333333)
     } else {
-        hex(0xffffff)
+        hex(0xe6e6e6)
+    }
+}
+
+pub(super) fn nav_interaction_surfaces(theme: &Theme, selected: bool) -> (Hsla, Hsla) {
+    match (theme.is_dark(), selected) {
+        (true, true) => (hex(0x3b3b3b), hex(0x2e2e2e)),
+        (false, true) => (hex(0xdedede), hex(0xd6d6d6)),
+        (true, false) => (
+            gpui_kit::white().opacity(0.05),
+            gpui_kit::white().opacity(0.08),
+        ),
+        (false, false) => (
+            gpui_kit::black().opacity(0.04),
+            gpui_kit::black().opacity(0.07),
+        ),
     }
 }
 
