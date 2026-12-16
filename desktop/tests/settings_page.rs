@@ -2292,3 +2292,48 @@ fn temporary_capture_is_opt_in_and_not_part_of_saved_settings(cx: &mut TestAppCo
         .unwrap()
         .contains("未开启"));
 }
+
+#[gpui_kit::test]
+fn segmented_keyboard_focus_uses_the_theme_and_enter_changes_density(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-segment-keys");
+    let svc = services(
+        &dir,
+        Some(dir.path().join("desktop.json")),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut window, _) = open_sized_page(cx, svc.clone(), isolated_sources(), 1120., 1600.);
+    render(&mut window);
+    click(&mut window, "settings-nav-appearance");
+    window.update(|w, cx| {
+        w.activate_window();
+        theme::apply_theme_mode(ThemeMode::Dark, Some(w), cx);
+    });
+    render(&mut window);
+    let mut found = false;
+    for _ in 0..36 {
+        press(&mut window, "tab");
+        window.cx.run_until_parked();
+        render(&mut window);
+        found = window.update(|w, cx| {
+            let b = w.find("density-compact").bounds().scale(w.scale_factor());
+            let ring = Theme::global(cx).ring;
+            w.painted_quads().iter().any(|q| {
+                b.contains(&q.bounds.center())
+                    && (q.border_color == ring
+                        || q.background.as_solid() == Some(ring.opacity(0.22)))
+            })
+        });
+        if found {
+            break;
+        }
+    }
+    assert!(found, "Tab must reach a segment with theme focus feedback");
+    assert!(!svc.config_snapshot().settings.compact);
+    press(&mut window, "enter");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(svc.config_snapshot().settings.compact);
+}

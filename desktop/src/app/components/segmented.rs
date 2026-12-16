@@ -99,11 +99,8 @@ impl RenderOnce for Segmented {
         let selected_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
         let read = selected_bounds.clone();
         let theme = cx.theme();
-        let neutral = if theme.is_dark() {
-            gpui_kit::white()
-        } else {
-            gpui_kit::black()
-        };
+        let mut neutral = theme.foreground;
+        neutral.s = 0.;
         let selected_fill = neutral.opacity(if theme.is_dark() { 0.135 } else { 0.085 });
         let mut row = h_flex()
             .id(self.id)
@@ -163,7 +160,13 @@ impl RenderOnce for Segmented {
                             .size_full(),
                         )
                     })
-                    .child(item.button.custom(variant).toggled(item.selected)),
+                    .child(
+                        item.button
+                            .custom(variant)
+                            .toggled(item.selected)
+                            .border_1()
+                            .border_color(theme.transparent),
+                    ),
             );
         }
         row
