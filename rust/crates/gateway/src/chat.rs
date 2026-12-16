@@ -853,6 +853,9 @@ fn forward_stream_inner(
             }
         }
         if !outcome.committed && !outcome.status.is_success() {
+            if outcome.status == StreamStatus::UpstreamStreamError {
+                context.dispatch.mark_explicit_stream_error_response();
+            }
             return finish_stream_outcome(
                 context,
                 &outcome,
