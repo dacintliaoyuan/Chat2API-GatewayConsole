@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -896,6 +896,11 @@ pub enum ChatAttempt {
         bytes: Vec<u8>,
         hold: Duration,
     },
+    SignaledRawResponse {
+        bytes: Vec<u8>,
+        signal: ChatSignal,
+        hold: Duration,
+    },
     Json {
         status: u16,
         body: Value,
@@ -907,6 +912,17 @@ pub enum ChatAttempt {
     SignaledSse {
         chunks: Vec<ChatChunk>,
         signal: ChatSignal,
+        hold: Duration,
+    },
+    SignaledHeadSse {
+        chunks: Vec<ChatChunk>,
+        signal: ChatSignal,
+        hold: Duration,
+    },
+    SignaledHeadSseGate {
+        chunks: Vec<ChatChunk>,
+        headers_written: ChatSignal,
+        release: ChatSignal,
         hold: Duration,
     },
     SseChunked {
@@ -968,7 +984,7 @@ impl ChatSignal {
         *ready
     }
 
-    fn signal(&self) {
+    pub fn signal(&self) {
         let (lock, changed) = &*self.state;
         let mut ready = lock.lock().expect("chat signal");
         *ready = true;
@@ -1195,6 +1211,16 @@ fn serve_chat(
             stream.flush()?;
             thread::sleep(hold);
         }
+        ChatAttempt::SignaledRawResponse {
+            bytes,
+            signal,
+            hold,
+        } => {
+            stream.write_all(&bytes)?;
+            stream.flush()?;
+            signal.signal();
+            hold_until_peer_closes(&mut stream, hold, closed, shutdown);
+        }
         ChatAttempt::Json { status, body } => {
             let raw = serde_json::to_vec(&body).unwrap_or_default();
             let head = format!(
@@ -1271,6 +1297,51 @@ fn serve_chat(
                 closed,
                 shutdown,
             )?;
+        }
+        ChatAttempt::SignaledHeadSse {
+            chunks,
+            signal,
+            hold,
+        } => {
+            stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
+                  Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            )?;
+            stream.flush()?;
+            signal.signal();
+            for chunk in chunks {
+                if !chunk.delay.is_zero() {
+                    thread::sleep(chunk.delay);
+                }
+                if stream.write_all(&chunk.bytes).is_err() {
+                    closed.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+                let _ = stream.flush();
+            }
+            hold_until_peer_closes(&mut stream, hold, closed, shutdown);
+        }
+        ChatAttempt::SignaledHeadSseGate {
+            chunks,
+            headers_written,
+            release,
+            hold,
+        } => {
+            stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
+                  Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            )?;
+            stream.flush()?;
+            headers_written.signal();
+            release.wait(Duration::from_secs(5));
+            for chunk in chunks {
+                if stream.write_all(&chunk.bytes).is_err() {
+                    closed.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+                let _ = stream.flush();
+            }
+            hold_until_peer_closes(&mut stream, hold, closed, shutdown);
         }
         ChatAttempt::SseChunked { chunks, hold } => {
             stream.write_all(
@@ -1451,6 +1522,19 @@ impl StreamingClient {
         }
     }
 
+    pub fn shutdown_write(&self) -> std::io::Result<()> {
+        self.stream.shutdown(Shutdown::Write)
+    }
+
+    pub fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.stream.write_all(bytes)?;
+        self.stream.flush()
+    }
+
+    pub fn abort(self) -> std::io::Result<()> {
+        set_abortive_close(&self.stream)
+    }
+
     /// Read until `needle` appears or the overall timeout expires.
     pub fn read_until(&mut self, needle: &[u8], timeout: Duration) -> std::io::Result<Vec<u8>> {
         let deadline = Instant::now() + timeout;
@@ -1500,6 +1584,98 @@ impl StreamingClient {
             }
         }
         Ok(std::mem::take(&mut self.buffer))
+    }
+
+    /// Read to EOF and report whether EOF arrived before the overall timeout.
+    pub fn read_to_eof(
+        &mut self,
+        timeout: Duration,
+    ) -> std::io::Result<(Vec<u8>, bool)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            if let Some(bytes) =
+                self.read_some(remaining.min(Duration::from_millis(50)))?
+            {
+                if bytes.is_empty() {
+                    return Ok((std::mem::take(&mut self.buffer), true));
+                }
+            }
+        }
+        Ok((std::mem::take(&mut self.buffer), false))
+    }
+}
+
+#[cfg(windows)]
+fn set_abortive_close(stream: &TcpStream) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawSocket;
+
+    #[repr(C)]
+    struct Linger {
+        enabled: u16,
+        timeout: u16,
+    }
+
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_LINGER: i32 = 0x0080;
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(
+            socket: usize,
+            level: i32,
+            option_name: i32,
+            option_value: *const c_void,
+            option_length: i32,
+        ) -> i32;
+    }
+
+    let linger = Linger {
+        enabled: 1,
+        timeout: 0,
+    };
+    let result = unsafe {
+        setsockopt(
+            stream.as_raw_socket() as usize,
+            SOL_SOCKET,
+            SO_LINGER,
+            &linger as *const Linger as *const c_void,
+            std::mem::size_of::<Linger>() as i32,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+fn set_abortive_close(stream: &TcpStream) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    let result = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            &linger as *const libc::linger as *const libc::c_void,
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
