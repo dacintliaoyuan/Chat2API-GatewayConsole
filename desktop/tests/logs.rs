@@ -44,6 +44,7 @@ fn gateway_control_and_api_headers_stay_out_of_display_and_diagnostics() {
     }
     let counts = "x-admin-control-count=1 control_token_age_ms=8 input_tokens=123";
     assert_eq!(sanitize_text(counts), counts);
+    assert_eq!(diagnostic_text(counts), counts);
 }
 
 #[test]
@@ -69,6 +70,66 @@ fn bare_management_values_end_at_the_next_field_or_line() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn unquoted_json_management_values_keep_safe_counts_without_leaking_tails() {
+    for key in ["X-Api-Key", "x-admin-control", "control_token"] {
+        for value in [
+            "first,TEST-TAIL",
+            "first;TEST-TAIL",
+            "first;signature=TEST-TAIL",
+            "{first}TEST-TAIL",
+            r#""first"TEST-TAIL"#,
+        ] {
+            let raw = format!(r#"{{"{key}": {value},"input_tokens":123,"safe":"KEEP-ME"}}"#);
+            let display = sanitize_text(&raw);
+            for text in [&display, &diagnostic_text(&raw), &diagnostic_text(&display)] {
+                assert!(!text.contains("TEST-"), "{key} {value}: {text}");
+                assert!(
+                    text.contains("\"input_tokens\":123"),
+                    "{key} {value}: {text}"
+                );
+                assert!(
+                    text.contains("\"safe\":\"KEEP-ME\""),
+                    "{key} {value}: {text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn management_values_mask_unknown_fields_until_safe_metrics() {
+    for key in ["X-Api-Key", "x-admin-control", "control_token"] {
+        for raw in [
+            format!("KEEP-ME {key}: first;signature=TEST-TAIL input_tokens=123"),
+            format!("KEEP-ME {key}: first;abc= input_tokens=123"),
+            format!("KEEP-ME {key}: first;foo:TEST-TAIL input_tokens=123"),
+            format!("KEEP-ME {key}: \"first\"TEST-TAIL input_tokens=123"),
+            format!("KEEP-ME {key}: first;signature=TEST-TAIL\r\ninput_tokens=123"),
+        ] {
+            let display = sanitize_text(&raw);
+            for text in [&display, &diagnostic_text(&raw), &diagnostic_text(&display)] {
+                assert!(!text.contains("TEST-"), "{key}: {text}");
+                assert!(!text.contains("abc="), "{key}: {text}");
+                assert!(!text.contains("signature="), "{key}: {text}");
+                assert!(text.contains("input_tokens=123"), "{key}: {text}");
+                assert!(text.contains("KEEP-ME"), "{key}: {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn diagnostic_hides_unrecognized_management_key_mentions() {
+    for line in [
+        "control_token is set TEST-UNKNOWN input_tokens=123",
+        "X-Admin-Control is set TEST-UNKNOWN input_tokens=123",
+        "CONTROL_TOKEN unavailable TEST-UNKNOWN input_tokens=123",
+    ] {
+        assert_eq!(diagnostic_text(line), "[敏感字段已隐藏]", "{line}");
     }
 }
 

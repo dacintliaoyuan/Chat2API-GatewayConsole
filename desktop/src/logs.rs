@@ -252,6 +252,12 @@ fn json_string_end_or_len(bytes: &[u8], start: usize) -> usize {
 }
 
 fn json_secret_value_end(bytes: &[u8], start: usize, key: &str) -> usize {
+    if is_management_secret_key(key) {
+        return match bytes[start] {
+            b'"' | b'\'' => management_quoted_value_end(bytes, start, true),
+            _ => management_value_end(bytes, start, true),
+        };
+    }
     match bytes[start] {
         b'"' => json_string_end_or_len(bytes, start),
         b'\'' => quoted_value_end(bytes, start),
@@ -369,11 +375,15 @@ fn secret_key_match(bytes: &[u8], cursor: usize, in_json_string: bool) -> Option
         let value_end = if value_start >= bytes.len() {
             value_start
         } else if bytes[value_start] == b'"' || bytes[value_start] == b'\'' {
-            quoted_value_end(bytes, value_start)
+            if is_management_secret_key(key) {
+                management_quoted_value_end(bytes, value_start, false)
+            } else {
+                quoted_value_end(bytes, value_start)
+            }
         } else if in_json_string {
             bytes.len()
         } else if is_management_secret_key(key) {
-            management_value_end(bytes, value_start)
+            management_value_end(bytes, value_start, false)
         } else if bytes
             .get(value_start)
             .is_some_and(|byte| matches!(byte, b'{' | b'['))
@@ -403,9 +413,9 @@ fn secret_key_match(bytes: &[u8], cursor: usize, in_json_string: bool) -> Option
     None
 }
 
-// A bare header value can contain punctuation. Preserve a following log
-// field only when its name and separator give us a definite boundary.
-fn management_value_end(bytes: &[u8], start: usize) -> usize {
+// A bare header value can contain punctuation. Preserve only a following known
+// safe metric or log field; everything else stays masked through the line.
+fn management_value_end(bytes: &[u8], start: usize, in_json: bool) -> usize {
     // Copying already displayed text sees the escaped line break.
     let masked = b"[redacted]";
     if let Some(tail) = bytes[start..].strip_prefix(masked) {
@@ -414,32 +424,220 @@ fn management_value_end(bytes: &[u8], start: usize) -> usize {
         }
     }
     let mut cursor = start;
+    let mut scan_containers = true;
+    let mut scan_quoted_names = true;
     while let Some(&byte) = bytes.get(cursor) {
         if matches!(byte, b'\r' | b'\n') {
+            break;
+        }
+        if scan_containers && matches!(byte, b'{' | b'[') {
+            let close = if byte == b'{' { b'}' } else { b']' };
+            let end = json_container_end(bytes, cursor, close);
+            if end > cursor + 1 && bytes.get(end - 1) == Some(&close) {
+                cursor = end;
+                continue;
+            }
+            if in_json {
+                return bytes.len();
+            }
+            scan_containers = false;
+        }
+        if in_json
+            && matches!(byte, b'}' | b']')
+            && is_management_value_terminator(bytes.get(cursor + 1).copied(), true)
+        {
             break;
         }
         if !matches!(byte, b' ' | b'\t' | b',' | b';' | b'&' | b'|') {
             cursor += 1;
             continue;
         }
-        let name = skip_spaces(bytes, cursor + 1);
-        let mut end = name;
+        let name_start = skip_spaces(bytes, cursor + 1);
+        if scan_quoted_names && bytes.get(name_start) == Some(&b'"') {
+            if let Some(name_end) = json_string_end(bytes, name_start) {
+                let separator = skip_spaces(bytes, name_end);
+                if matches!(bytes.get(separator), Some(b'=' | b':'))
+                    && bytes.get(separator + 1) != Some(&b'=')
+                {
+                    let value_start = skip_spaces(bytes, separator + 1);
+                    if is_safe_management_field_value(
+                        bytes,
+                        name_start,
+                        name_end,
+                        value_start,
+                        in_json,
+                    ) {
+                        break;
+                    }
+                }
+                cursor = name_end;
+                continue;
+            }
+            scan_quoted_names = false;
+        }
+        let mut name_end = name_start;
         while bytes
-            .get(end)
+            .get(name_end)
             .is_some_and(|&b| is_word_byte(b) || b == b'-')
         {
-            end += 1;
+            name_end += 1;
         }
-        let separator = skip_spaces(bytes, end);
-        if end > name
+        let separator = skip_spaces(bytes, name_end);
+        if name_end > name_start
             && matches!(bytes.get(separator), Some(b'=' | b':'))
             && bytes.get(separator + 1) != Some(&b'=')
         {
-            break;
+            let value_start = skip_spaces(bytes, separator + 1);
+            if is_safe_management_field_value(bytes, name_start, name_end, value_start, in_json) {
+                break;
+            }
         }
-        cursor = end;
+        cursor = name_end.max(name_start);
     }
     cursor
+}
+
+fn management_quoted_value_end(bytes: &[u8], start: usize, in_json: bool) -> usize {
+    let end = if bytes[start] == b'"' {
+        json_string_end_or_len(bytes, start)
+    } else {
+        quoted_value_end(bytes, start)
+    };
+    if end < bytes.len() && !is_management_value_terminator(bytes.get(end).copied(), in_json) {
+        management_value_end(bytes, end, in_json)
+    } else {
+        end
+    }
+}
+
+fn is_safe_management_field_value(
+    bytes: &[u8],
+    name_start: usize,
+    name_end: usize,
+    value_start: usize,
+    in_json: bool,
+) -> bool {
+    let Ok(token) = std::str::from_utf8(&bytes[name_start..name_end]) else {
+        return false;
+    };
+    let name = token
+        .strip_prefix('"')
+        .and_then(|token| token.strip_suffix('"'))
+        .unwrap_or(token);
+    if is_safe_numeric_management_field(name) {
+        return safe_management_numeric_value(bytes, value_start, in_json);
+    }
+    is_safe_token_management_field(name) && safe_management_token_value(bytes, value_start, in_json)
+}
+
+fn is_safe_numeric_management_field(name: &str) -> bool {
+    [
+        "input_tokens",
+        "output_tokens",
+        "cached_input_tokens",
+        "x-admin-control-count",
+        "control_token_age_ms",
+        "duration_ms",
+        "first_output_ms",
+        "last_output_ms",
+        "tries",
+        "physical_attempts",
+        "attempt",
+        "round",
+        "round_started_epoch",
+        "token_iat",
+        "verified_epoch",
+        "first_rejected_epoch",
+        "port",
+        "http_status",
+        "upstream_status",
+    ]
+    .iter()
+    .any(|field| name.eq_ignore_ascii_case(field))
+}
+
+fn is_safe_token_management_field(name: &str) -> bool {
+    [
+        "request_id",
+        "upstream_request_id",
+        "event",
+        "level",
+        "service",
+        "protocol",
+        "upstream_protocol",
+        "final",
+        "status",
+        "outcome",
+    ]
+    .iter()
+    .any(|field| name.eq_ignore_ascii_case(field))
+}
+
+fn safe_management_numeric_value(bytes: &[u8], start: usize, in_json: bool) -> bool {
+    let mut cursor = start;
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    while let Some(&byte) = bytes.get(cursor) {
+        if byte.is_ascii_digit() {
+            saw_digit = true;
+            cursor += 1;
+        } else if byte == b'.' && !saw_dot {
+            saw_dot = true;
+            cursor += 1;
+        } else {
+            break;
+        }
+    }
+    saw_digit && is_management_value_terminator(bytes.get(cursor).copied(), in_json)
+}
+
+fn safe_management_token_value(bytes: &[u8], start: usize, in_json: bool) -> bool {
+    let (content_start, content_end, after) = match bytes.get(start).copied() {
+        Some(quote @ (b'"' | b'\'')) => {
+            let end = quoted_value_end(bytes, start);
+            if end <= start + 1 || bytes.get(end - 1) != Some(&quote) {
+                return false;
+            }
+            (start + 1, end - 1, end)
+        }
+        Some(_) => {
+            let mut end = start;
+            while bytes
+                .get(end)
+                .is_some_and(|&byte| is_safe_management_token_byte(byte))
+            {
+                end += 1;
+            }
+            (start, end, end)
+        }
+        None => return false,
+    };
+    if content_end <= content_start
+        || content_end - content_start > 64
+        || !bytes[content_start..content_end]
+            .iter()
+            .all(|&byte| is_safe_management_token_byte(byte))
+    {
+        return false;
+    }
+    is_management_value_terminator(bytes.get(after).copied(), in_json)
+}
+
+fn is_safe_management_token_byte(byte: u8) -> bool {
+    byte.is_ascii_lowercase()
+        || byte.is_ascii_digit()
+        || matches!(byte, b'_' | b'-' | b'.' | b'/' | b':')
+}
+
+fn is_management_value_terminator(byte: Option<u8>, in_json: bool) -> bool {
+    match byte {
+        None => true,
+        Some(byte) => {
+            byte.is_ascii_whitespace()
+                || matches!(byte, b',' | b';' | b'&' | b'|')
+                || (in_json && matches!(byte, b'}' | b']'))
+        }
+    }
 }
 
 fn authorization_value_end(bytes: &[u8], start: usize) -> usize {
@@ -572,6 +770,8 @@ const DIAGNOSTIC_HIDE_KEYS: &[&str] = &[
     "email",
     "cookie",
     "authorization",
+    "x-admin-control",
+    "control_token",
     "password",
     "passwd",
     "bearer ",
@@ -598,7 +798,46 @@ const DIAGNOSTIC_HIDE_KEYS: &[&str] = &[
 
 fn contains_diagnostic_secret(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    DIAGNOSTIC_HIDE_KEYS.iter().any(|key| lower.contains(key))
+    DIAGNOSTIC_HIDE_KEYS.iter().any(|key| {
+        let mut offset = 0;
+        while let Some(position) = lower[offset..].find(key) {
+            let start = offset + position;
+            let end = start + key.len();
+            if !is_safe_diagnostic_metric(&lower, key, end) {
+                return true;
+            }
+            offset = end;
+        }
+        false
+    })
+}
+
+fn is_safe_diagnostic_metric(lower: &str, key: &str, end: usize) -> bool {
+    let suffix = match key {
+        "x-admin-control" => "-count",
+        "control_token" => "_age_ms",
+        _ => return false,
+    };
+    let Some(after_suffix) = lower[end..].strip_prefix(suffix) else {
+        return false;
+    };
+    let Some(value) = after_suffix
+        .strip_prefix('=')
+        .or_else(|| after_suffix.strip_prefix(':'))
+    else {
+        return false;
+    };
+    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return false;
+    }
+    match value.as_bytes().get(digits).copied() {
+        None => true,
+        Some(byte) => {
+            byte.is_ascii_whitespace()
+                || matches!(byte, b',' | b';' | b'&' | b'|' | b'}' | b']' | b')')
+        }
+    }
 }
 
 enum TokenDiagnostic {
@@ -642,6 +881,10 @@ fn diagnostic_json_residual(text: &str, depth: usize) -> Option<String> {
                     continue;
                 }
                 if is_management_secret_key(key) {
+                    let value = &text[value_start..value_end];
+                    if contains_diagnostic_secret(value) || value.contains('@') {
+                        return None;
+                    }
                     let output = out.get_or_insert_with(|| String::with_capacity(text.len()));
                     output.push_str(&text[copied_until..cursor]);
                     output.push_str("[redacted]");
@@ -709,6 +952,10 @@ fn diagnostic_inline_residual(text: &str, in_json_string: bool) -> Option<String
     while cursor < bytes.len() {
         if let Some(secret) = secret_key_match(bytes, cursor, in_json_string) {
             if is_management_secret_key(secret.key) && is_management_boundary(bytes, cursor) {
+                let value = &text[secret.value_start..secret.value_end];
+                if contains_diagnostic_secret(value) || value.contains('@') {
+                    return None;
+                }
                 let output = out.get_or_insert_with(|| String::with_capacity(text.len()));
                 output.push_str(&text[copied_until..cursor]);
                 output.push_str("[redacted]");
