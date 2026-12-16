@@ -9,6 +9,7 @@ use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPick
 #[derive(Default)]
 pub(super) struct Appearance {
     picker: Option<Entity<ColorPickerState>>,
+    dragging_color: bool,
 }
 
 fn changed_fields(cfg: &DesktopConfig) -> Vec<&'static str> {
@@ -136,12 +137,39 @@ impl SettingsPage {
             .map(theme::accent_color_from_argb)
             .unwrap_or(cx.theme().primary);
         let picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(default));
+        // ColorPicker emits Change for both intermediate slider motion and a
+        // release. Its own preview tracks the drag at full HSLA precision.
+        let sliders = picker.read(cx).sliders().clone();
+        for slider in [
+            sliders.hue(),
+            sliders.saturation(),
+            sliders.lightness(),
+            sliders.alpha(),
+        ] {
+            self.subscriptions
+                .push(cx.subscribe(slider, |page, _, event, _| {
+                    page.appearance.dragging_color =
+                        matches!(event, gpui_kit::component::slider::SliderEvent::Change(_));
+                }));
+        }
         self.subscriptions.push(cx.subscribe_in(
             &picker,
             window,
             |page, _, event: &ColorPickerEvent, w, cx| {
                 let ColorPickerEvent::Change(value) = event;
-                page.choose_accent(AccentMode::Unified, value.map(theme::rgb), w, cx);
+                if page.appearance.dragging_color {
+                    return;
+                }
+                let rgb = value.map(|v| theme::picker_rgb(v, cx));
+                let mut cfg = page.services.config_snapshot();
+                if cfg.settings.accent == AccentMode::Unified && cfg.settings.look.accent_rgb == rgb
+                {
+                    return;
+                }
+                cfg.settings.accent = AccentMode::Unified;
+                cfg.settings.look.accent_rgb = rgb;
+                // Do not feed a quantized RGB value back into its source.
+                page.apply_look(&cfg, "强调色已切换", w, cx);
             },
         ));
         self.appearance.picker = Some(picker);
@@ -177,9 +205,19 @@ impl SettingsPage {
         let mut cfg = self.services.config_snapshot();
         let was = cfg.settings.look.image.clone();
         edit(&mut cfg);
-        let result = self.services.save_config(&cfg);
-        theme::apply_appearance(&cfg, window, cx);
+        self.apply_look(&cfg, message, window, cx);
         self.sync_look(&cfg, was != cfg.settings.look.image, window, cx);
+    }
+
+    fn apply_look(
+        &mut self,
+        cfg: &DesktopConfig,
+        message: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = self.services.save_config(cfg);
+        theme::apply_appearance(cfg, window, cx);
         self.preference_status = Some(save_message(message, result));
         cx.emit(SettingsEvent::AppearanceChanged);
         cx.notify();
@@ -356,7 +394,7 @@ impl SettingsPage {
             "settings-accent",
             IconName::Palette,
             "强调色",
-            "用于主要操作、开关和导航指示条。",
+            "用于主要操作、开关和导航指示条。透明色与卡片底色混合后保存。",
             controls,
             cx,
         )
@@ -514,5 +552,105 @@ impl SettingsPage {
                 self.swatches(cfg, true, cx),
                 cx,
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gateway::{GatewayStatus, InstancePaths};
+    use gpui_kit::base::Root;
+    use gpui_kit::component::slider::SliderEvent;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{size, AppContext, TestAppContext, VisualTestContext};
+
+    #[gpui_kit::test]
+    fn picker_drag_keeps_slider_precision_and_saves_only_on_release(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        let paths = InstancePaths::under(dir.path());
+        let cfg = DesktopConfig::default();
+        let status = GatewayStatus {
+            state: GatewayState::Stopped,
+            port: cfg.model_api_port,
+            base_url: paths.base_url(cfg.model_api_port),
+            supervision_log: paths.supervision_log.clone(),
+        };
+        let services = Arc::new(Services::new(
+            paths,
+            Some(path.clone()),
+            cfg,
+            LoadOutcome::Missing,
+            Arc::new(Mutex::new(status)),
+            Arc::new(Mutex::new(None)),
+        ));
+        let page = cx.new(|cx| SettingsPage::new(cx, services.clone()));
+        let handle = cx.open_window(size(px(1060.), px(900.)), |window, cx| {
+            Root::new(page.clone(), window, cx)
+        });
+        let mut window = VisualTestContext::from_window(handle.into(), cx);
+        let (picker, alpha) = window.update(|w, cx| {
+            w.render_frame(cx);
+            let picker = page.read(cx).appearance.picker.clone().expect("picker");
+            picker.update(cx, |p, cx| p.sync_pending_value(w, cx));
+            let alpha = picker.read(cx).sliders().alpha().clone();
+            (picker, alpha)
+        });
+        for level in [0.61, 0.38] {
+            window.update(|w, cx| {
+                alpha.update(cx, |s, cx| {
+                    s.set_value(level, w, cx);
+                    cx.emit(SliderEvent::Change(s.value()));
+                });
+            });
+            window.cx.run_until_parked();
+            window.update(|_, cx| {
+                assert!((alpha.read(cx).value().start() - level).abs() < 0.0001);
+                assert!((picker.read(cx).value().unwrap().a - level).abs() < 0.0001);
+            });
+            assert!(
+                !path.exists(),
+                "slider motion persisted an intermediate color"
+            );
+        }
+        window.update(|_, cx| {
+            alpha.update(cx, |s, cx| cx.emit(SliderEvent::Release(s.value())));
+        });
+        window.cx.run_until_parked();
+        let saved = match config::load_from(&path) {
+            config::LoadOutcome::Loaded(cfg) => cfg,
+            other => panic!("{other:?}"),
+        };
+        assert!(saved.settings.look.accent_rgb.is_some());
+        assert_eq!(
+            saved.settings.look.accent_rgb,
+            services.config_snapshot().settings.look.accent_rgb
+        );
+        window.update(|w, cx| {
+            assert!((alpha.read(cx).value().start() - 0.38).abs() < 0.0001);
+            picker.update(cx, |p, cx| {
+                p.commit_hex(&format!("#{:06X}", theme::SWATCHES[2].2), w, cx)
+                    .expect("valid RGB");
+            });
+        });
+        window.cx.run_until_parked();
+        assert_eq!(
+            services.config_snapshot().settings.look.accent_rgb,
+            Some(theme::SWATCHES[2].2)
+        );
+        window.update(|w, cx| {
+            page.update(cx, |page, cx| {
+                page.choose_accent(AccentMode::Unified, Some(theme::SWATCHES[1].2), w, cx)
+            });
+        });
+        window.cx.run_until_parked();
+        window.update(|_, cx| {
+            assert_eq!(
+                picker.read(cx).value().unwrap(),
+                theme::accent_color_from_argb(theme::SWATCHES[1].2)
+            );
+            assert_eq!(alpha.read(cx).value().start(), 1.);
+        });
     }
 }

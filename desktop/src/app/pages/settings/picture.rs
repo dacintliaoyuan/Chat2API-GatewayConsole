@@ -18,7 +18,8 @@ pub(super) struct Picture {
     loaded: Option<(PathBuf, Arc<RenderImage>)>,
     generation: u64,
     loading: bool,
-    error: Option<String>,
+    load_error: Option<String>,
+    save_error: Option<String>,
     input: Option<Entity<InputState>>,
     editing: bool,
     slider: Option<Entity<SliderState>>,
@@ -31,7 +32,7 @@ impl Picture {
         self.loading = false;
         self.editing = false;
         self.preview = None;
-        self.error = None;
+        self.load_error = None;
     }
     fn release(&mut self, window: &mut Window, cx: &mut App) {
         if let Some((_, old)) = self.loaded.take() {
@@ -40,6 +41,14 @@ impl Picture {
     }
     fn opacity(&self, cfg: &DesktopConfig) -> u8 {
         self.preview.unwrap_or(cfg.settings.look.image_opacity)
+    }
+    fn error_message(&self) -> Option<String> {
+        match (&self.load_error, &self.save_error) {
+            (Some(load), Some(save)) => Some(format!("{load} {save}")),
+            (Some(load), None) => Some(load.clone()),
+            (None, Some(save)) => Some(save.clone()),
+            (None, None) => None,
+        }
     }
 }
 
@@ -75,6 +84,8 @@ impl SettingsPage {
                         if level != cfg.settings.look.image_opacity {
                             cfg.settings.look.image_opacity = level;
                             page.persist_picture(&cfg, cx);
+                            cx.notify();
+                            return;
                         }
                     }
                 }
@@ -111,7 +122,7 @@ impl SettingsPage {
         if !cfg.settings.reduce_transparency
             && self.picture.loaded.is_none()
             && !self.picture.loading
-            && self.picture.error.is_none()
+            && self.picture.load_error.is_none()
         {
             self.restore_picture(cx);
         }
@@ -127,8 +138,12 @@ impl SettingsPage {
     }
 
     fn persist_picture(&mut self, cfg: &DesktopConfig, cx: &mut Context<Self>) {
-        if self.services.save_config(cfg).is_err() {
-            self.picture.error = Some("本次更改已生效，但未能保存。请检查配置目录权限。".into());
+        match self.services.save_config(cfg) {
+            Ok(()) => self.picture.save_error = None,
+            Err(_) => {
+                self.picture.save_error =
+                    Some("本次更改已生效，但未能保存。请检查配置目录权限。".into())
+            }
         }
         cx.emit(SettingsEvent::BackgroundChanged);
     }
@@ -159,7 +174,10 @@ impl SettingsPage {
                         page.read_picture(paths.remove(0), true, cx)
                     }
                     Ok(Ok(None)) => {}
-                    _ => page.picture.error = Some("无法打开图片选择器，可改用粘贴路径。".into()),
+                    _ => {
+                        page.picture.load_error =
+                            Some("无法打开图片选择器，可改用粘贴路径。".into())
+                    }
                 }
                 cx.notify();
             });
@@ -170,14 +188,14 @@ impl SettingsPage {
     fn read_picture(&mut self, path: PathBuf, replace: bool, cx: &mut Context<Self>) {
         self.picture.invalidate();
         if path.to_str().is_none() {
-            self.picture.error = Some("无法保存这个文件名，请重新命名后再选择。".into());
+            self.picture.load_error = Some("无法保存这个文件名，请重新命名后再选择。".into());
             cx.notify();
             return;
         }
         let mut check = self.services.config_snapshot().settings.look;
         let previous = check.image.replace(path.clone());
         if check.validate().is_err() {
-            self.picture.error = Some("请选择本机图片，或粘贴完整的本地路径。".into());
+            self.picture.load_error = Some("请选择本机图片，或粘贴完整的本地路径。".into());
             cx.notify();
             return;
         }
@@ -211,7 +229,7 @@ impl SettingsPage {
                             cx.emit(SettingsEvent::BackgroundChanged);
                         }
                     }
-                    Err(message) => page.picture.error = Some(message),
+                    Err(message) => page.picture.load_error = Some(message),
                 }
                 cx.notify();
             });
@@ -409,11 +427,12 @@ impl SettingsPage {
                         }),
                 )
             })
-            .when_some(pic.error.clone(), |area, msg| {
+            .when_some(pic.error_message(), |area, msg| {
                 area.child(
                     div()
                         .id("look-image-error")
                         .test_support()
+                        .aria_label(msg.clone())
                         .text_sm()
                         .text_color(cx.theme().danger)
                         .child(msg),

@@ -165,11 +165,6 @@ pub fn shell_surface(config: &DesktopConfig, cx: &App) -> Hsla {
     let base = Theme::global(cx).background;
     match appearance::effective(config, cx) {
         crate::config::Material::Solid => base,
-        crate::config::Material::Acrylic => base.opacity(if Theme::global(cx).is_dark() {
-            0.73
-        } else {
-            0.70
-        }),
         _ => base.opacity(if Theme::global(cx).is_dark() {
             0.68
         } else {
@@ -623,6 +618,12 @@ pub(crate) fn worst_wallpaper_background(dark: bool, alpha: f32) -> Rgba {
         a: alpha,
         ..gpui_kit::rgb(tint)
     })
+}
+
+/// Accent preferences store RGB only. Flatten the picker's optional alpha
+/// once against the card it is previewed on, before checking text contrast.
+pub(crate) fn picker_rgb(value: Hsla, cx: &App) -> u32 {
+    rgb(blend(panel_surface(cx), value, value.a.clamp(0., 1.)))
 }
 
 pub(crate) fn rgb(value: Hsla) -> u32 {

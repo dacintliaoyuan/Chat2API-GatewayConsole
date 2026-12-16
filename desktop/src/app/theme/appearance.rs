@@ -11,7 +11,7 @@ struct Applied {
 }
 impl gpui_kit::Global for Applied {}
 
-// The card and foreground colors change only once when an actual decoded
+// Foreground contrast changes only once when an actual decoded
 // image appears or disappears, not on every slider frame.
 struct Wallpaper(bool);
 impl gpui_kit::Global for Wallpaper {}
@@ -32,12 +32,7 @@ pub(crate) fn set_wallpaper(visible: bool, cx: &mut App) {
     });
 }
 pub(crate) fn panel_surface(cx: &App) -> Hsla {
-    let surface = Theme::global(cx).secondary;
-    if has_wallpaper(cx) {
-        surface.opacity(0.60)
-    } else {
-        surface
-    }
+    Theme::global(cx).secondary
 }
 
 pub(super) fn apply(config: &DesktopConfig, window: &mut Window, cx: &mut App) {
@@ -74,37 +69,104 @@ pub(super) fn effective(config: &DesktopConfig, cx: &App) -> Material {
     }
     cx.try_global::<Applied>()
         .map(|v| v.material)
-        .unwrap_or(config.settings.look.material)
+        .filter(|&v| v == config.settings.look.material)
+        .unwrap_or(Material::Solid)
 }
 
 #[cfg(windows)]
 fn set_material(window: &Window, material: Material) -> bool {
+    use gpui_kit::WindowBackgroundAppearance;
     use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW,
-        DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+        DwmGetWindowAttribute, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
+        DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
     };
     let Some(hwnd) = crate::instance::native_handle(window) else {
         return false;
     };
-    let value = match material {
-        Material::Mica => DWMSBT_MAINWINDOW,
-        Material::MicaAlt => DWMSBT_TABBEDWINDOW,
-        Material::Acrylic => DWMSBT_TRANSIENTWINDOW,
-        Material::Solid => DWMSBT_NONE,
+    let (value, renderer) = match material {
+        Material::Mica => (DWMSBT_MAINWINDOW, WindowBackgroundAppearance::MicaBackdrop),
+        Material::MicaAlt => (
+            DWMSBT_TABBEDWINDOW,
+            WindowBackgroundAppearance::MicaAltBackdrop,
+        ),
+        Material::Acrylic => (DWMSBT_TRANSIENTWINDOW, WindowBackgroundAppearance::Blurred),
+        Material::Solid => (DWMSBT_NONE, WindowBackgroundAppearance::Opaque),
     };
-    // Use one DWM attribute for all four choices, including removal. The
-    // platform setter doesn't report unsupported Windows builds to the app.
-    unsafe {
+    // Keep GPUI's compositor in sync even when the window started opaque.
+    // Its setter cannot tell us whether Windows accepted the requested backdrop.
+    window.set_background_appearance(renderer);
+    let mut actual = DWMSBT_NONE;
+    let size = std::mem::size_of_val(&value) as u32;
+    // SAFETY: the native handle belongs to this live window. Both pointers
+    // refer to a DWM_SYSTEMBACKDROP_TYPE for the duration of the call.
+    let confirmed = unsafe {
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE,
             std::ptr::from_ref(&value).cast(),
-            std::mem::size_of_val(&value) as u32,
+            size,
         )
+        .and_then(|()| {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                std::ptr::from_mut(&mut actual).cast(),
+                size,
+            )
+        })
+        .is_ok()
+            && actual == value
+    };
+    if !confirmed {
+        window.set_background_appearance(WindowBackgroundAppearance::Opaque);
     }
-    .is_ok()
+    confirmed
 }
 #[cfg(not(windows))]
 fn set_material(_window: &Window, _material: Material) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn wallpaper_never_makes_the_card_surface_translucent(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            let initial = panel_surface(cx);
+            set_wallpaper(true, cx);
+            assert_eq!(panel_surface(cx), initial);
+            assert_eq!(panel_surface(cx).a, 1.);
+            set_wallpaper(false, cx);
+            assert_eq!(panel_surface(cx), initial);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_requested_material_needs_confirmation_before_the_shell_loses_opacity(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            let mut cfg = DesktopConfig::default();
+            for material in [Material::Mica, Material::MicaAlt, Material::Acrylic] {
+                cfg.settings.look.material = material;
+                assert_eq!(effective(&cfg, cx), Material::Solid);
+                assert_eq!(super::super::shell_surface(&cfg, cx).a, 1.);
+            }
+            cx.set_global(Applied {
+                material: Material::Acrylic,
+            });
+            assert_eq!(effective(&cfg, cx), Material::Acrylic);
+            cfg.settings.look.material = Material::Solid;
+            assert_eq!(effective(&cfg, cx), Material::Solid);
+            cfg.settings.look.material = Material::Acrylic;
+            cfg.settings.reduce_transparency = true;
+            assert_eq!(effective(&cfg, cx), Material::Solid);
+            assert_eq!(super::super::shell_surface(&cfg, cx).a, 1.);
+        });
+    }
 }

@@ -330,6 +330,10 @@ fn visible(window: &mut VisualTestContext, id: &'static str) -> bool {
     window.update(|window, _| window.find(id).visible())
 }
 
+fn shown(window: &mut VisualTestContext, id: &'static str) -> bool {
+    window.update(|window, _| window.try_find(id).is_some_and(|node| node.visible()))
+}
+
 fn label(window: &mut VisualTestContext, id: &'static str) -> Option<String> {
     window.update(|window, _| window.find(id).label().map(str::to_string))
 }
@@ -2544,6 +2548,191 @@ fn appearance_background_unavailable_on_start_is_reported_and_can_be_cleared(
     click(&mut window, "look-image-clear");
     render(&mut window);
     assert!(svc.config_snapshot().settings.look.image.is_none());
+}
+
+fn set_look_opacity(window: &mut VisualTestContext, ratio: f32) {
+    let track = window.update(|w, _| w.find("slider-bar-container").bounds());
+    let target = gpui_kit::point(track.left() + track.size.width * ratio, track.center().y);
+    window.simulate_mouse_move(target, None, Default::default());
+    render(window);
+    window.simulate_mouse_down(target, gpui_kit::MouseButton::Left, Default::default());
+    render(window);
+    window.simulate_mouse_up(target, gpui_kit::MouseButton::Left, Default::default());
+    window.cx.run_until_parked();
+    render(window);
+}
+
+#[gpui_kit::test]
+fn look_clear_picture_reports_save_failure_and_applies_in_memory(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("look-clear-save-failure");
+    let blocker = dir.path().join("private-blocked-config-parent");
+    std::fs::write(&blocker, "fixture").unwrap();
+    let config_path = blocker.join("desktop.json");
+    let pic = dir.path().join("本机 背景.png");
+    image::RgbaImage::from_pixel(4, 2, image::Rgba([12, 40, 128, 255]))
+        .save(&pic)
+        .unwrap();
+    let mut cfg = DesktopConfig::default();
+    cfg.settings.look.image = Some(pic.clone());
+    let svc = services(&dir, Some(config_path.clone()), cfg, LoadOutcome::Missing);
+    let (mut window, _) = open_sized_page(cx, svc.clone(), isolated_sources(), 1240., 2800.);
+    render(&mut window);
+    click(&mut window, "settings-nav-appearance");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(shown(&mut window, "look-image-preview"));
+    assert!(!shown(&mut window, "look-image-error"));
+
+    click(&mut window, "look-image-clear");
+    render(&mut window);
+
+    assert!(svc.config_snapshot().settings.look.image.is_none());
+    assert!(!shown(&mut window, "look-image-preview"));
+    assert!(shown(&mut window, "look-image-error"));
+    let message = label(&mut window, "look-image-error").unwrap_or_default();
+    assert!(message.contains("已生效"), "{message}");
+    assert!(message.contains("未能保存"), "{message}");
+    assert!(
+        !message.contains("private-blocked-config-parent"),
+        "{message}"
+    );
+    assert!(!message.contains("创建配置目录失败"), "{message}");
+    assert!(!config_path.exists());
+    assert_eq!(std::fs::read_to_string(&blocker).unwrap(), "fixture");
+}
+
+#[gpui_kit::test]
+fn look_picture_save_success_clears_only_the_save_error(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("look-picture-save-state");
+    let blocker = dir.path().join("private-blocked-config-parent");
+    std::fs::write(&blocker, "fixture").unwrap();
+    let config_path = blocker.join("desktop.json");
+    let pic = dir.path().join("本机 背景.png");
+    image::RgbaImage::from_pixel(4, 2, image::Rgba([12, 40, 128, 255]))
+        .save(&pic)
+        .unwrap();
+    let svc = services(
+        &dir,
+        Some(config_path.clone()),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut window, _) = open_sized_page(cx, svc.clone(), isolated_sources(), 1240., 2800.);
+    render(&mut window);
+    click(&mut window, "settings-nav-appearance");
+    render(&mut window);
+
+    enter_background(&mut window, &pic);
+    assert_eq!(
+        svc.config_snapshot().settings.look.image.as_ref(),
+        Some(&pic)
+    );
+    assert!(shown(&mut window, "look-image-preview"));
+    assert!(shown(&mut window, "look-image-error"));
+    let save_error = label(&mut window, "look-image-error").unwrap_or_default();
+    assert!(save_error.contains("未能保存"), "{save_error}");
+
+    std::fs::remove_file(&blocker).unwrap();
+    std::fs::create_dir(&blocker).unwrap();
+    set_look_opacity(&mut window, 0.7);
+    assert!(!shown(&mut window, "look-image-error"));
+    let saved = match load_config(&config_path) {
+        ConfigLoadOutcome::Loaded(saved) => saved,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(saved.settings.look.image.as_ref(), Some(&pic));
+    assert!(
+        (60..=80).contains(&saved.settings.look.image_opacity),
+        "{}",
+        saved.settings.look.image_opacity
+    );
+
+    let missing = dir.path().join("private-do-not-display.jpg");
+    enter_background(&mut window, &missing);
+    assert_eq!(
+        svc.config_snapshot().settings.look.image.as_ref(),
+        Some(&pic)
+    );
+    assert!(shown(&mut window, "look-image-preview"));
+    assert!(shown(&mut window, "look-image-error"));
+    let read_error = label(&mut window, "look-image-error").unwrap_or_default();
+    assert!(read_error.contains("找不到"), "{read_error}");
+    assert!(
+        !read_error.contains("private-do-not-display"),
+        "{read_error}"
+    );
+
+    set_look_opacity(&mut window, 0.4);
+    assert!(shown(&mut window, "look-image-error"));
+    let after_save = label(&mut window, "look-image-error").unwrap_or_default();
+    assert!(after_save.contains("找不到"), "{after_save}");
+    assert!(!after_save.contains("未能保存"), "{after_save}");
+    let saved = match load_config(&config_path) {
+        ConfigLoadOutcome::Loaded(saved) => saved,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        (30..=50).contains(&saved.settings.look.image_opacity),
+        "{}",
+        saved.settings.look.image_opacity
+    );
+}
+
+#[gpui_kit::test]
+fn look_picture_slider_release_emits_one_background_change(cx: &mut TestAppContext) {
+    use um_desktop::app::SettingsEvent;
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("look-slider-background-event");
+    let config_path = dir.path().join("desktop.json");
+    let pic = dir.path().join("本机 背景.png");
+    image::RgbaImage::from_pixel(4, 2, image::Rgba([12, 40, 128, 255]))
+        .save(&pic)
+        .unwrap();
+    let mut cfg = DesktopConfig::default();
+    cfg.settings.look.image = Some(pic);
+    let svc = services(&dir, Some(config_path.clone()), cfg, LoadOutcome::Missing);
+    let (mut window, page) = open_sized_page(cx, svc, isolated_sources(), 1240., 2800.);
+    render(&mut window);
+    click(&mut window, "settings-nav-appearance");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    let changes = Arc::new(AtomicUsize::new(0));
+    let counter = changes.clone();
+    let _subscription = window.cx.update(|cx| {
+        cx.subscribe(&page, move |_, event: &SettingsEvent, _| {
+            if matches!(event, SettingsEvent::BackgroundChanged) {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    });
+    let track = window.update(|w, _| w.find("slider-bar-container").bounds());
+    let target = gpui_kit::point(track.left() + track.size.width * 0.7, track.center().y);
+    window.simulate_mouse_move(target, None, Default::default());
+    render(&mut window);
+    assert_eq!(changes.load(Ordering::SeqCst), 0);
+    window.simulate_mouse_down(target, gpui_kit::MouseButton::Left, Default::default());
+    render(&mut window);
+    assert_eq!(changes.load(Ordering::SeqCst), 1);
+    changes.store(0, Ordering::SeqCst);
+    window.simulate_mouse_up(target, gpui_kit::MouseButton::Left, Default::default());
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        changes.load(Ordering::SeqCst),
+        1,
+        "强度释放只应触发一次背景刷新"
+    );
+    let saved = match load_config(&config_path) {
+        ConfigLoadOutcome::Loaded(saved) => saved,
+        other => panic!("{other:?}"),
+    };
+    assert_ne!(saved.settings.look.image_opacity, 18);
 }
 
 #[gpui_kit::test]
