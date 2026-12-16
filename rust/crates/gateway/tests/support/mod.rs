@@ -904,6 +904,11 @@ pub enum ChatAttempt {
         chunks: Vec<ChatChunk>,
         hold: Duration,
     },
+    SignaledSse {
+        chunks: Vec<ChatChunk>,
+        signal: ChatSignal,
+        hold: Duration,
+    },
     SseChunked {
         chunks: Vec<ChatChunk>,
         hold: Duration,
@@ -1251,22 +1256,21 @@ fn serve_chat(
             )?;
         }
         ChatAttempt::Sse { chunks, hold } => {
-            stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
-                  Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            write_sse(&mut stream, chunks, None, hold, closed, shutdown)?;
+        }
+        ChatAttempt::SignaledSse {
+            chunks,
+            signal,
+            hold,
+        } => {
+            write_sse(
+                &mut stream,
+                chunks,
+                Some(signal),
+                hold,
+                closed,
+                shutdown,
             )?;
-            stream.flush()?;
-            for chunk in chunks {
-                if !chunk.delay.is_zero() {
-                    thread::sleep(chunk.delay);
-                }
-                if stream.write_all(&chunk.bytes).is_err() {
-                    closed.store(true, Ordering::SeqCst);
-                    return Ok(());
-                }
-                let _ = stream.flush();
-            }
-            hold_until_peer_closes(&mut stream, hold, closed, shutdown);
         }
         ChatAttempt::SseChunked { chunks, hold } => {
             stream.write_all(
@@ -1307,6 +1311,36 @@ fn serve_chat(
             hold_until_peer_closes(&mut stream, hold, closed, shutdown);
         }
     }
+    Ok(())
+}
+
+fn write_sse(
+    stream: &mut TcpStream,
+    chunks: Vec<ChatChunk>,
+    signal: Option<ChatSignal>,
+    hold: Duration,
+    closed: &AtomicBool,
+    shutdown: &AtomicBool,
+) -> std::io::Result<()> {
+    stream.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
+          Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
+    )?;
+    stream.flush()?;
+    for chunk in chunks {
+        if !chunk.delay.is_zero() {
+            thread::sleep(chunk.delay);
+        }
+        if stream.write_all(&chunk.bytes).is_err() {
+            closed.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        let _ = stream.flush();
+    }
+    if let Some(signal) = signal {
+        signal.signal();
+    }
+    hold_until_peer_closes(stream, hold, closed, shutdown);
     Ok(())
 }
 
@@ -1432,6 +1466,23 @@ impl StreamingClient {
                 return Ok(std::mem::take(&mut self.buffer));
             }
             let _ = self.read_some(Duration::from_millis(50))?;
+        }
+    }
+
+    /// Read until `needle` appears and fail if the deadline returns without it.
+    pub fn read_until_contains(
+        &mut self,
+        needle: &[u8],
+        timeout: Duration,
+    ) -> std::io::Result<Vec<u8>> {
+        let raw = self.read_until(needle, timeout)?;
+        if raw.windows(needle.len()).any(|window| window == needle) {
+            Ok(raw)
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "expected protocol marker was not received",
+            ))
         }
     }
 

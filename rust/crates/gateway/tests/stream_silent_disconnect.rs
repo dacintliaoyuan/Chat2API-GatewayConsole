@@ -13,7 +13,7 @@ use support::{
     assert_estimated_usage, assert_upstream_usage, client_request, parse_raw_response,
     read_jsonl, start_desktop_capture, start_desktop_capture_gateway,
     start_stream_gateway, wait_interrupted_capture, wait_jsonl, wait_until, ChatAttempt,
-    ChatChunk, ChatStub, ClientRequest, StreamingClient, TempDir, SHARE_SECRET,
+    ChatChunk, ChatSignal, ChatStub, ClientRequest, StreamingClient, TempDir, SHARE_SECRET,
 };
 
 const OWNER: &str = "dddddddddddddddddddddddddddddddd";
@@ -23,6 +23,12 @@ enum Protocol {
     Chat,
     Messages,
     Responses,
+}
+
+#[derive(Clone, Copy)]
+enum AggregateUsage {
+    Estimated,
+    Upstream,
 }
 
 impl Protocol {
@@ -225,11 +231,17 @@ fn messages_before_silence() -> Vec<ChatChunk> {
     ]
 }
 
+fn body_waiting_comment() -> Vec<ChatChunk> {
+    vec![ChatChunk::now(b": waiting for first content\n\n".to_vec())]
+}
+
 fn run_precontent_disconnect(protocol: Protocol) {
     let temp = TempDir::new("um-rust-silent-precontent-");
     let stub = ChatStub::start();
-    stub.push(ChatAttempt::Sse {
-        chunks: Vec::new(),
+    let body_written = ChatSignal::new();
+    stub.push(ChatAttempt::SignaledSse {
+        chunks: body_waiting_comment(),
+        signal: body_written.clone(),
         hold: Duration::from_secs(10),
     });
     stub.push(ChatAttempt::Sse {
@@ -251,8 +263,8 @@ fn run_precontent_disconnect(protocol: Protocol) {
     let mut client =
         StreamingClient::send(gateway.addr, &protocol.request()).expect("stream request");
     assert!(
-        stub.wait_for_attempts(1, Duration::from_secs(2)),
-        "the precontent request reached the upstream"
+        body_written.wait(Duration::from_secs(2)),
+        "the upstream response headers and body comment were not written"
     );
     assert_eq!(
         client
@@ -397,9 +409,15 @@ fn run_postcontent_disconnect(
 ) {
     let temp = TempDir::new("um-rust-postcontent-silent-disconnect-");
     let stub = ChatStub::start();
-    stub.push(ChatAttempt::Sse {
+    let body_written = ChatSignal::new();
+    stub.push(ChatAttempt::SignaledSse {
         chunks,
+        signal: body_written.clone(),
         hold: Duration::from_secs(10),
+    });
+    stub.push(ChatAttempt::Sse {
+        chunks: protocol.complete_chunks(),
+        hold: Duration::ZERO,
     });
     let capture_dir = temp.path().join("capture");
     let ledger = temp.path().join("usage.jsonl");
@@ -408,15 +426,19 @@ fn run_postcontent_disconnect(
             config.request_total = Duration::from_secs(30);
             config.first_byte_timeout = Duration::from_secs(2);
             config.socket_silence_timeout = Duration::from_secs(10);
-            config.max_fast_retries = 0;
+            config.max_fast_retries = 1;
             config.max_slow_retries = 0;
         });
     start_desktop_capture(&gateway, OWNER);
 
     let mut client =
         StreamingClient::send(gateway.addr, &protocol.request()).expect("stream request");
+    assert!(
+        body_written.wait(Duration::from_secs(2)),
+        "the upstream response headers and content fragments were not written"
+    );
     client
-        .read_until(marker, Duration::from_secs(2))
+        .read_until_contains(marker, Duration::from_secs(2))
         .expect("protocol content");
     let disconnected_at = Instant::now();
     drop(client);
@@ -428,7 +450,11 @@ fn run_postcontent_disconnect(
     );
     assert_eq!(record.state, "interrupted");
     wait_until(Duration::from_secs(2), || stub.closed());
-    assert_eq!(stub.attempts(), 1, "a disconnect does not retry");
+    assert_eq!(
+        stub.attempts(),
+        1,
+        "a disconnect does not use the available fast retry"
+    );
 
     let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
     assert_eq!(rows.len(), 1, "exactly one logical settlement");
@@ -460,12 +486,13 @@ fn a_silent_responses_disconnect_interrupts_capture_and_wakes_the_reader() {
     );
 }
 
-#[test]
-fn a_silent_responses_aggregate_disconnect_wakes_reader_and_releases_share_admission() {
+fn run_responses_aggregate_disconnect(chunks: Vec<ChatChunk>, expected: AggregateUsage) {
     let temp = TempDir::new("um-rust-responses-aggregate-silent-disconnect-");
     let stub = ChatStub::start();
-    stub.push(ChatAttempt::Sse {
-        chunks: Vec::new(),
+    let body_written = ChatSignal::new();
+    stub.push(ChatAttempt::SignaledSse {
+        chunks,
+        signal: body_written.clone(),
         hold: Duration::from_secs(10),
     });
     stub.push(ChatAttempt::Sse {
@@ -479,20 +506,27 @@ fn a_silent_responses_aggregate_disconnect_wakes_reader_and_releases_share_admis
         config.request_total = Duration::from_secs(30);
         config.first_byte_timeout = Duration::from_secs(2);
         config.socket_silence_timeout = Duration::from_secs(10);
-        config.max_fast_retries = 0;
+        config.max_fast_retries = 1;
         config.max_slow_retries = 0;
     });
 
-    let client = StreamingClient::send(gateway.addr, &responses_aggregate_request())
+    let mut client = StreamingClient::send(gateway.addr, &responses_aggregate_request())
         .expect("responses aggregate request");
     assert!(
-        stub.wait_for_attempts(1, Duration::from_secs(2)),
-        "aggregate request reached the upstream"
+        body_written.wait(Duration::from_secs(2)),
+        "the aggregate response headers and body fragments were not written"
     );
     assert_eq!(
         stub.seen()[0].body["stream"],
         json!(true),
         "the aggregate path requests an upstream SSE body"
+    );
+    assert_eq!(
+        client
+            .read_some(Duration::from_millis(100))
+            .expect("aggregate response before a complete terminal"),
+        None,
+        "an incomplete aggregate must not write a client response"
     );
     let disconnected_at = Instant::now();
     drop(client);
@@ -508,7 +542,10 @@ fn a_silent_responses_aggregate_disconnect_wakes_reader_and_releases_share_admis
     assert_eq!(rows.len(), 1, "exactly one logical settlement");
     assert_eq!(rows[0]["status"], json!("client_disconnected"));
     assert_eq!(rows[0]["protocol"], json!("responses"));
-    assert_estimated_usage(&rows[0], 5, 0);
+    match expected {
+        AggregateUsage::Estimated => assert_estimated_usage(&rows[0], 5, 0),
+        AggregateUsage::Upstream => assert_upstream_usage(&rows[0], 11, 7),
+    }
     assert_eq!(read_jsonl(&ledger).len(), 1);
 
     let recovered = client_request(gateway.addr, &responses_aggregate_request())
@@ -524,4 +561,17 @@ fn a_silent_responses_aggregate_disconnect_wakes_reader_and_releases_share_admis
     assert_eq!(rows[0]["status"], json!("client_disconnected"));
     assert_eq!(rows[1]["status"], json!("ok"));
     assert_upstream_usage(&rows[1], 11, 3);
+}
+
+#[test]
+fn a_silent_responses_aggregate_disconnect_estimates_an_empty_body() {
+    run_responses_aggregate_disconnect(Vec::new(), AggregateUsage::Estimated);
+}
+
+#[test]
+fn a_silent_responses_aggregate_disconnect_keeps_parsed_usage() {
+    run_responses_aggregate_disconnect(
+        responses_before_silence(),
+        AggregateUsage::Upstream,
+    );
 }

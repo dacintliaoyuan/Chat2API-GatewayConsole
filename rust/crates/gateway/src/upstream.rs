@@ -320,9 +320,9 @@ impl UpstreamBody {
                     let Some(timeout) = self.silence_timeout else {
                         return Err(UpstreamFailure::Timeout);
                     };
-                    let Some(_cancel) = self.cancel.as_ref() else {
+                    if self.cancel.is_none() {
                         return Err(UpstreamFailure::Timeout);
-                    };
+                    }
                     let deadline = *wait_deadline
                         .get_or_insert_with(|| Instant::now() + timeout);
                     let left = deadline.saturating_duration_since(Instant::now());
@@ -737,15 +737,10 @@ impl StreamReader {
     }
 }
 
-fn prepare_stream(body: &mut UpstreamBody) -> Option<UpstreamFailure> {
-    body.stream
-        .read_timeout()
-        .and_then(|timeout| {
-            body.silence_timeout = timeout.or(body.silence_timeout);
-            body.stream.set_nonblocking(true)
-        })
-        .err()
-        .map(|_| UpstreamFailure::ConnectionError)
+fn prepare_stream(body: &mut UpstreamBody) -> io::Result<()> {
+    let timeout = body.stream.read_timeout()?;
+    body.silence_timeout = timeout.or(body.silence_timeout);
+    body.stream.set_nonblocking(true)
 }
 
 impl Drop for StreamReader {
@@ -760,13 +755,13 @@ fn produce(
     finished: Arc<AtomicBool>,
     terminal: Arc<Mutex<StreamTerminal>>,
     cancel: Arc<AtomicBool>,
-    startup_error: Option<UpstreamFailure>,
+    startup_result: io::Result<()>,
 ) {
     let mut pending = Vec::new();
-    let error = if let Some(failure) = startup_error {
+    let error = if startup_result.is_err() {
         Some(StreamError {
-            name: failure.name(),
-            timed_out: failure == UpstreamFailure::Timeout,
+            name: UpstreamFailure::ConnectionError.name(),
+            timed_out: false,
         })
     } else {
         loop {
@@ -814,11 +809,7 @@ fn produce(
             }
         }
     };
-    let body_end = if cancel.load(Ordering::SeqCst) {
-        BodyEndEvidence::default()
-    } else {
-        body.end
-    };
+    let body_end = body.end;
     drop(body);
     *terminal.lock().expect("stream terminal poisoned") = StreamTerminal {
         error,
@@ -851,6 +842,15 @@ mod tests {
     enum TransportFixture {
         Tcp(TcpStream),
         TlsUnexpectedEof,
+        EofAfterCancel {
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        },
+        CancelWithoutEnd {
+            finished: Arc<AtomicBool>,
+            dropped_before_finished: Arc<AtomicBool>,
+        },
+        ReadMustNotHappen,
         NonblockingSetupFailure,
         ReadTimeoutQueryFailure,
         ConfiguredSilence { waits: Arc<AtomicUsize> },
@@ -873,6 +873,13 @@ mod tests {
                 Self::TlsUnexpectedEof => {
                     Err(io::Error::from(io::ErrorKind::UnexpectedEof))
                 }
+                Self::EofAfterCancel { entered, release } => {
+                    entered.send(()).expect("signal EOF read");
+                    release
+                        .recv_timeout(Duration::from_secs(1))
+                        .expect("release EOF read");
+                    Ok(0)
+                }
                 Self::ConfiguredSilence { .. } => {
                     Err(io::Error::from(io::ErrorKind::WouldBlock))
                 }
@@ -886,6 +893,9 @@ mod tests {
                         let _ = reached_257.send(());
                     }
                     Ok(1)
+                }
+                Self::CancelWithoutEnd { .. } | Self::ReadMustNotHappen => {
+                    panic!("the worker must stop before reading")
                 }
                 Self::NonblockingSetupFailure | Self::ReadTimeoutQueryFailure => {
                     panic!("the worker must stop before reading")
@@ -917,6 +927,8 @@ mod tests {
                 Self::NonblockingSetupFailure => {
                     Err(io::Error::from(io::ErrorKind::PermissionDenied))
                 }
+                Self::EofAfterCancel { .. } => Ok(()),
+                Self::CancelWithoutEnd { .. } | Self::ReadMustNotHappen => Ok(()),
                 Self::ReadTimeoutQueryFailure => {
                     unreachable!("a failed read-timeout query must stop before nonblocking setup")
                 }
@@ -932,7 +944,10 @@ mod tests {
                 Self::ReadTimeoutQueryFailure => {
                     Err(io::Error::from(io::ErrorKind::PermissionDenied))
                 }
-                Self::QueueFilling { .. } => Ok(Some(Duration::from_secs(10))),
+                Self::EofAfterCancel { .. } | Self::QueueFilling { .. } => {
+                    Ok(Some(Duration::from_secs(10)))
+                }
+                Self::CancelWithoutEnd { .. } | Self::ReadMustNotHappen => Ok(None),
                 Self::TlsUnexpectedEof | Self::ConfiguredSilence { .. } => Ok(None),
                 Self::NonblockingSetupFailure => Ok(None),
             }
@@ -942,6 +957,12 @@ mod tests {
             match self {
                 Self::Tcp(stream) => tls::UpstreamIo::wait_readable(stream, timeout),
                 Self::TlsUnexpectedEof => Ok(()),
+                Self::EofAfterCancel { .. } => {
+                    unreachable!("the EOF fixture returns before entering readiness wait")
+                }
+                Self::CancelWithoutEnd { .. } | Self::ReadMustNotHappen => {
+                    unreachable!("the worker must stop before readiness wait")
+                }
                 Self::ConfiguredSilence { waits } => {
                     waits.fetch_add(1, Ordering::SeqCst);
                     Err(io::Error::from(io::ErrorKind::TimedOut))
@@ -955,6 +976,18 @@ mod tests {
                 Self::QueueFilling { .. } => {
                     unreachable!("queue-filling fixture never returns WouldBlock")
                 }
+            }
+        }
+    }
+
+    impl Drop for TransportFixture {
+        fn drop(&mut self) {
+            if let Self::CancelWithoutEnd {
+                finished,
+                dropped_before_finished,
+            } = self
+            {
+                dropped_before_finished.store(!finished.load(Ordering::SeqCst), Ordering::SeqCst);
             }
         }
     }
@@ -992,6 +1025,113 @@ mod tests {
         let evidence = reader.body_end_evidence();
         assert_eq!(evidence.http_body, "truncated");
         assert_eq!(evidence.transport_end, "tls_unexpected_eof");
+    }
+
+    #[test]
+    fn cancellation_after_observed_transport_eof_preserves_eof_evidence() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut body = upstream_body(
+            TransportFixture::EofAfterCancel {
+                entered: entered_tx,
+                release: release_rx,
+            },
+            Some(Duration::from_secs(10)),
+        );
+        body.cancel = Some(Arc::clone(&cancel));
+        let (sender, _receiver) = sync_channel(1);
+        let finished = Arc::new(AtomicBool::new(false));
+        let terminal = Arc::new(Mutex::new(StreamTerminal::default()));
+        let worker_finished = Arc::clone(&finished);
+        let worker_terminal = Arc::clone(&terminal);
+        let worker_cancel = Arc::clone(&cancel);
+        let worker = thread::spawn(move || {
+            produce(
+                body,
+                sender,
+                worker_finished,
+                worker_terminal,
+                worker_cancel,
+                Ok(()),
+            );
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker must enter the transport read");
+        cancel.store(true, Ordering::SeqCst);
+        release_tx.send(()).expect("release EOF read");
+        worker.join().expect("EOF worker");
+
+        assert!(finished.load(Ordering::SeqCst));
+        let terminal = terminal.lock().expect("stream terminal poisoned");
+        assert!(terminal.error.is_none(), "cancel is not an upstream fault");
+        assert_eq!(terminal.body.transport_end, "tcp_eof");
+        assert_eq!(terminal.body.http_body, "unknown");
+    }
+
+    #[test]
+    fn cancellation_without_observed_end_keeps_unknown_evidence() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        let finished = Arc::new(AtomicBool::new(false));
+        let dropped_before_finished = Arc::new(AtomicBool::new(false));
+        let mut body = upstream_body(
+            TransportFixture::CancelWithoutEnd {
+                finished: Arc::clone(&finished),
+                dropped_before_finished: Arc::clone(&dropped_before_finished),
+            },
+            Some(Duration::from_secs(10)),
+        );
+        body.cancel = Some(Arc::clone(&cancel));
+        let (sender, _receiver) = sync_channel(1);
+        let terminal = Arc::new(Mutex::new(StreamTerminal::default()));
+
+        produce(
+            body,
+            sender,
+            Arc::clone(&finished),
+            Arc::clone(&terminal),
+            cancel,
+            Ok(()),
+        );
+
+        assert!(finished.load(Ordering::SeqCst));
+        assert!(
+            dropped_before_finished.load(Ordering::SeqCst),
+            "the body must close before the worker is published as finished"
+        );
+        let terminal = terminal.lock().expect("stream terminal poisoned");
+        assert!(terminal.error.is_none(), "cancel is not an upstream fault");
+        assert_eq!(terminal.body.transport_end, "unknown");
+        assert_eq!(terminal.body.http_body, "unknown");
+    }
+
+    #[test]
+    fn a_complete_http_body_keeps_completion_evidence() {
+        let mut body = upstream_body(
+            TransportFixture::ReadMustNotHappen,
+            Some(Duration::from_secs(10)),
+        );
+        body.framing = Framing::Identity { remaining: Some(0) };
+        let (sender, _receiver) = sync_channel(1);
+        let finished = Arc::new(AtomicBool::new(false));
+        let terminal = Arc::new(Mutex::new(StreamTerminal::default()));
+
+        produce(
+            body,
+            sender,
+            Arc::clone(&finished),
+            Arc::clone(&terminal),
+            Arc::new(AtomicBool::new(false)),
+            Ok(()),
+        );
+
+        assert!(finished.load(Ordering::SeqCst));
+        let terminal = terminal.lock().expect("stream terminal poisoned");
+        assert!(terminal.error.is_none());
+        assert_eq!(terminal.body.transport_end, "unknown");
+        assert_eq!(terminal.body.http_body, "complete");
     }
 
     #[test]

@@ -370,13 +370,16 @@ fn a_silent_desktop_disconnect_interrupts_capture_and_wakes_the_reader() {
 
     let temp = TempDir::new("um-rust-chat-silent-disconnect-");
     let stub = ChatStub::start();
-    stub.push(ChatAttempt::Sse {
+    let body_written = ChatSignal::new();
+    stub.push(ChatAttempt::SignaledSse {
         chunks: vec![ChatChunk::now(
             b"data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n"
                 .to_vec(),
         )],
+        signal: body_written.clone(),
         hold: Duration::from_secs(10),
     });
+    stub.push(success_stream());
     let capture_dir = temp.path().join("capture");
     let ledger = temp.path().join("usage.jsonl");
     let gateway =
@@ -384,14 +387,18 @@ fn a_silent_desktop_disconnect_interrupts_capture_and_wakes_the_reader() {
             config.request_total = Duration::from_secs(30);
             config.first_byte_timeout = Duration::from_secs(2);
             config.socket_silence_timeout = Duration::from_secs(10);
-            config.max_fast_retries = 0;
+            config.max_fast_retries = 1;
             config.max_slow_retries = 0;
         });
     start_desktop_capture(&gateway, OWNER);
 
     let mut client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
+    assert!(
+        body_written.wait(Duration::from_secs(2)),
+        "the upstream response headers and content fragment were not written"
+    );
     client
-        .read_until(b"\"content\":\"OK\"", Duration::from_secs(2))
+        .read_until_contains(b"\"content\":\"OK\"", Duration::from_secs(2))
         .expect("first content");
     let disconnected_at = Instant::now();
     drop(client);
@@ -402,7 +409,11 @@ fn a_silent_desktop_disconnect_interrupts_capture_and_wakes_the_reader() {
         "the silent upstream must finish well before its 10 second silence timeout"
     );
     wait_until(Duration::from_secs(2), || stub.closed());
-    assert_eq!(stub.attempts(), 1, "a disconnect does not retry");
+    assert_eq!(
+        stub.attempts(),
+        1,
+        "a disconnect does not use the available fast retry"
+    );
 
     let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
     assert_eq!(rows.len(), 1, "exactly one logical settlement");
