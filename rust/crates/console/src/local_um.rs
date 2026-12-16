@@ -5,7 +5,7 @@
 //! operation records for maintenance. Unknown values stay explicit readings; a
 //! missing ledger is never folded into a real zero.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 
 use chrono::{FixedOffset, TimeZone};
@@ -2004,16 +2004,152 @@ fn python_json(value: &Value) -> String {
     }
 }
 
-fn occurrence_keys(events: &[&Event]) -> HashMap<usize, String> {
+fn occurrence_keys(events: &[&Event]) -> Vec<String> {
     let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut keys = HashMap::new();
-    for (index, event) in events.iter().enumerate() {
+    let mut keys = Vec::with_capacity(events.len());
+    for event in events {
         let digest = row_digest(event);
         let occurrence = *counts.get(&digest).unwrap_or(&0);
-        counts.insert(digest.clone(), occurrence + 1);
-        keys.insert(index, format!("chat2api:{digest}:{occurrence}"));
+        keys.push(format!("chat2api:{digest}:{occurrence}"));
+        counts.insert(digest, occurrence + 1);
     }
     keys
+}
+
+#[derive(Clone, Copy)]
+struct RequestPageCandidate<'a> {
+    event: &'a Event,
+    at: i64,
+    key: &'a str,
+}
+
+impl PartialEq for RequestPageCandidate<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.at == other.at && self.key == other.key
+    }
+}
+
+impl Eq for RequestPageCandidate<'_> {}
+
+impl PartialOrd for RequestPageCandidate<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RequestPageCandidate<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .at
+            .cmp(&self.at)
+            .then_with(|| self.key.cmp(other.key))
+    }
+}
+
+struct RequestPageSelection<'a> {
+    items: Vec<RequestPageCandidate<'a>>,
+    earlier: Option<(i64, &'a str)>,
+}
+
+fn select_request_page<'a>(
+    logical: &[&'a Event],
+    keys: &'a [String],
+    cursor: Option<&(i64, String)>,
+    limit: usize,
+    mut include: impl FnMut(&'a Event) -> bool,
+) -> RequestPageSelection<'a> {
+    debug_assert_eq!(logical.len(), keys.len());
+    debug_assert!(limit > 0);
+    let capacity = limit.saturating_add(1);
+    let mut items = BinaryHeap::with_capacity(capacity);
+    for (event, key) in logical.iter().zip(keys) {
+        if !include(event) {
+            continue;
+        }
+        let at = event.ms.map(|ms| ms.floor() as i64).unwrap_or(0);
+        if cursor.is_some_and(|(cursor_at, cursor_key)| {
+            !(at < *cursor_at
+                || (at == *cursor_at && key.as_str() > cursor_key.as_str()))
+        }) {
+            continue;
+        }
+        items.push(RequestPageCandidate {
+            event,
+            at,
+            key,
+        });
+        if items.len() > capacity {
+            items.pop();
+        }
+    }
+    let mut items = items.into_sorted_vec();
+    let earlier = if items.len() > limit {
+        let last = items[limit - 1];
+        Some((last.at, last.key))
+    } else {
+        None
+    };
+    items.truncate(limit);
+    RequestPageSelection { items, earlier }
+}
+
+#[cfg(test)]
+mod request_page_selection_tests {
+    use super::*;
+
+    fn event(ms: i64, request_id: String) -> Event {
+        Event {
+            ms: Some(ms as f64),
+            model: "m1".to_string(),
+            input_tokens: Some(1),
+            output_tokens: Some(1),
+            duration_ms: Some(1000),
+            duration_state: DurationState::Ok,
+            first_token_ms: Some(100),
+            stream: Some(true),
+            request_source: Some("daily".to_string()),
+            desktop_retained: None,
+            desktop_trace: Vec::new(),
+            status: Some(json!("ok")),
+            cache_tokens: Some(0),
+            reasoning_tokens: Some(0),
+            cache_report_status: Some("reported".to_string()),
+            request_id: Some(request_id),
+            usage_source: Some("upstream".to_string()),
+            estimated: false,
+        }
+    }
+
+    #[test]
+    fn selection_returns_only_the_requested_page_candidates() {
+        let events: Vec<Event> = (0..100)
+            .map(|index| event(index, format!("{index:032x}")))
+            .collect();
+        let logical: Vec<&Event> = events.iter().collect();
+        let keys = occurrence_keys(&logical);
+
+        let page = select_request_page(&logical, &keys, None, 7, |_| true);
+
+        assert_eq!(page.items.len(), 7);
+        assert!(page.earlier.is_some());
+    }
+
+    #[test]
+    fn cursor_comparison_covers_the_full_signed_range() {
+        let events = [event(0, "0".repeat(32))];
+        let logical: Vec<&Event> = events.iter().collect();
+        let keys = occurrence_keys(&logical);
+        let minimum = (i64::MIN, String::new());
+        let maximum = (i64::MAX, String::new());
+
+        let before_minimum =
+            select_request_page(&logical, &keys, Some(&minimum), 7, |_| true);
+        let before_maximum =
+            select_request_page(&logical, &keys, Some(&maximum), 7, |_| true);
+
+        assert!(before_minimum.items.is_empty());
+        assert_eq!(before_maximum.items.len(), 1);
+    }
 }
 
 fn retry_map(events: &[Event]) -> HashMap<String, Vec<&Event>> {
@@ -2041,7 +2177,7 @@ fn retry_note(event: &Event) -> String {
     )
 }
 
-fn request_row(event: &Event, key: String, retries: &[&Event]) -> Value {
+fn request_row(event: &Event, key: &str, retries: &[&Event]) -> Value {
     let (result, result_note, http_status) = result_of(event);
     let mut all = vec![event];
     all.extend(retries.iter().copied());
@@ -2365,74 +2501,76 @@ fn read_request_page(
                 .is_none_or(|id| !logical_ids.contains(&id))
         })
         .count();
-    let mut rows = Vec::new();
     let mut filtered: Vec<&Event> = Vec::new();
-    for (index, event) in logical.iter().enumerate() {
-        let (row_result, row_note, _http) = result_of(event);
-        if model.is_some_and(|model| event.model != model) {
-            continue;
-        }
-        if !retried && result != "all" && row_result != result {
-            continue;
-        }
-        let event_request_id = valid_request_id(event.request_id.as_deref());
-        let attached = event_request_id
-            .as_ref()
-            .and_then(|id| retry_map.get(id))
-            .cloned()
-            .unwrap_or_default();
-        if retried && attached.is_empty()
-            && !event.desktop_trace.iter().any(|(_, stage)| stage == "retry")
-        {
-            continue;
-        }
-        if !search.is_empty() {
-            let haystack = format!(
-                "{} {} {} {}",
-                event.model,
-                event.status.as_ref().and_then(Value::as_str).unwrap_or(""),
-                event_request_id.as_deref().unwrap_or(""),
-                row_note
-            );
-            if !haystack.to_lowercase().contains(&search.to_lowercase()) {
-                continue;
+    let search_lower = (!search.is_empty()).then(|| search.to_lowercase());
+    let selection = select_request_page(
+        &logical,
+        &keys,
+        cursor_at_key.as_ref(),
+        limit as usize,
+        |event| {
+            if model.is_some_and(|model| event.model != model) {
+                return false;
             }
-        }
-        let key = keys.get(&index).cloned().unwrap_or_default();
-        if desktop_analytics {
-            filtered.push(event);
-        }
-        rows.push(request_row(event, key, &attached));
-    }
-    rows.sort_by(|left, right| {
-        let left_at = left.get("at").and_then(Value::as_i64).unwrap_or(0);
-        let right_at = right.get("at").and_then(Value::as_i64).unwrap_or(0);
-        right_at
-            .cmp(&left_at)
-            .then_with(|| {
-                left.get("key")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .cmp(right.get("key").and_then(Value::as_str).unwrap_or(""))
-            })
-    });
-    if let Some((cursor_at, cursor_key)) = cursor_at_key {
-        rows.retain(|row| {
-            let at = row.get("at").and_then(Value::as_i64).unwrap_or(0);
-            let key = row.get("key").and_then(Value::as_str).unwrap_or("");
-            (-at, key) > (-cursor_at, cursor_key.as_str())
-        });
-    }
-    let earlier = if rows.len() > limit as usize {
-        let last = &rows[limit as usize - 1];
-        Some(encode_cursor(
-            last.get("at").and_then(Value::as_i64).unwrap_or(0),
-            last.get("key").and_then(Value::as_str).unwrap_or(""),
-        ))
-    } else {
-        None
-    };
-    rows.truncate(limit as usize);
+            let result_details =
+                (!retried && result != "all" || search_lower.is_some()).then(|| result_of(event));
+            if !retried && result != "all" {
+                match result_details.as_ref() {
+                    Some((row_result, _, _)) if *row_result == result => {}
+                    _ => return false,
+                }
+            }
+            let event_request_id = if retried || search_lower.is_some() {
+                valid_request_id(event.request_id.as_deref())
+            } else {
+                None
+            };
+            if retried {
+                let attached = event_request_id
+                    .as_ref()
+                    .and_then(|id| retry_map.get(id));
+                if attached.is_none_or(Vec::is_empty)
+                    && !event.desktop_trace.iter().any(|(_, stage)| stage == "retry")
+                {
+                    return false;
+                }
+            }
+            if let Some(search_lower) = search_lower.as_deref() {
+                let haystack = format!(
+                    "{} {} {} {}",
+                    event.model,
+                    event.status.as_ref().and_then(Value::as_str).unwrap_or(""),
+                    event_request_id.as_deref().unwrap_or(""),
+                    result_details
+                        .as_ref()
+                        .map(|(_, row_note, _)| row_note.as_str())
+                        .unwrap_or("")
+                );
+                if !haystack.to_lowercase().contains(search_lower) {
+                    return false;
+                }
+            }
+            if desktop_analytics {
+                filtered.push(event);
+            }
+            true
+        },
+    );
+    let RequestPageSelection { items, earlier } = selection;
+    let earlier = earlier.map(|(at, key)| encode_cursor(at, key));
+    let rows = items
+        .into_iter()
+        .map(|candidate| {
+            let event_request_id =
+                valid_request_id(candidate.event.request_id.as_deref());
+            let attached = event_request_id
+                .as_ref()
+                .and_then(|id| retry_map.get(id))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            request_row(candidate.event, candidate.key, attached)
+        })
+        .collect::<Vec<_>>();
     let mut models: Vec<String> = events.iter().map(|event| event.model.clone()).collect();
     models.sort();
     models.dedup();
