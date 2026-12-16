@@ -69,21 +69,25 @@ impl SettingsPage {
                 Advanced => IconName::File,
                 About => IconName::Info,
             };
-            let content = h_flex()
-                .id(format!("{id}-content"))
-                .test_support()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .child(Icon::from(icon).size(px(16.)).flex_shrink_0())
-                .child(div().flex_1().min_w_0().truncate().child(title))
-                .when(narrow, |row| {
-                    row.child(
-                        Icon::from(IconName::ChevronRight)
-                            .size(px(16.))
-                            .text_color(cx.theme().muted_foreground),
-                    )
+            let muted = cx.theme().muted_foreground;
+            let content =
+                crate::app::components::inline_action(format!("{id}-glyph"), icon, move |glyph| {
+                    h_flex()
+                        .id(format!("{id}-content"))
+                        .test_support()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(glyph.size(px(16.)).flex_shrink_0())
+                        .child(div().flex_1().min_w_0().truncate().child(title))
+                        .when(narrow, |row| {
+                            row.child(
+                                Icon::from(IconName::ChevronRight)
+                                    .size(px(16.))
+                                    .text_color(muted),
+                            )
+                        })
                 });
             list = list.child(
                 Button::new(id)
@@ -260,17 +264,18 @@ impl SettingsPage {
             h_flex()
                 .items_center()
                 .gap_2()
-                .child(
+                .child(crate::app::components::text_icon_button(
+                    "settings-back",
+                    IconName::ChevronLeft,
                     Button::new("settings-back")
                         .ghost()
                         .compact()
-                        .icon(IconName::ChevronLeft)
                         .label("返回分类")
                         .track_focus(&self.navigation.back)
                         .on_click(
                             cx.listener(|this, _, window, cx| this.back_to_categories(window, cx)),
                         ),
-                )
+                ))
                 .child(div().font_semibold().child(CATEGORIES[active as usize].2)),
         )
         .child(self.category_rows(cx))

@@ -146,6 +146,34 @@ fn the_six_page_sidebar_navigates_every_page(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn inline_icon_motion_keeps_navigation_on_the_whole_row(cx: &mut TestAppContext) {
+    use gpui_kit::{point, MouseButton};
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("gpui-inline-nav");
+    let (mut window, app, _) = open_window(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        size(px(1060.), px(720.)),
+    );
+    let bounds = |window: &mut VisualTestContext| {
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            w.find("nav-requests").bounds()
+        })
+    };
+    let row = bounds(&mut window);
+    let at = point(row.right() - px(9.), row.center().y);
+    window.simulate_mouse_move(at, None, Default::default());
+    assert_eq!(row, bounds(&mut window));
+    window.simulate_mouse_down(at, MouseButton::Left, Default::default());
+    assert_eq!(row, bounds(&mut window));
+    window.update(|_, cx| assert_eq!(app.read(cx).page(), Page::Overview));
+    window.simulate_mouse_up(at, MouseButton::Left, Default::default());
+    assert_eq!(row, bounds(&mut window));
+    window.update(|_, cx| assert_eq!(app.read(cx).page(), Page::Requests));
+}
+
+#[gpui_kit::test]
 fn collapsing_the_sidebar_keeps_icons_and_navigation(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(true));

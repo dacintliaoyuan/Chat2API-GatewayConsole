@@ -12,6 +12,61 @@ use gpui_kit::{
     RenderOnce, SharedString, Styled, TestSupportExt as _, Window,
 };
 
+type InlineBuilder =
+    dyn FnOnce(gpui_kit::component::Icon, Option<gpui_kit::Entity<motion::Feedback>>) -> AnyElement;
+
+/// Animate only the glyph. The row keeps its existing hit target, focus,
+/// click handler, tooltip and layout, including in icon-only mode.
+#[derive(IntoElement)]
+struct InlineAction {
+    id: SharedString,
+    glyph: gpui_kit::assets::IconName,
+    build: Box<InlineBuilder>,
+}
+
+pub(crate) fn inline_action<Hit: StatefulInteractiveElement + IntoElement + 'static>(
+    id: impl Into<SharedString>,
+    glyph: impl Into<gpui_kit::assets::IconName>,
+    build: impl FnOnce(gpui_kit::component::Icon) -> Hit + 'static,
+) -> impl IntoElement {
+    InlineAction {
+        id: id.into(),
+        glyph: glyph.into(),
+        build: Box::new(move |icon, feedback| {
+            let target = build(icon);
+            match feedback {
+                Some(state) => motion::track(target, state).into_any_element(),
+                None => target.into_any_element(),
+            }
+        }),
+    }
+}
+
+impl RenderOnce for InlineAction {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let active = crate::app::theme::motion_enabled(cx);
+        let state = window.use_keyed_state(format!("{}-motion", self.id), cx, |_, _| {
+            motion::Feedback::default()
+        });
+        let icon = state.update(cx, |motion, _| {
+            motion.icon(self.glyph, false, active, window)
+        });
+        (self.build)(icon, active.then_some(state))
+    }
+}
+
+pub(crate) fn text_icon_button(
+    id: impl Into<SharedString>,
+    glyph: impl Into<gpui_kit::assets::IconName>,
+    button: Button,
+) -> impl IntoElement {
+    let id = id.into();
+    let hit = format!("{id}-hit");
+    inline_action(id, glyph, move |icon| {
+        div().id(hit).flex_none().child(button.icon(icon))
+    })
+}
+
 #[derive(IntoElement)]
 pub(crate) struct IconButton {
     id: SharedString,

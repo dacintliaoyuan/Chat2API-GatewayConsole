@@ -219,7 +219,7 @@ fn window_buttons(
         } else {
             t.foreground
         };
-        h_flex()
+        let button = h_flex()
             .id(id)
             .test_support()
             .aria_label(label)
@@ -243,8 +243,10 @@ fn window_buttons(
                     })
             })
             .hover(move |s| s.bg(bg).text_color(fg))
-            .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
-            .child(Icon::from(icon).size(px(16.)))
+            .tooltip(move |w, cx| Tooltip::new(label).build(w, cx));
+        super::components::inline_action(format!("caption-{id}"), icon, move |glyph| {
+            button.child(glyph.size(px(16.)))
+        })
     });
     h_flex()
         .id("window-controls")
@@ -353,7 +355,7 @@ fn nav_item(
     };
     let ink = cx.theme().foreground;
 
-    h_flex()
+    let row = h_flex()
         .id(format!("nav-{}", page.key()))
         .test_support()
         .aria_label(label)
@@ -388,24 +390,26 @@ fn nav_item(
                 .h(px(16.))
                 .flex_shrink_0()
                 .when(selected, |slot| slot.child(marker.slot(indicator))),
-        )
-        .child(Icon::from(page.icon()).size(px(17.)).flex_shrink_0())
-        // Equal space on either side of the icon in rail mode.
-        .when(collapsed, |row| row.child(div().w(px(3.)).flex_shrink_0()))
-        .when(!collapsed, |this| {
-            this.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .opacity(reveal)
-                    .text_sm()
-                    .when(selected, |text| text.font_semibold())
-                    .child(label),
-            )
-        })
+        );
+    super::components::inline_action(format!("nav-{}", page.key()), page.icon(), move |icon| {
+        row.child(icon.size(px(17.)).flex_shrink_0())
+            // Equal space on either side of the icon in rail mode.
+            .when(collapsed, |row| row.child(div().w(px(3.)).flex_shrink_0()))
+            .when(!collapsed, |this| {
+                this.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .opacity(reveal)
+                        .text_sm()
+                        .when(selected, |text| text.font_semibold())
+                        .child(label),
+                )
+            })
+    })
 }
 
 fn nav_group(
