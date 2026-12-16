@@ -306,18 +306,22 @@ pub fn table_header(
 ) -> impl IntoElement {
     let header = |key: &str, label: &'static str, column| {
         let sort = sort.clone();
-        Button::new(format!("models-sort-{key}"))
+        let id = format!("models-sort-{key}");
+        let button = Button::new(id.clone())
             .ghost()
             .compact()
             .label(label)
-            .when(active == Some(column), |button| {
-                button.icon(if descending {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronUp
-                })
-            })
-            .on_click(move |_, _, cx| sort(column, cx))
+            .on_click(move |_, _, cx| sort(column, cx));
+        if active == Some(column) {
+            let icon = if descending {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronUp
+            };
+            super::text_icon_button(id, icon, button).into_any_element()
+        } else {
+            button.into_any_element()
+        }
     };
     h_flex()
         .id("models-table-header")

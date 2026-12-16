@@ -95,9 +95,10 @@ fn transform(icon: IconName, phase: f32, held: bool) -> Transformation {
         Undo2 => rotation = -0.32 * pulse,
         ArrowRight | ChevronRight | PanelLeftOpen => x = 2. * pulse,
         ArrowLeft | ChevronLeft | PanelLeftClose => x = -2. * pulse,
-        ArrowDown | ChevronDown | Download => y = 2. * pulse,
+        ArrowDown | ChevronDown | Download | WindowMinimize => y = 2. * pulse,
         ArrowUp | ChevronUp => y = -2. * pulse,
-        X | Close => rotation = 0.18 * pulse,
+        X | Close | WindowClose => rotation = 0.18 * pulse,
+        ChartPie => rotation = -0.24 * pulse,
         _ => scale *= 1. + 0.09 * pulse,
     }
     Transformation::scale(size(scale, scale))
@@ -155,6 +156,24 @@ mod tests {
             transform(IconName::Download, 0.5, false),
             transform(IconName::ArrowDown, 0.5, false)
         );
+    }
+
+    #[test]
+    fn inline_glyphs_give_directional_feedback_and_settle_at_rest() {
+        let middle = |icon| transform(icon, 0.5, false);
+        assert_eq!(middle(IconName::WindowClose), middle(IconName::X));
+        assert_eq!(
+            middle(IconName::WindowMinimize),
+            middle(IconName::ArrowDown)
+        );
+        assert_ne!(middle(IconName::ChartPie), middle(IconName::Copy));
+        for icon in [
+            IconName::WindowClose,
+            IconName::WindowMinimize,
+            IconName::ChartPie,
+        ] {
+            assert_eq!(transform(icon, 0., false), Transformation::default());
+        }
     }
 
     #[test]

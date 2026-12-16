@@ -7,7 +7,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     tooltip::Tooltip,
-    v_flex, ActiveTheme as _, Icon, IconName,
+    v_flex, ActiveTheme as _, IconName,
 };
 use gpui_kit::component::{
     checkbox::Checkbox,
@@ -744,7 +744,7 @@ impl ConsoleApp {
         } else {
             px(44.)
         };
-        h_flex()
+        let row = h_flex()
             .id("sidebar-account")
             .test_support()
             .aria_label(label.clone())
@@ -756,35 +756,6 @@ impl ConsoleApp {
             .rounded_md()
             .cursor_pointer()
             .hover(|s| s.bg(cx.theme().secondary_hover))
-            .child(Icon::from(IconName::User).size(px(18.)).flex_shrink_0())
-            .when(!collapsed, |s| {
-                s.child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .id("sidebar-account-name")
-                                .test_support()
-                                .aria_label(name.clone())
-                                .w_full()
-                                .truncate()
-                                .text_sm()
-                                .child(name),
-                        )
-                        .when(self.signed_in, |column| {
-                            column.child(
-                                div()
-                                    .id("sidebar-account-status")
-                                    .test_support()
-                                    .aria_label("已登录")
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("已登录"),
-                            )
-                        }),
-                )
-            })
             .when(collapsed, |s| s.justify_center())
             .tooltip(move |w, c| Tooltip::new(label.clone()).build(w, c))
             .on_click(cx.listener(|this, _, w, cx| {
@@ -794,7 +765,40 @@ impl ConsoleApp {
                 } else {
                     this.open_login(false, w, cx);
                 }
-            }))
+            }));
+        let signed_in = self.signed_in;
+        let muted = cx.theme().muted_foreground;
+        super::components::inline_action("sidebar-account", IconName::User, move |glyph| {
+            row.child(glyph.size(px(18.)).flex_shrink_0())
+                .when(!collapsed, |s| {
+                    s.child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .id("sidebar-account-name")
+                                    .test_support()
+                                    .aria_label(name.clone())
+                                    .w_full()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(name),
+                            )
+                            .when(signed_in, |column| {
+                                column.child(
+                                    div()
+                                        .id("sidebar-account-status")
+                                        .test_support()
+                                        .aria_label("已登录")
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("已登录"),
+                                )
+                            }),
+                    )
+                })
+        })
     }
 }
 
