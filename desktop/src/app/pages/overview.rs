@@ -398,8 +398,30 @@ impl OverviewPage {
         self.last_refresh = Some(read.now);
         self.overview = Some(read.overview);
         self.health = read.health;
-        self.projection = None;
-        self.spotlight = None;
+        // A stationary mouse does not re-enter its legend row on refresh.
+        // Follow the model even if a new sample changes its rank.
+        let updated = std::rc::Rc::new(usage_chart::Projection::new(
+            &read.usage.by_model,
+            self.metric,
+            &self.hidden_models,
+            self.expand_models,
+        ));
+        self.spotlight = self.spotlight.and_then(|i| {
+            let old = self.projection.as_ref()?.series.get(i)?;
+            updated
+                .visible()
+                .find_map(|(index, candidate)| candidate.same_model(old).then_some(index))
+        });
+        if !self.hidden_models.is_empty() {
+            let present: std::collections::HashSet<_> = updated
+                .series
+                .iter()
+                .flat_map(|series| series.members.iter().map(String::as_str))
+                .collect();
+            self.hidden_models
+                .retain(|name| present.contains(name.as_str()));
+        }
+        self.projection = Some(updated);
         if self.pinned.is_some_and(|i| {
             !read
                 .usage

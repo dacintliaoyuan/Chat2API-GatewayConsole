@@ -81,47 +81,68 @@ pub fn nav_indicator_color(theme: &Theme) -> Hsla {
     theme.primary
 }
 
-/// The model ordinal is independent of volume rank and legend visibility.
-/// On dark panels, constrain the bright greens and yellows in particular.
-/// The grouped remainder always uses the request chart's violet.
+/// Stable by model ordinal, independent of usage rank or filtering.
+/// Fixed swatches avoid a palette search on the render thread. After the
+/// initial hues, each new swatch maximizes separation in OKLab and sRGB
+/// from the previous ones, including the grouped remainder. Dark swatches
+/// keep relative luminance between 0.18 and 0.35.
 pub(crate) fn model_color(theme: &Theme, index: Option<usize>) -> Hsla {
-    let Some(index) = index else {
-        return theme.chart_2;
-    };
-    const DARK: [u32; 10] = [
-        0x5280d2, 0x42a581, 0xd67858, 0x9c6acd, 0xd95988, 0x3aa6b2, 0xcb9040, 0x657fd8, 0xc169ad,
-        0x83a64e,
+    const DARK: [u32; 80] = [
+        0x5280d2, 0x42a581, 0xd67858, 0xaf54d9, 0xd95988, 0x3aa6b2, 0xcb9040, 0x239ad9, 0xc169ad,
+        0x83a64e, 0x238c23, 0xd93f23, 0x9a6977, 0x937723, 0x23af4d, 0x548554, 0x5b7e9a, 0xc485d9,
+        0xc49385, 0x77a1d2, 0xaf6246, 0x69932a, 0x9aa177, 0xd9385b, 0x238585, 0xcb3fa8, 0xaf93b6,
+        0xc47023, 0xaf9a23, 0xa8855b, 0xd962d2, 0x85709a, 0x237eb6, 0x709370, 0xbd5b69, 0x70a89a,
+        0x7069d9, 0x9a93d9, 0xa87e93, 0xd985a1, 0x7e7e54, 0x778caf, 0xa15bb6, 0xb65b8c, 0xd9387e,
+        0x3fa15b, 0x2377d9, 0xd95b46, 0x939338, 0x239362, 0x3fa8d2, 0xd2777e, 0x5baf70, 0x3f9a23,
+        0x69af38, 0xa877d9, 0x388ca1, 0x548c7e, 0xc44dc4, 0xc45431, 0xd97ec4, 0x5b9abd, 0x23afa1,
+        0x6277b6, 0x7e85d9, 0x935bd2, 0x388cc4, 0x937046, 0x9393bd, 0xa177af, 0xaf7e77, 0xb69a69,
+        0xbd69cb, 0xd95469, 0x549a9a, 0x4d8531, 0xd95bb6, 0xaf8c3f, 0xd97e31, 0x8c9362,
     ];
-    const HUES: [f32; 10] = [222., 162., 22., 277., 334., 190., 37., 240., 303., 95.];
-    if theme.is_dark() {
-        if index < DARK.len() {
-            return hex(DARK[index]);
-        }
-        // Changing hue at fixed HSL lightness can turn a muted tone into
-        // luminous yellow. Interpolate adjacent, measured swatches instead.
-        const WHEEL: [usize; 10] = [2, 6, 9, 1, 5, 0, 7, 3, 8, 4];
-        let pos = (index as f32 * 0.381966).fract() * WHEEL.len() as f32;
-        let slot = pos.floor() as usize;
-        let tone = |n: usize| gpui_kit::Rgba::from(hex(DARK[WHEEL[n % WHEEL.len()]]));
-        return tone(slot).blend(tone(slot + 1).opacity(pos.fract())).into();
-    }
-    let mut color = {
-        let hue = HUES[index % HUES.len()];
-        gpui_kit::hsla(
-            hue / 360.,
-            0.86,
-            if (40. ..=195.).contains(&hue) {
-                0.34
-            } else {
-                0.49
-            },
-            1.,
-        )
+    const LIGHT_EXTRA: [u32; 72] = [
+        0xb90a9d, 0x5e570a, 0xe357d5, 0x8f3465, 0x3b3bdc, 0xb26c96, 0x0a7a0a, 0x7a8142, 0x4296c7,
+        0x7a26b9, 0x9d340a, 0xe33b81, 0x2d579d, 0x0a6550, 0xc00a5e, 0xab3bd5, 0xa48f11, 0xb273e3,
+        0x3b7a50, 0x499d7a, 0x884996, 0xdc6c73, 0xd534b2, 0x8f572d, 0x5e50b2, 0x578811, 0xb20a2d,
+        0xa46565, 0xb24281, 0x6c3be3, 0x1f81b2, 0x9d81b9, 0x346518, 0xe35ea4, 0xc0491f, 0xc04257,
+        0x115e7a, 0x961f8f, 0x1f88e3, 0x5065e3, 0xa4650a, 0x9d57b9, 0x1850c0, 0xe35034, 0x658fe3,
+        0x6581b2, 0x654981, 0xc76cc0, 0xab8850, 0x7a961f, 0x960ab2, 0xe31f57, 0xd50a81, 0x5e6c2d,
+        0x349da4, 0x816ca4, 0xa434ab, 0x9657e3, 0x9d3442, 0x0a6c9d, 0x1f57e3, 0x268f65, 0x816c11,
+        0xc7110a, 0x426cb2, 0xc050ab, 0x81965e, 0xc0816c, 0x9d7a2d, 0x579650, 0x2d7a8f, 0x1f960a,
+    ];
+    let remainder = if theme.is_dark() {
+        theme.chart_2
+    } else {
+        hex(0x64748b)
     };
-    if index >= HUES.len() {
-        color.h = (color.h + (index / HUES.len()) as f32 * 0.381966).fract();
+    let Some(index) = index else {
+        return remainder;
+    };
+    let slot = index % DARK.len();
+    let swatch = if theme.is_dark() {
+        hex(DARK[slot])
+    } else {
+        // Retain the five theme series and the three original extensions.
+        match slot {
+            0 => theme.chart_1,
+            1 => theme.chart_3,
+            2 => hex(0xc26840),
+            3 => theme.chart_2,
+            4 => theme.chart_5,
+            5 => hex(0x0f8a85),
+            6 => theme.chart_4,
+            7 => hex(0x7d6bd1),
+            _ => hex(LIGHT_EXTRA[slot - 8]),
+        }
+    };
+    if index < DARK.len() {
+        return swatch;
     }
-    color
+    // Beyond the measured palette, vary the tint rather than repeating
+    // exactly or introducing a high-luminance hue on a dark background.
+    let cycle = (index / DARK.len()) as f32;
+    let mix = 0.12 + 0.23 * (cycle * 0.618034).fract();
+    gpui_kit::Rgba::from(swatch)
+        .blend(gpui_kit::Rgba::from(remainder).opacity(mix))
+        .into()
 }
 
 /// The saved appearance choices the shell consumes.

@@ -19,6 +19,37 @@ use gpui_kit::{
 
 use crate::usage::{exact_grouped, Bucket};
 
+// Nested GPUI scroll views normally apply the same delta to both offsets.
+// Give the model legend or tooltip the entire event, even when one large step reaches
+// its edge. The following event then belongs to the overview.
+pub(crate) fn nested_wheel(handle: &gpui_kit::ScrollHandle) -> impl IntoElement {
+    let handle = handle.clone();
+    gpui_kit::canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, gpui_kit::HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let view = window.current_view();
+            window.on_mouse_event(move |event: &gpui_kit::ScrollEvent, phase, window, cx| {
+                if !phase.capture() || !hitbox.should_handle_scroll(window) {
+                    return;
+                }
+                let dy = event.delta.pixel_delta(window.line_height()).y;
+                let min = -handle.max_offset().y.max(px(0.));
+                let offset = handle.offset();
+                let y = offset.y.clamp(min, px(0.));
+                let next = (y + dy).clamp(min, px(0.));
+                if next != y {
+                    handle.set_offset(gpui_kit::point(offset.x, next));
+                    cx.notify(view);
+                    cx.stop_propagation();
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChartMode {
     Bar,
@@ -563,7 +594,20 @@ impl RenderOnce for UsageChart {
             }
             plot = plot.child(hit);
         }
+        // The tooltip follows the cursor, so its rows must scroll from
+        // the plot itself. Leave the page wheel alone for short lists.
+        let cap = pointer::row_capacity(window, cx);
+        let overflow = hovered.filter(|&i| self.models.values_at(i).nth(cap).is_some());
+        let scroll = overflow.map(|i| {
+            window
+                .use_keyed_state(format!("{id}-tooltip-scroll-{i}"), cx, |_, _| {
+                    gpui_kit::ScrollHandle::new()
+                })
+                .read(cx)
+                .clone()
+        });
         let pointer = pointer::Pointer {
+            scroll: scroll.clone(),
             id: format!("{id}-pointer").into(),
             models: self.models,
             buckets: self.buckets,
@@ -571,7 +615,9 @@ impl RenderOnce for UsageChart {
             mode: self.mode,
             max,
         };
-        plot = plot.child(div().absolute().inset_0().child(pointer));
+        plot = plot
+            .child(div().absolute().inset_0().child(pointer))
+            .when_some(scroll, |plot, handle| plot.child(nested_wheel(&handle)));
         v_flex()
             .w_full()
             .child(h_flex().w_full().items_end().child(y_ticks).child(plot))

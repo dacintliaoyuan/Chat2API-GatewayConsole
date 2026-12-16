@@ -21,6 +21,13 @@ pub(super) struct Pointer {
     pub metric: ChartMetric,
     pub mode: ChartMode,
     pub max: i64,
+    pub scroll: Option<gpui_kit::ScrollHandle>,
+}
+
+pub(super) fn row_capacity(window: &Window, cx: &App) -> usize {
+    let height = crate::app::theme::metric(cx, 22., 21.);
+    let rows = ((f32::from(window.viewport_size().height) - 110.) / f32::from(height)).floor();
+    (rows - 2.).clamp(1., 8.) as usize
 }
 
 impl IntoElement for Pointer {
@@ -128,9 +135,7 @@ impl Plot for Pointer {
             px(if below { 8. } else { -8. }),
         );
         let row_height = crate::app::theme::metric(cx, 22., 21.);
-        let rows = ((f32::from(view.height) - 110.) / f32::from(row_height))
-            .floor()
-            .clamp(3., 10.) as usize;
+        let capacity = row_capacity(window, cx);
         let display_row = |dot: Option<Hsla>, name: String, value: String| {
             h_flex()
                 .w_full()
@@ -155,6 +160,11 @@ impl Plot for Pointer {
                         .child(value),
                 )
         };
+        let summary = format!(
+            "{} · {} · {label} {count}",
+            bucket.label,
+            self.metric.label()
+        );
         let mut panel = v_flex()
             .id("usage-tooltip")
             .test_support()
@@ -162,32 +172,47 @@ impl Plot for Pointer {
             .popover_style(cx)
             .p_2()
             .text_xs()
-            .child(div().h(row_height).truncate().child(format!(
-                "{} · {}",
-                bucket.label,
-                self.metric.label()
-            )))
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .h(row_height)
+                    .truncate()
+                    .child(format!("{} · {}", bucket.label, self.metric.label())),
+            )
             .child(display_row(None, label.into(), count));
         let items = self.models.values_at(state.index).collect::<Vec<_>>();
-        let limit = if items.len() <= rows - 2 {
-            rows - 2
-        } else {
-            rows - 3
-        };
-        for (line, value) in items.iter().take(limit) {
-            panel = panel.child(display_row(
-                Some(line.color(cx)),
-                line.name.clone(),
-                value.clone(),
-            ));
+        let overflowing = items.len() > capacity;
+        let mut labels = vec![summary];
+        let mut values = v_flex().id("usage-tooltip-values").w_full().min_w_0();
+        if overflowing {
+            let rows = capacity.saturating_sub(1).max(1);
+            values = values
+                .h(row_height * rows as f32)
+                .overflow_y_scroll()
+                .when_some(self.scroll.as_ref(), |list, handle| {
+                    list.track_scroll(handle)
+                });
         }
-        if items.len() > limit {
+        for (i, (line, value)) in items.into_iter().enumerate() {
+            labels.push(format!("{} {value}", line.name));
+            values = values.child(
+                div()
+                    .id(format!("usage-tooltip-model-{i}"))
+                    .test_support()
+                    .flex_none()
+                    .h(row_height)
+                    .w_full()
+                    .child(display_row(Some(line.color(cx)), line.name.clone(), value)),
+            );
+        }
+        panel = panel.aria_label(labels.join(" · ")).child(values);
+        if overflowing && capacity > 1 {
             panel = panel.child(
                 div()
                     .h(row_height)
                     .truncate()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!("另 {} 个模型 · 点击固定查看", items.len() - limit)),
+                    .child("在图上滚动查看更多模型"),
             );
         }
         let tip = Tooltip::new(cursor, bounds.size)

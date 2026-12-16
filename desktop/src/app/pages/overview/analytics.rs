@@ -199,6 +199,11 @@ impl OverviewPage {
         let (hover, press) = crate::app::theme::nav_interaction_surfaces(cx.theme(), false);
         let mut legend = v_flex()
             .id("usage-models")
+            .on_hover(cx.listener(|page, inside: &bool, _, cx| {
+                if !*inside && page.spotlight.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .test_support()
             .track_scroll(&self.legend_scroll)
             .overflow_y_scroll()
@@ -406,9 +411,19 @@ impl OverviewPage {
             .w_full()
             .min_w_0()
             .gap_1()
-            .child(div().relative().w_full().child(legend).child(
-                crate::app::components::scroll_rail("usage-legend-rail", &self.legend_scroll),
-            ))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .when(models.series.len() > 6, |v| {
+                        v.child(usage_chart::nested_wheel(&self.legend_scroll))
+                    })
+                    .child(legend)
+                    .child(crate::app::components::scroll_rail(
+                        "usage-legend-rail",
+                        &self.legend_scroll,
+                    )),
+            )
             .when(
                 models.remainder > 0 || !self.hidden_models.is_empty(),
                 |v| v.child(actions),

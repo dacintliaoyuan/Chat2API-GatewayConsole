@@ -69,6 +69,16 @@ pub(crate) struct Series {
 }
 
 impl Series {
+    pub(crate) fn same_model(&self, other: &Self) -> bool {
+        // The aggregate has no colour slot. Even a real model named
+        // “其他” must never be mistaken for the aggregate.
+        match (self.color, other.color) {
+            (None, None) => true,
+            (Some(_), Some(_)) => self.name == other.name,
+            _ => false,
+        }
+    }
+
     pub(crate) fn color(&self, cx: &App) -> Hsla {
         crate::app::theme::model_color(cx.theme(), self.color)
     }
@@ -259,6 +269,53 @@ mod tests {
         assert!(hidden.filtered);
         assert!(hidden.series.iter().all(|row| !row.hidden));
         assert_eq!(hidden.peak(true), 45);
+    }
+
+    #[gpui_kit::test]
+    fn expanded_models_stay_distinct_from_the_first_colors_and_the_remainder(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::config::ThemeMode;
+        use gpui_kit::component::ActiveTheme as _;
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                crate::app::theme::apply_theme_mode(mode, None, cx);
+                let theme = cx.theme();
+                let colors: Vec<_> = (0..80)
+                    .map(Some)
+                    .chain([None])
+                    .map(|slot| crate::app::theme::model_color(theme, slot))
+                    .collect();
+                if mode == ThemeMode::Light {
+                    for slot in [
+                        theme.chart_1,
+                        theme.chart_2,
+                        theme.chart_3,
+                        theme.chart_4,
+                        theme.chart_5,
+                    ] {
+                        assert!(colors[..8].contains(&slot), "保留浅色主题原有图表色");
+                    }
+                }
+                for (i, color) in colors.iter().enumerate() {
+                    let a = gpui_kit::Rgba::from(*color);
+                    for (j, prior) in colors[..i].iter().enumerate() {
+                        let b = gpui_kit::Rgba::from(*prior);
+                        let distance =
+                            ((a.r - b.r).powi(2) + (a.g - b.g).powi(2) + (a.b - b.b).powi(2))
+                                .sqrt()
+                                * 255.;
+                        let minimum = if i < 24 || (i == 80 && j < 24) {
+                            34.
+                        } else {
+                            26.
+                        };
+                        assert!(distance >= minimum, "{mode:?} {i}/{j}: {distance:.1}");
+                    }
+                }
+            }
+        });
     }
 
     #[gpui_kit::test]

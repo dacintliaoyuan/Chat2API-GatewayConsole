@@ -101,13 +101,22 @@ fn open_page(
     services: Arc<Services>,
     sources: OverviewSources,
 ) -> (VisualTestContext, Entity<OverviewPage>) {
+    open_page_at_height(cx, services, sources, 1600.)
+}
+
+fn open_page_at_height(
+    cx: &mut TestAppContext,
+    services: Arc<Services>,
+    sources: OverviewSources,
+    height: f32,
+) -> (VisualTestContext, Entity<OverviewPage>) {
     let mut page = None;
     let build = |window: &mut Window, cx: &mut Context<Root>| {
         let entity = cx.new(|cx| OverviewPage::new_with_sources(cx, services.clone(), sources));
         page = Some(entity.clone());
         Root::new(entity, window, cx)
     };
-    let window = cx.open_window(size(px(1060.), px(1600.)), build);
+    let window = cx.open_window(size(px(1060.), px(height)), build);
     let handle: AnyWindowHandle = window.into();
     (
         VisualTestContext::from_window(handle, cx),
@@ -1567,6 +1576,80 @@ fn chart_arrows_never_pin_a_day_without_samples(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn expanded_models_use_one_wheel_per_scroll_region(cx: &mut TestAppContext) {
+    use gpui_kit::{point, InputEvent as _, ScrollDelta, ScrollEvent};
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("overview-legend-wheel");
+    let rows: Vec<_> = (0..10)
+        .map(|i| {
+            ledger_row(
+                &beijing(noon_ms()),
+                "ok",
+                &format!("model-{i}"),
+                &format!("{i:032x}"),
+            )
+        })
+        .collect();
+    write_ledger(&dir, &rows);
+    let (mut window, page) = open_page_at_height(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+        850.,
+    );
+    read(cx, &page);
+    render(&mut window);
+    window.update(|w, cx| {
+        let target = w.find("usage-models").bounds().center().y;
+        w.scroll(
+            "page-overview-scroll",
+            ScrollDelta::Pixels(point(px(0.), px(480.) - target)),
+            cx,
+        );
+    });
+    render(&mut window);
+    click(&mut window, "usage-models-expand");
+    render(&mut window);
+    let top = |v: &mut VisualTestContext| v.update(|w, _| w.find("usage-models").bounds().top());
+    let wheel = |v: &mut VisualTestContext, y: f32| {
+        v.update(|w, cx| {
+            let position = w.find("usage-models").bounds().center();
+            assert!(w.find("page-overview-scroll").bounds().contains(&position));
+            w.dispatch_event(
+                ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(y))),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.render_frame(cx);
+        });
+    };
+    let start = top(&mut window);
+    let first = |v: &mut VisualTestContext| v.update(|w, _| w.find("usage-share-2").bounds().top());
+    let row = first(&mut window);
+    wheel(&mut window, -32.);
+    assert_eq!(top(&mut window), start, "图例有剩余空间时页面应保持原位");
+    assert_eq!(first(&mut window), row - px(32.));
+    wheel(&mut window, -900.);
+    assert_eq!(top(&mut window), start, "大步触底不能同时滚动页面");
+    wheel(&mut window, -20.);
+    let bottom = top(&mut window);
+    assert!(bottom < start, "触底后下一步应交还页面");
+    wheel(&mut window, 900.);
+    assert_eq!(top(&mut window), bottom);
+    wheel(&mut window, 20.);
+    assert!(top(&mut window) > bottom, "到顶后下一步应交还页面");
+}
+
+#[gpui_kit::test]
 fn model_trend_folds_five_series_and_restores_hidden_models(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-model-merge");
@@ -1707,6 +1790,10 @@ fn model_trend_keeps_one_identity_and_exact_values_across_modes(cx: &mut TestApp
         first.0 == base.0 && first.1 < base.1 * 0.5,
         "{first:?} {base:?}"
     );
+    // The cursor has not left the model. A fresh sample is not a hover exit.
+    read(cx, &page);
+    render(&mut window);
+    assert_eq!(alpha(&mut window), first, "刷新后仍突出光标所在模型");
     window.update(|w, cx| w.hover("usage-share-1", cx));
     render(&mut window);
     let second = alpha(&mut window);
@@ -1778,4 +1865,100 @@ fn model_trend_keeps_one_identity_and_exact_values_across_modes(cx: &mut TestApp
     click(&mut window, "usage-restore-models");
     render(&mut window);
     assert_eq!(label(&mut window, "usage-pinned-models"), Some(readings));
+}
+
+#[gpui_kit::test]
+fn crowded_tooltip_scrolls_every_model_without_pinning_or_moving_the_plot(cx: &mut TestAppContext) {
+    use gpui_kit::{point, InputEvent as _, ScrollDelta, ScrollEvent};
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("overview-tooltip-many-models");
+    let rows: Vec<_> = (1..=16)
+        .map(|i| {
+            ledger_row(
+                &beijing(noon_ms()),
+                "ok",
+                &format!("demo-{i:02}"),
+                &format!("{i:032x}"),
+            )
+        })
+        .collect();
+    write_ledger(&dir, &rows);
+    let (mut window, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+    click(&mut window, "usage-models-expand");
+    render(&mut window);
+    window.update(|w, cx| w.hover("overview-chart-interval-12", cx));
+    render(&mut window);
+    render(&mut window);
+    let readout = label(&mut window, "overview-chart-readout");
+    let axis = label(&mut window, "overview-chart-scale");
+    let plot = window.update(|w, _| w.find("overview-chart").bounds());
+    let value = label(&mut window, "usage-tooltip").unwrap_or_default();
+    assert!(
+        value.contains("demo-01") && value.contains("demo-16"),
+        "悬停读数必须包含全部模型 {value}"
+    );
+    let wheel = |view: &mut VisualTestContext, y: f32| {
+        view.update(|w, cx| {
+            let position = w.find("overview-chart-interval-12").bounds().center();
+            w.dispatch_event(
+                ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(y))),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.render_frame(cx);
+        });
+    };
+    let last_top = window.update(|w, _| {
+        let row = w.find("usage-tooltip-model-0").bounds();
+        let panel = w.find("usage-tooltip").bounds();
+        assert!(panel.contains(&row.center()));
+        let last = w.find("usage-tooltip-model-15").bounds();
+        assert!(
+            !panel.contains(&last.center()),
+            "第 16 行开始时应在读数框外"
+        );
+        last.top()
+    });
+    wheel(&mut window, -1200.);
+    render(&mut window);
+    window.update(|w, _| {
+        assert!(
+            w.find("usage-tooltip-model-15").visible(),
+            "最后一项要能通过滚轮看到"
+        );
+        let last = w.find("usage-tooltip-model-15").bounds();
+        assert!(last.top() < last_top, "滚轮确实应改变列表偏移");
+        assert!(w.find("usage-tooltip").bounds().contains(&last.center()));
+        assert_eq!(w.find("overview-chart").bounds(), plot);
+        assert!(w.try_find("overview-chart-pinned").is_none());
+        assert!(w.find("usage-tooltip").bounds().bottom() <= w.viewport_size().height);
+    });
+    assert_eq!(label(&mut window, "overview-chart-readout"), readout);
+    assert_eq!(label(&mut window, "overview-chart-scale"), axis);
+    wheel(&mut window, 1200.);
+    render(&mut window);
+    window.update(|w, _| {
+        assert!(w.find("usage-tooltip-model-0").visible());
+        assert!(w
+            .find("usage-tooltip")
+            .bounds()
+            .contains(&w.find("usage-tooltip-model-0").bounds().center()));
+        assert_eq!(w.find("usage-tooltip-model-15").bounds().top(), last_top);
+        assert_eq!(w.find("overview-chart").bounds(), plot);
+    });
 }
