@@ -40,9 +40,9 @@ UM2API 让 Windows 上的 UM 用户在自己的电脑上运行一个模型网关
 pwsh -NoProfile -File scripts/Set-LocalUmCredentials.ps1
 ```
 
-按提示输入 UM 账号和密码。该脚本会让密码在输入时可见，方便核对；它会把账号密码**明文**保存在 `%LOCALAPPDATA%\Chat2API\credentials.json`，并限制为当前用户读写。这个文件不是 Windows 受保护凭据存储，请不要同步、分享或提交它。若 `8000` 已在运行，修改后需要重启它才会加载新凭据。
+按提示输入 UM 账号和密码。该脚本会让密码在输入时可见，方便核对；它会把账号密码**明文**保存在 `%LOCALAPPDATA%\Chat2API\credentials.json`，并限制为当前用户读写。这个文件不是 Windows 受保护凭据存储，请不要同步、分享或提交这个文件。若 `8000` 已在运行，修改后需要重启它才会加载新凭据。
 
-如果不保存账号密码，也可以复用网关自己已有的登录令牌 `chat2api/token.json` 或专用登录资料 `chat2api/.edge-profile`；网关不会读取日常 Edge 的登录状态。没有可用凭据或网关专用登录资料时，一键部署会停在 `pending_um` 并以退出码 `2` 返回，此时尚未安装 `8001` 控制台，因此首次使用请先保存凭据或准备已有网关资料；需要本人确认时，在可见 Edge 窗口中完成 UMPASS/Duo。
+如果不保存账号密码，也可以复用网关自己已有的登录令牌 `chat2api/token.json` 或专用登录资料 `chat2api/.edge-profile`；网关不会读取日常 Edge 的登录状态。缺少可用凭据或网关专用登录资料时，一键部署会按普通验收失败处理并以退出码 `1` 返回，此时尚未安装 `8001` 控制台；请先用 `scripts/Set-LocalUmCredentials.ps1` 保存凭据或准备已有网关资料，再重新运行。只有明确 UM 上游暂时不可用时，部署才会进入 `pending_um`（发布记录为 `paused_um`）、以退出码 `2` 返回并保留候选，之后可用 `-Resume $batch` 继续（见下一步）。
 
 ### 3. 一键部署本机 8000/8001
 
@@ -54,14 +54,14 @@ pwsh -NoProfile -File scripts/deploy-local-gateway.ps1
 
 脚本会构建并暂存 Rust 网关、控制台和本机页面，安装并启动候选 `8000`，向它发送一条真实短请求做验收；通过后再安装并启动 `8001`，创建或修复桌面上的“本地控制台”快捷方式，并打开 `http://127.0.0.1:8001/`。这条验收请求可能产生少量 UM 用量。
 
-如果部署因 UM 暂时不可用而暂停，它会保留候选并以退出码 `2` 返回，输出会给出形如 `local-release-YYYYMMDD-HHMMSS-PID` 的批次名（日期、时间和进程号均为实际数字）。恢复登录或网络后，在仓库根运行，按提示输入输出中的实际批次名：
+如果部署因 UM 暂时不可用而暂停，它会保留候选并以退出码 `2` 返回，输出会给出形如 `local-release-YYYYMMDD-HHMMSS-PID` 的批次名（日期、时间和进程号均为实际数字）。待暂停记录中的登录或网络问题恢复后，在仓库根运行，按提示输入输出中的实际批次名：
 
 ```powershell
 $batch = Read-Host '批次名'
 pwsh -NoProfile -File scripts/deploy-local-gateway.ps1 -Resume $batch
 ```
 
-其他失败会写入发布记录；先按输出中的记录路径检查，不要直接覆盖运行目录。
+进入候选验收后的其他失败会写入发布记录；先按输出中的记录路径检查，不要直接覆盖运行目录。
 
 ### 4. 日常启动与打开控制台
 
@@ -248,7 +248,7 @@ $env:ANTHROPIC_API_KEY = '<调用密钥或 local>'
 | `/v1/models` 返回 `404` | URL 是否多写或漏写 `/v1`，是否误用了 `8001` | 改回实际的 `http://127.0.0.1:<网关端口>/v1/models` |
 | 模型不存在或参数错误 | 模型 ID 是否来自最新 `/v1/models` | 刷新模型目录，复制列表中的精确 ID |
 | 登录等待 Duo 或需要人工操作 | 是否需要本人确认或可见 Edge | 在手机上批准 Duo，或按提示打开可见 Edge 完成登录 |
-| 部署因 UM 不可用暂停 | 登录状态、UM 网络和发布批次名 | 恢复后先运行 `$batch = Read-Host '批次名'` 输入输出中的批次名，再运行 `pwsh -NoProfile -File scripts/deploy-local-gateway.ps1 -Resume $batch` |
+| 部署因 UM 暂时不可用暂停 | 登录状态、UM 网络和发布批次名 | 待暂停记录中的登录或网络问题恢复后，先运行 `$batch = Read-Host '批次名'` 输入输出中的批次名，再运行 `pwsh -NoProfile -File scripts/deploy-local-gateway.ps1 -Resume $batch` |
 | 端口被占用 | 实际监听进程和地址 | 在控制台查看原因；不要按进程名批量结束无关程序 |
 
 查看本机监听：
@@ -347,6 +347,6 @@ cargo test -j 2 --manifest-path desktop/Cargo.toml --lib --tests
 
 - 本机 `8000/8001` 与云端 `8002/8003` 独立运行；旧 Windows 本机分享链已退役，云端分享只走 `um-cloud-deploy/` 和 `SHARING.md` 描述的边界。
 - Python 本机回滚闭包已退役。某台机器若仍保留 `tmp/python-rollback-<date>.tar.gz` 离线包，它只是该机器的现场备份，不在仓库中，也不是当前安装步骤；见 [ADR 0010](docs/adr/0010-retire-python-rollback.md)。
-- 生产构建必须显式设置 `CONSOLE_PRODUCTION_BUILD=1`、`CONSOLE_ROLE=local` 和 `CONSOLE_LOCAL_SHARE_RETIRED=1`；构建守卫会拒绝直接覆盖 `web/dist`，一键部署会先暂存和验收。
+- 本机生产构建必须显式设置 `CONSOLE_PRODUCTION_BUILD=1`、`CONSOLE_ROLE=local` 和 `CONSOLE_LOCAL_SHARE_RETIRED=1`；云端生产构建对应 `CONSOLE_PRODUCTION_BUILD=1` 和 `CONSOLE_ROLE=cloud`，不要求 `CONSOLE_LOCAL_SHARE_RETIRED=1`。构建守卫会拒绝未经声明的生产目录覆盖，一键部署会先暂存和验收。
 - 凭据、运行数据、浏览器资料、日志、账本和构建产物不入库。分享 Key 明文只留在受限交付位置，日志、交接和提交只记录存储类别。
 - 推送、合并、打标签和发布都需要维护者明确授权；本页和本地构建不构成自动发布授权。

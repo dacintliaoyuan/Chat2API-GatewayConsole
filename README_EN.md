@@ -40,9 +40,9 @@ For first-time use of the current `8000/8001` route, run this from the repositor
 pwsh -NoProfile -File scripts/Set-LocalUmCredentials.ps1
 ```
 
-Enter your UM account and password when prompted. The script shows the password while you type so you can check it, then saves the account and password in **plain text** at `%LOCALAPPDATA%\Chat2API\credentials.json`, readable and writable only by the current user. This is not Windows protected credential storage. Do not sync, back up to a shared location, or share this file. If `8000` is already running, restart it after changing the credentials so they are loaded.
+Enter your UM account and password when prompted. The script shows the password while you type so you can check it, then saves the account and password in **plain text** at `%LOCALAPPDATA%\Chat2API\credentials.json`, readable and writable only by the current user. This is not Windows protected credential storage. Do not sync, share, or commit this file. If `8000` is already running, restart it after changing the credentials so they are loaded.
 
-If you prefer not to save credentials, you can reuse the gateway’s own saved token at `chat2api/token.json` or its dedicated sign-in profile at `chat2api/.edge-profile`; the gateway does not read your regular Edge profile. On a first run with no credentials or gateway-specific sign-in data, one-click deployment pauses in `pending_um` with exit code `2` before installing the `8001` console, so save credentials first or provide existing gateway data. When a person must confirm sign-in, complete UMPASS/Duo in the visible Edge window.
+If you prefer not to save credentials, you can reuse the gateway’s own saved token at `chat2api/token.json` or its dedicated sign-in profile at `chat2api/.edge-profile`; the gateway does not read your regular Edge profile. When usable credentials or gateway-specific sign-in data are missing, one-click deployment treats it as an ordinary validation failure and exits with code `1` before installing the `8001` console; save credentials with `scripts/Set-LocalUmCredentials.ps1` or prepare existing gateway data, then run it again. Only when UM upstream is explicitly confirmed temporarily unavailable does deployment enter `pending_um` (recorded as `paused_um`), exit with code `2`, and keep the candidate for a later `-Resume $batch` (see the next step).
 
 ### 3. Deploy local `8000/8001` with one click
 
@@ -54,14 +54,14 @@ pwsh -NoProfile -File scripts/deploy-local-gateway.ps1
 
 The script builds and stages the Rust gateway, console, and local page, installs and starts candidate `8000`, and sends it one real short request for validation. After that passes, it installs and starts `8001`, creates or repairs the “本地控制台” desktop shortcut, and opens `http://127.0.0.1:8001/`. That validation request can use a small amount of UM usage.
 
-If deployment pauses because UM is temporarily unavailable, it keeps the candidate, exits with code `2`, and prints a batch name in the form `local-release-YYYYMMDD-HHMMSS-PID` (with actual digits for the date, time, and process ID). After UM is reachable again or sign-in is ready, run this from the repository root and enter the actual batch name from the output:
+If deployment pauses because UM is temporarily unavailable, it keeps the candidate, exits with code `2`, and prints a batch name in the form `local-release-YYYYMMDD-HHMMSS-PID` (with actual digits for the date, time, and process ID). After resolving the sign-in or network issue in the paused record, run this from the repository root and enter the actual batch name from the output:
 
 ```powershell
 $batch = Read-Host 'Batch name'
 pwsh -NoProfile -File scripts/deploy-local-gateway.ps1 -Resume $batch
 ```
 
-For other failures, check the release record named in the output. Do not overwrite the runtime directories by hand.
+Other failures after candidate validation begins are written to the release record; check the record path named in the output, and do not overwrite the runtime directories by hand.
 
 ### 4. Daily use
 
@@ -248,7 +248,7 @@ The current `8001` entry is a browser console and has no tray. Stop services thr
 | `/v1/models` returns `404` | Whether `/v1` is missing or doubled, or the console port `8001` was used by mistake | Use `http://127.0.0.1:<gateway-port>/v1/models` |
 | Model not found or invalid parameters | Whether the model ID came from the latest `/v1/models` response | Refresh the catalog and copy the exact ID |
 | Duo or manual sign-in is waiting | Whether a person must approve or open Edge | Approve Duo on your phone or finish sign-in in visible Edge |
-| Deployment paused because UM is unavailable | Sign-in state, UM connectivity, and the batch name | Resume by entering the batch name from the output with `$batch = Read-Host 'Batch name'`, then run `pwsh -NoProfile -File scripts/deploy-local-gateway.ps1 -Resume $batch` |
+| Deployment paused because UM is temporarily unavailable | Sign-in state, UM connectivity, and the batch name | After resolving the sign-in or network issue in the paused record, enter the batch name from the output with `$batch = Read-Host 'Batch name'`, then run `pwsh -NoProfile -File scripts/deploy-local-gateway.ps1 -Resume $batch` |
 | A port is already in use | Which process owns the listener and on which address | Check the console reason; do not bulk-stop unrelated processes by name |
 
 Check listeners on Windows:
@@ -347,6 +347,6 @@ There is no single root `LICENSE` file today, so the repository as a whole canno
 
 - Local `8000/8001` and cloud `8002/8003` run independently. The old Windows local sharing chain is retired; cloud sharing follows `um-cloud-deploy/` and `SHARING.md`.
 - The Python local rollback closure is retired. If a machine still keeps an offline `tmp/python-rollback-<date>.tar.gz` archive, it is a local backup outside the repository, not part of the current installation. See [ADR 0010](docs/adr/0010-retire-python-rollback.md).
-- Production builds must set `CONSOLE_PRODUCTION_BUILD=1`, `CONSOLE_ROLE=local`, and `CONSOLE_LOCAL_SHARE_RETIRED=1`. The build guard refuses to overwrite `web/dist` directly; one-click deployment stages and validates it first.
+- Local production builds must set `CONSOLE_PRODUCTION_BUILD=1`, `CONSOLE_ROLE=local`, and `CONSOLE_LOCAL_SHARE_RETIRED=1`; cloud production builds use `CONSOLE_PRODUCTION_BUILD=1` and `CONSOLE_ROLE=cloud` and do not require `CONSOLE_LOCAL_SHARE_RETIRED=1`. The build guard refuses undeclared production-directory overwrites; one-click deployment stages and validates first.
 - Credentials, runtime data, browser profiles, logs, ledgers, and build outputs are not committed. Sharing keys in plain text exist only in restricted delivery files; logs, handoffs, and commits record the storage class, not the value.
 - Push, merge, tag, and release actions require explicit maintainer authorization. This README and local builds do not authorize publishing.
