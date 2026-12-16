@@ -368,6 +368,59 @@ fn running_status_must_match_the_address_and_port_before_probing() {
 }
 
 #[test]
+fn mismatched_running_status_is_unknown_for_the_current_target() {
+    for (status, base_url) in [
+        (
+            {
+                let mut status = status(GatewayState::Running {
+                    ownership: um_desktop::gateway::Ownership::Managed,
+                });
+                status.port = 7998;
+                status
+            },
+            "http://127.0.0.1:7999",
+        ),
+        (
+            {
+                let mut status = status(GatewayState::Running {
+                    ownership: um_desktop::gateway::Ownership::Managed,
+                });
+                status.base_url = "http://192.0.2.1:7999".to_string();
+                status
+            },
+            "http://192.0.2.1:7999",
+        ),
+        (
+            {
+                let mut status = status(GatewayState::Running {
+                    ownership: um_desktop::gateway::Ownership::Managed,
+                });
+                status.port = 0;
+                status.base_url = "http://127.0.0.1:0".to_string();
+                status
+            },
+            "http://127.0.0.1:0",
+        ),
+    ] {
+        let probe = FakeProbe::new(Ok(gateway_health(
+            json!({"state": "valid"}),
+            json!({"state": "ok"}),
+        )));
+        let overview = read_overview_with_status(&probe, base_url, &status);
+        assert_eq!(overview.gateway.value, "未知", "{base_url}");
+        assert_ne!(overview.gateway.value, "运行中", "{base_url}");
+        assert!(
+            overview.gateway.detail.contains("不一致"),
+            "{}",
+            overview.gateway.detail
+        );
+        assert_eq!(overview.supervision.value, "运行中", "{base_url}");
+        assert!(!overview.failures.is_empty(), "{base_url}");
+        assert!(probe.urls.borrow().is_empty(), "{base_url}");
+    }
+}
+
+#[test]
 fn http_probe_classifies_loopback_timeout_refusal_and_invalid_json() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("timeout listener");
     let address = listener.local_addr().expect("timeout address");

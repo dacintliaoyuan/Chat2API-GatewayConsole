@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::gateway::GatewayStatus;
+use crate::gateway::{GatewayState, GatewayStatus};
 
 /// Gates the background overview reader. The Slint auto-refresh timer owns the
 /// cadence and bumps the refresh epoch; the reader never polls on its own, stays
@@ -374,7 +374,7 @@ pub fn read_overview_with_status(
     status: &GatewayStatus,
 ) -> Overview {
     if !status.confirms_running_at(gateway_base) {
-        return read_overview_without_probe(status);
+        return read_overview_without_probe(status, gateway_base);
     }
     let gateway_url = format!("{}/health", gateway_base.trim_end_matches('/'));
     let health = probe.get_json_typed(&gateway_url);
@@ -405,22 +405,38 @@ pub fn read_overview_with_status(
     overview
 }
 
-fn read_overview_without_probe(status: &GatewayStatus) -> Overview {
-    let gateway = status.card();
+fn read_overview_without_probe(status: &GatewayStatus, gateway_base: &str) -> Overview {
+    let supervision = status.card();
+    let mismatched_running = matches!(status.state, GatewayState::Running { .. });
+    let gateway = if mismatched_running {
+        Card {
+            label: "本机网关",
+            value: "未知".to_string(),
+            detail: format!(
+                "监督器报告的运行地址或端口无效或与当前目标 {gateway_base} 不一致，未确认运行"
+            ),
+            tone: Tone::Warn,
+        }
+    } else {
+        supervision.clone()
+    };
     let unknown = |label: &'static str, detail: &str| Card {
         label,
         value: "未知".to_string(),
         detail: detail.to_string(),
         tone: Tone::Warn,
     };
-    let failures = if gateway.tone == Tone::Bad {
+    let mut failures = if gateway.tone == Tone::Bad {
         vec![format!("{}。{}", gateway.value, gateway.detail)]
     } else {
         Vec::new()
     };
+    if mismatched_running {
+        failures.push(format!("本机网关未确认运行：{}", gateway.detail));
+    }
     Overview {
         gateway: gateway.clone(),
-        supervision: gateway,
+        supervision,
         auth: unknown("UM 认证", "本机网关未确认运行，未读取认证状态"),
         upstream: unknown("上游", "本机网关未确认运行，未读取上游状态"),
         account_label: "未知".to_string(),

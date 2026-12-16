@@ -9,7 +9,11 @@ mod common;
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::future::Future;
+use std::io::Write;
+use std::net::TcpListener;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,7 +28,7 @@ use gpui_kit::{
 use serde_json::{json, Value};
 
 use um_desktop::account::{AuthAdmin, AuthStatus, Credentials, LoadOutcome, VerifyReport};
-use um_desktop::app::pages::overview::{OverviewPage, OverviewSources};
+use um_desktop::app::pages::overview::{MaintenanceRecordsReader, OverviewPage, OverviewSources};
 use um_desktop::app::pages::Page;
 use um_desktop::app::services::Services;
 use um_desktop::app::{ConsoleApp, RequestPreset};
@@ -35,6 +39,7 @@ use um_desktop::gateway::{
     GatewaySetupFailure, GatewayState, GatewayStatus, GatewaySupervisor, InstancePaths, Ownership,
     ProcessExit, ProcessLauncher, ThreadSleeper,
 };
+use um_desktop::maintenance::{self, RecordsView};
 use um_desktop::overview::Probe;
 use um_desktop::recent_issues::LoginRoundsReader;
 
@@ -194,6 +199,10 @@ impl Probe for CountingProbe {
 
 struct FakeAuth;
 
+struct CountingAuth {
+    calls: Arc<AtomicUsize>,
+}
+
 struct RecoverableLauncher {
     spawned: Arc<AtomicUsize>,
 }
@@ -277,10 +286,86 @@ impl AuthAdmin for FakeAuth {
     }
 }
 
+impl AuthAdmin for CountingAuth {
+    fn read_status(&self, _base_url: &str, _token: &ControlToken) -> Result<AuthStatus, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err("fixture: 未确认运行不得读取认证状态".to_string())
+    }
+
+    fn verify(&self, _base_url: &str, _token: &ControlToken) -> Result<VerifyReport, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err("fixture: 未确认运行不得核验".to_string())
+    }
+
+    fn start_visible_login(
+        &self,
+        _base_url: &str,
+        _token: &ControlToken,
+    ) -> Result<AuthStatus, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err("fixture: 未确认运行不得登录".to_string())
+    }
+}
+
 struct FakeLoginRounds;
 
 struct CountingLoginRounds {
     calls: Arc<AtomicUsize>,
+}
+
+struct ScriptedRecordsReader {
+    responses: Mutex<VecDeque<async_channel::Receiver<RecordsView>>>,
+    calls: AtomicUsize,
+    requests: Mutex<Vec<(String, String)>>,
+}
+
+impl ScriptedRecordsReader {
+    fn new(responses: Vec<async_channel::Receiver<RecordsView>>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into()),
+            calls: AtomicUsize::new(0),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn requests(&self) -> Vec<(String, String)> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl MaintenanceRecordsReader for ScriptedRecordsReader {
+    fn read(
+        &self,
+        base_url: String,
+        token: String,
+    ) -> Pin<Box<dyn Future<Output = RecordsView> + Send>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((base_url, token));
+        let response = self
+            .responses
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front();
+        Box::pin(async move {
+            match response {
+                Some(receiver) => receiver
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| RecordsView::failure("fixture 读取通道关闭")),
+                None => RecordsView::failure("fixture 未预期读取维护记录"),
+            }
+        })
+    }
 }
 
 impl LoginRoundsReader for FakeLoginRounds {
@@ -399,18 +484,55 @@ fn open_page(
     services: Arc<Services>,
     sources: OverviewSources,
 ) -> (VisualTestContext, Entity<OverviewPage>) {
-    let mut page = None;
-    let build = |window: &mut Window, cx: &mut Context<Root>| {
-        let entity = cx.new(|cx| OverviewPage::new_with_sources(cx, services.clone(), sources));
-        page = Some(entity.clone());
+    open_page_with(
+        cx,
+        services,
+        move |cx, services, sources| OverviewPage::new_with_sources(cx, services, sources),
+        sources,
+    )
+}
+
+fn open_page_with_records(
+    cx: &mut TestAppContext,
+    services: Arc<Services>,
+    sources: OverviewSources,
+    records_reader: Arc<dyn MaintenanceRecordsReader>,
+) -> (VisualTestContext, Entity<OverviewPage>) {
+    open_page_with(
+        cx,
+        services,
+        move |cx, services, sources| {
+            OverviewPage::new_with_sources_and_records(cx, services, sources, records_reader)
+        },
+        sources,
+    )
+}
+
+fn open_page_with(
+    cx: &mut TestAppContext,
+    services: Arc<Services>,
+    build_page: impl FnOnce(&mut Context<OverviewPage>, Arc<Services>, OverviewSources) -> OverviewPage,
+    sources: OverviewSources,
+) -> (VisualTestContext, Entity<OverviewPage>) {
+    let page = Arc::new(Mutex::new(None));
+    let page_slot = Arc::clone(&page);
+    let mut build_page = Some(build_page);
+    let build = move |window: &mut Window, cx: &mut Context<Root>| {
+        let build_page = build_page.take().expect("page builder runs once");
+        let entity = cx.new(|cx| build_page(cx, services.clone(), sources));
+        *page_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(entity.clone());
         Root::new(entity, window, cx)
     };
     let window = cx.open_window(size(px(1060.), px(1600.)), build);
     let handle: AnyWindowHandle = window.into();
-    (
-        VisualTestContext::from_window(handle, cx),
-        page.expect("the window ran its page builder"),
-    )
+    let page = page
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .expect("the window ran its page builder");
+    (VisualTestContext::from_window(handle, cx), page)
 }
 
 fn open_console(
@@ -486,6 +608,50 @@ fn health(authentication: Value, recovery: Value, watch: Value) -> Value {
         "recovery": recovery,
         "watch": watch,
     })
+}
+
+fn records_success_view() -> RecordsView {
+    maintenance::records_from(&json!({
+        "scope": "最近 1 条维护操作记录",
+        "rows": [{
+            "key": "record-1",
+            "at": 1_765_000_000_000i64,
+            "action": "account.um_verify",
+            "state": "succeeded",
+            "result": "核验通过",
+            "steps": []
+        }]
+    }))
+}
+
+fn records_empty_view() -> RecordsView {
+    maintenance::records_from(&json!({"rows": []}))
+}
+
+fn records_channel(view: RecordsView) -> async_channel::Receiver<RecordsView> {
+    let (sender, receiver) = async_channel::bounded(1);
+    sender.try_send(view).expect("queue records response");
+    receiver
+}
+
+fn open_records_panel(window: &mut VisualTestContext) {
+    click(window, "overview-maintenance-toggle-button");
+    render(window);
+    click(window, "overview-maintenance-records-button");
+    window.cx.run_until_parked();
+    render(window);
+}
+
+fn reopen_records_panel(window: &mut VisualTestContext) {
+    click(window, "overview-maintenance-records-button");
+    render(window);
+    click(window, "overview-maintenance-records-button");
+    window.cx.run_until_parked();
+    render(window);
+}
+
+fn records_status(window: &mut VisualTestContext) -> String {
+    label(window, "overview-maintenance-records-panel").unwrap_or_default()
 }
 
 fn ledger_row(at: &str, status: &str, model: &str, request_id: &str) -> Value {
@@ -727,6 +893,69 @@ fn stopped_gateway_keeps_health_and_management_reads_unknown(cx: &mut TestAppCon
     );
     assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
     assert_eq!(login_calls.load(Ordering::SeqCst), 0);
+}
+
+#[gpui_kit::test]
+fn mismatched_running_status_never_shows_running_for_the_current_address(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    for (name, status_port, status_base, services_port) in [
+        ("port", 7998u16, None::<&str>, 7999u16),
+        ("address", 7999u16, Some("http://192.0.2.1:7999"), 7999u16),
+    ] {
+        let dir = TempDir::new(&format!("overview-mismatch-{name}"));
+        let services = services(&dir, LoadOutcome::Missing);
+        services.paths.ensure_dirs().expect("instance directories");
+        ensure_control_token(&services.paths.control_token).expect("control token");
+        services.set_port(services_port);
+        {
+            let mut gateway = services
+                .gateway
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            gateway.port = status_port;
+            gateway.base_url = status_base
+                .map(str::to_string)
+                .unwrap_or_else(|| services.paths.base_url(status_port));
+        }
+        let (sources, probe_calls, login_calls) = counted_sources(Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "ok", "upstream_status": 200}),
+            json!({"rounds": 2}),
+        )));
+        let (mut window, page) = open_page(cx, services, sources);
+        read(cx, &page);
+        render(&mut window);
+
+        assert_eq!(
+            label(&mut window, "overview-status-gateway-value").as_deref(),
+            Some("未知"),
+            "{name}"
+        );
+        assert_ne!(
+            label(&mut window, "overview-status-gateway-value").as_deref(),
+            Some("运行中"),
+            "{name}"
+        );
+        let detail = label(&mut window, "overview-status-gateway-detail").unwrap_or_default();
+        assert!(detail.contains("不一致"), "{name}: {detail}");
+        assert_eq!(
+            label(&mut window, "overview-status-auth-value").as_deref(),
+            Some("未知"),
+            "{name}"
+        );
+        assert_eq!(
+            label(&mut window, "overview-status-upstream-value").as_deref(),
+            Some("未知"),
+            "{name}"
+        );
+        assert_eq!(
+            label(&mut window, "overview-address-base").as_deref(),
+            Some("http://127.0.0.1:7999"),
+            "{name}"
+        );
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0, "{name}");
+        assert_eq!(login_calls.load(Ordering::SeqCst), 0, "{name}");
+    }
 }
 
 #[gpui_kit::test]
@@ -1409,6 +1638,8 @@ fn the_maintenance_menu_confirms_destructive_actions_and_opens_records(cx: &mut 
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-maintenance");
     let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
     services
         .gateway
         .lock()
@@ -1421,7 +1652,14 @@ fn the_maintenance_menu_confirms_destructive_actions_and_opens_records(cx: &mut 
         json!({"state": "idle"}),
         json!({"rounds": 0}),
     );
-    let (mut window, page) = open_page(cx, services, sources(Ok(health)));
+    let reader = Arc::new(ScriptedRecordsReader::new(vec![records_channel(
+        maintenance::records_from(&json!({
+            "status": "unavailable",
+            "reason": "fixture 本机实例没有维护记录来源"
+        })),
+    )]));
+    let (mut window, page) =
+        open_page_with_records(cx, services, sources(Ok(health)), reader.clone());
     read(cx, &page);
     render(&mut window);
 
@@ -1450,6 +1688,520 @@ fn the_maintenance_menu_confirms_destructive_actions_and_opens_records(cx: &mut 
             .is_some()),
         "维护记录面板必须能打开"
     );
+    assert_eq!(reader.calls(), 1);
+    assert_eq!(
+        records_status(&mut window),
+        maintenance::RECORDS_NOT_APPLICABLE
+    );
+}
+
+#[gpui_kit::test]
+fn maintenance_records_never_contact_an_unconfirmed_gateway(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let listener = TcpListener::bind(("127.0.0.1", 7999)).expect("fixture listener");
+    let (contacted_tx, contacted_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("fixture accept");
+        contacted_tx.send(()).ok();
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 24\r\nConnection: close\r\n\r\n{\"status\":\"unavailable\"}",
+        );
+    });
+
+    let dir = TempDir::new("overview-maintenance-records-unconfirmed");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Stopped;
+    let (mut window, page) = open_page(
+        cx,
+        services,
+        sources(Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+
+    click(&mut window, "overview-maintenance-toggle-button");
+    render(&mut window);
+    click(&mut window, "overview-maintenance-records-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    let status = label(&mut window, "overview-maintenance-records-panel").unwrap_or_default();
+    let contacted = contacted_rx.try_recv().is_ok();
+    if !contacted {
+        let _ = std::net::TcpStream::connect(("127.0.0.1", 7999));
+    }
+    server.join().expect("fixture server");
+    assert!(!contacted, "未确认运行的本机网关不得收到维护记录请求");
+    assert!(status.contains("未确认运行"), "{status}");
+    assert!(!status.contains("读取失败"), "{status}");
+    assert!(!status.contains("没有维护操作记录"), "{status}");
+}
+
+#[gpui_kit::test]
+fn maintenance_records_require_confirmed_running_at_exact_address_and_port(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let cases: Vec<(&str, GatewayState, u16, Option<&str>, u16)> = vec![
+        ("stopped", GatewayState::Stopped, 7999, None, 7999),
+        (
+            "port-in-use",
+            GatewayState::PortInUse {
+                port: 7999,
+                reason: "fixture occupied".to_string(),
+            },
+            7999,
+            None,
+            7999,
+        ),
+        (
+            "status-port-mismatch",
+            GatewayState::Running {
+                ownership: Ownership::Managed,
+            },
+            7998,
+            None,
+            7999,
+        ),
+        (
+            "status-address-mismatch",
+            GatewayState::Running {
+                ownership: Ownership::Managed,
+            },
+            7999,
+            Some("http://192.0.2.1:7999"),
+            7999,
+        ),
+        (
+            "services-port-mismatch",
+            GatewayState::Running {
+                ownership: Ownership::Managed,
+            },
+            7999,
+            None,
+            7998,
+        ),
+        (
+            "port-zero",
+            GatewayState::Running {
+                ownership: Ownership::Managed,
+            },
+            0,
+            None,
+            7999,
+        ),
+    ];
+    for (name, state, status_port, status_base, services_port) in cases {
+        let dir = TempDir::new(&format!("overview-records-unconfirmed-{name}"));
+        let services = services(&dir, LoadOutcome::Missing);
+        services.paths.ensure_dirs().expect("instance directories");
+        ensure_control_token(&services.paths.control_token).expect("control token");
+        services.set_port(services_port);
+        {
+            let mut gateway = services
+                .gateway
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            gateway.state = state;
+            gateway.port = status_port;
+            gateway.base_url = status_base
+                .map(str::to_string)
+                .unwrap_or_else(|| services.paths.base_url(status_port));
+        }
+        let reader = Arc::new(ScriptedRecordsReader::new(Vec::new()));
+        let (mut window, page) = open_page_with_records(
+            cx,
+            services,
+            sources(Ok(health(
+                json!({"state": "valid"}),
+                json!({"state": "idle"}),
+                json!({"rounds": 0}),
+            ))),
+            reader.clone(),
+        );
+        read(cx, &page);
+        render(&mut window);
+        open_records_panel(&mut window);
+
+        let status = records_status(&mut window);
+        assert_eq!(reader.calls(), 0, "{name}");
+        assert!(status.contains("未确认运行"), "{name}: {status}");
+        assert!(!status.contains("读取失败"), "{name}: {status}");
+        assert!(!status.contains("没有维护操作记录"), "{name}: {status}");
+        assert!(!status.contains("不适用"), "{name}: {status}");
+    }
+}
+
+#[gpui_kit::test]
+fn maintenance_records_distinguish_empty_failure_and_success(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-records-results");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    let (empty_tx, empty_rx) = async_channel::bounded(1);
+    let (failure_tx, failure_rx) = async_channel::bounded(1);
+    let (success_tx, success_rx) = async_channel::bounded(1);
+    let reader = Arc::new(ScriptedRecordsReader::new(vec![
+        empty_rx, failure_rx, success_rx,
+    ]));
+    let (mut window, page) = open_page_with_records(
+        cx,
+        services.clone(),
+        sources(Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))),
+        reader.clone(),
+    );
+    read(cx, &page);
+    render(&mut window);
+
+    open_records_panel(&mut window);
+    assert_eq!(reader.calls(), 1);
+    assert_eq!(records_status(&mut window), "正在读取维护记录…");
+    let requests = reader.requests();
+    assert_eq!(requests[0].0, "http://127.0.0.1:7999");
+    let expected_token = services.control_token().expect("control token");
+    assert_eq!(requests[0].1, expected_token.expose());
+
+    empty_tx
+        .try_send(records_empty_view())
+        .expect("empty records");
+    window.cx.run_until_parked();
+    render(&mut window);
+    let empty_status = records_status(&mut window);
+    assert_eq!(empty_status, "读取范围内没有维护操作记录。");
+    assert!(!empty_status.contains("读取失败"));
+    assert!(!empty_status.contains("未确认运行"));
+
+    reopen_records_panel(&mut window);
+    assert_eq!(reader.calls(), 2);
+    assert_eq!(records_status(&mut window), "正在读取维护记录…");
+    failure_tx
+        .try_send(RecordsView::failure("fixture 连接被拒绝"))
+        .expect("failure records");
+    window.cx.run_until_parked();
+    render(&mut window);
+    let failure_status = records_status(&mut window);
+    assert_eq!(failure_status, "维护记录读取失败：fixture 连接被拒绝");
+    assert!(!failure_status.contains("没有维护操作记录"));
+    assert!(!failure_status.contains("未确认运行"));
+
+    reopen_records_panel(&mut window);
+    assert_eq!(reader.calls(), 3);
+    assert_eq!(records_status(&mut window), "正在读取维护记录…");
+    success_tx
+        .try_send(records_success_view())
+        .expect("success records");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(records_status(&mut window), "最近 1 条维护操作记录");
+    assert_eq!(
+        window.update(|window, _| window
+            .find("overview-maintenance-record-0")
+            .label()
+            .map(str::to_string)),
+        Some("核验登录".to_string())
+    );
+}
+
+#[gpui_kit::test]
+fn maintenance_records_stale_completion_keeps_newer_busy_success_and_failure(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-records-reread-race");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    let mut senders = Vec::new();
+    let mut receivers = Vec::new();
+    for _ in 0..6 {
+        let (sender, receiver) = async_channel::bounded(1);
+        senders.push(sender);
+        receivers.push(receiver);
+    }
+    let reader = Arc::new(ScriptedRecordsReader::new(receivers));
+    let (mut window, page) = open_page_with_records(
+        cx,
+        services,
+        sources(Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))),
+        reader.clone(),
+    );
+    read(cx, &page);
+    render(&mut window);
+
+    open_records_panel(&mut window);
+    assert_eq!(reader.calls(), 1);
+    reopen_records_panel(&mut window);
+    assert_eq!(reader.calls(), 2);
+    assert_eq!(records_status(&mut window), "正在读取维护记录…");
+    senders[0]
+        .try_send(records_success_view())
+        .expect("old success");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        records_status(&mut window),
+        "正在读取维护记录…",
+        "旧任务完成不得清掉新任务的忙态"
+    );
+    senders[1]
+        .try_send(records_success_view())
+        .expect("new success");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(records_status(&mut window), "最近 1 条维护操作记录");
+
+    reopen_records_panel(&mut window);
+    reopen_records_panel(&mut window);
+    assert_eq!(reader.calls(), 4);
+    senders[3]
+        .try_send(records_success_view())
+        .expect("newer success");
+    window.cx.run_until_parked();
+    render(&mut window);
+    senders[2]
+        .try_send(RecordsView::failure("fixture 旧失败"))
+        .expect("old failure");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        records_status(&mut window),
+        "最近 1 条维护操作记录",
+        "旧失败不得覆盖新成功"
+    );
+
+    reopen_records_panel(&mut window);
+    reopen_records_panel(&mut window);
+    assert_eq!(reader.calls(), 6);
+    senders[5]
+        .try_send(RecordsView::failure("fixture 新失败"))
+        .expect("newer failure");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        records_status(&mut window),
+        "维护记录读取失败：fixture 新失败"
+    );
+    senders[4]
+        .try_send(records_success_view())
+        .expect("old success");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        records_status(&mut window),
+        "维护记录读取失败：fixture 新失败",
+        "旧成功不得覆盖新失败"
+    );
+}
+
+#[gpui_kit::test]
+fn maintenance_records_from_the_old_port_cannot_overwrite_a_new_port_read(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-records-port-switch");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    let (old_tx, old_rx) = async_channel::bounded(1);
+    let (new_tx, new_rx) = async_channel::bounded(1);
+    let reader = Arc::new(ScriptedRecordsReader::new(vec![old_rx, new_rx]));
+    let (mut window, page) = open_page_with_records(
+        cx,
+        services.clone(),
+        sources(Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))),
+        reader.clone(),
+    );
+    read(cx, &page);
+    render(&mut window);
+    open_records_panel(&mut window);
+    assert_eq!(reader.calls(), 1);
+
+    services.set_port(7998);
+    {
+        let mut gateway = services
+            .gateway
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gateway.port = 7998;
+        gateway.base_url = services.base_url();
+    }
+    bump_status_revision("http://127.0.0.1:7999");
+    bump_status_revision("http://127.0.0.1:7998");
+    reopen_records_panel(&mut window);
+    assert_eq!(reader.calls(), 2);
+    let requests = reader.requests();
+    assert_eq!(requests[0].0, "http://127.0.0.1:7999");
+    assert_eq!(requests[1].0, "http://127.0.0.1:7998");
+
+    new_tx
+        .try_send(records_success_view())
+        .expect("new port success");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(records_status(&mut window), "最近 1 条维护操作记录");
+    old_tx
+        .try_send(records_empty_view())
+        .expect("old port empty");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        records_status(&mut window),
+        "最近 1 条维护操作记录",
+        "旧端口回包不得覆盖新端口结果"
+    );
+}
+
+#[gpui_kit::test]
+fn maintenance_records_from_before_a_same_port_restart_keep_the_newer_state(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-records-same-port-restart");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    let (old_tx, old_rx) = async_channel::bounded(1);
+    let (new_tx, new_rx) = async_channel::bounded(1);
+    let reader = Arc::new(ScriptedRecordsReader::new(vec![old_rx, new_rx]));
+    let (mut window, page) = open_page_with_records(
+        cx,
+        services.clone(),
+        sources(Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))),
+        reader.clone(),
+    );
+    read(cx, &page);
+    render(&mut window);
+    open_records_panel(&mut window);
+    assert_eq!(reader.calls(), 1);
+
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Stopped;
+    bump_status_revision("http://127.0.0.1:7999");
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    bump_status_revision("http://127.0.0.1:7999");
+
+    reopen_records_panel(&mut window);
+    assert_eq!(reader.calls(), 2);
+    assert_eq!(records_status(&mut window), "正在读取维护记录…");
+    old_tx
+        .try_send(records_success_view())
+        .expect("pre-restart success");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        records_status(&mut window),
+        "正在读取维护记录…",
+        "同端口重启前的回包不得清掉新任务忙态"
+    );
+    new_tx
+        .try_send(records_empty_view())
+        .expect("post-restart empty");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(records_status(&mut window), "读取范围内没有维护操作记录。");
+    let requests = reader.requests();
+    assert_eq!(requests[0].0, "http://127.0.0.1:7999");
+    assert_eq!(requests[1].0, "http://127.0.0.1:7999");
+}
+
+#[gpui_kit::test]
+fn mismatched_running_status_never_reads_login_rounds_or_runs_maintenance_login(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-mismatch-login");
+    let services = services(&dir, LoadOutcome::Missing);
+    services.paths.ensure_dirs().expect("instance directories");
+    ensure_control_token(&services.paths.control_token).expect("control token");
+    {
+        let mut gateway = services
+            .gateway
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gateway.port = 7998;
+        gateway.base_url = services.paths.base_url(7998);
+    }
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let login_calls = Arc::new(AtomicUsize::new(0));
+    let auth_calls = Arc::new(AtomicUsize::new(0));
+    let sources = OverviewSources {
+        probe: Arc::new(CountingProbe {
+            health: Ok(health(
+                json!({"state": "valid"}),
+                json!({"state": "ok", "upstream_status": 200}),
+                json!({"rounds": 2}),
+            )),
+            calls: Arc::clone(&probe_calls),
+        }),
+        auth: Arc::new(CountingAuth {
+            calls: Arc::clone(&auth_calls),
+        }),
+        login_rounds: Arc::new(CountingLoginRounds {
+            calls: Arc::clone(&login_calls),
+        }),
+    };
+    let reader = Arc::new(ScriptedRecordsReader::new(Vec::new()));
+    let (mut window, page) = open_page_with_records(cx, services, sources, reader.clone());
+    read(cx, &page);
+    render(&mut window);
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 0);
+
+    click(&mut window, "overview-maintenance-toggle-button");
+    render(&mut window);
+    click(&mut window, "overview-maintenance-action-0-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+    let verify_result = label(&mut window, "overview-maintenance-result").unwrap_or_default();
+    assert!(verify_result.contains("未确认运行"), "{verify_result}");
+    assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
+
+    click(&mut window, "overview-maintenance-action-1-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+    let login_result = label(&mut window, "overview-maintenance-result").unwrap_or_default();
+    assert!(login_result.contains("未确认运行"), "{login_result}");
+    assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
+
+    click(&mut window, "overview-maintenance-records-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(reader.calls(), 0);
+    assert!(records_status(&mut window).contains("未确认运行"));
 }
 
 #[gpui_kit::test]
@@ -1878,6 +2630,18 @@ fn the_first_read_shows_skeletons_instead_of_a_full_page_spinner(cx: &mut TestAp
         label(&mut window, "overview-status-gateway-skeleton").as_deref(),
         Some("正在读取…")
     );
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("未知")
+    );
+    assert_eq!(
+        label(&mut window, "overview-login-dot").as_deref(),
+        Some("未知")
+    );
+    assert_ne!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("尚未登录")
+    );
     assert!(
         window.update(|window, _| window.try_find("page-overview-spinner").is_none()),
         "首次加载不应整页转圈"
@@ -1888,6 +2652,14 @@ fn the_first_read_shows_skeletons_instead_of_a_full_page_spinner(cx: &mut TestAp
     assert!(window.update(|window, _| window
         .try_find("overview-status-gateway-skeleton")
         .is_none()));
+    assert_eq!(
+        label(&mut window, "overview-status-auth-value").as_deref(),
+        Some("已登录")
+    );
+    assert_eq!(
+        label(&mut window, "overview-login-dot").as_deref(),
+        Some("已登录")
+    );
 }
 
 #[gpui_kit::test]
