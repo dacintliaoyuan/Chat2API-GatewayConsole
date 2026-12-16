@@ -24,9 +24,9 @@ use gpui_kit::{px, size, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
 use um_desktop::account::{self, LoadOutcome};
 #[cfg(windows)]
 use um_desktop::app::services::Services;
-use um_desktop::capture::{CaptureClient, CaptureStartup};
 #[cfg(windows)]
 use um_desktop::app::{theme, ConsoleApp};
+use um_desktop::capture::{CaptureClient, CaptureStartup};
 #[cfg(windows)]
 use um_desktop::config::{self, DesktopConfig, LoadOutcome as ConfigLoadOutcome};
 #[cfg(windows)]
@@ -150,15 +150,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         supervision_log: paths.supervision_log.clone(),
     }));
     let capture_startup = Arc::new(CaptureStartup::new());
+    let services = Arc::new(Services::new_with_capture_startup(
+        paths.clone(),
+        config_path.clone(),
+        loaded_config.clone(),
+        saved_credentials,
+        Arc::clone(&gateway_status),
+        Arc::clone(&supervisor),
+        Arc::clone(&capture_startup),
+    ));
 
     // The supervisor start waits for /health, so it stays off the UI thread.
     {
-        let supervisor = Arc::clone(&supervisor);
-        let status = Arc::clone(&gateway_status);
+        let services = Arc::clone(&services);
+        let supervisor = Arc::clone(&services.supervisor);
+        let status = Arc::clone(&services.gateway);
         let paths = paths.clone();
-        let capture_startup = Arc::clone(&capture_startup);
+        let capture_startup = Arc::clone(&services.capture_startup);
         let settings_path = config_path.clone();
         let hours = loaded_config.retention.content_capture_hours;
+        let base_url = paths.base_url(loaded_config.model_api_port);
         std::thread::spawn(move || {
             // Keep the startup check ordered with later port or retention changes.
             let mut guard = supervisor.lock().unwrap_or_else(|p| p.into_inner());
@@ -175,13 +186,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 *status
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+                services.bump_refresh();
                 if attached {
                     match gateway::load_control_token(&paths.control_token) {
                         Ok(token) => {
-                            let client = CaptureClient::new(
-                                paths.base_url(loaded_config.model_api_port),
-                                token,
-                            );
+                            let client = CaptureClient::new(base_url, token);
                             let valid = settings_path
                                 .as_deref()
                                 .is_some_and(|path| config::write_blocker(path).is_none());
@@ -194,16 +203,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
-
-    let services = Arc::new(Services::new_with_capture_startup(
-        paths,
-        config_path.clone(),
-        loaded_config.clone(),
-        saved_credentials,
-        Arc::clone(&gateway_status),
-        Arc::clone(&supervisor),
-        capture_startup,
-    ));
 
     {
         let retention = Arc::clone(&services);

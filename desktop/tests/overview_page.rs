@@ -7,6 +7,8 @@
 
 mod common;
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,7 +27,9 @@ use um_desktop::app::pages::Page;
 use um_desktop::app::services::Services;
 use um_desktop::app::{ConsoleApp, RequestPreset};
 use um_desktop::config::{DesktopConfig, RequestResult, TimeRange};
-use um_desktop::gateway::{ControlToken, GatewayState, GatewayStatus, InstancePaths, Ownership};
+use um_desktop::gateway::{
+    ControlToken, GatewaySetupFailure, GatewayState, GatewayStatus, InstancePaths, Ownership,
+};
 use um_desktop::overview::Probe;
 use um_desktop::recent_issues::LoginRoundsReader;
 
@@ -36,6 +40,67 @@ struct FakeProbe {
 impl Probe for FakeProbe {
     fn get_json(&self, _url: &str) -> Result<Value, String> {
         self.health.clone()
+    }
+}
+
+struct StateChangingProbe {
+    gateway: Arc<Mutex<GatewayStatus>>,
+    calls: AtomicUsize,
+}
+
+struct PortChangingProbe {
+    services: Arc<Services>,
+    calls: AtomicUsize,
+}
+
+impl Probe for PortChangingProbe {
+    fn get_json(&self, _url: &str) -> Result<Value, String> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.services.set_port(7996);
+            Ok(health(
+                json!({"state": "valid"}),
+                json!({"state": "idle"}),
+                json!({"rounds": 0}),
+            ))
+        } else {
+            Err("连接被拒绝".into())
+        }
+    }
+}
+
+struct SequenceProbe {
+    replies: Mutex<VecDeque<Result<Value, String>>>,
+}
+
+impl Probe for SequenceProbe {
+    fn get_json(&self, _url: &str) -> Result<Value, String> {
+        self.replies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
+            .expect("a probe reply")
+    }
+}
+
+impl Probe for StateChangingProbe {
+    fn get_json(&self, _url: &str) -> Result<Value, String> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.gateway
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .state = GatewayState::SetupFailed {
+                reason: r"创建实例目录失败（C:\Users\alice\AppData\Local\Chat2API\instance\profile）：同名文件占用"
+                    .to_string(),
+                kind: GatewaySetupFailure::ProfilePathOccupied,
+            };
+            Err("连接被拒绝".into())
+        } else {
+            Ok(health(
+                json!({"state": "valid"}),
+                json!({"state": "idle"}),
+                json!({"rounds": 0}),
+            ))
+        }
     }
 }
 
@@ -68,8 +133,12 @@ impl LoginRoundsReader for FakeLoginRounds {
 }
 
 fn sources(health: Result<Value, String>) -> OverviewSources {
+    sources_with_probe(Arc::new(FakeProbe { health }))
+}
+
+fn sources_with_probe(probe: Arc<dyn Probe + Send + Sync>) -> OverviewSources {
     OverviewSources {
-        probe: Arc::new(FakeProbe { health }),
+        probe,
         auth: Arc::new(FakeAuth),
         login_rounds: Arc::new(FakeLoginRounds),
     }
@@ -230,6 +299,13 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-cards");
     let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
     let success = health(
         json!({"state": "valid", "label": "someone@um.edu.mo"}),
         json!({"state": "idle"}),
@@ -265,7 +341,7 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
     render(&mut window);
     assert_eq!(
         label(&mut window, "overview-status-gateway-value").as_deref(),
-        Some("不可用")
+        Some("健康接口失败")
     );
     assert_eq!(
         label(&mut window, "overview-status-auth-value").as_deref(),
@@ -278,7 +354,7 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
     assert!(
         label(&mut window, "overview-status-gateway-detail")
             .unwrap_or_default()
-            .contains("连接被拒绝"),
+            .contains("健康接口不可用"),
         "网关失败原因必须留在卡片上"
     );
     assert!(visible(&mut window, "overview-restart-gateway"));
@@ -300,6 +376,268 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
         Some("尚未登录")
     );
     assert!(visible(&mut window, "overview-configure-account"));
+}
+
+#[gpui_kit::test]
+fn confirmed_profile_path_failure_outranks_the_derived_health_error(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-profile-path-failure");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::SetupFailed {
+        reason: r"创建实例目录失败（C:\Users\alice\AppData\Local\Chat2API\instance\profile）：同名文件占用"
+            .to_string(),
+        kind: GatewaySetupFailure::ProfilePathOccupied,
+    };
+    let (mut window, page) = open_page(cx, services, sources(Err("连接被拒绝".into())));
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("资料目录不可用")
+    );
+    let detail = label(&mut window, "overview-status-gateway-detail").unwrap_or_default();
+    assert!(detail.contains("同名文件占用"), "{detail}");
+    assert!(detail.contains("改名"), "{detail}");
+    assert!(!detail.contains("alice"), "{detail}");
+    assert!(!detail.contains(r"C:\"), "{detail}");
+    assert!(!detail.contains("连接被拒绝"), "{detail}");
+
+    click(&mut window, "copy-service-diagnostic-button");
+    let diagnostic = window
+        .update(|_, cx| cx.read_from_clipboard().and_then(|value| value.text()))
+        .expect("service diagnostic");
+    assert!(diagnostic.contains("资料目录不可用"), "{diagnostic}");
+    assert!(!diagnostic.contains("alice"), "{diagnostic}");
+    assert!(!diagnostic.contains(r"C:\"), "{diagnostic}");
+}
+
+#[gpui_kit::test]
+fn confirmed_control_path_directory_outranks_the_derived_health_error(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-control-path-failure");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::SetupFailed {
+        reason: r"读取控制令牌失败（C:\Users\alice\AppData\Local\Chat2API\instance\admin-control-token）：拒绝访问"
+            .to_string(),
+        kind: GatewaySetupFailure::ControlPathOccupied,
+    };
+    let (mut window, page) = open_page(cx, services, sources(Err("连接被拒绝".into())));
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("控制文件路径不可用")
+    );
+    let detail = label(&mut window, "overview-status-gateway-detail").unwrap_or_default();
+    assert!(detail.contains("目录占用"), "{detail}");
+    assert!(detail.contains("改名"), "{detail}");
+    assert!(!detail.contains("alice"), "{detail}");
+    assert!(!detail.contains(r"C:\"), "{detail}");
+    assert!(!detail.contains("连接被拒绝"), "{detail}");
+}
+
+#[gpui_kit::test]
+fn missing_gateway_binary_has_a_distinct_install_action(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-missing-gateway");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::SetupFailed {
+        reason: r"未找到网关二进制；已尝试：C:\Users\alice\AppData\Local\Chat2API\um-gateway.exe"
+            .to_string(),
+        kind: GatewaySetupFailure::MissingBinary,
+    };
+    let (mut window, page) = open_page(cx, services, sources(Err("连接被拒绝".into())));
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("缺少网关程序")
+    );
+    let detail = label(&mut window, "overview-status-gateway-detail").unwrap_or_default();
+    assert!(detail.contains("安装目录"), "{detail}");
+    assert!(detail.contains("重新安装"), "{detail}");
+    assert!(!detail.contains("alice"), "{detail}");
+    assert!(!detail.contains(r"C:\"), "{detail}");
+    assert!(!detail.contains("连接被拒绝"), "{detail}");
+}
+
+#[gpui_kit::test]
+fn running_gateway_with_a_failed_health_probe_is_not_reported_as_stopped(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-running-health-failure");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    let (mut window, page) = open_page(cx, services, sources(Err("连接被拒绝".into())));
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("健康接口失败")
+    );
+    let detail = label(&mut window, "overview-status-gateway-detail").unwrap_or_default();
+    assert!(detail.contains("监督器"), "{detail}");
+    assert!(detail.contains("仍在运行"), "{detail}");
+    assert!(detail.contains("稍后刷新"), "{detail}");
+    assert!(!detail.contains("端口被占用"), "{detail}");
+    assert!(!detail.contains("缺少网关"), "{detail}");
+}
+
+#[gpui_kit::test]
+fn running_gateway_with_an_unhealthy_health_body_keeps_the_supervision_detail(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-running-unhealthy-body");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    let mut unhealthy = health(
+        json!({"state": "valid"}),
+        json!({"state": "idle"}),
+        json!({"rounds": 0}),
+    );
+    unhealthy["status"] = json!("degraded");
+    let (mut window, page) = open_page(cx, services, sources(Ok(unhealthy)));
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("健康接口失败")
+    );
+    let detail = label(&mut window, "overview-status-gateway-detail").unwrap_or_default();
+    assert!(detail.contains("监督器"), "{detail}");
+    assert!(detail.contains("接口读数"), "{detail}");
+    assert!(detail.contains("degraded"), "{detail}");
+    assert!(detail.contains("稍后刷新"), "{detail}");
+}
+
+#[gpui_kit::test]
+fn a_late_probe_cannot_overwrite_a_confirmed_startup_failure(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-late-startup-failure");
+    let services = services(&dir, LoadOutcome::Missing);
+    let probe = Arc::new(StateChangingProbe {
+        gateway: Arc::clone(&services.gateway),
+        calls: AtomicUsize::new(0),
+    });
+    let (mut window, page) = open_page(cx, services.clone(), sources_with_probe(probe));
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("资料目录不可用")
+    );
+    let detail = label(&mut window, "overview-status-gateway-detail").unwrap_or_default();
+    assert!(detail.contains("改名"), "{detail}");
+    assert!(!detail.contains("连接被拒绝"), "{detail}");
+    assert!(!detail.contains("alice"), "{detail}");
+}
+
+#[gpui_kit::test]
+fn a_late_probe_from_the_old_address_is_not_counted_for_the_new_address(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-late-old-address");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    let probe = Arc::new(PortChangingProbe {
+        services: Arc::clone(&services),
+        calls: AtomicUsize::new(0),
+    });
+    let (mut window, page) = open_page(cx, services, sources_with_probe(probe));
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-address-base").as_deref(),
+        Some("http://127.0.0.1:7996")
+    );
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("健康接口失败")
+    );
+}
+
+#[gpui_kit::test]
+fn recovery_clears_the_previous_startup_failure(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-startup-recovered");
+    let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::SetupFailed {
+        reason: "网关资料目录被同名文件占用".to_string(),
+        kind: GatewaySetupFailure::ProfilePathOccupied,
+    };
+    let probe = Arc::new(SequenceProbe {
+        replies: Mutex::new(VecDeque::from([
+            Err("连接被拒绝".into()),
+            Ok(health(
+                json!({"state": "valid"}),
+                json!({"state": "idle"}),
+                json!({"rounds": 0}),
+            )),
+        ])),
+    });
+    let (mut window, page) = open_page(cx, services.clone(), sources_with_probe(probe));
+    read(cx, &page);
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("资料目录不可用")
+    );
+
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
+    read(cx, &page);
+    render(&mut window);
+
+    assert_eq!(
+        label(&mut window, "overview-status-gateway-value").as_deref(),
+        Some("运行中")
+    );
+    assert!(window.update(|window, _| window.try_find("overview-status-gateway-detail").is_none()));
 }
 
 #[gpui_kit::test]
@@ -560,6 +898,13 @@ fn gateway_restart_needs_a_second_click_and_cancels_after_three_seconds(cx: &mut
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-restart");
     let services = services(&dir, LoadOutcome::Missing);
+    services
+        .gateway
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state = GatewayState::Running {
+        ownership: Ownership::Managed,
+    };
     let (mut window, page) = open_page(cx, services, sources(Err("连接被拒绝".into())));
     read(cx, &page);
     render(&mut window);

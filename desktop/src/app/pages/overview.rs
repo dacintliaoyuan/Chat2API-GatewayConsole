@@ -42,7 +42,8 @@ use crate::config::{RequestResult, TimeRange};
 use crate::gateway::{GatewayState, StopReason};
 use crate::maintenance::{action_result, read_records, Action, MenuState, RecordsView};
 use crate::overview::{
-    read_fault_history, read_overview, status_line, FaultHistory, Overview, Probe, Tone,
+    read_fault_history, read_overview_with_status, status_line, FaultHistory, Overview, Probe,
+    ProbeFailure, Tone,
 };
 use crate::recent_issues::{
     read_issue_sources, read_login_rounds, HttpLoginRoundsReader, IssueSources, LoginRounds,
@@ -75,7 +76,7 @@ pub struct OverviewSources {
 
 struct CapturingProbe {
     inner: Arc<dyn Probe + Send + Sync>,
-    last: Mutex<Option<Result<Value, String>>>,
+    last: Mutex<Option<Result<Value, ProbeFailure>>>,
 }
 
 impl CapturingProbe {
@@ -91,13 +92,17 @@ impl CapturingProbe {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
-            .and_then(|result| result.clone().ok())
+            .and_then(|result| result.as_ref().ok().cloned())
     }
 }
 
 impl Probe for CapturingProbe {
     fn get_json(&self, url: &str) -> Result<Value, String> {
-        let result = self.inner.get_json(url);
+        self.inner.get_json(url)
+    }
+
+    fn get_json_typed(&self, url: &str) -> Result<Value, ProbeFailure> {
+        let result = self.inner.get_json_typed(url);
         *self
             .last
             .lock()
@@ -108,13 +113,39 @@ impl Probe for CapturingProbe {
 
 struct OverviewRead {
     now: i64,
+    snapshot: ReadSnapshot,
     overview: Overview,
     health: Option<Value>,
     usage: UsageView,
-    source: RequestSource,
     scope: RequestSummary,
     issues: IssueSources,
     faults: FaultHistory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReadSnapshot {
+    source: RequestSource,
+    range: Range,
+    service_epoch: u64,
+    base_url: String,
+    gateway_status: crate::gateway::GatewayStatus,
+}
+
+impl ReadSnapshot {
+    fn current(services: &Services) -> Self {
+        let gateway_status = services
+            .gateway
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Self {
+            source: services.request_source(),
+            range: Range::from_index(services.config_snapshot().settings.usage_range.index()),
+            service_epoch: services.refresh_epoch(),
+            base_url: services.base_url(),
+            gateway_status,
+        }
+    }
 }
 
 enum RestartState {
@@ -315,17 +346,21 @@ impl OverviewPage {
     pub fn refresh_at(&mut self, now: i64, cx: &mut Context<Self>) {
         self.now = now;
         let base = self.services.base_url();
+        if self.reading {
+            self.sync_address_buttons(base, cx);
+            self.pending = true;
+            return;
+        }
+        self.begin_read(now, cx);
+    }
+
+    fn sync_address_buttons(&mut self, base: String, cx: &mut Context<Self>) {
         self.copy_base.update(cx, |button, cx| {
             button.set_text(base.clone(), cx);
         });
         self.copy_v1.update(cx, |button, cx| {
             button.set_text(format!("{base}/v1"), cx);
         });
-        if self.reading {
-            self.pending = true;
-            return;
-        }
-        self.begin_read(now, cx);
     }
 
     fn begin_read(&mut self, now: i64, cx: &mut Context<Self>) {
@@ -333,24 +368,22 @@ impl OverviewPage {
         self.pending = false;
         let services = Arc::clone(&self.services);
         let sources = self.sources.clone();
-        let base = services.base_url();
+        let snapshot = ReadSnapshot::current(&services);
+        let base = snapshot.base_url.clone();
+        self.sync_address_buttons(base.clone(), cx);
         let token = services.control_token();
         let ledger = services.paths.usage_log.clone();
         let faults_path = services.paths.upstream_faults.clone();
-        let range = Range::from_index(services.config_snapshot().settings.usage_range.index());
+        let range = snapshot.range;
         self.range = range;
-        let source = self.source;
-        let supervision = services
-            .gateway
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .card();
+        let source = snapshot.source;
+        let gateway_status = snapshot.gateway_status.clone();
 
         cx.spawn(async move |this, cx| {
             let read = cx
                 .background_spawn(async move {
                     let probe = CapturingProbe::new(sources.probe.clone());
-                    let overview = read_overview(&probe, &base, supervision);
+                    let overview = read_overview_with_status(&probe, &base, &gateway_status);
                     let health = probe.last();
                     let usage = scoped_usage(&ledger, range, now, source);
                     let login = match &token {
@@ -364,10 +397,10 @@ impl OverviewPage {
                     let faults = read_fault_history(&faults_path);
                     OverviewRead {
                         now,
+                        snapshot,
                         overview,
                         health,
                         usage,
-                        source,
                         scope: read_scoped_requests(&ledger, range, None, 0, "", None, now, source)
                             .summary,
                         issues,
@@ -381,13 +414,7 @@ impl OverviewPage {
     }
 
     fn finish_read(&mut self, read: OverviewRead, cx: &mut Context<Self>) {
-        if self.source != read.source
-            || self.pending
-                && self.range
-                    != Range::from_index(
-                        self.services.config_snapshot().settings.usage_range.index(),
-                    )
-        {
+        if read.snapshot != ReadSnapshot::current(&self.services) {
             self.pending = false;
             self.begin_read(self.now, cx);
             return;
@@ -834,6 +861,56 @@ fn health_field<'a>(health: Option<&'a Value>, path: &[&str]) -> Option<&'a Valu
     Some(value)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn status(state: crate::gateway::GatewayState) -> crate::gateway::GatewayStatus {
+        crate::gateway::GatewayStatus {
+            state,
+            port: 7999,
+            base_url: "http://127.0.0.1:7999".to_string(),
+            supervision_log: PathBuf::from("desktop.log"),
+        }
+    }
+
+    #[test]
+    fn only_substantive_snapshot_changes_invalidate_a_read() {
+        let running = status(crate::gateway::GatewayState::Running {
+            ownership: crate::gateway::Ownership::Managed,
+        });
+        let current = ReadSnapshot {
+            source: RequestSource::All,
+            range: Range::Today,
+            service_epoch: 7,
+            base_url: "http://127.0.0.1:7999".to_string(),
+            gateway_status: running,
+        };
+        assert_eq!(current.clone(), current);
+
+        let mut changed = current.clone();
+        changed.service_epoch = 8;
+        assert_ne!(changed, current);
+
+        let mut changed = current.clone();
+        changed.source = RequestSource::Daily;
+        assert_ne!(changed, current);
+
+        let mut changed = current.clone();
+        changed.range = Range::Week;
+        assert_ne!(changed, current);
+
+        let mut changed = current.clone();
+        changed.base_url = "http://127.0.0.1:7996".to_string();
+        assert_ne!(changed, current);
+
+        let mut changed = current.clone();
+        changed.gateway_status = status(crate::gateway::GatewayState::Stopped);
+        assert_ne!(changed, current);
+    }
+}
+
 fn pulse_metric(
     window: &mut Window,
     id: &'static str,
@@ -1142,12 +1219,7 @@ impl Render for OverviewPage {
         let (gateway_value, gateway_detail, gateway_tone) = match &self.overview {
             Some(overview) => (
                 overview.gateway.value.clone(),
-                format!(
-                    "{} · 监督：{}（{}）",
-                    overview.gateway.detail,
-                    overview.supervision.value,
-                    overview.supervision.detail
-                ),
+                overview.gateway.detail.clone(),
                 overview.gateway.tone,
             ),
             None => (String::new(), String::new(), Tone::Neutral),

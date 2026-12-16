@@ -619,7 +619,10 @@ impl ProcessLauncher for SystemLauncher {
         })?;
         let mut command = Command::new(&program.program);
         command.args(&program.prefix_args).args(args);
-        command.env_remove(crate::account::ACCOUNT_ENV).env_remove(crate::account::PASSWORD_ENV).env_remove("CHAT2API_UPSTREAM_TOKEN");
+        command
+            .env_remove(crate::account::ACCOUNT_ENV)
+            .env_remove(crate::account::PASSWORD_ENV)
+            .env_remove("CHAT2API_UPSTREAM_TOKEN");
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -696,16 +699,40 @@ impl StopReason {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewaySetupFailure {
+    ProfilePathOccupied,
+    ControlPathOccupied,
+    MissingBinary,
+    BinaryNotExecutable,
+    ReservedPort,
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatewayState {
     Starting,
     Stopped,
-    Running { ownership: Ownership },
-    PortInUse { port: u16, reason: String },
-    StartFailed { reason: String },
-    HealthTimeout { reason: String },
-    StopFailed { reason: String },
-    SetupFailed { reason: String },
+    Running {
+        ownership: Ownership,
+    },
+    PortInUse {
+        port: u16,
+        reason: String,
+    },
+    StartFailed {
+        reason: String,
+    },
+    HealthTimeout {
+        reason: String,
+    },
+    StopFailed {
+        reason: String,
+    },
+    SetupFailed {
+        reason: String,
+        kind: GatewaySetupFailure,
+    },
 }
 
 impl GatewayState {
@@ -718,6 +745,26 @@ impl GatewayState {
             Self::StartFailed { .. } => "启动失败",
             Self::HealthTimeout { .. } => "启动未就绪",
             Self::StopFailed { .. } => "停止失败",
+            Self::SetupFailed {
+                kind: GatewaySetupFailure::ProfilePathOccupied,
+                ..
+            } => "资料目录不可用",
+            Self::SetupFailed {
+                kind: GatewaySetupFailure::ControlPathOccupied,
+                ..
+            } => "控制文件路径不可用",
+            Self::SetupFailed {
+                kind: GatewaySetupFailure::MissingBinary,
+                ..
+            } => "缺少网关程序",
+            Self::SetupFailed {
+                kind: GatewaySetupFailure::BinaryNotExecutable,
+                ..
+            } => "网关程序不可用",
+            Self::SetupFailed {
+                kind: GatewaySetupFailure::ReservedPort,
+                ..
+            } => "端口不可用",
             Self::SetupFailed { .. } => "监督不可用",
         }
     }
@@ -736,7 +783,47 @@ impl GatewayState {
             | Self::StartFailed { reason }
             | Self::HealthTimeout { reason }
             | Self::StopFailed { reason }
-            | Self::SetupFailed { reason } => reason.clone(),
+            | Self::SetupFailed { reason, .. } => reason.clone(),
+        }
+    }
+
+    fn guidance(&self) -> String {
+        match self {
+            Self::Starting => {
+                "正在等待本机网关健康检查。等待启动完成，持续未就绪时查看运行日志。".to_string()
+            }
+            Self::Stopped => "本机网关未运行。需要时在维护操作中启动网关。".to_string(),
+            Self::Running { .. } => self.detail(),
+            Self::PortInUse { port, .. } => format!(
+                "127.0.0.1:{port} 已被其他程序监听。请在设置中更换端口，或确认占用程序后自行关闭。"
+            ),
+            Self::StartFailed { .. } => {
+                "本机网关进程未能启动。查看运行日志中的启动错误，修复后重启网关。".to_string()
+            }
+            Self::HealthTimeout { .. } => {
+                "健康检查在限定时间内未通过。稍后刷新，持续失败时查看运行日志。".to_string()
+            }
+            Self::StopFailed { .. } => "本机网关未确认停止。查看运行日志并重试停止。".to_string(),
+            Self::SetupFailed { kind, .. } => match kind {
+                GatewaySetupFailure::ProfilePathOccupied => {
+                    "网关资料目录被同名文件占用。请将该文件改名后重启网关。".to_string()
+                }
+                GatewaySetupFailure::ControlPathOccupied => {
+                    "控制文件路径被同名目录占用。请将该目录改名后重启网关。".to_string()
+                }
+                GatewaySetupFailure::MissingBinary => {
+                    "未找到网关程序。请检查安装目录或重新安装后重启网关。".to_string()
+                }
+                GatewaySetupFailure::BinaryNotExecutable => {
+                    "网关程序存在但无法执行。请检查文件权限或重新安装后重启网关。".to_string()
+                }
+                GatewaySetupFailure::ReservedPort => {
+                    "当前端口不可用于本机网关。请在设置中更换端口。".to_string()
+                }
+                GatewaySetupFailure::Other => {
+                    "本机网关准备失败。请查看运行日志并修复后重启网关。".to_string()
+                }
+            },
         }
     }
 
@@ -763,23 +850,10 @@ pub struct GatewayStatus {
 
 impl GatewayStatus {
     pub fn card(&self) -> crate::overview::Card {
-        let detail = if matches!(self.state, GatewayState::Stopped) {
-            self.state.detail()
-        } else {
-            // The status card stays one compact line. The full supervision log
-            // path is shown on the settings page's data card; here the file name
-            // is enough to identify it without wrapping the whole card.
-            let log = self
-                .supervision_log
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| self.supervision_log.display().to_string());
-            format!("{} · 日志 {log}", self.state.detail())
-        };
         crate::overview::Card {
             label: "网关监督",
             value: self.state.value().to_string(),
-            detail,
+            detail: self.state.guidance(),
             tone: self.state.tone(),
         }
     }
@@ -866,7 +940,7 @@ impl GatewaySupervisor {
             http,
             launcher,
             sleeper,
-            limits:Default::default(),
+            limits: Default::default(),
             capture_retention_hours: 24,
             token: None,
             credentials: None,
@@ -875,7 +949,9 @@ impl GatewaySupervisor {
         }
     }
 
-    pub fn set_limits(&mut self,limits:um_gateway::config::DesktopLimits){self.limits=limits;}
+    pub fn set_limits(&mut self, limits: um_gateway::config::DesktopLimits) {
+        self.limits = limits;
+    }
 
     /// #197 supplies `DesktopConfig.retention.content_capture_hours`.
     pub fn set_capture_retention_hours(&mut self, hours: u32) {
@@ -883,20 +959,32 @@ impl GatewaySupervisor {
     }
 
     /// Only a confirmed exit of our managed child permits one recovery attempt.
-    pub fn monitor_exit(&mut self,enabled:bool)->Option<GatewayStatus>{
-        if !matches!(self.state,GatewayState::Running{ownership:Ownership::Managed}) {return None;}
-        let exit=match self.child.as_mut()?.try_wait(){
-            Ok(Some(exit))=>exit,
-            Ok(None)=>return None,
-            Err(e)=>{
-                self.append_log("wait_failed",serde_json::json!({"reason":e}));
+    pub fn monitor_exit(&mut self, enabled: bool) -> Option<GatewayStatus> {
+        if !matches!(
+            self.state,
+            GatewayState::Running {
+                ownership: Ownership::Managed
+            }
+        ) {
+            return None;
+        }
+        let exit = match self.child.as_mut()?.try_wait() {
+            Ok(Some(exit)) => exit,
+            Ok(None) => return None,
+            Err(e) => {
+                self.append_log("wait_failed", serde_json::json!({"reason":e}));
                 return None;
             }
         };
-        self.child=None;
-        self.append_log("unexpected_exit",serde_json::json!({"exit":exit.describe(),"auto_recovery":enabled}));
-        self.state=GatewayState::Stopped;
-        if !enabled {return Some(self.status());}
+        self.child = None;
+        self.append_log(
+            "unexpected_exit",
+            serde_json::json!({"exit":exit.describe(),"auto_recovery":enabled}),
+        );
+        self.state = GatewayState::Stopped;
+        if !enabled {
+            return Some(self.status());
+        }
         Some(self.start_or_attach())
     }
 
@@ -938,12 +1026,23 @@ impl GatewaySupervisor {
         if desktop_port_reserved(self.port) {
             self.state = GatewayState::SetupFailed {
                 reason: format!("127.0.0.1:{} 为保留端口", self.port),
+                kind: GatewaySetupFailure::ReservedPort,
             };
+            return self.status();
+        }
+        if std::fs::metadata(&self.paths.profile_dir).is_ok_and(|metadata| metadata.is_file()) {
+            let reason = "网关资料目录被同名文件占用".to_string();
+            self.state = GatewayState::SetupFailed {
+                reason: reason.clone(),
+                kind: GatewaySetupFailure::ProfilePathOccupied,
+            };
+            self.append_log("setup_failed", serde_json::json!({ "reason": reason }));
             return self.status();
         }
         if let Err(error) = self.paths.ensure_dirs() {
             self.state = GatewayState::SetupFailed {
                 reason: error.clone(),
+                kind: GatewaySetupFailure::Other,
             };
             self.append_log("setup_failed", serde_json::json!({ "reason": error }));
             return self.status();
@@ -980,18 +1079,35 @@ impl GatewaySupervisor {
             Ok(program) => program.clone(),
             Err(error) => {
                 let reason = error.to_string();
+                let kind = match error {
+                    BinaryError::NotExecutable { .. } => GatewaySetupFailure::BinaryNotExecutable,
+                    BinaryError::Missing { .. } | BinaryError::NotFound { .. } => {
+                        GatewaySetupFailure::MissingBinary
+                    }
+                };
                 self.state = GatewayState::SetupFailed {
                     reason: reason.clone(),
+                    kind,
                 };
                 self.append_log("setup_failed", serde_json::json!({ "reason": reason }));
                 return self.status();
             }
         };
+        if std::fs::metadata(&self.paths.control_token).is_ok_and(|metadata| metadata.is_dir()) {
+            let reason = "控制文件路径被同名目录占用".to_string();
+            self.state = GatewayState::SetupFailed {
+                reason: reason.clone(),
+                kind: GatewaySetupFailure::ControlPathOccupied,
+            };
+            self.append_log("setup_failed", serde_json::json!({ "reason": reason }));
+            return self.status();
+        }
         let token = match ensure_control_token(&self.paths.control_token) {
             Ok(token) => token,
             Err(error) => {
                 self.state = GatewayState::SetupFailed {
                     reason: error.clone(),
+                    kind: GatewaySetupFailure::Other,
                 };
                 self.append_log("setup_failed", serde_json::json!({ "reason": error }));
                 return self.status();
@@ -1004,7 +1120,11 @@ impl GatewaySupervisor {
             self.capture_retention_hours,
         );
         args.push("--desktop-limits".into());
-        args.push(serde_json::to_string(&self.limits).expect("numeric limits").into());
+        args.push(
+            serde_json::to_string(&self.limits)
+                .expect("numeric limits")
+                .into(),
+        );
         let envs = gateway_env(&self.paths, self.credentials.as_ref());
         let child = match self
             .launcher

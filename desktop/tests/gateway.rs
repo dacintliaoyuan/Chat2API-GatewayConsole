@@ -4,8 +4,8 @@ use um_desktop::account::Credentials;
 use um_desktop::config::DEFAULT_MODEL_API_PORT;
 use um_desktop::gateway::{
     ensure_control_token, gateway_args, gateway_env, resolve_gateway_binary, BinaryError,
-    GatewayProgram, InstancePaths, DEFAULT_INSTANCE_PORT, GOVERNED_PORTS, TEST_INSTANCE_PORT,
-    UPSTREAM_BASE_URL,
+    GatewayProgram, GatewaySetupFailure, InstancePaths, DEFAULT_INSTANCE_PORT, GOVERNED_PORTS,
+    TEST_INSTANCE_PORT, UPSTREAM_BASE_URL,
 };
 
 mod common;
@@ -841,11 +841,109 @@ fn a_missing_binary_is_a_setup_failure_with_the_reason() {
     let mut supervisor = world.supervisor_with_program(&dir, 7997, program);
     let status = supervisor.start_or_attach();
     match status.state {
-        GatewayState::SetupFailed { reason } => {
+        GatewayState::SetupFailed {
+            reason,
+            kind: GatewaySetupFailure::MissingBinary,
+        } => {
             assert!(reason.contains("未找到网关二进制"), "{reason}");
         }
         other => panic!("a missing binary must be a setup failure, got {other:?}"),
     }
+    assert_eq!(world.launcher.spawn_count(), 0);
+}
+
+#[test]
+fn a_non_executable_binary_is_not_reported_as_missing() {
+    let dir = TempDir::new("gateway-binary-not-executable");
+    let world = FakeWorld::new();
+    let program = Err(BinaryError::NotExecutable {
+        path: PathBuf::from(r"C:\Users\alice\AppData\Local\Chat2API\um-gateway.exe"),
+        reason: "fixture denied".to_string(),
+    });
+    let mut supervisor = world.supervisor_with_program(&dir, 7997, program);
+
+    let status = supervisor.start_or_attach();
+    assert_eq!(
+        status.state,
+        GatewayState::SetupFailed {
+            reason: r"网关二进制不可执行：C:\Users\alice\AppData\Local\Chat2API\um-gateway.exe（fixture denied）"
+                .to_string(),
+            kind: GatewaySetupFailure::BinaryNotExecutable,
+        }
+    );
+    assert_eq!(status.card().value, "网关程序不可用");
+    assert!(!status.card().detail.contains("缺少"));
+    assert!(!status.card().detail.contains("alice"));
+    assert_eq!(world.launcher.spawn_count(), 0);
+}
+
+#[test]
+fn a_profile_file_is_reported_from_metadata_without_exposing_its_path() {
+    let dir = TempDir::new("gateway-profile-file");
+    let paths = InstancePaths::under(dir.path());
+    std::fs::create_dir_all(&paths.instance_dir).expect("create instance directory");
+    std::fs::write(&paths.profile_dir, b"occupied").expect("occupy profile path");
+    let world = FakeWorld::new();
+    let mut supervisor = world.supervisor(&dir, 7997);
+
+    let status = supervisor.start_or_attach();
+    assert_eq!(
+        status.state,
+        GatewayState::SetupFailed {
+            reason: "网关资料目录被同名文件占用".to_string(),
+            kind: GatewaySetupFailure::ProfilePathOccupied,
+        }
+    );
+    let root = dir.path().to_string_lossy().into_owned();
+    assert!(!status.card().detail.contains(&root));
+    let log = std::fs::read_to_string(&status.supervision_log).expect("supervision log");
+    assert!(!log.contains(&root), "{log}");
+    assert_eq!(world.launcher.spawn_count(), 0);
+}
+
+#[test]
+fn a_control_path_directory_is_reported_from_metadata_without_exposing_its_path() {
+    let dir = TempDir::new("gateway-control-directory");
+    let paths = InstancePaths::under(dir.path());
+    paths.ensure_dirs().expect("instance directories");
+    std::fs::create_dir_all(&paths.control_token).expect("occupy control path");
+    let world = FakeWorld::new();
+    let mut supervisor = world.supervisor(&dir, 7997);
+
+    let status = supervisor.start_or_attach();
+    assert_eq!(
+        status.state,
+        GatewayState::SetupFailed {
+            reason: "控制文件路径被同名目录占用".to_string(),
+            kind: GatewaySetupFailure::ControlPathOccupied,
+        }
+    );
+    let root = dir.path().to_string_lossy().into_owned();
+    assert!(!status.card().detail.contains(&root));
+    let log = std::fs::read_to_string(&status.supervision_log).expect("supervision log");
+    assert!(!log.contains(&root), "{log}");
+    assert_eq!(world.launcher.spawn_count(), 0);
+}
+
+#[test]
+fn an_empty_control_token_keeps_its_error_but_the_card_hides_the_path() {
+    let dir = TempDir::new("gateway-empty-control-token");
+    let paths = InstancePaths::under(dir.path());
+    paths.ensure_dirs().expect("instance directories");
+    std::fs::write(&paths.control_token, b"").expect("empty control token");
+    let world = FakeWorld::new();
+    let mut supervisor = world.supervisor(&dir, 7997);
+
+    let status = supervisor.start_or_attach();
+    match &status.state {
+        GatewayState::SetupFailed { reason, kind } => {
+            assert_eq!(*kind, GatewaySetupFailure::Other);
+            assert!(reason.contains("控制令牌为空"), "{reason}");
+        }
+        other => panic!("an empty control token must stay a setup failure, got {other:?}"),
+    }
+    let root = dir.path().to_string_lossy().into_owned();
+    assert!(!status.card().detail.contains(&root));
     assert_eq!(world.launcher.spawn_count(), 0);
 }
 
@@ -1195,7 +1293,9 @@ fn switch_port_restores_the_old_port_when_the_drain_fails() {
     let _ = supervisor.start_or_attach();
     // The old listener is already gone but the drain/stop wait reported failure.
     world.http.healthy.lock().unwrap().insert(7997, false);
-    world.http.fail_drain("无法确认当前请求已经结束：网关没有响应");
+    world
+        .http
+        .fail_drain("无法确认当前请求已经结束：网关没有响应");
     let mut saved = Vec::new();
     let outcome = supervisor.switch_port(7996, &mut |port| {
         saved.push(port);
@@ -1244,11 +1344,17 @@ fn switch_port_does_not_replace_a_child_whose_exit_is_unconfirmed() {
         PortSwitch::RestoreFailed { ref restore_error, .. }
             if restore_error.contains("fixture: process cannot be stopped")
     ));
-    assert!(matches!(supervisor.status().state, GatewayState::StopFailed { .. }));
+    assert!(matches!(
+        supervisor.status().state,
+        GatewayState::StopFailed { .. }
+    ));
     assert_eq!(world.launcher.spawn_count(), 1);
     let child = world.launcher.process(0);
     child.lock().unwrap().kill_fails = false;
-    assert_eq!(supervisor.stop(StopReason::UserRequested).state, GatewayState::Stopped);
+    assert_eq!(
+        supervisor.stop(StopReason::UserRequested).state,
+        GatewayState::Stopped
+    );
     assert!(child.lock().unwrap().exit.is_some());
 }
 
@@ -1825,26 +1931,42 @@ fn a_start_failure_redacts_the_saved_credentials_from_stderr_and_log() {
 mod maintenance;
 
 #[test]
-fn configured_capacity_reaches_the_child_and_only_unexpected_exit_recovers(){
-    let dir=TempDir::new("limits-spawn");
-    let world=FakeWorld::new();
-    let mut supervisor=world.supervisor(&dir,7997);
-    let limits=um_gateway::config::DesktopLimits{concurrency:3,queue:8,first:15,silence:25,total:120};
+fn configured_capacity_reaches_the_child_and_only_unexpected_exit_recovers() {
+    let dir = TempDir::new("limits-spawn");
+    let world = FakeWorld::new();
+    let mut supervisor = world.supervisor(&dir, 7997);
+    let limits = um_gateway::config::DesktopLimits {
+        concurrency: 3,
+        queue: 8,
+        first: 15,
+        silence: 25,
+        total: 120,
+    };
     supervisor.set_limits(limits);
     supervisor.start_or_attach();
-    let record=world.launcher.record(0);
-    let args=record.args.windows(2).find(|p|p[0]=="--desktop-limits").unwrap();
-    let sent:um_gateway::config::DesktopLimits=serde_json::from_str(&args[1]).unwrap();
-    assert_eq!(sent,limits);
-    world.launcher.process(0).lock().unwrap().exit=Some(ProcessExit{code:Some(31)});
-    world.http.healthy.lock().unwrap().insert(7997,false);
-    assert!(matches!(supervisor.monitor_exit(true).unwrap().state,GatewayState::Running{..}));
-    assert_eq!(world.launcher.spawn_count(),2);
+    let record = world.launcher.record(0);
+    let args = record
+        .args
+        .windows(2)
+        .find(|p| p[0] == "--desktop-limits")
+        .unwrap();
+    let sent: um_gateway::config::DesktopLimits = serde_json::from_str(&args[1]).unwrap();
+    assert_eq!(sent, limits);
+    world.launcher.process(0).lock().unwrap().exit = Some(ProcessExit { code: Some(31) });
+    world.http.healthy.lock().unwrap().insert(7997, false);
+    assert!(matches!(
+        supervisor.monitor_exit(true).unwrap().state,
+        GatewayState::Running { .. }
+    ));
+    assert_eq!(world.launcher.spawn_count(), 2);
     supervisor.stop(StopReason::UserRequested);
     assert!(supervisor.monitor_exit(true).is_none());
-    assert_eq!(world.launcher.spawn_count(),2);
+    assert_eq!(world.launcher.spawn_count(), 2);
     supervisor.start_or_attach();
-    world.launcher.process(2).lock().unwrap().exit=Some(ProcessExit{code:Some(31)});
-    assert_eq!(supervisor.monitor_exit(false).unwrap().state,GatewayState::Stopped);
-    assert_eq!(world.launcher.spawn_count(),3);
+    world.launcher.process(2).lock().unwrap().exit = Some(ProcessExit { code: Some(31) });
+    assert_eq!(
+        supervisor.monitor_exit(false).unwrap().state,
+        GatewayState::Stopped
+    );
+    assert_eq!(world.launcher.spawn_count(), 3);
 }

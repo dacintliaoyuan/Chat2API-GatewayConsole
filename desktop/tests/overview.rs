@@ -1,8 +1,11 @@
 use std::cell::RefCell;
+use std::path::PathBuf;
 
 use serde_json::{json, Value};
+use um_desktop::gateway::{GatewayState, GatewayStatus};
 use um_desktop::overview::{
-    read_fault_history, read_overview, status_line, Card, Overview, OverviewPoller, Probe, Tone,
+    read_fault_history, read_overview, read_overview_with_status, status_line, Card, Overview,
+    OverviewPoller, Probe, ProbeFailure, Tone,
 };
 
 mod common;
@@ -11,6 +14,20 @@ use common::TempDir;
 struct FakeProbe {
     gateway: Result<Value, String>,
     urls: RefCell<Vec<String>>,
+}
+
+struct TypedProbe {
+    result: Result<Value, ProbeFailure>,
+}
+
+impl Probe for TypedProbe {
+    fn get_json(&self, _url: &str) -> Result<Value, String> {
+        Err("fixture: raw read not used".to_string())
+    }
+
+    fn get_json_typed(&self, _url: &str) -> Result<Value, ProbeFailure> {
+        self.result.clone()
+    }
 }
 
 impl FakeProbe {
@@ -54,6 +71,15 @@ fn read(gateway: Result<Value, String>) -> Overview {
         "http://127.0.0.1:7999",
         supervision(),
     )
+}
+
+fn status(state: GatewayState) -> GatewayStatus {
+    GatewayStatus {
+        state,
+        port: 7999,
+        base_url: "http://127.0.0.1:7999".to_string(),
+        supervision_log: PathBuf::from("desktop.log"),
+    }
 }
 
 #[test]
@@ -215,6 +241,80 @@ fn status_line_lists_failures_instead_of_claiming_normal() {
     let line = status_line(&overview);
     assert!(line.contains("本机网关"));
     assert!(!line.contains("状态正常"));
+}
+
+#[test]
+fn starting_and_stopped_remain_warnings_without_a_refresh_failure() {
+    for state in [GatewayState::Starting, GatewayState::Stopped] {
+        let probe = FakeProbe::new(Err("连接被拒绝".to_string()));
+        let overview = read_overview_with_status(&probe, "http://127.0.0.1:7999", &status(state));
+        assert_eq!(overview.gateway.tone, Tone::Warn);
+        assert!(overview.failures.is_empty(), "{:?}", overview.failures);
+        assert!(!overview.gateway.detail.contains("连接被拒绝"));
+    }
+}
+
+#[test]
+fn occupied_port_not_ready_and_stopped_keep_distinct_summaries() {
+    let cases = [
+        (
+            GatewayState::PortInUse {
+                port: 7999,
+                reason: "fixture occupied".to_string(),
+            },
+            "端口被占用",
+            Tone::Bad,
+        ),
+        (
+            GatewayState::HealthTimeout {
+                reason: "fixture not ready".to_string(),
+            },
+            "启动未就绪",
+            Tone::Bad,
+        ),
+        (GatewayState::Stopped, "已停止", Tone::Warn),
+    ];
+    for (state, expected, tone) in cases {
+        let probe = FakeProbe::new(Err("连接被拒绝".to_string()));
+        let overview = read_overview_with_status(&probe, "http://127.0.0.1:7999", &status(state));
+        assert_eq!(overview.gateway.value, expected);
+        assert_eq!(overview.gateway.tone, tone);
+        assert!(!overview.gateway.detail.contains("连接被拒绝"));
+    }
+}
+
+#[test]
+fn running_health_failures_use_typed_results_without_echoing_body_text() {
+    let secret = "untrusted-body-secret";
+    let unhealthy = TypedProbe {
+        result: Ok(json!({
+            "status": secret,
+            "authentication": {"state": "valid"},
+            "upstream_reachability": {"state": "ok"},
+        })),
+    };
+    let overview = read_overview_with_status(
+        &unhealthy,
+        "http://127.0.0.1:7999",
+        &status(GatewayState::Running {
+            ownership: um_desktop::gateway::Ownership::Managed,
+        }),
+    );
+    assert_eq!(overview.gateway.value, "健康接口失败");
+    assert!(!overview.gateway.detail.contains(secret));
+    assert!(overview.gateway.detail.contains("异常状态"));
+
+    let refused = TypedProbe {
+        result: Err(ProbeFailure::ConnectionRefused),
+    };
+    let overview = read_overview_with_status(
+        &refused,
+        "http://127.0.0.1:7999",
+        &status(GatewayState::Running {
+            ownership: um_desktop::gateway::Ownership::Managed,
+        }),
+    );
+    assert!(overview.gateway.detail.contains("健康接口拒绝连接"));
 }
 
 #[test]
