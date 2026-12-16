@@ -2099,7 +2099,23 @@ impl Render for RequestsPage {
                         )),
                 );
         if let Some(drawer) = drawer {
-            root = root.child(drawer);
+            // The short table and empty areas do not own a scroll handle.
+            // Keep wheel input off the page until the visible drawer has left.
+            // The panel above occludes this hitbox and scrolls independently.
+            let shield = gpui_kit::canvas(
+                |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                |_, hitbox, window, _| {
+                    window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
+                        if phase.capture() && hitbox.should_handle_scroll(window) {
+                            cx.stop_propagation();
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full();
+            root = root.child(shield).child(drawer);
         }
         root
     }

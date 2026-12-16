@@ -630,6 +630,49 @@ fn request_table_does_not_hijack_wheel_under_the_detail_drawer(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn short_table_stays_in_place_below_the_drawer_and_its_exit(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-short-table-drawer");
+    let (mut window, _) = open_table_page(cx, &dir, 900., 3);
+    let table = window.update(|w, _| w.find("requests-table").bounds());
+    let header = point(table.center().x, table.top() + px(16.));
+    scroll_at(
+        &mut window,
+        header,
+        ScrollDelta::Pixels(point(px(0.), px(-40.))),
+    );
+    click(&mut window, "requests-row-1");
+    render(&mut window);
+    let bounds = window.update(|w, _| w.find("requests-table").bounds());
+    let drawer = window.update(|w, _| w.find("requests-drawer").bounds());
+    let shade = point(bounds.left() + px(40.), bounds.top() + px(81.));
+    assert!(bounds.contains(&shade) && drawer.contains(&shade));
+    assert!(shade.x < drawer.right() - px(430.));
+    let before = table_top(&mut window);
+    let delta = || ScrollDelta::Pixels(point(px(0.), px(-35.)));
+    scroll_at(&mut window, shade, delta());
+    assert_eq!(before, table_top(&mut window), "短表打开抽屉后不可滚动背景");
+    click(&mut window, "requests-drawer-close");
+    render(&mut window);
+    assert!(window.update(|w, _| w.find("requests-drawer-leaving").visible()));
+    scroll_at(&mut window, shade, delta());
+    assert_eq!(before, table_top(&mut window), "短表抽屉退场中不可滚动背景");
+    // Drive the same real frames as a visible drawer. The animation clock
+    // uses std::time::Instant, independent of GPUI's executor timers.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while window.update(|w, _| w.try_find("requests-drawer-leaving").is_some()) {
+        assert!(std::time::Instant::now() < deadline, "退场动画没有结束");
+        render(&mut window);
+    }
+    assert!(window.update(|w, _| w.try_find("requests-drawer-leaving").is_none()));
+    scroll_at(&mut window, shade, delta());
+    assert!(
+        table_top(&mut window) < before,
+        "短表抽屉退场后应能滚动背景"
+    );
+}
+
+#[gpui_kit::test]
 fn the_request_rows_and_the_virtual_list_use_the_same_pitch(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("requests-table-row-height");
