@@ -10,7 +10,6 @@ mod common;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::future::Future;
-use std::io::Write;
 use std::net::TcpListener;
 use std::path::Path;
 use std::pin::Pin;
@@ -1698,25 +1697,24 @@ fn the_maintenance_menu_confirms_destructive_actions_and_opens_records(cx: &mut 
 #[gpui_kit::test]
 fn maintenance_records_never_contact_an_unconfirmed_gateway(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    let listener = TcpListener::bind(("127.0.0.1", 7999)).expect("fixture listener");
-    let (contacted_tx, contacted_rx) = std::sync::mpsc::channel();
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("fixture accept");
-        contacted_tx.send(()).ok();
-        let _ = stream.write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 24\r\nConnection: close\r\n\r\n{\"status\":\"unavailable\"}",
-        );
-    });
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("fixture listener");
+    let port = listener.local_addr().expect("fixture address").port();
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
 
     let dir = TempDir::new("overview-maintenance-records-unconfirmed");
     let services = services(&dir, LoadOutcome::Missing);
     services.paths.ensure_dirs().expect("instance directories");
     ensure_control_token(&services.paths.control_token).expect("control token");
-    services
-        .gateway
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .state = GatewayState::Stopped;
+    services.set_port(port);
+    {
+        let mut status = services.gateway.lock().unwrap();
+        status.state = GatewayState::Stopped;
+        status.port = port;
+        status.base_url = services.paths.base_url(port);
+    }
+    assert_eq!(services.base_url(), services.paths.base_url(port));
     let (mut window, page) = open_page(
         cx,
         services,
@@ -1736,12 +1734,10 @@ fn maintenance_records_never_contact_an_unconfirmed_gateway(cx: &mut TestAppCont
     render(&mut window);
 
     let status = label(&mut window, "overview-maintenance-records-panel").unwrap_or_default();
-    let contacted = contacted_rx.try_recv().is_ok();
-    if !contacted {
-        let _ = std::net::TcpStream::connect(("127.0.0.1", 7999));
-    }
-    server.join().expect("fixture server");
-    assert!(!contacted, "未确认运行的本机网关不得收到维护记录请求");
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "未确认运行的本机网关不得收到维护记录请求"
+    );
     assert!(status.contains("未确认运行"), "{status}");
     assert!(!status.contains("读取失败"), "{status}");
     assert!(!status.contains("没有维护操作记录"), "{status}");
