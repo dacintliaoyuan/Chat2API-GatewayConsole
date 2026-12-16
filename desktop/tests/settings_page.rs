@@ -12,7 +12,7 @@ mod retention_panel;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,8 +21,8 @@ use gpui_kit::base::Root;
 use gpui_kit::component::Theme;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    px, size, AnyWindowHandle, AppContext, Context, Entity, TestAppContext, VisualTestContext,
-    Window,
+    px, size, AnyWindowHandle, AppContext, Context, Entity, InputEvent, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, VisualTestContext, Window,
 };
 use serde_json::{json, Value};
 
@@ -170,6 +170,35 @@ impl AccessInfoReader for CountingEchoAccess {
     fn read_connection(&self, base_url: &str, token: &ControlToken) -> Result<Value, String> {
         self.read_calls.fetch_add(1, Ordering::SeqCst);
         echo_connection(base_url, token)
+    }
+}
+
+struct SwitchableEchoAccess {
+    fail: AtomicBool,
+    read_calls: AtomicUsize,
+}
+
+impl SwitchableEchoAccess {
+    fn new() -> Self {
+        Self {
+            fail: AtomicBool::new(false),
+            read_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn fail(&self) {
+        self.fail.store(true, Ordering::SeqCst);
+    }
+}
+
+impl AccessInfoReader for SwitchableEchoAccess {
+    fn read_connection(&self, base_url: &str, token: &ControlToken) -> Result<Value, String> {
+        self.read_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail.load(Ordering::SeqCst) {
+            Err("fixture: 旧回调后的重读失败".to_string())
+        } else {
+            echo_connection(base_url, token)
+        }
     }
 }
 
@@ -636,6 +665,43 @@ fn render(window: &mut VisualTestContext) {
 
 fn click(window: &mut VisualTestContext, id: &'static str) {
     window.update(|window, cx| window.click(id, cx));
+}
+
+fn click_without_render(window: &mut VisualTestContext, id: &'static str) {
+    window.update(|window, cx| {
+        let position = window.find(id).bounds().center();
+        let modifiers = Modifiers::default();
+        window.dispatch_event(
+            MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    });
 }
 
 fn visible(window: &mut VisualTestContext, id: &'static str) -> bool {
@@ -1989,6 +2055,153 @@ fn clear_account_same_port_restart_publishes_status_and_refreshes(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn clear_account_drops_an_old_on_demand_login_completion(cx: &mut TestAppContext) {
+    check_clear_account_drops_old_login(cx, false);
+}
+
+#[gpui_kit::test]
+fn clear_account_drops_an_old_manual_takeover_completion(cx: &mut TestAppContext) {
+    check_clear_account_drops_old_login(cx, true);
+}
+
+fn check_clear_account_drops_old_login(cx: &mut TestAppContext, manual: bool) {
+    let (_dir, mut window, _page, _services, _state, auth, _port) =
+        account_race_fixture(cx, "settings-clear-old-login", manual);
+    let (button, calls) = if manual {
+        ("settings-account-manual", &auth.visible_calls)
+    } else {
+        ("settings-account-on-demand", &auth.verify_calls)
+    };
+    assert!(visible(&mut window, button));
+    click(&mut window, button);
+    for _ in 0..96 {
+        if calls.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        assert!(window.cx.executor().tick());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // The login callback is now queued. Clear before it writes back.
+    click(&mut window, "settings-account-clear");
+    render(&mut window);
+    assert!(visible(&mut window, "settings-account-clear-confirm"));
+    click(&mut window, "settings-account-clear-confirm-button");
+    // The old login callback is ahead of the clear restart callback.
+    assert!(window.cx.dispatcher.tick(false));
+    render(&mut window);
+    let message = label(&mut window, "settings-account-message").unwrap_or_default();
+    assert!(message.contains("已清除已保存的账号密码"), "{message}");
+    window.cx.run_until_parked();
+    render(&mut window);
+    let message = label(&mut window, "settings-account-message").unwrap_or_default();
+    assert!(message.contains("已清除已保存的账号密码"), "{message}");
+    assert!(
+        !message.contains("核验通过") && !message.contains("已打开可见登录窗口"),
+        "{message}"
+    );
+}
+
+#[gpui_kit::test]
+fn clear_account_completion_does_not_overwrite_takeover_started_after_restart(
+    cx: &mut TestAppContext,
+) {
+    check_clear_account_takeover_after_restart(cx);
+}
+
+fn check_clear_account_takeover_after_restart(cx: &mut TestAppContext) {
+    let (_dir, mut window, _page, services, state, _auth, _port) =
+        account_race_fixture(cx, "settings-clear-restart-race", true);
+    click(&mut window, "settings-account-clear");
+    render(&mut window);
+    assert!(visible(&mut window, "settings-account-clear-confirm"));
+    let before_spawns = state.spawns.lock().unwrap().len();
+    let before_generation = services.gateway_instance_generation();
+    click_without_render(&mut window, "settings-account-clear-confirm-button");
+    for _ in 0..96 {
+        if state.spawns.lock().unwrap().len() > before_spawns {
+            break;
+        }
+        assert!(window.cx.executor().tick());
+    }
+    assert_eq!(state.spawns.lock().unwrap().len(), before_spawns + 1);
+    assert!(services.gateway_instance_generation() > before_generation);
+    assert!(services.gateway_running());
+    // The clear restart is published, but its UI callback is still queued.
+    let button = "settings-account-manual";
+    let busy = "正在打开可见登录窗口…";
+    assert!(visible(&mut window, button));
+    click_without_render(&mut window, button);
+    render(&mut window);
+    let message = label(&mut window, "settings-account-message").unwrap_or_default();
+    assert!(message.contains(busy), "{message}");
+    // The clear callback is ahead of the new login worker.
+    assert!(window.cx.dispatcher.tick(false));
+    render(&mut window);
+    let message = label(&mut window, "settings-account-message").unwrap_or_default();
+    assert!(message.contains(busy), "{message}");
+    window.cx.run_until_parked();
+    render(&mut window);
+    let message = label(&mut window, "settings-account-message").unwrap_or_default();
+    assert!(!message.contains("已清除已保存的账号密码"), "{message}");
+}
+
+fn account_race_fixture(
+    cx: &mut TestAppContext,
+    label: &str,
+    manual: bool,
+) -> (
+    TempDir,
+    VisualTestContext,
+    Entity<SettingsPage>,
+    Arc<Services>,
+    Arc<FakeGatewayState>,
+    Arc<FakeAuth>,
+    u16,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new(label);
+    write_credentials(&dir, ACCOUNT, PASSWORD);
+    write_control_token(&dir);
+    let port = free_port();
+    let config = DesktopConfig {
+        model_api_port: port,
+        ..Default::default()
+    };
+    let config_path = dir.path().join("desktop.json");
+    config::save_to(&config_path, &config).expect("seed config");
+    let (services, state) = supervised_services(&dir, config, Some(config_path));
+    let initial = if manual {
+        auth_status("umpass_prefill_missing", None)
+    } else {
+        plain_status()
+    };
+    let auth = Arc::new(FakeAuth::new(Ok(initial), Ok(valid_report())));
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            auth.clone(),
+            Arc::new(EchoAccess),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    click(&mut window, "settings-nav-login");
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(matches!(
+        window.cx.update(|cx| page.read(cx).auth().cloned()),
+        Some(AuthRead::Status(_))
+    ));
+    (dir, window, page, services, state, auth, port)
+}
+
+#[gpui_kit::test]
 fn clear_account_callback_cannot_revive_a_gateway_stopped_after_restart(cx: &mut TestAppContext) {
     check_account_clear(cx, true);
 }
@@ -2251,6 +2464,109 @@ fn switching_a_port_updates_the_address_and_keeps_a_conflict_on_the_old_port(
 #[gpui_kit::test]
 fn port_switch_callback_cannot_overwrite_a_newer_port(cx: &mut TestAppContext) {
     check_port_switch(cx, true);
+}
+
+#[gpui_kit::test]
+fn superseded_port_switch_callback_preserves_refreshed_access_and_copy(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-superseded-port-access");
+    write_control_token(&dir);
+    let services = services(
+        &dir,
+        Some(dir.path().join("desktop.json")),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    services.publish_gateway_status(running_status(&services, 7999));
+    let newer = free_port();
+    let attempted = loop {
+        let port = free_port();
+        if port != newer {
+            break port;
+        }
+    };
+    let access = Arc::new(SwitchableEchoAccess::new());
+    let switch = Arc::new(FakePortSwitch::new(PortSwitch::Switched {
+        from: 7999,
+        to: attempted,
+    }));
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report()))),
+            access.clone(),
+            switch,
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    click(&mut window, "settings-nav-gateway");
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "settings-gateway-address").as_deref(),
+        Some("http://127.0.0.1:7999")
+    );
+
+    services.publish_gateway_status(running_status(&services, newer));
+    window
+        .cx
+        .update(|cx| page.update(cx, |page, cx| page.refresh_now(cx)));
+    window.cx.run_until_parked();
+    render(&mut window);
+    let newer_address = format!("http://127.0.0.1:{newer}");
+    assert_eq!(
+        label(&mut window, "settings-gateway-address").as_deref(),
+        Some(newer_address.as_str())
+    );
+    assert_eq!(
+        window.update(|window, _| window.find("settings-gateway-copy-button").disabled()),
+        None
+    );
+
+    access.fail();
+    click(&mut window, "settings-port-input");
+    window.update(|window, cx| window.press("ctrl-a", cx));
+    window.update(|window, cx| window.input(&attempted.to_string(), cx));
+    click(&mut window, "settings-port-switch");
+    for _ in 0..128 {
+        if !window.cx.update(|cx| page.read(cx).switching_port()) {
+            break;
+        }
+        assert!(window.cx.executor().tick());
+    }
+    assert!(!window.cx.update(|cx| page.read(cx).switching_port()));
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "settings-gateway-address").as_deref(),
+        Some(newer_address.as_str())
+    );
+    assert_eq!(
+        window.update(|window, _| window.find("settings-gateway-copy-button").disabled()),
+        None
+    );
+    assert!(port_status(&mut window, &page).contains(&format!("当前端口为 {newer}")));
+
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "settings-gateway-address").as_deref(),
+        Some(newer_address.as_str())
+    );
+    click(&mut window, "settings-gateway-copy");
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "settings-gateway-copy").as_deref(),
+        Some("已复制")
+    );
+    assert_eq!(
+        window.update(|_, cx| cx.read_from_clipboard().and_then(|value| value.text())),
+        Some(newer_address)
+    );
 }
 
 fn check_port_switch(cx: &mut TestAppContext, switch_again_before_callback: bool) {

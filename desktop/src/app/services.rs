@@ -231,14 +231,22 @@ impl Services {
     }
 
     pub(crate) fn gateway_instance_identity(&self) -> Option<GatewayInstanceIdentity> {
+        self.gateway_instance_state().1
+    }
+
+    pub(crate) fn gateway_instance_state(
+        &self,
+    ) -> (GatewayStatus, Option<GatewayInstanceIdentity>, u64) {
         let (status, instance_generation, credentials_generation) = self.gateway_snapshot();
-        self.gateway_status_matches_instance(&status)
-            .then(|| GatewayInstanceIdentity {
-                port: status.port,
-                base_url: status.base_url,
-                instance_generation,
-                credentials_generation,
-            })
+        let identity =
+            self.gateway_status_matches_instance(&status)
+                .then(|| GatewayInstanceIdentity {
+                    port: status.port,
+                    base_url: status.base_url.clone(),
+                    instance_generation,
+                    credentials_generation,
+                });
+        (status, identity, instance_generation)
     }
 
     pub(crate) fn gateway_read_target(&self) -> Result<GatewayReadTarget, GatewayReadTargetError> {

@@ -223,6 +223,12 @@ fn access_not_running(reason: String, state: &str, detail: &str, port: u16) -> A
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct GatewaySnapshotKey {
+    identity: Option<GatewayInstanceIdentity>,
+    generation: u64,
+}
+
 pub struct SettingsPage {
     services: Arc<Services>,
     sources: SettingsSources,
@@ -236,6 +242,7 @@ pub struct SettingsPage {
     auth: Option<AuthRead>,
     auth_generation: u64,
     auth_read: Option<(u64, GatewayInstanceIdentity)>,
+    auth_synced_snapshot: Option<GatewaySnapshotKey>,
     account_message: Option<(String, Tone)>,
     account_generation: u64,
     account_busy: Option<GatewayInstanceIdentity>,
@@ -244,6 +251,7 @@ pub struct SettingsPage {
     copy_address: Entity<CopyButton>,
     access_generation: u64,
     access_read: Option<(u64, GatewayInstanceIdentity)>,
+    access_synced_snapshot: Option<GatewaySnapshotKey>,
     port_input: String,
     switching_port: bool,
     port_progress: Arc<Mutex<Option<PortSwitchProgress>>>,
@@ -296,6 +304,7 @@ impl SettingsPage {
             auth: None,
             auth_generation: 0,
             auth_read: None,
+            auth_synced_snapshot: None,
             account_message: None,
             account_generation: 0,
             account_busy: None,
@@ -306,6 +315,7 @@ impl SettingsPage {
             }),
             access_generation: 0,
             access_read: None,
+            access_synced_snapshot: None,
             port_input: port.to_string(),
             switching_port: false,
             port_progress: Arc::new(Mutex::new(None)),
@@ -439,11 +449,11 @@ impl SettingsPage {
     }
 
     fn refresh_auth(&mut self, cx: &mut Context<Self>) {
-        let current = self.services.gateway_instance_identity();
+        let snapshot = self.gateway_snapshot_key();
         if self
             .auth_read
             .as_ref()
-            .is_some_and(|(_, identity)| Some(identity) == current.as_ref())
+            .is_some_and(|(_, identity)| Some(identity) == snapshot.identity.as_ref())
         {
             return;
         }
@@ -451,10 +461,12 @@ impl SettingsPage {
         let generation = self.auth_generation;
         self.auth = None;
         self.auth_read = None;
+        self.auth_synced_snapshot = None;
         let target = match self.services.gateway_read_target() {
             Ok(target) => target,
             Err(error) => {
                 self.auth = Some(AuthRead::Unavailable(error.reason("认证状态")));
+                self.auth_synced_snapshot = Some(snapshot);
                 cx.notify();
                 return;
             }
@@ -482,7 +494,12 @@ impl SettingsPage {
                 if page.auth_generation != generation {
                     return;
                 }
-                let current = services.gateway_read_target_is_current(&target);
+                let (_, identity, snapshot_generation) = services.gateway_instance_state();
+                let snapshot = GatewaySnapshotKey {
+                    identity,
+                    generation: snapshot_generation,
+                };
+                let current = snapshot.identity.as_ref() == Some(target.identity());
                 page.auth = Some(if !current {
                     AuthRead::Unavailable("本机网关实例已变化，未读取认证状态".to_string())
                 } else {
@@ -494,6 +511,7 @@ impl SettingsPage {
                         }
                     }
                 });
+                page.auth_synced_snapshot = current.then_some(snapshot);
                 if page
                     .auth_read
                     .as_ref()
@@ -517,17 +535,18 @@ impl SettingsPage {
     }
 
     fn refresh_access(&mut self, cx: &mut Context<Self>) {
-        let current = self.services.gateway_instance_identity();
+        let snapshot = self.gateway_snapshot_key();
         if self
             .access_read
             .as_ref()
-            .is_some_and(|(_, identity)| Some(identity) == current.as_ref())
+            .is_some_and(|(_, identity)| Some(identity) == snapshot.identity.as_ref())
         {
             return;
         }
         self.access_generation += 1;
         let generation = self.access_generation;
         self.access_read = None;
+        self.access_synced_snapshot = None;
         self.access = None;
         self.copy_address
             .update(cx, |copy, cx| copy.set_text("", cx));
@@ -536,6 +555,7 @@ impl SettingsPage {
             Err(error) => {
                 let view = self.access_target_error(&error);
                 self.show_access(view, cx);
+                self.access_synced_snapshot = Some(snapshot);
                 return;
             }
         };
@@ -563,7 +583,12 @@ impl SettingsPage {
                 if page.access_generation != generation {
                     return;
                 }
-                let current = services.gateway_read_target_is_current(&target);
+                let (_, identity, snapshot_generation) = services.gateway_instance_state();
+                let snapshot = GatewaySnapshotKey {
+                    identity,
+                    generation: snapshot_generation,
+                };
+                let current = snapshot.identity.as_ref() == Some(target.identity());
                 let view = match read.filter(|_| current) {
                     Some(Ok(view)) => view,
                     Some(Err(reason)) => access_info::access_failure(reason, true, port),
@@ -574,6 +599,7 @@ impl SettingsPage {
                     ),
                 };
                 page.show_access(view, cx);
+                page.access_synced_snapshot = current.then_some(snapshot);
                 if page
                     .access_read
                     .as_ref()
@@ -586,6 +612,14 @@ impl SettingsPage {
             .ok();
         })
         .detach();
+    }
+
+    fn gateway_snapshot_key(&self) -> GatewaySnapshotKey {
+        let (_, identity, generation) = self.services.gateway_instance_state();
+        GatewaySnapshotKey {
+            identity,
+            generation,
+        }
     }
 
     fn access_target_error(&self, error: &GatewayReadTargetError) -> AccessInfoView {
@@ -623,7 +657,7 @@ impl SettingsPage {
         cx.notify();
     }
 
-    fn apply_clear(&mut self, cx: &mut Context<Self>) {
+    fn apply_clear(&mut self, operation_generation: u64, cx: &mut Context<Self>) {
         let services = Arc::clone(&self.services);
         let (_, _, credentials) = services.gateway_snapshot();
         let applied = "已清除已保存的账号密码";
@@ -644,10 +678,13 @@ impl SettingsPage {
                 })
                 .await;
             this.update(cx, |page, cx| {
+                if page.account_generation != operation_generation {
+                    return;
+                }
                 let (status, current, account) = page.services.gateway_snapshot();
                 page.account_message = Some(match restarted {
                     Err(reason) => (format!("{applied}；{reason}"), Tone::Warn),
-                    Ok(generation) if generation != current || account != credentials => (
+                    Ok(published) if published != current || account != credentials => (
                         "账号或本机网关已变化，请查看当前状态".to_string(),
                         Tone::Warn,
                     ),
@@ -681,6 +718,9 @@ impl SettingsPage {
 
     fn confirm_clear(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.clear_confirm = false;
+        self.account_generation = self.account_generation.wrapping_add(1);
+        let generation = self.account_generation;
+        self.account_busy = None;
         match account::clear(&self.credentials_path()) {
             Ok(cleared) => {
                 self.saved = LoadOutcome::Missing;
@@ -693,7 +733,7 @@ impl SettingsPage {
                     },
                     if cleared { Tone::Good } else { Tone::Warn },
                 ));
-                self.apply_clear(cx);
+                self.apply_clear(generation, cx);
             }
             Err(error) => {
                 self.account_message = Some((format!("清除失败：{error}"), Tone::Bad));
@@ -954,7 +994,11 @@ impl SettingsPage {
             .port_progress
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        let (status, current, _) = self.services.gateway_snapshot();
+        let (status, identity, current) = self.services.gateway_instance_state();
+        let snapshot = GatewaySnapshotKey {
+            identity,
+            generation: current,
+        };
         let actual = status.port;
         let superseded = current != generation
             || match &outcome {
@@ -965,25 +1009,41 @@ impl SettingsPage {
                 PortSwitch::Unchanged { port } => actual != *port,
                 PortSwitch::RestoreFailed { .. } => false,
             };
-        if superseded
-            || matches!(
-                outcome,
-                PortSwitch::Switched { .. }
-                    | PortSwitch::Restored { .. }
-                    | PortSwitch::RestoreFailed { .. }
-            )
-        {
-            self.access = None;
-            self.copy_address
-                .update(cx, |copy, cx| copy.set_text("", cx));
+        let changed = matches!(
+            outcome,
+            PortSwitch::Switched { .. }
+                | PortSwitch::Restored { .. }
+                | PortSwitch::RestoreFailed { .. }
+        );
+        if superseded || changed {
             self.port_input = actual.to_string();
             if let Some(input) = &self.port_input_state {
                 input.update(cx, |input, cx| {
                     input.set_value(actual.to_string(), window, cx);
                 });
             }
+        }
+        if changed && !superseded {
+            self.access = None;
+            self.copy_address
+                .update(cx, |copy, cx| copy.set_text("", cx));
             self.refresh_auth(cx);
             self.refresh_access(cx);
+        } else if superseded {
+            let auth_in_flight = self
+                .auth_read
+                .as_ref()
+                .is_some_and(|(_, read)| Some(read) == snapshot.identity.as_ref());
+            if !auth_in_flight && self.auth_synced_snapshot.as_ref() != Some(&snapshot) {
+                self.refresh_auth(cx);
+            }
+            let access_in_flight = self
+                .access_read
+                .as_ref()
+                .is_some_and(|(_, read)| Some(read) == snapshot.identity.as_ref());
+            if !access_in_flight && self.access_synced_snapshot.as_ref() != Some(&snapshot) {
+                self.refresh_access(cx);
+            }
         } else if matches!(outcome, PortSwitch::Rejected { .. }) {
             self.refresh_auth(cx);
             self.refresh_access(cx);
