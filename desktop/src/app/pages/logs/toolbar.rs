@@ -120,10 +120,10 @@ impl LogsPage {
                 self.live.rows.iter().map(live_source).collect();
             sources.extend(self.live.source.clone());
             let choices = std::iter::once((None, "全部来源".into(), "all".into())).chain(
-                sources
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, value)| (Some(value.clone()), value, i.to_string())),
+                sources.into_iter().enumerate().map(|(i, value)| {
+                    let label = crate::logs::sanitize_text(&value);
+                    (Some(value), label, i.to_string())
+                }),
             );
             controls = controls.child(
                 h_flex()
@@ -325,10 +325,10 @@ impl LogsPage {
             options.remove("");
             let choices =
                 std::iter::once((String::new(), "全部来源".to_string(), "all".to_string())).chain(
-                    options
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, value)| (value.clone(), value, i.to_string())),
+                    options.into_iter().enumerate().map(|(i, value)| {
+                        let label = crate::logs::sanitize_text(&value);
+                        (value, label, i.to_string())
+                    }),
                 );
             group =
                 group.child(
@@ -402,6 +402,7 @@ fn filter_chip(
     remove: impl Fn(&ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
     cx: &gpui_kit::App,
 ) -> impl IntoElement {
+    let text = crate::logs::sanitize_text(&text);
     h_flex()
         .rounded_md()
         .bg(cx.theme().accent)

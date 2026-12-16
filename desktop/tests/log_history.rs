@@ -9,7 +9,8 @@ use chrono::{DateTime, Local, TimeZone};
 use serde_json::json;
 use um_desktop::log_history::{
     append_history_rows, filter_history_rows, history_failure, level_label, parse_history_payload,
-    source_label, HistoryQuery, HistoryRange, HistoryRow, LevelSelection,
+    source_label, HistoryClient, HistoryQuery, HistoryRange, HistoryRow, HttpHistoryClient,
+    LevelSelection,
 };
 use um_desktop::overview::Tone;
 
@@ -78,6 +79,200 @@ fn the_query_sends_repeated_levels_source_cursor_and_limit() {
     assert!(text.contains("source=chat2api"), "{text}");
     assert!(text.contains("cursor=123"), "{text}");
     assert!(text.contains("limit=100"), "{text}");
+}
+
+fn serve_once(
+    status: &str,
+    body: &str,
+) -> (
+    std::net::SocketAddr,
+    std::sync::mpsc::Receiver<String>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc::channel;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("fake history server");
+    listener.set_nonblocking(true).expect("nonblocking fixture");
+    let address = listener.local_addr().unwrap();
+    let (sender, receiver) = channel();
+    let status = status.to_string();
+    let body = body.to_string();
+    let handle = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "fixture request timed out"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("fixture accept failed: {error}"),
+            }
+        };
+        stream
+            .set_nonblocking(false)
+            .expect("blocking fixture stream");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("read timeout");
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let read = stream.read(&mut chunk).expect("read request");
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if String::from_utf8_lossy(&buffer).contains("\r\n\r\n") {
+                break;
+            }
+        }
+        sender
+            .send(String::from_utf8_lossy(&buffer).into_owned())
+            .expect("send request");
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(response.as_bytes())
+            .expect("write response");
+    });
+    (address, receiver, handle)
+}
+
+fn marker_query(source: &str, keyword: &str) -> HistoryQuery {
+    HistoryQuery {
+        range: HistoryRange::All,
+        levels: LevelSelection::default(),
+        source: source.to_string(),
+        keyword: keyword.to_string(),
+        cursor: None,
+        limit: 100,
+    }
+}
+
+#[test]
+fn an_http_history_error_omits_url_query_and_response_body() {
+    let body = r#"{"error":{"message":"fixture-response-detail-secret","password":"fixture-response-password-secret"},"raw":"fixture-response-raw-secret"}"#;
+    let (address, request, server) = serve_once("503 Service Unavailable", body);
+    let base = format!("http://{address}");
+    let token = um_desktop::gateway::ControlToken::parse(&"ab".repeat(32)).expect("token");
+    let query = marker_query(
+        "api_key=fixture-query-source-secret",
+        "fixture-query-keyword-secret",
+    );
+    let error = HttpHistoryClient::with_timeout(std::time::Duration::from_secs(2))
+        .read_history(&base, &token, &query)
+        .expect_err("503 must fail");
+    let request = request
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("fixture request");
+    assert!(request.starts_with("GET /admin/um/logs?"), "{request}");
+    assert!(
+        request.contains("source=api_key%3Dfixture-query-source-secret"),
+        "{request}"
+    );
+    server.join().unwrap();
+
+    assert!(error.contains("请求失败"), "{error}");
+    assert!(error.contains("HTTP 503"), "{error}");
+    assert!(!error.contains("连接被拒绝"), "{error}");
+    assert!(!error.contains("JSON"), "{error}");
+    for leaked in [
+        base.as_str(),
+        "127.0.0.1",
+        "/admin/um/logs",
+        "source=",
+        "api_key",
+        "fixture-query-source-secret",
+        "fixture-query-keyword-secret",
+        "fixture-response-detail-secret",
+        "fixture-response-password-secret",
+        "fixture-response-raw-secret",
+    ] {
+        assert!(!error.contains(leaked), "{leaked} leaked in {error}");
+    }
+}
+
+#[test]
+fn an_invalid_json_history_error_omits_url_query_and_response_body() {
+    let body = r#"{"fixture-response-raw-secret":"fixture-response-detail-secret","unterminated":"#;
+    let (address, request, server) = serve_once("200 OK", body);
+    let base = format!("http://{address}");
+    let token = um_desktop::gateway::ControlToken::parse(&"cd".repeat(32)).expect("token");
+    let query = marker_query(
+        "api_key=fixture-invalid-source-secret",
+        "fixture-invalid-keyword-secret",
+    );
+    let error = HttpHistoryClient::with_timeout(std::time::Duration::from_secs(2))
+        .read_history(&base, &token, &query)
+        .expect_err("invalid JSON must fail");
+    let request = request
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("fixture request");
+    assert!(
+        request.contains("source=api_key%3Dfixture-invalid-source-secret"),
+        "{request}"
+    );
+    server.join().unwrap();
+
+    assert!(error.contains("请求失败"), "{error}");
+    assert!(error.contains("无效 JSON"), "{error}");
+    assert!(!error.contains("HTTP"), "{error}");
+    assert!(!error.contains("连接被拒绝"), "{error}");
+    for leaked in [
+        base.as_str(),
+        "127.0.0.1",
+        "/admin/um/logs",
+        "source=",
+        "api_key",
+        "fixture-invalid-source-secret",
+        "fixture-invalid-keyword-secret",
+        "fixture-response-raw-secret",
+        "fixture-response-detail-secret",
+    ] {
+        assert!(!error.contains(leaked), "{leaked} leaked in {error}");
+    }
+}
+
+#[test]
+fn a_refused_history_connection_omits_url_and_query() {
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve loopback port");
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let base = format!("http://{address}");
+    let token = um_desktop::gateway::ControlToken::parse(&"ef".repeat(32)).expect("token");
+    let query = marker_query(
+        "api_key=fixture-refused-source-secret",
+        "fixture-refused-keyword-secret",
+    );
+    let error = HttpHistoryClient::with_timeout(std::time::Duration::from_secs(2))
+        .read_history(&base, &token, &query)
+        .expect_err("refused connection must fail");
+
+    assert!(error.contains("请求失败"), "{error}");
+    assert!(error.contains("连接被拒绝"), "{error}");
+    assert!(!error.contains("HTTP"), "{error}");
+    assert!(!error.contains("JSON"), "{error}");
+    for leaked in [
+        base.as_str(),
+        "127.0.0.1",
+        "/admin/um/logs",
+        "source=",
+        "api_key",
+        "fixture-refused-source-secret",
+        "fixture-refused-keyword-secret",
+    ] {
+        assert!(!error.contains(leaked), "{leaked} leaked in {error}");
+    }
 }
 
 #[test]

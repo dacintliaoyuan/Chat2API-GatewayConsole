@@ -205,39 +205,22 @@ impl HistoryClient for HttpHistoryClient {
             .get(&url)
             .set("X-Admin-Control", token.expose())
             .call()
-            .map_err(|error| history_error(&url, error))?;
+            .map_err(history_error)?;
         response
             .into_json::<Value>()
-            .map_err(|error| format!("{url}: 历史日志不是有效 JSON：{error}"))
+            .map_err(|_| "历史日志请求失败：响应为无效 JSON".to_string())
     }
 }
 
-fn history_error(url: &str, error: ureq::Error) -> String {
-    match error {
-        ureq::Error::Status(code, response) => {
-            let detail = response
-                .into_json::<Value>()
-                .ok()
-                .and_then(|body| {
-                    body.get("error")
-                        .and_then(|error| error.get("message"))
-                        .or_else(|| body.get("error"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .filter(|detail| !detail.is_empty() && detail.len() <= 120);
-            match detail {
-                Some(detail) => format!("{url}: 本机网关返回 HTTP {code}（{detail}）"),
-                None => format!("{url}: 本机网关返回 HTTP {code}"),
-            }
-        }
+fn history_error(error: ureq::Error) -> String {
+    let reason = match error {
+        ureq::Error::Status(code, _response) => format!("本机网关返回 HTTP {code}"),
         ureq::Error::Transport(error) => match error.kind() {
-            ureq::ErrorKind::ConnectionFailed => {
-                format!("{url}: 无法连接本机网关（连接被拒绝）")
-            }
-            _ => format!("{url}: 无法连接本机网关"),
+            ureq::ErrorKind::ConnectionFailed => "无法连接本机网关（连接被拒绝）".to_string(),
+            _ => "无法连接本机网关".to_string(),
         },
-    }
+    };
+    format!("历史日志请求失败：{reason}")
 }
 
 /// One visible history row. `level` and `source` are already the labels the page
