@@ -82,7 +82,7 @@ impl UpstreamIo for TlsStream {
 }
 
 #[cfg(windows)]
-fn wait_tcp_readable(stream: &TcpStream, timeout: Duration) -> io::Result<()> {
+pub(crate) fn wait_tcp_readable(stream: &TcpStream, timeout: Duration) -> io::Result<()> {
     use std::os::windows::io::AsRawSocket;
 
     #[repr(C)]
@@ -107,7 +107,7 @@ fn wait_tcp_readable(stream: &TcpStream, timeout: Duration) -> io::Result<()> {
         events: POLLRDNORM,
         revents: 0,
     };
-    let milliseconds = timeout.as_millis().max(1).min(i32::MAX as u128) as i32;
+    let milliseconds = poll_timeout_milliseconds(timeout);
     // SAFETY: `poll` points to one initialized WSAPOLLFD for this call. The
     // socket remains owned by the caller and cannot be closed concurrently.
     let ready = unsafe { WSAPoll(&mut poll, 1, milliseconds) };
@@ -124,7 +124,7 @@ fn wait_tcp_readable(stream: &TcpStream, timeout: Duration) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn wait_tcp_readable(stream: &TcpStream, timeout: Duration) -> io::Result<()> {
+pub(crate) fn wait_tcp_readable(stream: &TcpStream, timeout: Duration) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
 
     let mut poll = libc::pollfd {
@@ -132,7 +132,7 @@ fn wait_tcp_readable(stream: &TcpStream, timeout: Duration) -> io::Result<()> {
         events: libc::POLLIN,
         revents: 0,
     };
-    let milliseconds = timeout.as_millis().max(1).min(i32::MAX as u128) as i32;
+    let milliseconds = poll_timeout_milliseconds(timeout);
     // SAFETY: `poll` points to one initialized pollfd for this call. The socket
     // descriptor remains owned by the caller for the duration of `poll`.
     let ready = unsafe { libc::poll(&mut poll, 1, milliseconds) };
@@ -145,12 +145,76 @@ fn wait_tcp_readable(stream: &TcpStream, timeout: Duration) -> io::Result<()> {
     Ok(())
 }
 
+fn poll_timeout_milliseconds(timeout: Duration) -> i32 {
+    let milliseconds = timeout.as_millis();
+    let milliseconds = if timeout.is_zero() {
+        0
+    } else {
+        milliseconds.max(1)
+    };
+    milliseconds.min(i32::MAX as u128) as i32
+}
+
 /// One upstream byte stream behind the transport seam.
 pub type UpstreamStream = Box<dyn UpstreamIo>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Instant;
+
+    #[test]
+    fn poll_timeout_preserves_zero_and_rounds_positive_submilliseconds() {
+        assert_eq!(poll_timeout_milliseconds(Duration::ZERO), 0);
+        assert_eq!(poll_timeout_milliseconds(Duration::from_nanos(1)), 1);
+        assert_eq!(
+            poll_timeout_milliseconds(Duration::from_micros(999)),
+            1
+        );
+        assert_eq!(poll_timeout_milliseconds(Duration::from_millis(17)), 17);
+    }
+
+    #[test]
+    fn zero_poll_reports_readiness_without_consuming_tcp_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+
+        assert_eq!(
+            wait_tcp_readable(&stream, Duration::ZERO)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        client.write_all(b"x").unwrap();
+        wait_tcp_readable(&stream, Duration::ZERO).unwrap();
+
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'x']);
+    }
+
+    #[test]
+    fn positive_poll_waits_for_tcp_readiness() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            client.write_all(b"x").unwrap();
+        });
+
+        let started = Instant::now();
+        wait_tcp_readable(&stream, Duration::from_secs(1)).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(10));
+        writer.join().unwrap();
+
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'x']);
+    }
 
     #[test]
     fn the_compiled_root_store_is_not_empty() {

@@ -336,7 +336,7 @@ fn a_post_commit_disconnect_closes_the_upstream() {
     let (status, _, body) = parse_raw_response(&raw);
     assert_eq!(status, 200);
     assert!(body.starts_with(&content));
-    drop(client);
+    client.shutdown_write().expect("half-close client");
 
     wait_until(Duration::from_secs(2), || stub.closed());
     let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
@@ -362,6 +362,7 @@ fn a_post_commit_disconnect_closes_the_upstream() {
     let (status, _, _) = parse_raw_response(&raw);
     assert_eq!(status, 200);
     assert_eq!(stub.attempts(), 2);
+    drop(client);
 }
 
 #[test]
@@ -421,6 +422,37 @@ fn a_silent_desktop_disconnect_interrupts_capture_and_wakes_the_reader() {
     assert_eq!(rows[0]["protocol"], json!("chat"));
     assert_upstream_usage(&rows[0], 11, 7);
     assert_eq!(read_jsonl(&ledger).len(), 1);
+}
+
+#[test]
+fn a_client_reset_after_content_interrupts_the_stream() {
+    let temp = TempDir::new("um-rust-chat-reset-");
+    let stub = ChatStub::start();
+    let content = content_event();
+    stub.push(ChatAttempt::Sse {
+        chunks: vec![ChatChunk::now(content.clone())],
+        hold: Duration::from_secs(10),
+    });
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway = start_stream_gateway(&stub, &temp, ledger.clone(), |config| {
+        config.request_total = Duration::from_secs(30);
+        config.first_byte_timeout = Duration::from_secs(2);
+        config.socket_silence_timeout = Duration::from_secs(10);
+        config.max_fast_retries = 0;
+        config.max_slow_retries = 0;
+    });
+    let mut client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
+    client
+        .read_until_contains(b"\"content\":\"OK\"", Duration::from_secs(2))
+        .expect("first content");
+    client.abort().expect("reset client");
+    drop(client);
+
+    wait_until(Duration::from_secs(2), || stub.closed());
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1, "exactly one ledger row");
+    assert_eq!(rows[0]["status"], json!("client_disconnected"));
+    assert_eq!(stub.attempts(), 1, "a reset does not retry");
 }
 
 #[test]

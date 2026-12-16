@@ -904,12 +904,11 @@ fn consume_stream(
     stream: &mut TcpStream,
     body: UpstreamBody,
 ) -> StreamOutcome {
-    let watcher = ClientWatcher::start(stream);
     let reader = StreamReader::start(body);
     let mut state = SseState::new();
     let first_byte_deadline = context.dispatch.first_deadline(context.deadline);
     loop {
-        if watcher.as_ref().is_some_and(ClientWatcher::disconnected) {
+        if crate::http::peer_disconnected_nonblocking_preserving_timeout(stream) {
             state.status = StreamStatus::ClientDisconnected;
             break;
         }

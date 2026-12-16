@@ -8,7 +8,7 @@
 //! relay, and it never reads or writes production data on its own.
 
 use std::io::{self, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -890,6 +890,7 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAdd
         };
         let model_dispatch = ModelDispatch::new(&state, &request, &stream);
         let (outcome, admission) = dispatch(&state, &request, &mut stream, &model_dispatch);
+        let mut shutdown_chat_write = false;
         let (close, write_ok) = match outcome {
             RouteOutcome::Response(response) => {
                 let close = response.close;
@@ -911,6 +912,7 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAdd
             }
             RouteOutcome::Written { close } => {
                 model_dispatch.finish_capture(CaptureState::Complete);
+                shutdown_chat_write = close && is_chat_path(&path);
                 (close, true)
             }
             RouteOutcome::ClientDisconnected => {
@@ -920,6 +922,9 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAdd
         };
         model_dispatch.complete(write_ok);
         release_admission(&state, admission);
+        if shutdown_chat_write {
+            let _ = stream.shutdown(Shutdown::Write);
+        }
         if close || !write_ok {
             return;
         }

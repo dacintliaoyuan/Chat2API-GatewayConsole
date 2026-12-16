@@ -35,7 +35,29 @@ fn peek_disconnected(stream: &TcpStream) -> bool {
     {
         return false;
     }
-    match stream.peek(&mut [0; 1]) {
+    peek_result_is_disconnected(stream.peek(&mut [0; 1]))
+}
+
+/// Test for EOF without consuming bytes or changing the configured timeout.
+pub(crate) fn peer_disconnected_preserving_timeout(stream: &TcpStream) -> bool {
+    let Ok(previous) = stream.read_timeout() else {
+        return false;
+    };
+    let disconnected = peek_disconnected(stream);
+    let _ = stream.set_read_timeout(previous);
+    disconnected
+}
+
+/// Test for a confirmed disconnect without waiting or consuming input.
+pub(crate) fn peer_disconnected_nonblocking_preserving_timeout(stream: &TcpStream) -> bool {
+    if crate::tls::wait_tcp_readable(stream, Duration::ZERO).is_err() {
+        return false;
+    }
+    peer_disconnected_preserving_timeout(stream)
+}
+
+fn peek_result_is_disconnected(result: io::Result<usize>) -> bool {
+    match result {
         Ok(0) => true,
         Ok(_) => false,
         Err(error) => matches!(
@@ -47,14 +69,6 @@ fn peek_disconnected(stream: &TcpStream) -> bool {
                 | io::ErrorKind::NotConnected
         ),
     }
-}
-
-/// Test for EOF without consuming bytes or changing the configured timeout.
-pub(crate) fn peer_disconnected_preserving_timeout(stream: &TcpStream) -> bool {
-    let previous = stream.read_timeout().ok().flatten();
-    let disconnected = peek_disconnected(stream);
-    let _ = stream.set_read_timeout(previous);
-    disconnected
 }
 
 pub(crate) fn accept_connections(
@@ -421,6 +435,39 @@ mod tests {
     use std::net::{Shutdown, TcpListener};
 
     use crate::{error::ErrorProtocol, server::write_memory_pressure};
+
+    #[test]
+    fn nonblocking_peer_check_preserves_timeout_and_unread_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let configured = Some(Duration::from_millis(321));
+        stream.set_read_timeout(configured).unwrap();
+
+        assert!(!peer_disconnected_nonblocking_preserving_timeout(&stream));
+        assert_eq!(stream.read_timeout().unwrap(), configured);
+
+        client.write_all(b"next").unwrap();
+        assert!(!peer_disconnected_nonblocking_preserving_timeout(&stream));
+        assert_eq!(stream.read_timeout().unwrap(), configured);
+
+        let mut bytes = [0u8; 4];
+        stream.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"next");
+    }
+
+    #[test]
+    fn nonblocking_peer_check_confirms_half_close_and_preserves_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let configured = Some(Duration::from_millis(432));
+        stream.set_read_timeout(configured).unwrap();
+
+        client.shutdown(Shutdown::Write).unwrap();
+        assert!(peer_disconnected_nonblocking_preserving_timeout(&stream));
+        assert_eq!(stream.read_timeout().unwrap(), configured);
+    }
 
     #[test]
     fn body_allocation_failure_is_a_request_error() {
