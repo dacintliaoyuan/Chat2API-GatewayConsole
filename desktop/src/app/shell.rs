@@ -2,6 +2,7 @@
 //! 28px bottom global status bar.
 
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::ActiveTheme as _;
@@ -26,6 +27,97 @@ pub fn sidebar_width(collapsed: bool) -> Pixels {
         px(crate::app::theme::SIDEBAR_ICON_WIDTH)
     } else {
         px(crate::app::theme::SIDEBAR_EXPANDED_WIDTH)
+    }
+}
+
+/// Duration of one uninterrupted rail transition.
+pub(crate) const RAIL_TRANSITION_MS: u64 = 180;
+
+fn expansion_ratio(expanded: bool) -> f32 {
+    if expanded {
+        1.
+    } else {
+        0.
+    }
+}
+
+/// Interpolates the rail expansion ratio (0 = icon rail, 1 = expanded).
+pub(crate) fn interpolate_rail(from: f32, to: f32, eased: f32) -> f32 {
+    from + (to - from) * eased.clamp(0., 1.)
+}
+
+/// Renders the rail between the icon and expanded widths.
+pub(crate) fn rail_width_at(icon: Pixels, expanded: Pixels, ratio: f32) -> Pixels {
+    icon + (expanded - icon) * ratio.clamp(0., 1.)
+}
+
+/// Tracks the expansion ratio across interrupted rail transitions.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RailMotion {
+    shown: f32,
+    from: f32,
+    to: f32,
+    started: Option<Instant>,
+}
+
+impl RailMotion {
+    /// Initial ratio follows the saved preference.
+    pub(crate) fn new(expanded: bool) -> Self {
+        let ratio = expansion_ratio(expanded);
+        Self {
+            shown: ratio,
+            from: ratio,
+            to: ratio,
+            started: None,
+        }
+    }
+
+    pub(crate) fn is_animating(&self) -> bool {
+        self.started.is_some()
+    }
+
+    pub(crate) fn started(&self) -> Option<Instant> {
+        self.started
+    }
+
+    /// Starts a transition from the last rendered ratio toward `expanded`.
+    pub(crate) fn begin(&mut self, expanded: bool, now: Instant) {
+        let target = expansion_ratio(expanded);
+        if (self.shown - target).abs() <= f32::EPSILON {
+            self.cancel(expanded);
+            return;
+        }
+        self.from = self.shown;
+        self.to = target;
+        self.started = Some(now);
+    }
+
+    /// Cancels any transition and shows the effective state immediately.
+    pub(crate) fn cancel(&mut self, expanded: bool) {
+        let ratio = expansion_ratio(expanded);
+        self.shown = ratio;
+        self.from = ratio;
+        self.to = ratio;
+        self.started = None;
+    }
+
+    /// Applies one frame's eased progress from `theme::progress`.
+    pub(crate) fn frame(&mut self, expanded: bool, eased: Option<f32>) -> f32 {
+        let target = expansion_ratio(expanded);
+        let Some(eased) = eased else {
+            self.cancel(expanded);
+            return self.shown;
+        };
+        if self.started.is_none() || self.to != target {
+            self.cancel(expanded);
+            return self.shown;
+        }
+        if eased >= 1. {
+            self.cancel(expanded);
+            return self.shown;
+        }
+        self.shown = interpolate_rail(self.from, self.to, eased);
+        self.shown
     }
 }
 
@@ -191,7 +283,7 @@ pub struct Sidebar {
     page: Page,
     collapsed: bool,
     surface: Hsla,
-    transition: f32,
+    expansion: f32,
     expanded: f32,
     account: Option<gpui_kit::AnyElement>,
     on_select: Option<Rc<dyn Fn(Page, &mut Window, &mut App)>>,
@@ -204,7 +296,7 @@ impl Sidebar {
             collapsed,
             surface,
             account: None,
-            transition: 1.,
+            expansion: if collapsed { 0. } else { 1. },
             expanded: theme::SIDEBAR_EXPANDED_WIDTH,
             on_select: None,
         }
@@ -215,8 +307,8 @@ impl Sidebar {
         self
     }
 
-    pub fn transition(mut self, t: f32) -> Self {
-        self.transition = t;
+    pub fn expansion(mut self, ratio: f32) -> Self {
+        self.expansion = ratio;
         self
     }
     pub fn account(mut self, entry: impl IntoElement) -> Self {
@@ -354,15 +446,11 @@ fn nav_group(
 
 impl RenderOnce for Sidebar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let progress = if self.collapsed {
-            1. - self.transition
-        } else {
-            self.transition
-        };
-        let width = sidebar_width(true) * (1. - progress) + px(self.expanded) * progress;
+        let expansion = self.expansion.clamp(0., 1.);
+        let width = rail_width_at(sidebar_width(true), px(self.expanded), expansion);
         let on_select = self.on_select.clone();
         // Delay labels until the expanding rail can fit them.
-        let reveal = ((self.transition - 0.35) / 0.65).clamp(0., 1.);
+        let reveal = ((expansion - 0.35) / 0.65).clamp(0., 1.);
         v_flex()
             .id("console-sidebar")
             .test_support()
@@ -405,5 +493,88 @@ impl RenderOnce for Sidebar {
                     .bg(cx.theme().sidebar_border),
             )
             .children(self.account)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn rail_motion_starts_from_the_saved_preference() {
+        let expanded = RailMotion::new(true);
+        close(expanded.shown, 1.);
+        assert!(!expanded.is_animating());
+
+        let collapsed = RailMotion::new(false);
+        close(collapsed.shown, 0.);
+        assert!(!collapsed.is_animating());
+    }
+
+    #[test]
+    fn rail_motion_reverses_from_the_last_rendered_ratio() {
+        let now = Instant::now();
+        let mut motion = RailMotion::new(true);
+        motion.begin(false, now);
+        assert!(motion.is_animating());
+        close(motion.frame(false, Some(0.5)), 0.5);
+
+        motion.begin(true, now + Duration::from_millis(90));
+        assert!(motion.is_animating());
+        close(motion.frame(true, Some(0.)), 0.5);
+        close(motion.frame(true, Some(0.5)), 0.75);
+        close(motion.frame(true, Some(1.)), 1.);
+        assert!(!motion.is_animating(), "完成后应清除过渡");
+    }
+
+    #[test]
+    fn rail_motion_rapid_double_click_cancels_without_replaying() {
+        let now = Instant::now();
+        let mut motion = RailMotion::new(true);
+        motion.begin(false, now);
+        motion.begin(true, now + Duration::from_millis(1));
+        assert!(!motion.is_animating());
+        close(motion.frame(true, Some(0.)), 1.);
+    }
+
+    #[test]
+    fn rail_motion_cancel_snaps_and_never_resumes() {
+        let now = Instant::now();
+        let mut motion = RailMotion::new(true);
+        motion.begin(false, now);
+        close(motion.frame(false, Some(0.25)), 0.75);
+
+        motion.cancel(true);
+        assert!(!motion.is_animating());
+        close(motion.shown, 1.);
+        close(motion.frame(true, Some(0.)), 1.);
+        assert!(!motion.is_animating(), "取消后的下一帧不能续播旧动画");
+    }
+
+    #[test]
+    fn rail_motion_completion_clears_the_transition() {
+        let now = Instant::now();
+        let mut motion = RailMotion::new(true);
+        motion.begin(false, now);
+        assert!(motion.is_animating());
+        close(motion.frame(false, Some(1.)), 0.);
+        assert!(!motion.is_animating());
+        close(motion.shown, 0.);
+    }
+
+    #[test]
+    fn rail_width_interpolates_between_the_two_endpoints() {
+        assert_eq!(rail_width_at(px(56.), px(180.), 0.), px(56.));
+        assert_eq!(rail_width_at(px(56.), px(180.), 1.), px(180.));
+        assert_eq!(rail_width_at(px(56.), px(180.), 0.5), px(118.));
+        assert_eq!(rail_width_at(px(56.), px(240.), 0.5), px(148.));
     }
 }

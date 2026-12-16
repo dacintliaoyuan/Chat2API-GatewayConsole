@@ -27,7 +27,7 @@ use crate::config::{self, RequestResult, SidebarMode, TimeRange};
 use crate::shell::{ShellAction, ShellEvent, ShellState};
 use pages::{HelpPage, LogsPage, ModelsPage, OverviewPage, Page, RequestsPage, SettingsPage};
 use services::Services;
-use shell::Sidebar;
+use shell::{RailMotion, Sidebar};
 
 /// A request-page preset used by the overview failure signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +61,7 @@ pub struct ConsoleApp {
     login_generation: u64,
     account_menu: bool,
     page_changed: Option<std::time::Instant>,
-    rail_changed: Option<std::time::Instant>,
+    rail: RailMotion,
     rail_width: f32,
     resizing_rail: bool,
     dismissed_login_round: Option<u64>,
@@ -123,7 +123,7 @@ impl ConsoleApp {
             services,
             page: Page::Overview,
             page_changed: None,
-            rail_changed: None,
+            rail: RailMotion::new(!sidebar_collapsed),
             rail_width: theme::SIDEBAR_EXPANDED_WIDTH,
             resizing_rail: false,
             dismissed_login_round: None,
@@ -220,7 +220,7 @@ impl ConsoleApp {
         let settings_events = cx.subscribe_in(
             &settings_page,
             window,
-            |this, _, event: &SettingsEvent, _window, cx| {
+            |this, _, event: &SettingsEvent, window, cx| {
                 if let SettingsEvent::Imported { requests, history } = *event {
                     this.requests
                         .update(cx, |page, cx| page.apply_import(requests, cx));
@@ -260,9 +260,20 @@ impl ConsoleApp {
                     cx.notify();
                     return;
                 }
-                theme::apply_metrics(&this.services.config_snapshot(), _window, cx);
+                theme::apply_metrics(&this.services.config_snapshot(), window, cx);
                 if let SettingsEvent::SidebarMode(mode) = event {
                     this.sidebar_collapsed = *mode == SidebarMode::IconsOnly;
+                    let effective = shell::effective_collapsed(
+                        this.sidebar_collapsed,
+                        window.viewport_size().width,
+                    );
+                    this.rail.cancel(!effective);
+                } else if !theme::motion_enabled(cx) {
+                    let effective = shell::effective_collapsed(
+                        this.sidebar_collapsed,
+                        window.viewport_size().width,
+                    );
+                    this.rail.cancel(!effective);
                 }
                 cx.notify();
             },
@@ -405,8 +416,9 @@ impl ConsoleApp {
 
     fn toggle_sidebar_inner(&mut self, cx: &mut Context<Self>) {
         let mut config = self.services.config_snapshot();
-        self.rail_changed = Some(std::time::Instant::now());
         self.sidebar_collapsed = !self.sidebar_collapsed;
+        self.rail
+            .begin(!self.sidebar_collapsed, std::time::Instant::now());
         config.settings.sidebar = if self.sidebar_collapsed {
             SidebarMode::IconsOnly
         } else {
@@ -888,7 +900,22 @@ impl Render for ConsoleApp {
             (f32::from(window.viewport_size().width) - 620.).clamp(min_max_width, max_cap);
         let rail_width = self.rail_width.clamp(min_width, max_width);
         let opacity = theme::progress(self.page_changed, 150, window, cx);
-        let rail = theme::progress(self.rail_changed, 180, window, cx);
+        let expanded = !collapsed;
+        let eased = if self.rail.is_animating()
+            && !forced
+            && !self.resizing_rail
+            && theme::motion_enabled(cx)
+        {
+            Some(theme::progress(
+                self.rail.started(),
+                shell::RAIL_TRANSITION_MS,
+                window,
+                cx,
+            ))
+        } else {
+            None
+        };
+        let rail = self.rail.frame(expanded, eased);
         let config = self.services.config_snapshot();
         let surface = theme::shell_surface(&config, cx);
         let weak = cx.entity().downgrade();
@@ -1019,7 +1046,7 @@ impl Render for ConsoleApp {
                             .items_stretch()
                             .child(
                                 Sidebar::new(self.page, collapsed, surface)
-                                    .transition(rail)
+                                    .expansion(rail)
                                     .expanded_width(rail_width)
                                     .on_select(on_select)
                                     .account(self.account_entry(collapsed, cx)),
@@ -1040,6 +1067,7 @@ impl Render for ConsoleApp {
                                             gpui_kit::MouseButton::Left,
                                             cx.listener(|app, _, _, cx| {
                                                 app.resizing_rail = true;
+                                                app.rail.cancel(true);
                                                 cx.notify();
                                                 cx.stop_propagation();
                                             }),

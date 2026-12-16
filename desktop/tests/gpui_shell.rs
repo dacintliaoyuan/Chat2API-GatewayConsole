@@ -2,9 +2,9 @@
 
 #[path = "common/account_dialog.rs"]
 mod account_dialog;
+mod common;
 #[path = "common/import_live.rs"]
 mod import_live;
-mod common;
 
 use std::sync::{Arc, Mutex};
 
@@ -46,6 +46,40 @@ fn services(dir: &TempDir, credentials: LoadOutcome) -> Arc<Services> {
         Arc::new(Mutex::new(None)),
     ));
     // 不向任何运行中的网关探测。
+    services.set_port(0);
+    services
+}
+
+fn services_with_sidebar(dir: &TempDir, sidebar: um_desktop::config::SidebarMode) -> Arc<Services> {
+    services_with_settings(
+        dir,
+        Settings {
+            sidebar,
+            ..Settings::default()
+        },
+    )
+}
+
+fn services_with_settings(dir: &TempDir, settings: Settings) -> Arc<Services> {
+    let paths = InstancePaths::under(dir.path());
+    let status = GatewayStatus {
+        state: GatewayState::Stopped,
+        port: 7999,
+        base_url: paths.base_url(7999),
+        supervision_log: paths.supervision_log.clone(),
+    };
+    let services = Arc::new(Services::new(
+        paths,
+        Some(dir.path().join("desktop.json")),
+        DesktopConfig {
+            intro_dismissed: true,
+            settings,
+            ..DesktopConfig::default()
+        },
+        LoadOutcome::Missing,
+        Arc::new(Mutex::new(status)),
+        Arc::new(Mutex::new(None)),
+    ));
     services.set_port(0);
     services
 }
@@ -848,5 +882,280 @@ fn password_eye_is_inline_and_hides_on_blur_submit_and_resume(cx: &mut TestAppCo
             w.try_find("login-account-error").is_some(),
             "取消后不应复用输入"
         );
+    });
+}
+
+#[gpui_kit::test]
+fn sidebar_rapid_double_click_keeps_the_last_rendered_ratio(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("gpui-rail-double");
+    let services = services(&dir, LoadOutcome::Missing);
+    let (mut window, app, _) = open_window(cx, services, size(px(1060.), px(720.)));
+    window.update(|view, cx| {
+        view.render_frame(cx);
+        assert_eq!(view.find("console-sidebar").bounds().size.width, px(180.));
+        let toggle = view.find("sidebar-toggle").bounds().center();
+        dispatch_click(view, toggle, cx);
+        dispatch_click(view, toggle, cx);
+    });
+    window.update(|view, cx| {
+        view.render_frame(cx);
+        assert_eq!(
+            view.find("console-sidebar").bounds().size.width,
+            px(180.),
+            "同一帧内快速双击应回到最近渲染比例，不能从固定端点重启"
+        );
+        assert!(!app.read(cx).sidebar_collapsed());
+    });
+}
+
+fn dispatch_click(
+    view: &mut Window,
+    position: gpui_kit::Point<gpui_kit::Pixels>,
+    cx: &mut gpui_kit::App,
+) {
+    use gpui_kit::InputEvent as _;
+    view.dispatch_event(
+        gpui_kit::MouseDownEvent {
+            position,
+            modifiers: gpui_kit::Modifiers::default(),
+            button: gpui_kit::MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        }
+        .to_platform_input(),
+        cx,
+    );
+    view.dispatch_event(
+        gpui_kit::MouseUpEvent {
+            position,
+            modifiers: gpui_kit::Modifiers::default(),
+            button: gpui_kit::MouseButton::Left,
+            click_count: 1,
+        }
+        .to_platform_input(),
+        cx,
+    );
+}
+
+#[gpui_kit::test]
+fn sidebar_mid_animation_reversal_does_not_jump_back(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("gpui-rail-reverse");
+    let services = services_with_sidebar(&dir, um_desktop::config::SidebarMode::IconsOnly);
+    let (mut window, app, _) = open_window(cx, services, size(px(1060.), px(720.)));
+    window.update(|view, cx| {
+        view.render_frame(cx);
+        assert_eq!(view.find("console-sidebar").bounds().size.width, px(56.));
+        let toggle = view.find("sidebar-toggle").bounds().center();
+        dispatch_click(view, toggle, cx);
+        view.render_frame(cx);
+        let mid = view.find("console-sidebar").bounds().size.width;
+        assert!(
+            mid >= px(56.) && mid <= px(180.),
+            "展开首帧应位于两端之间，实际 {:?}",
+            mid
+        );
+        dispatch_click(view, toggle, cx);
+        view.render_frame(cx);
+        let reversed = view.find("console-sidebar").bounds().size.width;
+        assert!(
+            reversed <= mid + px(1.),
+            "动画中途反向不应跳回固定端点：{mid:?} -> {reversed:?}"
+        );
+    });
+    assert!(cx.read(|cx| app.read(cx).sidebar_collapsed()));
+}
+
+#[gpui_kit::test]
+fn sidebar_reduced_motion_reflects_effective_state_immediately(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("gpui-rail-reduced");
+    let services = services_with_sidebar(&dir, um_desktop::config::SidebarMode::IconsOnly);
+    let (mut window, app, _) = open_window(cx, services, size(px(1060.), px(720.)));
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("console-sidebar").bounds().size.width, px(56.));
+        window.click("sidebar-toggle", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("console-sidebar").bounds().size.width, px(180.));
+        assert!(!app.read(cx).sidebar_collapsed());
+        window.click("sidebar-toggle", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("console-sidebar").bounds().size.width, px(56.));
+        assert!(app.read(cx).sidebar_collapsed());
+    });
+}
+
+#[gpui_kit::test]
+fn sidebar_drag_cancels_the_transition_and_keeps_width(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("gpui-rail-drag");
+    let services = services_with_sidebar(&dir, um_desktop::config::SidebarMode::IconsOnly);
+    let (mut window, app, _) = open_window(cx, services, size(px(1060.), px(720.)));
+    window.update(|view, cx| {
+        use gpui_kit::InputEvent as _;
+        view.render_frame(cx);
+        assert_eq!(view.find("console-sidebar").bounds().size.width, px(56.));
+        let toggle = view.find("sidebar-toggle").bounds().center();
+        dispatch_click(view, toggle, cx);
+        view.render_frame(cx);
+        let resize = view.find("sidebar-resize").bounds().center();
+        let target_x = px(240.);
+        view.dispatch_event(
+            gpui_kit::MouseDownEvent {
+                position: resize,
+                modifiers: gpui_kit::Modifiers::default(),
+                button: gpui_kit::MouseButton::Left,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        for step in 1..=8 {
+            let fraction = step as f32 / 8.;
+            let position = gpui_kit::point(resize.x + (target_x - resize.x) * fraction, resize.y);
+            view.dispatch_event(
+                gpui_kit::MouseMoveEvent {
+                    position,
+                    pressed_button: Some(gpui_kit::MouseButton::Left),
+                    modifiers: gpui_kit::Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        }
+        view.dispatch_event(
+            gpui_kit::MouseUpEvent {
+                position: gpui_kit::point(target_x, resize.y),
+                modifiers: gpui_kit::Modifiers::default(),
+                button: gpui_kit::MouseButton::Left,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        view.render_frame(cx);
+        let dragged = view.find("console-sidebar").bounds().size.width;
+        assert!(
+            dragged >= px(239.) && dragged <= px(241.),
+            "拖动应取消过渡并立即显示新宽度，实际 {:?}",
+            dragged
+        );
+        view.render_frame(cx);
+        assert!(
+            view.find("console-sidebar").bounds().size.width >= px(239.),
+            "松手后不能续播旧动画"
+        );
+        assert!(!app.read(cx).sidebar_collapsed());
+    });
+}
+
+#[gpui_kit::test]
+fn sidebar_config_reduced_motion_reflects_effective_state_immediately(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("gpui-rail-config-reduced");
+    let services = services_with_settings(
+        &dir,
+        Settings {
+            sidebar: um_desktop::config::SidebarMode::IconsOnly,
+            reduced_motion: um_desktop::config::MotionPreference::Reduced,
+            ..Settings::default()
+        },
+    );
+    let (mut window, app, _) = open_window(cx, services, size(px(1060.), px(720.)));
+    window.update(|view, cx| {
+        view.render_frame(cx);
+        assert_eq!(view.find("console-sidebar").bounds().size.width, px(56.));
+        view.click("sidebar-toggle", cx);
+    });
+    window.update(|view, cx| {
+        view.render_frame(cx);
+        assert_eq!(view.find("console-sidebar").bounds().size.width, px(180.));
+        assert!(!app.read(cx).sidebar_collapsed());
+        view.click("sidebar-toggle", cx);
+    });
+    window.update(|view, cx| {
+        view.render_frame(cx);
+        assert_eq!(view.find("console-sidebar").bounds().size.width, px(56.));
+        assert!(app.read(cx).sidebar_collapsed());
+    });
+}
+
+#[gpui_kit::test]
+fn forced_collapse_and_restore_do_not_replay_the_old_transition(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("gpui-rail-forced");
+    let services = services_with_sidebar(&dir, um_desktop::config::SidebarMode::IconsOnly);
+    let (mut window, app, handle) = open_window(cx, services, size(px(1060.), px(720.)));
+    window.update(|view, cx| {
+        view.render_frame(cx);
+        assert_eq!(view.find("console-sidebar").bounds().size.width, px(56.));
+    });
+    let toggle = window.update(|view, _| view.find("sidebar-toggle").bounds().center());
+    window.simulate_click(toggle, gpui_kit::Modifiers::default());
+    window.update(|view, cx| {
+        view.render_frame(cx);
+        assert!(view.find("console-sidebar").bounds().size.width <= px(180.));
+        assert!(!app.read(cx).sidebar_collapsed());
+    });
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(540.), px(420.)));
+    window.update(|view, cx| {
+        view.render_frame(cx);
+        assert_eq!(
+            view.find("console-sidebar").bounds().size.width,
+            px(56.),
+            "窄窗强制折叠应立即生效"
+        );
+        assert!(!app.read(cx).sidebar_collapsed(), "窄窗不覆盖保存偏好");
+        assert!(view.try_find("sidebar-toggle").is_none());
+    });
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(1060.), px(720.)));
+    window.update(|view, cx| {
+        view.render_frame(cx);
+        assert_eq!(
+            view.find("console-sidebar").bounds().size.width,
+            px(180.),
+            "放大窗口应立即恢复有效状态，不续播旧动画"
+        );
+        view.render_frame(cx);
+        assert_eq!(view.find("console-sidebar").bounds().size.width, px(180.));
+        assert!(!app.read(cx).sidebar_collapsed());
+        assert!(view.find("sidebar-toggle").visible());
+    });
+}
+
+#[gpui_kit::test]
+fn explicit_sidebar_mode_change_cancels_the_transition(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("gpui-rail-mode");
+    let services = services_with_sidebar(&dir, um_desktop::config::SidebarMode::IconsOnly);
+    let (mut window, app, _) = open_window(cx, services, size(px(1060.), px(720.)));
+    window.update(|view, cx| {
+        view.render_frame(cx);
+        assert_eq!(view.find("console-sidebar").bounds().size.width, px(56.));
+        view.click("nav-settings", cx);
+        view.click("settings-nav-appearance", cx);
+        view.render_frame(cx);
+    });
+    let toggle = window.update(|view, _| view.find("sidebar-toggle").bounds().center());
+    window.simulate_click(toggle, gpui_kit::Modifiers::default());
+    window.update(|view, cx| {
+        view.click("settings-sidebar-icons-button", cx);
+    });
+    window.update(|view, cx| {
+        view.render_frame(cx);
+        assert_eq!(
+            view.find("console-sidebar").bounds().size.width,
+            px(56.),
+            "显式改模式应取消过渡并立即反映有效状态"
+        );
+        assert!(app.read(cx).sidebar_collapsed());
     });
 }
