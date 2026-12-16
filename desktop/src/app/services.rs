@@ -208,6 +208,8 @@ impl Services {
             .clone()
     }
 
+    /// Publish a supervisor transition before releasing the supervisor lock.
+    /// Ordinary page refreshes must only bump the refresh epoch.
     pub fn publish_gateway_status(&self, status: GatewayStatus) -> u64 {
         let port = status.port;
         let mut gateway = self
@@ -216,9 +218,12 @@ impl Services {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *gateway = status;
         self.port.store(port, Ordering::SeqCst);
-        self.gateway_instance_generation
+        let generation = self
+            .gateway_instance_generation
             .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1)
+            .wrapping_add(1);
+        self.bump_refresh();
+        generation
     }
 
     pub fn gateway_instance_generation(&self) -> u64 {
@@ -269,7 +274,7 @@ impl Services {
         self.gateway_instance_identity().as_ref() == Some(target.identity())
     }
 
-    fn gateway_snapshot(&self) -> (GatewayStatus, u64, u64) {
+    pub(super) fn gateway_snapshot(&self) -> (GatewayStatus, u64, u64) {
         let gateway = self
             .gateway
             .lock()
@@ -387,15 +392,12 @@ impl Services {
     }
 
     pub fn set_port(&self, port: u16) {
-        self.port.store(port, Ordering::SeqCst);
-        if port == 0 {
-            return;
-        }
         let mut status = self
             .gateway
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !matches!(status.state, gateway::GatewayState::Running { .. }) {
+        self.port.store(port, Ordering::SeqCst);
+        if port != 0 && !matches!(status.state, gateway::GatewayState::Running { .. }) {
             status.port = port;
             status.base_url = self.paths.base_url(port);
         }

@@ -1150,9 +1150,87 @@ fn the_model_api_address_has_a_visible_copy_button(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn manual_takeover_drops_the_previous_instance_before_ui_writeback(cx: &mut TestAppContext) {
+    check_account_action_after_restart(cx, true);
+}
+
+#[gpui_kit::test]
+fn on_demand_login_drops_the_previous_instance_before_ui_writeback(cx: &mut TestAppContext) {
+    check_account_action_after_restart(cx, false);
+}
+
+fn check_account_action_after_restart(cx: &mut TestAppContext, manual: bool) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-delayed-login");
+    write_credentials(&dir, ACCOUNT, PASSWORD);
+    write_control_token(&dir);
+    let services = services(
+        &dir,
+        None,
+        DesktopConfig::default(),
+        LoadOutcome::Loaded(Credentials {
+            account: ACCOUNT.to_string(),
+            password: PASSWORD.to_string(),
+        }),
+    );
+    services.publish_gateway_status(running_status(&services, 7999));
+    let initial = if manual {
+        auth_status("umpass_prefill_missing", None)
+    } else {
+        plain_status()
+    };
+    let auth = Arc::new(FakeAuth::new(Ok(initial), Ok(valid_report())));
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            auth.clone(),
+            Arc::new(EchoAccess),
+            Arc::new(FakePortSwitch::new(PortSwitch::Unchanged { port: 7999 })),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    click(&mut window, "settings-nav-login");
+    render(&mut window);
+    let (button, calls) = if manual {
+        ("settings-account-manual", &auth.visible_calls)
+    } else {
+        ("settings-account-on-demand", &auth.verify_calls)
+    };
+    assert!(visible(&mut window, button));
+    click(&mut window, button);
+    for _ in 0..96 {
+        if calls.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        assert!(window.cx.executor().tick());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Same port and URL, but the next supervisor publication is a different instance.
+    services.publish_gateway_status(running_status(&services, 7999));
+    auth.set_status(Err("新实例认证暂不可用".to_string()));
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert!(label(&mut window, "settings-account-message")
+        .unwrap_or_default()
+        .contains("实例已变化"));
+    assert!(matches!(
+        window.cx.update(|cx| page.read(cx).auth().cloned()),
+        Some(AuthRead::Unavailable(reason)) if reason.contains("新实例认证暂不可用")
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[gpui_kit::test]
 fn a_running_gateway_with_unknown_access_never_copies_a_guessed_address(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("settings-unavailable");
+    write_control_token(&dir);
     let svc = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
     svc.gateway.lock().unwrap().state = GatewayState::Running {
         ownership: um_desktop::gateway::Ownership::Managed,
@@ -1164,6 +1242,9 @@ fn a_running_gateway_with_unknown_access_never_copies_a_guessed_address(cx: &mut
     assert!(label(&mut w, "settings-access-status")
         .unwrap()
         .contains("读取接入信息失败"));
+    assert!(label(&mut w, "settings-access-status")
+        .unwrap()
+        .contains("离线"));
     assert_eq!(
         label(&mut w, "settings-gateway-address").as_deref(),
         Some("地址不可用")
@@ -1345,7 +1426,35 @@ fn a_missing_control_token_is_distinct_and_retryable(cx: &mut TestAppContext) {
     assert!(window
         .cx
         .update(|cx| page.read(cx).access().cloned())
-        .is_some_and(|view| view.status.contains("控制令牌尚未就绪")));
+        .is_some_and(|view| {
+            view.status.contains("控制令牌尚未就绪")
+                && view.interface_type.contains("控制令牌尚未就绪")
+                && !view.status.contains("读取接入信息失败")
+                && !view.address_available
+                && !view.connected
+        }));
+
+    let token = InstancePaths::under(dir.path()).control_token;
+    std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+    std::fs::write(token, "broken-test-value").unwrap();
+    window
+        .cx
+        .update(|cx| page.update(cx, |page, cx| page.refresh_now(cx)));
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(auth.read_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(access.read_calls.load(Ordering::SeqCst), 0);
+    assert!(window
+        .cx
+        .update(|cx| page.read(cx).access().cloned())
+        .is_some_and(|view| {
+            view.interface_type.contains("控制令牌不可用")
+                && view.status.contains("控制令牌格式无效")
+                && !view.status.contains("读取接入信息失败")
+                && !view.status.contains("broken-test-value")
+                && !view.address_available
+                && !view.connected
+        }));
 
     write_control_token(&dir);
     window
@@ -1876,6 +1985,15 @@ fn unchanged_and_rejected_never_fake_a_running_instance(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 fn clear_account_same_port_restart_publishes_status_and_refreshes(cx: &mut TestAppContext) {
+    check_account_clear(cx, false);
+}
+
+#[gpui_kit::test]
+fn clear_account_callback_cannot_revive_a_gateway_stopped_after_restart(cx: &mut TestAppContext) {
+    check_account_clear(cx, true);
+}
+
+fn check_account_clear(cx: &mut TestAppContext, stop_before_callback: bool) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(true));
     let dir = TempDir::new("settings-clear-restart");
@@ -1918,7 +2036,30 @@ fn clear_account_same_port_restart_publishes_status_and_refreshes(cx: &mut TestA
     assert!(account::credentials_path(dir.path()).exists());
 
     let before_epoch = services.refresh_epoch();
+    let before_spawns = state.spawns.lock().unwrap().len();
     click(&mut window, "settings-account-clear-confirm-button");
+    if stop_before_callback {
+        for _ in 0..96 {
+            if state.spawns.lock().unwrap().len() > before_spawns {
+                break;
+            }
+            assert!(window.cx.executor().tick());
+        }
+        assert_eq!(state.spawns.lock().unwrap().len(), before_spawns + 1);
+        assert!(services.supervisor.try_lock().is_ok());
+        let stopped = GatewayStatus {
+            state: GatewayState::Stopped,
+            ..running_status(&services, port)
+        };
+        let generation = services.publish_gateway_status(stopped.clone());
+        window.cx.run_until_parked();
+        render(&mut window);
+        assert_eq!(services.gateway_status(), stopped);
+        assert_eq!(services.gateway_instance_generation(), generation);
+        assert!(!services.gateway_running());
+        assert!(!account::credentials_path(dir.path()).exists());
+        return;
+    }
     window.cx.run_until_parked();
     render(&mut window);
 
@@ -2104,6 +2245,15 @@ fn an_invalid_port_is_explained_before_the_switch(cx: &mut TestAppContext) {
 fn switching_a_port_updates_the_address_and_keeps_a_conflict_on_the_old_port(
     cx: &mut TestAppContext,
 ) {
+    check_port_switch(cx, false);
+}
+
+#[gpui_kit::test]
+fn port_switch_callback_cannot_overwrite_a_newer_port(cx: &mut TestAppContext) {
+    check_port_switch(cx, true);
+}
+
+fn check_port_switch(cx: &mut TestAppContext, switch_again_before_callback: bool) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(true));
     let dir = TempDir::new("settings-port-switch");
@@ -2148,6 +2298,31 @@ fn switching_a_port_updates_the_address_and_keeps_a_conflict_on_the_old_port(
     window.update(|window, cx| window.input(&free.to_string(), cx));
     let before_epoch = services.refresh_epoch();
     click(&mut window, "settings-port-switch");
+    if switch_again_before_callback {
+        for _ in 0..96 {
+            if switch.calls() > 0 {
+                break;
+            }
+            assert!(window.cx.executor().tick());
+        }
+        assert_eq!(switch.calls(), 1);
+        assert_eq!(services.gateway_status().port, free);
+        let newer = if free == 41921 { 41922 } else { 41921 };
+        let generation = services.publish_gateway_status(running_status(&services, newer));
+        window.cx.run_until_parked();
+        render(&mut window);
+        assert_eq!(services.gateway_instance_generation(), generation);
+        assert_eq!(services.gateway_status().port, newer);
+        assert_eq!(services.port.load(Ordering::SeqCst), newer);
+        assert_eq!(
+            window
+                .cx
+                .update(|cx| page.read(cx).port_input().to_string()),
+            newer.to_string()
+        );
+        assert!(!port_status(&mut window, &page).contains("已从 7999 切换到"));
+        return;
+    }
     window.cx.run_until_parked();
     render(&mut window);
 
