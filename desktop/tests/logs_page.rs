@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::base::Root;
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     px, size, AnyWindowHandle, AppContext, Entity, TestAppContext, VisualTestContext, Window,
 };
@@ -199,6 +199,31 @@ fn sources(history: Arc<FakeHistory>, rounds: Arc<FakeRounds>) -> LogSources {
         history,
         login_rounds: rounds,
     }
+}
+
+fn assert_accessible_ui_does_not_contain(window: &mut VisualTestContext, markers: &[&str]) {
+    window.update(|window, _| {
+        let elements = window.elements();
+        let accessible: Vec<_> = elements
+            .iter()
+            .flat_map(|element| {
+                [
+                    element.label(),
+                    element.description(),
+                    element.value(),
+                    element.placeholder(),
+                ]
+            })
+            .flatten()
+            .map(str::to_string)
+            .collect();
+        for marker in markers {
+            assert!(
+                accessible.iter().all(|text| !text.contains(marker)),
+                "无障碍文本泄漏 {marker}: {accessible:?}"
+            );
+        }
+    });
 }
 
 #[gpui_kit::test]
@@ -1025,5 +1050,215 @@ fn paused_filtered_tail_only_counts_new_matching_lines(cx: &mut TestAppContext) 
             Some("匹配 2 / 3 条 · 已暂停跟随")
         );
         assert_eq!(page.read(cx).new_count(), 1);
+    });
+}
+
+#[gpui_kit::test]
+fn live_source_picker_sanitizes_display_and_preserves_raw_source_filters(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-live-source-sanitized");
+    let svc = services(&dir);
+    let log = svc.paths.service_log.clone();
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let first = r#"{"source":"api_key\u003dfixture-live-one","text":"first"}"#.to_string() + "\n";
+    let second = r#"{"source":"api_key\u003dfixture-live-two","text":"second"}"#.to_string() + "\n";
+    let third = r#"{"source":"chat2api","text":"third"}"#.to_string() + "\n";
+    fs::write(&log, format!("{first}{second}{third}")).unwrap();
+    let (mut window, page) = open_logs_window(
+        cx,
+        svc,
+        sources(
+            Arc::new(FakeHistory::new(Vec::new())),
+            Arc::new(FakeRounds::new(Vec::new())),
+        ),
+    );
+    page.update(cx, |page, cx| page.refresh_now(cx));
+    let second_offset = first.len();
+    let third_offset = first.len() + second.len();
+
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("logs-filter", cx);
+        window.render_frame(cx);
+        window.click("logs-live-source-menu", cx);
+        window.render_frame(cx);
+        let first_option = window.find("logs-live-source-0");
+        let second_option = window.find("logs-live-source-1");
+        let normal_option = window.find("logs-live-source-2");
+        assert_eq!(first_option.label(), Some("api_key=[redacted]"));
+        assert_eq!(first_option.description(), Some("api_key=[redacted]"));
+        assert_eq!(second_option.label(), Some("api_key=[redacted]"));
+        assert_eq!(second_option.description(), Some("api_key=[redacted]"));
+        assert_eq!(normal_option.label(), Some("chat2api"));
+        assert_eq!(normal_option.description(), Some("chat2api"));
+        window.click("logs-live-source-1", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("logs-live-source-menu").label(),
+            Some("来源，api_key=[redacted]")
+        );
+    });
+
+    assert_eq!(
+        with_page(cx, &page, |page| page.live_status()),
+        "匹配 1 / 3 条 · 跟随中"
+    );
+    assert!(window.update(|window, _| window.try_find("logs-live-row-0").is_none()));
+    assert!(window.update(|window, _| {
+        window
+            .try_find(format!("logs-live-row-{second_offset}"))
+            .is_some()
+    }));
+    assert!(window.update(|window, _| {
+        window
+            .try_find(format!("logs-live-row-{third_offset}"))
+            .is_none()
+    }));
+
+    window.update(|window, cx| {
+        window.click("logs-filter", cx);
+        window.render_frame(cx);
+        let chip = window.find("logs-live-remove-source");
+        assert_eq!(chip.label(), Some("移除筛选 api_key=[redacted]"));
+        assert_eq!(chip.description(), Some("移除筛选 api_key=[redacted]"));
+    });
+    assert_accessible_ui_does_not_contain(
+        &mut window,
+        &["api_key=fixture-live-one", "api_key=fixture-live-two"],
+    );
+}
+
+#[gpui_kit::test]
+fn history_source_picker_sanitizes_display_and_preserves_raw_source_queries(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-history-source-sanitized");
+    let svc = services(&dir);
+    let payload = || {
+        json!({
+            "status": "ok",
+            "lines": [history_line("1", "info", "first")],
+            "sources": [
+                "chat2api",
+                "api_key=fixture-history-one",
+                "api_key=fixture-history-two",
+            ],
+            "earlier": null,
+        })
+    };
+    let history = Arc::new(FakeHistory::new(vec![
+        Ok(payload()),
+        Ok(payload()),
+        Ok(payload()),
+    ]));
+    let (mut window, page) = open_logs_window(
+        cx,
+        svc,
+        sources(history.clone(), Arc::new(FakeRounds::new(Vec::new()))),
+    );
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("logs-tab-history", cx);
+    });
+    window.cx.run_until_parked();
+    assert_eq!(
+        with_page(cx, &page, |page| {
+            page.history_view().expect("history").sources.clone()
+        }),
+        vec![
+            "chat2api",
+            "api_key=fixture-history-one",
+            "api_key=fixture-history-two",
+        ]
+    );
+    page.update(cx, |page, cx| {
+        page.set_history_keyword("fixture-history-keyword".into(), cx)
+    });
+
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("logs-filter", cx);
+        window.render_frame(cx);
+        window.click("logs-history-source-menu", cx);
+        window.render_frame(cx);
+        let first_option = window.find("logs-history-source-0");
+        let second_option = window.find("logs-history-source-1");
+        let normal_option = window.find("logs-history-source-2");
+        assert_eq!(first_option.label(), Some("api_key=[redacted]"));
+        assert_eq!(first_option.description(), Some("api_key=[redacted]"));
+        assert_eq!(second_option.label(), Some("api_key=[redacted]"));
+        assert_eq!(second_option.description(), Some("api_key=[redacted]"));
+        assert_eq!(normal_option.label(), Some("chat2api"));
+        assert_eq!(normal_option.description(), Some("chat2api"));
+        window.click("logs-history-source-1", cx);
+    });
+    window.cx.run_until_parked();
+    let calls = history.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].source, "api_key=fixture-history-two");
+    assert_eq!(calls[1].keyword, "fixture-history-keyword");
+
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("logs-history-source-menu").label(),
+            Some("来源，api_key=[redacted]")
+        );
+        window.click("logs-history-source-menu", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("logs-history-source-0").label(),
+            Some("api_key=[redacted]")
+        );
+        assert_eq!(
+            window.find("logs-history-source-1").label(),
+            Some("api_key=[redacted]")
+        );
+        window.click("logs-history-source-menu", cx);
+        window.render_frame(cx);
+        window.click("logs-filter", cx);
+        window.render_frame(cx);
+        let chip = window.find("logs-history-remove-source");
+        assert_eq!(chip.label(), Some("移除筛选 api_key=[redacted]"));
+        assert_eq!(chip.description(), Some("移除筛选 api_key=[redacted]"));
+    });
+    assert_accessible_ui_does_not_contain(
+        &mut window,
+        &["api_key=fixture-history-one", "api_key=fixture-history-two"],
+    );
+    assert_eq!(
+        with_page(cx, &page, |page| {
+            page.history_view().expect("history").sources.clone()
+        }),
+        vec![
+            "chat2api",
+            "api_key=fixture-history-one",
+            "api_key=fixture-history-two",
+        ]
+    );
+
+    window.update(|window, cx| {
+        window.click("logs-filter", cx);
+        window.render_frame(cx);
+        window.click("logs-history-source-menu", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("logs-history-source-2").label(),
+            Some("chat2api")
+        );
+        window.click("logs-history-source-2", cx);
+    });
+    window.cx.run_until_parked();
+    let calls = history.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].source, "chat2api");
+    assert_eq!(calls[2].keyword, "fixture-history-keyword");
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("logs-history-source-menu").label(),
+            Some("来源，chat2api")
+        );
     });
 }
