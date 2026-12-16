@@ -826,6 +826,230 @@ fn empty_missing_partial_and_unreadable_each_keep_their_own_reason() {
 }
 
 #[test]
+fn mixed_rfc3339_offsets_keep_beijing_filter_order_display_and_export() {
+    let tmp = common::TempDir::new("usage-time-compatibility");
+    let ledger = tmp.path().join("usage.jsonl");
+    write_rows(
+        &ledger,
+        &[
+            ledger_row(
+                "2026-11-17T00:00:00+08:00",
+                "ok",
+                "positive_offset",
+                false,
+                "chat",
+                20,
+                2,
+                "10000000000000000000000000000001",
+            ),
+            ledger_row(
+                "2026-11-16T16:00:00Z",
+                "ok",
+                "zulu_same_instant",
+                false,
+                "chat",
+                21,
+                2,
+                "10000000000000000000000000000002",
+            ),
+            ledger_row(
+                "2026-11-16T21:30:00+05:30",
+                "ok",
+                "half_hour_same_instant",
+                false,
+                "chat",
+                22,
+                2,
+                "10000000000000000000000000000003",
+            ),
+            ledger_row(
+                "2026-11-16T12:00:00-04:00",
+                "ok",
+                "negative_same_instant",
+                false,
+                "chat",
+                23,
+                2,
+                "10000000000000000000000000000004",
+            ),
+            ledger_row(
+                "2026-11-16T15:59:59.999Z",
+                "ok",
+                "before_beijing_midnight",
+                false,
+                "chat",
+                24,
+                2,
+                "10000000000000000000000000000005",
+            ),
+            ledger_row(
+                "2026-11-17T16:00:00Z",
+                "ok",
+                "after_beijing_midnight",
+                false,
+                "chat",
+                25,
+                2,
+                "10000000000000000000000000000006",
+            ),
+            ledger_row(
+                "2026-11-01T01:30:00-04:00",
+                "ok",
+                "dst_fallback_first",
+                false,
+                "chat",
+                26,
+                2,
+                "10000000000000000000000000000007",
+            ),
+            ledger_row(
+                "2026-11-01T01:30:00-05:00",
+                "ok",
+                "dst_fallback_second",
+                false,
+                "chat",
+                27,
+                2,
+                "10000000000000000000000000000008",
+            ),
+        ],
+    );
+    let now = time("2026-11-18T12:00:00+08:00");
+
+    let yesterday = read_requests(&ledger, Range::Yesterday, None, 0, "", None, now);
+    assert_eq!(yesterday.coverage, Coverage::Complete);
+    assert_eq!(yesterday.rows.len(), 4);
+    assert_eq!(
+        yesterday
+            .rows
+            .iter()
+            .map(|row| row.model.as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from([
+            "half_hour_same_instant",
+            "negative_same_instant",
+            "positive_offset",
+            "zulu_same_instant",
+        ])
+    );
+    assert!(yesterday.rows.iter().all(|row| row.at == "11-17 00:00:00"));
+    assert!(yesterday
+        .rows
+        .iter()
+        .all(|row| row.at_ms == Some(1_794_844_800_000)));
+    let today = read_requests(&ledger, Range::Today, None, 0, "", None, now);
+    assert_eq!(today.rows.len(), 1);
+    assert_eq!(today.rows[0].model, "after_beijing_midnight");
+    assert_eq!(today.rows[0].at, "11-18 00:00:00");
+
+    let all = read_requests(&ledger, Range::All, None, 0, "", None, now);
+    assert_eq!(all.coverage, Coverage::Complete);
+    assert_eq!(
+        all.rows.len(),
+        8,
+        "{:?}",
+        all.rows
+            .iter()
+            .map(|row| row.model.as_str())
+            .collect::<Vec<_>>()
+    );
+    let mut ordered_instants = all
+        .rows
+        .iter()
+        .filter_map(|row| row.at_ms)
+        .collect::<Vec<_>>();
+    ordered_instants.dedup();
+    assert_eq!(
+        ordered_instants,
+        vec![
+            1_794_931_200_000,
+            1_794_844_800_000,
+            1_794_844_799_999,
+            1_793_514_600_000,
+            1_793_511_000_000,
+        ],
+        "the page sorts distinct instants newest first; equal-time ties stay unconstrained"
+    );
+
+    let rows_by_model = all
+        .rows
+        .iter()
+        .map(|row| (row.model.as_str(), row))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(rows_by_model.len(), 8);
+    for model in [
+        "positive_offset",
+        "zulu_same_instant",
+        "half_hour_same_instant",
+        "negative_same_instant",
+    ] {
+        assert_eq!(rows_by_model[model].at, "11-17 00:00:00");
+        assert_eq!(
+            rows_by_model[model].at_ms,
+            Some(1_794_844_800_000),
+            "{model}"
+        );
+    }
+    assert_eq!(
+        rows_by_model["before_beijing_midnight"].at,
+        "11-16 23:59:59"
+    );
+    assert_eq!(
+        rows_by_model["before_beijing_midnight"].at_ms,
+        Some(1_794_844_799_999)
+    );
+    assert_eq!(rows_by_model["after_beijing_midnight"].at, "11-18 00:00:00");
+    assert_eq!(
+        rows_by_model["after_beijing_midnight"].at_ms,
+        Some(1_794_931_200_000)
+    );
+    assert_eq!(rows_by_model["dst_fallback_first"].at, "11-01 13:30:00");
+    assert_eq!(
+        rows_by_model["dst_fallback_first"].at_ms,
+        Some(1_793_511_000_000)
+    );
+    assert_eq!(rows_by_model["dst_fallback_second"].at, "11-01 14:30:00");
+    assert_eq!(
+        rows_by_model["dst_fallback_second"].at_ms,
+        Some(1_793_514_600_000)
+    );
+
+    let filtered = read_requests(
+        &ledger,
+        Range::All,
+        Some("dst_fallback_second"),
+        0,
+        "",
+        None,
+        now,
+    );
+    assert_eq!(filtered.rows.len(), 1);
+    assert_eq!(filtered.rows[0].at, "11-01 14:30:00");
+    assert_eq!(filtered.rows[0].at_ms, Some(1_793_514_600_000));
+
+    let out = tmp.path().join("requests.csv");
+    let message = export_requests_csv(&all.rows, &out).expect("export requests");
+    assert!(message.contains("已导出当前筛选 8 条请求"), "{message}");
+    let csv = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(csv.lines().count(), 9);
+    for line in [
+        "11-17 00:00:00,positive_offset,成功,—,10000000000000000000000000000001",
+        "11-17 00:00:00,zulu_same_instant,成功,—,10000000000000000000000000000002",
+        "11-17 00:00:00,half_hour_same_instant,成功,—,10000000000000000000000000000003",
+        "11-17 00:00:00,negative_same_instant,成功,—,10000000000000000000000000000004",
+        "11-16 23:59:59,before_beijing_midnight,成功,—,10000000000000000000000000000005",
+        "11-18 00:00:00,after_beijing_midnight,成功,—,10000000000000000000000000000006",
+        "11-01 13:30:00,dst_fallback_first,成功,—,10000000000000000000000000000007",
+        "11-01 14:30:00,dst_fallback_second,成功,—,10000000000000000000000000000008",
+    ] {
+        assert!(
+            csv.lines().any(|actual| actual == line),
+            "missing CSV line {line:?}\n{csv}"
+        );
+    }
+}
+
+#[test]
 fn diagnostics_filter_by_time_result_and_keyword() {
     let tmp = common::TempDir::new("usage-filters");
     let ledger = tmp.path().join("usage.jsonl");
