@@ -93,8 +93,10 @@ fn escape_control_chars(text: &str) -> String {
 const SECRET_KEYS: &[&str] = &[
     "authorization",
     "x-admin-control",
+    "x_admin_control",
     "control_token",
     "x-api-key",
+    "x_api_key",
     "access_token",
     "refresh_token",
     "client_secret",
@@ -200,7 +202,10 @@ fn redact_json_string_token(token: &str, depth: usize) -> Option<String> {
 }
 
 fn is_management_secret_key(key: &str) -> bool {
-    matches!(key, "x-admin-control" | "control_token" | "x-api-key")
+    matches!(
+        key,
+        "x-admin-control" | "x_admin_control" | "control_token" | "x-api-key" | "x_api_key"
+    )
 }
 
 fn serialized_string_may_contain_secret(text: &str) -> bool {
@@ -308,7 +313,12 @@ fn redact_inline_secrets_mode(text: &str, in_json_string: bool) -> String {
     while cursor < bytes.len() {
         if let Some(secret) = secret_key_match(bytes, cursor, in_json_string) {
             out.push_str(&text[cursor..secret.value_start]);
-            out.push_str("[redacted]");
+            let value = &text[secret.value_start..secret.value_end];
+            if matches!(value, "[redacted]" | "\"[redacted]\"" | "'[redacted]'") {
+                out.push_str(value);
+            } else {
+                out.push_str("[redacted]");
+            }
             cursor = secret.value_end;
             continue;
         }
@@ -360,30 +370,35 @@ fn secret_key_match(bytes: &[u8], cursor: usize, in_json_string: bool) -> Option
     for key in SECRET_KEYS {
         let key_bytes = key.as_bytes();
         if !starts_with_ignore_case(bytes, cursor, key_bytes)
-            || !is_word_boundary(bytes, cursor, key_bytes.len())
+            || !is_secret_key_boundary(bytes, cursor, key_bytes.len())
         {
             continue;
         }
-        let mut separator = skip_spaces(bytes, cursor + key_bytes.len());
+        let key_end = cursor + key_bytes.len();
+        let quoted_key = cursor > 0
+            && matches!(bytes[cursor - 1], b'"' | b'\'')
+            && bytes.get(key_end) == Some(&bytes[cursor - 1]);
+        let mut separator = skip_spaces(bytes, key_end);
         if separator < bytes.len() && (bytes[separator] == b'"' || bytes[separator] == b'\'') {
             separator = skip_spaces(bytes, separator + 1);
         }
         if separator >= bytes.len() || (bytes[separator] != b':' && bytes[separator] != b'=') {
             continue;
         }
+        let json_key = quoted_key && bytes[separator] == b':';
         let value_start = skip_spaces(bytes, separator + 1);
         let value_end = if value_start >= bytes.len() {
             value_start
         } else if bytes[value_start] == b'"' || bytes[value_start] == b'\'' {
             if is_management_secret_key(key) {
-                management_quoted_value_end(bytes, value_start, false)
+                management_quoted_value_end(bytes, value_start, in_json_string || json_key)
             } else {
                 quoted_value_end(bytes, value_start)
             }
+        } else if is_management_secret_key(key) {
+            management_value_end(bytes, value_start, in_json_string || json_key)
         } else if in_json_string {
             bytes.len()
-        } else if is_management_secret_key(key) {
-            management_value_end(bytes, value_start, false)
         } else if bytes
             .get(value_start)
             .is_some_and(|byte| matches!(byte, b'{' | b'['))
@@ -444,11 +459,14 @@ fn management_value_end(bytes: &[u8], start: usize, in_json: bool) -> usize {
         }
         if in_json
             && matches!(byte, b'}' | b']')
-            && is_management_value_terminator(bytes.get(cursor + 1).copied(), true)
+            && is_management_value_terminator(bytes.get(cursor + 1).copied())
         {
             break;
         }
-        if !matches!(byte, b' ' | b'\t' | b',' | b';' | b'&' | b'|') {
+        if !matches!(
+            byte,
+            b' ' | b'\t' | b',' | b';' | b'&' | b'|' | b')' | b'}' | b']'
+        ) {
             cursor += 1;
             continue;
         }
@@ -460,13 +478,7 @@ fn management_value_end(bytes: &[u8], start: usize, in_json: bool) -> usize {
                     && bytes.get(separator + 1) != Some(&b'=')
                 {
                     let value_start = skip_spaces(bytes, separator + 1);
-                    if is_safe_management_field_value(
-                        bytes,
-                        name_start,
-                        name_end,
-                        value_start,
-                        in_json,
-                    ) {
+                    if is_safe_management_field_value(bytes, name_start, name_end, value_start) {
                         break;
                     }
                 }
@@ -488,7 +500,7 @@ fn management_value_end(bytes: &[u8], start: usize, in_json: bool) -> usize {
             && bytes.get(separator + 1) != Some(&b'=')
         {
             let value_start = skip_spaces(bytes, separator + 1);
-            if is_safe_management_field_value(bytes, name_start, name_end, value_start, in_json) {
+            if is_safe_management_field_value(bytes, name_start, name_end, value_start) {
                 break;
             }
         }
@@ -503,10 +515,31 @@ fn management_quoted_value_end(bytes: &[u8], start: usize, in_json: bool) -> usi
     } else {
         quoted_value_end(bytes, start)
     };
-    if end < bytes.len() && !is_management_value_terminator(bytes.get(end).copied(), in_json) {
-        management_value_end(bytes, end, in_json)
-    } else {
-        end
+    if end >= bytes.len() {
+        return end;
+    }
+    if in_json && is_valid_json_value_terminator(bytes, end) {
+        return end;
+    }
+    management_value_end(bytes, end, in_json)
+}
+
+fn is_valid_json_value_terminator(bytes: &[u8], end: usize) -> bool {
+    let next = skip_json_whitespace(bytes, end);
+    match bytes.get(next).copied() {
+        None => true,
+        Some(b'}' | b']') => true,
+        Some(b',') => {
+            let after_comma = skip_json_whitespace(bytes, next + 1);
+            match bytes.get(after_comma).copied() {
+                None | Some(b'}' | b']') => true,
+                Some(b'"') => json_string_end(bytes, after_comma).is_some_and(|key_end| {
+                    bytes.get(skip_json_whitespace(bytes, key_end)) == Some(&b':')
+                }),
+                _ => false,
+            }
+        }
+        _ => false,
     }
 }
 
@@ -515,7 +548,6 @@ fn is_safe_management_field_value(
     name_start: usize,
     name_end: usize,
     value_start: usize,
-    in_json: bool,
 ) -> bool {
     let Ok(token) = std::str::from_utf8(&bytes[name_start..name_end]) else {
         return false;
@@ -525,9 +557,9 @@ fn is_safe_management_field_value(
         .and_then(|token| token.strip_suffix('"'))
         .unwrap_or(token);
     if is_safe_numeric_management_field(name) {
-        return safe_management_numeric_value(bytes, value_start, in_json);
+        return safe_management_numeric_value(bytes, value_start);
     }
-    is_safe_token_management_field(name) && safe_management_token_value(bytes, value_start, in_json)
+    is_safe_token_management_field(name) && safe_management_token_value(bytes, value_start)
 }
 
 fn is_safe_numeric_management_field(name: &str) -> bool {
@@ -573,7 +605,7 @@ fn is_safe_token_management_field(name: &str) -> bool {
     .any(|field| name.eq_ignore_ascii_case(field))
 }
 
-fn safe_management_numeric_value(bytes: &[u8], start: usize, in_json: bool) -> bool {
+fn safe_management_numeric_value(bytes: &[u8], start: usize) -> bool {
     let mut cursor = start;
     let mut saw_digit = false;
     let mut saw_dot = false;
@@ -588,10 +620,10 @@ fn safe_management_numeric_value(bytes: &[u8], start: usize, in_json: bool) -> b
             break;
         }
     }
-    saw_digit && is_management_value_terminator(bytes.get(cursor).copied(), in_json)
+    saw_digit && is_management_value_terminator(bytes.get(cursor).copied())
 }
 
-fn safe_management_token_value(bytes: &[u8], start: usize, in_json: bool) -> bool {
+fn safe_management_token_value(bytes: &[u8], start: usize) -> bool {
     let (content_start, content_end, after) = match bytes.get(start).copied() {
         Some(quote @ (b'"' | b'\'')) => {
             let end = quoted_value_end(bytes, start);
@@ -620,7 +652,7 @@ fn safe_management_token_value(bytes: &[u8], start: usize, in_json: bool) -> boo
     {
         return false;
     }
-    is_management_value_terminator(bytes.get(after).copied(), in_json)
+    is_management_value_terminator(bytes.get(after).copied())
 }
 
 fn is_safe_management_token_byte(byte: u8) -> bool {
@@ -629,13 +661,11 @@ fn is_safe_management_token_byte(byte: u8) -> bool {
         || matches!(byte, b'_' | b'-' | b'.' | b'/' | b':')
 }
 
-fn is_management_value_terminator(byte: Option<u8>, in_json: bool) -> bool {
+fn is_management_value_terminator(byte: Option<u8>) -> bool {
     match byte {
         None => true,
         Some(byte) => {
-            byte.is_ascii_whitespace()
-                || matches!(byte, b',' | b';' | b'&' | b'|')
-                || (in_json && matches!(byte, b'}' | b']'))
+            byte.is_ascii_whitespace() || matches!(byte, b',' | b';' | b'&' | b'|' | b'}' | b']')
         }
     }
 }
@@ -733,10 +763,16 @@ fn is_word_boundary(bytes: &[u8], cursor: usize, length: usize) -> bool {
     before && after
 }
 
+fn is_secret_key_boundary(bytes: &[u8], cursor: usize, length: usize) -> bool {
+    let before = cursor == 0 || !bytes[cursor - 1].is_ascii_alphanumeric();
+    let after = cursor + length >= bytes.len() || !is_word_byte(bytes[cursor + length]);
+    before && after
+}
+
 /// A prefix such as `sk-` ends in punctuation, so only the character before it
 /// must be a boundary; the character after it belongs to the value.
 fn is_prefix_boundary(bytes: &[u8], cursor: usize) -> bool {
-    cursor == 0 || !is_word_byte(bytes[cursor - 1])
+    cursor == 0 || !bytes[cursor - 1].is_ascii_alphanumeric()
 }
 
 fn is_word_byte(byte: u8) -> bool {
@@ -771,6 +807,7 @@ const DIAGNOSTIC_HIDE_KEYS: &[&str] = &[
     "cookie",
     "authorization",
     "x-admin-control",
+    "x_admin_control",
     "control_token",
     "password",
     "passwd",
@@ -779,6 +816,7 @@ const DIAGNOSTIC_HIDE_KEYS: &[&str] = &[
     "token=",
     "token\"",
     "api_key",
+    "x_api_key",
     "apikey",
     "api-key",
     "sk-",
@@ -803,7 +841,7 @@ fn contains_diagnostic_secret(text: &str) -> bool {
         while let Some(position) = lower[offset..].find(key) {
             let start = offset + position;
             let end = start + key.len();
-            if !is_safe_diagnostic_metric(&lower, key, end) {
+            if !is_safe_diagnostic_metric(&lower, key, start, end) {
                 return true;
             }
             offset = end;
@@ -812,7 +850,13 @@ fn contains_diagnostic_secret(text: &str) -> bool {
     })
 }
 
-fn is_safe_diagnostic_metric(lower: &str, key: &str, end: usize) -> bool {
+fn is_safe_diagnostic_metric(lower: &str, key: &str, start: usize, end: usize) -> bool {
+    if start > 0 {
+        let before = lower.as_bytes()[start - 1];
+        if before.is_ascii_alphanumeric() || matches!(before, b'_' | b'-') {
+            return false;
+        }
+    }
     let suffix = match key {
         "x-admin-control" => "-count",
         "control_token" => "_age_ms",
@@ -821,12 +865,18 @@ fn is_safe_diagnostic_metric(lower: &str, key: &str, end: usize) -> bool {
     let Some(after_suffix) = lower[end..].strip_prefix(suffix) else {
         return false;
     };
+    let after_suffix = after_suffix
+        .strip_prefix('"')
+        .or_else(|| after_suffix.strip_prefix('\''))
+        .unwrap_or(after_suffix)
+        .trim_start_matches([' ', '\t']);
     let Some(value) = after_suffix
         .strip_prefix('=')
         .or_else(|| after_suffix.strip_prefix(':'))
     else {
         return false;
     };
+    let value = value.trim_start_matches([' ', '\t']);
     let digits = value.bytes().take_while(u8::is_ascii_digit).count();
     if digits == 0 {
         return false;
