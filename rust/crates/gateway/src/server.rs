@@ -1497,7 +1497,30 @@ fn health_primary(value: &Value) -> Value {
 fn handle_get(state: &AppState, request: &Request) -> Response {
     let path = request.path();
     match path {
-        "/" | "/health" => Response::json(200, &health_snapshot(state)),
+        "/" | "/health" => {
+            use crate::desktop_identity::{answer, CHALLENGE_HEADER, PROOF_HEADER};
+
+            let response = Response::json(200, &health_snapshot(state));
+            if path == "/health"
+                && state.config.desktop_instance
+                && state.config.role == Role::Local
+                && is_local_control_request(
+                    request.peer_ip,
+                    request.headers.get("Host").unwrap_or_default(),
+                    request.headers.get("Origin"),
+                )
+            {
+                if let (Some(token), Some(challenge)) = (
+                    state.control_token.as_deref(),
+                    request.headers.get(CHALLENGE_HEADER),
+                ) {
+                    if let Some(proof) = answer(token, challenge) {
+                        return response.with_header(PROOF_HEADER, proof);
+                    }
+                }
+            }
+            response
+        }
         "/admin/desktop/capture" => handle_capture_status(state, request),
         "/admin/desktop/capture/state" => handle_capture_state(state, request),
         "/ready" => {
@@ -2422,7 +2445,10 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, Shutdown};
 
-    fn test_state_with(config: GatewayConfig) -> Arc<AppState> {
+    fn test_state_with_token(
+        config: GatewayConfig,
+        control_token: Option<&str>,
+    ) -> Arc<AppState> {
         let proxy = Arc::new(ProxyState::new(&config).expect("proxy state"));
         let capture = config.capture_dir.as_ref().map(|path| {
             Arc::new(
@@ -2436,7 +2462,7 @@ mod tests {
             event_log: Arc::clone(&proxy.event_log),
             proxy,
             gate: None,
-            control_token: None,
+            control_token: control_token.map(str::to_string),
             local_api_key: config.local_api_key.clone(),
             require_local_api_key: false,
             reauth: Arc::new(ReauthenticationService::new(
@@ -2449,6 +2475,10 @@ mod tests {
             capture,
             desktop_drain: None,
         })
+    }
+
+    fn test_state_with(config: GatewayConfig) -> Arc<AppState> {
+        test_state_with_token(config, None)
     }
 
     fn test_state() -> Arc<AppState> {
@@ -3673,5 +3703,146 @@ mod tests {
             "disconnected client must receive zero bytes"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn desktop_health_response(
+        peer_ip: IpAddr,
+        host: &str,
+        origin: Option<&str>,
+        challenge: &str,
+        role: Role,
+        desktop_instance: bool,
+        control_token: Option<&str>,
+    ) -> Response {
+        let mut config = GatewayConfig::default();
+        config.upstream_base_url = "http://127.0.0.1:9".to_string();
+        config.role = role;
+        config.desktop_instance = desktop_instance;
+        let state = test_state_with_token(config, control_token);
+        let mut headers = Headers::default();
+        headers.push("Host", host);
+        if let Some(origin) = origin {
+            headers.push("Origin", origin);
+        }
+        headers.push(crate::desktop_identity::CHALLENGE_HEADER, challenge);
+        let request = Request {
+            method: "GET".to_string(),
+            target: "/health".to_string(),
+            headers,
+            body: BodyRead::Complete(Vec::new()),
+            peer_ip,
+            request_id: "desktop-health-proof".to_string(),
+        };
+        handle_get(&state, &request)
+    }
+
+    #[test]
+    fn desktop_health_proof_requires_loopback_local_desktop_and_token() {
+        let challenge = "a".repeat(64);
+        let token = "synthetic-control-token";
+        let proof_header = crate::desktop_identity::PROOF_HEADER;
+        let expected = crate::desktop_identity::answer(token, &challenge).expect("proof");
+
+        let response = desktop_health_response(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "127.0.0.1:7999",
+            None,
+            &challenge,
+            Role::Local,
+            true,
+            Some(token),
+        );
+        assert_eq!(response.header(proof_header), Some(expected.as_str()));
+        assert_eq!(
+            desktop_health_response(
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                "127.0.0.1:7999",
+                None,
+                &challenge,
+                Role::Local,
+                true,
+                Some(token),
+            )
+            .header(proof_header),
+            None
+        );
+        assert_eq!(
+            desktop_health_response(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "127.0.0.1:7999",
+                None,
+                &challenge,
+                Role::Cloud,
+                true,
+                Some(token),
+            )
+            .header(proof_header),
+            None
+        );
+        assert_eq!(
+            desktop_health_response(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "127.0.0.1:7999",
+                None,
+                &challenge,
+                Role::Local,
+                false,
+                Some(token),
+            )
+            .header(proof_header),
+            None
+        );
+        assert_eq!(
+            desktop_health_response(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "127.0.0.1:7999",
+                None,
+                &challenge,
+                Role::Local,
+                true,
+                None,
+            )
+            .header(proof_header),
+            None
+        );
+        assert_eq!(
+            desktop_health_response(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "example.com",
+                None,
+                &challenge,
+                Role::Local,
+                true,
+                Some(token),
+            )
+            .header(proof_header),
+            None
+        );
+        assert_eq!(
+            desktop_health_response(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "127.0.0.1:7999",
+                Some("https://allowed.example"),
+                &challenge,
+                Role::Local,
+                true,
+                Some(token),
+            )
+            .header(proof_header),
+            None
+        );
+        assert_eq!(
+            desktop_health_response(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "localhost:7999",
+                None,
+                &challenge,
+                Role::Local,
+                true,
+                Some(token),
+            )
+            .header(proof_header),
+            Some(expected.as_str())
+        );
     }
 }
