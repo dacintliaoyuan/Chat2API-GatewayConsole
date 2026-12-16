@@ -903,6 +903,10 @@ enum EventAction {
     Stop(StreamStatus),
 }
 
+fn peer_disconnected(stream: &TcpStream) -> bool {
+    crate::http::peer_disconnected_nonblocking_preserving_timeout(stream)
+}
+
 fn consume_stream(
     context: &ChatContext<'_, '_>,
     stream: &mut TcpStream,
@@ -912,7 +916,7 @@ fn consume_stream(
     let mut state = SseState::new();
     let first_byte_deadline = context.dispatch.first_deadline(context.deadline);
     loop {
-        if crate::http::peer_disconnected_nonblocking_preserving_timeout(stream) {
+        if peer_disconnected(stream) {
             state.status = StreamStatus::ClientDisconnected;
             break;
         }
@@ -927,16 +931,7 @@ fn consume_stream(
         match reader.next_item(Duration::from_millis(50)) {
             NextItem::Timeout => continue,
             NextItem::End => {
-                if !state.event_raw.is_empty() {
-                    if let EventAction::Stop(status) =
-                        process_event(stream, context, &mut state, false)
-                    {
-                        state.status = status;
-                    }
-                }
-                if state.status.is_success() && !state.done_seen {
-                    state.status = StreamStatus::UpstreamEofWithoutDone;
-                }
+                state.status = finish_upstream_end(stream, context, &mut state);
                 break;
             }
             NextItem::Error(error) => {
@@ -985,6 +980,27 @@ fn consume_stream(
         explicit_reason: state.explicit_reason,
         elapsed: context.started_at.elapsed(),
     }
+}
+
+fn finish_upstream_end(
+    stream: &mut TcpStream,
+    context: &ChatContext<'_, '_>,
+    state: &mut SseState,
+) -> StreamStatus {
+    if !state.event_raw.is_empty() {
+        if let EventAction::Stop(status) = process_event(stream, context, state, false) {
+            return status;
+        }
+    }
+    if state.status.is_success() {
+        if peer_disconnected(stream) {
+            return StreamStatus::ClientDisconnected;
+        }
+        if !state.done_seen {
+            return StreamStatus::UpstreamEofWithoutDone;
+        }
+    }
+    state.status
 }
 
 fn process_event(
@@ -1084,6 +1100,9 @@ fn process_event(
             return EventAction::Stop(StreamStatus::UpstreamMissingFinishReason);
         }
         if state.committed {
+            if peer_disconnected(stream) {
+                return EventAction::Stop(StreamStatus::ClientDisconnected);
+            }
             if write_chunk(stream, &raw).is_err() {
                 context.dispatch.capture_write_failed();
                 return EventAction::Stop(StreamStatus::ClientDisconnected);
@@ -1093,6 +1112,9 @@ fn process_event(
         return EventAction::Stop(StreamStatus::Ok);
     }
     if substantive {
+        if peer_disconnected(stream) {
+            return EventAction::Stop(StreamStatus::ClientDisconnected);
+        }
         if !state.committed && !commit(stream, context, state) {
             return EventAction::Stop(StreamStatus::ClientDisconnected);
         }
@@ -1107,6 +1129,9 @@ fn process_event(
         return EventAction::Continue;
     }
     if state.committed {
+        if peer_disconnected(stream) {
+            return EventAction::Stop(StreamStatus::ClientDisconnected);
+        }
         if write_chunk(stream, &raw).is_err() {
             context.dispatch.capture_write_failed();
             return EventAction::Stop(StreamStatus::ClientDisconnected);
@@ -1458,6 +1483,99 @@ mod tests {
     use std::io::Read;
     use std::net::{Shutdown, TcpListener};
 
+    fn test_state() -> Arc<AppState> {
+        let mut config = crate::config::GatewayConfig::default();
+        config.upstream_base_url = "http://127.0.0.1:9".to_string();
+        let proxy = Arc::new(
+            crate::readonly::ProxyState::new(&config).expect("proxy state"),
+        );
+        Arc::new(AppState {
+            config: config.clone(),
+            ledger: Arc::clone(&proxy.ledger),
+            event_log: Arc::clone(&proxy.event_log),
+            proxy,
+            gate: None,
+            control_token: None,
+            local_api_key: config.local_api_key.clone(),
+            require_local_api_key: false,
+            reauth: Arc::new(crate::reauth::ReauthenticationService::new(
+                Arc::new(crate::reauth::MissingLoginProvider),
+                crate::reauth::ReauthLimits::from_config(&config),
+            )),
+            login: None,
+            watch: Arc::new(crate::watch::WatchStatus::new()),
+            shutdown_request: Arc::new(AtomicBool::new(false)),
+            capture: None,
+            desktop_drain: None,
+        })
+    }
+
+    fn test_request() -> Request {
+        Request {
+            method: "POST".to_string(),
+            target: "/v1/chat/completions".to_string(),
+            headers: crate::http::Headers::default(),
+            body: crate::http::BodyRead::Complete(b"{}".to_vec()),
+            peer_ip: "127.0.0.1".parse().expect("peer ip"),
+            request_id: "request-id".to_string(),
+        }
+    }
+
+    fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("listener address");
+        let peer = thread::spawn(move || TcpStream::connect(addr).expect("client stream"));
+        let (stream, _) = listener.accept().expect("gateway stream");
+        (stream, peer.join().expect("client thread"))
+    }
+
+    fn half_close_peer(stream: &TcpStream, peer: &TcpStream) {
+        peer.shutdown(Shutdown::Write).expect("half-close client");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !crate::http::peer_disconnected_nonblocking_preserving_timeout(stream) {
+            assert!(
+                Instant::now() < deadline,
+                "client half-close was not observed before the deadline"
+            );
+            thread::yield_now();
+        }
+    }
+
+    fn assert_no_peer_bytes(peer: &mut TcpStream) {
+        peer.set_nonblocking(true).expect("nonblocking peer");
+        let mut buffer = [0u8; 256];
+        match peer.read(&mut buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(0) => panic!("unexpected peer EOF"),
+            Ok(read) => panic!(
+                "unexpected bytes after client cancellation: {}",
+                String::from_utf8_lossy(&buffer[..read])
+            ),
+            Err(error) => panic!("unexpected peer read error: {error}"),
+        }
+    }
+
+    fn test_context<'a, 'dispatch>(
+        state: &'a AppState,
+        dispatch: &'a crate::server::ModelDispatch<'dispatch>,
+    ) -> ChatContext<'a, 'dispatch> {
+        ChatContext {
+            source: "daily",
+            state,
+            dispatch,
+            model: "fixture-model",
+            started_at: Instant::now(),
+            deadline: Instant::now() + Duration::from_secs(5),
+            input_estimate: 0,
+            key_id: None,
+            request_id: None,
+            http_request_id: "request-id",
+            attribution: "absent",
+            upstream_body: Map::new(),
+            origin: None,
+        }
+    }
+
     #[test]
     fn error_event_write_failure_marks_delivery_but_keeps_business_result() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1534,5 +1652,146 @@ mod tests {
     #[test]
     fn ordinary_client_disconnect_has_no_summary_status() {
         assert_eq!(ChatResult::ClientDisconnected.final_failure_status(), None);
+    }
+
+    #[test]
+    fn done_before_blank_separator_is_cancelled_after_client_half_close() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        half_close_peer(&stream, &peer);
+        let mut sse = SseState::new();
+        sse.committed = true;
+        sse.saw_finish_reason = true;
+        sse.event_lines.push("data: [DONE]".to_string());
+        sse.event_raw.extend_from_slice(b"data: [DONE]\n\n");
+
+        let action = process_event(&mut stream, &context, &mut sse, true);
+        assert!(matches!(
+            action,
+            EventAction::Stop(StreamStatus::ClientDisconnected)
+        ));
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn normal_content_is_not_written_after_client_half_close() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        half_close_peer(&stream, &peer);
+        let mut sse = SseState::new();
+        sse.committed = true;
+        let event = b"data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":null}]}\n\n";
+        sse.event_lines.push(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":null}]}"
+                .to_string(),
+        );
+        sse.event_raw.extend_from_slice(event);
+
+        let action = process_event(&mut stream, &context, &mut sse, true);
+        assert!(matches!(
+            action,
+            EventAction::Stop(StreamStatus::ClientDisconnected)
+        ));
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn buffered_done_at_upstream_end_is_cancelled_after_client_half_close() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        half_close_peer(&stream, &peer);
+        let mut sse = SseState::new();
+        sse.committed = true;
+        sse.saw_finish_reason = true;
+        sse.event_lines.push("data: [DONE]".to_string());
+        sse.event_raw.extend_from_slice(b"data: [DONE]\n");
+
+        let status = finish_upstream_end(&mut stream, &context, &mut sse);
+        assert_eq!(status, StreamStatus::ClientDisconnected);
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn upstream_end_without_done_is_cancelled_after_client_half_close() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        half_close_peer(&stream, &peer);
+        let mut sse = SseState::new();
+        sse.committed = true;
+
+        let status = finish_upstream_end(&mut stream, &context, &mut sse);
+        assert_eq!(status, StreamStatus::ClientDisconnected);
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn explicit_upstream_error_is_not_masked_by_client_half_close() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        half_close_peer(&stream, &peer);
+        let mut sse = SseState::new();
+        sse.committed = true;
+        sse.event_lines.push(
+            "data: {\"error\":{\"message\":\"upstream boom\"}}".to_string(),
+        );
+        sse.event_raw
+            .extend_from_slice(b"data: {\"error\":{\"message\":\"upstream boom\"}}\n");
+
+        let status = finish_upstream_end(&mut stream, &context, &mut sse);
+        assert_eq!(status, StreamStatus::UpstreamStreamError);
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn delivered_done_stays_ok_when_client_closes_after_receiving_it() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request();
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        let mut sse = SseState::new();
+        sse.committed = true;
+        sse.saw_finish_reason = true;
+        sse.event_lines.push("data: [DONE]".to_string());
+        sse.event_raw.extend_from_slice(b"data: [DONE]\n\n");
+
+        let action = process_event(&mut stream, &context, &mut sse, true);
+        let status = match action {
+            EventAction::Stop(status) => status,
+            EventAction::Continue => sse.status,
+        };
+        assert_eq!(status, StreamStatus::Ok);
+
+        peer.set_nonblocking(true).expect("nonblocking peer");
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 256];
+        loop {
+            match peer.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => raw.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("read delivered terminal frame: {error}"),
+            }
+        }
+        assert!(raw
+            .windows(b"data: [DONE]\n\n".len())
+            .any(|window| window == b"data: [DONE]\n\n"));
+        peer.shutdown(Shutdown::Write).expect("close client");
+        assert_eq!(status, StreamStatus::Ok);
     }
 }
