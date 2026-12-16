@@ -1363,26 +1363,34 @@ fn unpin_button_stays_stable_on_hover_and_clears_via_toggle_button_or_escape(
     });
 }
 
-fn chart_with_missing_tokens(
+fn chart_with_token_samples(
     cx: &mut TestAppContext,
     dir: &TempDir,
-    missing_hours: &[i64],
+    samples: &[(i64, Option<i64>)],
 ) -> VisualTestContext {
     cx.update(gpui_kit::init);
-    // 指定时段有请求但没报 Token。其余时段没有请求，用量为有效的 0。
-    let rows = missing_hours
+    // 指定时段分别有真实 Token 或缺失读数。其余时段没有请求，用量为有效的 0。
+    let rows = samples
         .iter()
-        .map(|hour| {
+        .map(|&(hour, token_count)| {
             let mut row = ledger_row(
                 &beijing(noon_ms() + (hour - 12) * 3_600_000),
                 "unknown",
                 "gpt-test",
                 &format!("{hour:032x}"),
             );
-            row["input_tokens"] = Value::Null;
-            row["output_tokens"] = Value::Null;
-            row["total_tokens"] = Value::Null;
-            row["usage_source"] = json!("missing");
+            if let Some(tokens) = token_count {
+                row["status"] = json!("ok");
+                row["input_tokens"] = json!(tokens);
+                row["output_tokens"] = json!(0);
+                row["total_tokens"] = json!(tokens);
+                row["usage_source"] = json!("upstream");
+            } else {
+                row["input_tokens"] = Value::Null;
+                row["output_tokens"] = Value::Null;
+                row["total_tokens"] = Value::Null;
+                row["usage_source"] = json!("missing");
+            }
             row
         })
         .collect::<Vec<_>>();
@@ -1404,7 +1412,7 @@ fn chart_with_missing_tokens(
 #[gpui_kit::test]
 fn line_chart_keeps_grid_and_blocks_pinning_missing_samples(cx: &mut TestAppContext) {
     let dir = TempDir::new("overview-missing-samples");
-    let mut window = chart_with_missing_tokens(cx, &dir, &[12]);
+    let mut window = chart_with_token_samples(cx, &dir, &[(12, None)]);
 
     assert!(
         visible(&mut window, "overview-chart-line-grid"),
@@ -1449,18 +1457,30 @@ fn line_chart_keeps_grid_and_blocks_pinning_missing_samples(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn chart_arrows_skip_gaps_and_pin_real_zeroes(cx: &mut TestAppContext) {
     let dir = TempDir::new("overview-keyboard-gaps");
-    let mut window = chart_with_missing_tokens(cx, &dir, &[0, 1, 3, 4, 22, 23]);
+    let mut window = chart_with_token_samples(
+        cx,
+        &dir,
+        &[
+            (0, None),
+            (1, None),
+            (2, Some(9)),
+            (3, None),
+            (4, None),
+            (22, None),
+            (23, None),
+        ],
+    );
     click(&mut window, "overview-chart");
     render(&mut window);
-    for (key, hour) in [
+    for (key, expected) in [
         ("escape", None),
-        ("right", Some(2)),
-        ("right", Some(5)),
-        ("left", Some(2)),
-        ("left", Some(2)),
+        ("right", Some((2, 9))),
+        ("right", Some((5, 0))),
+        ("left", Some((2, 9))),
+        ("left", Some((2, 9))),
         ("escape", None),
-        ("left", Some(21)),
-        ("right", Some(21)),
+        ("left", Some((21, 0))),
+        ("right", Some((21, 0))),
     ] {
         press(&mut window, key);
         render(&mut window);
@@ -1468,15 +1488,28 @@ fn chart_arrows_skip_gaps_and_pin_real_zeroes(cx: &mut TestAppContext) {
             w.try_find("overview-chart-pinned")
                 .and_then(|node| node.label().map(str::to_string))
         });
-        let expected = hour.map(|h| format!("已固定 · {h:02}:00 · Token 0"));
-        assert_eq!(pinned, expected, "按 {key} 后应跳过缺失时段，不跨越边界");
+        let expected =
+            expected.map(|(hour, tokens)| format!("已固定 · {hour:02}:00 · Token {tokens}"));
+        assert_eq!(
+            pinned, expected,
+            "按 {key} 后应跳过缺失时段，保留真实 0 和正值，不跨越边界"
+        );
     }
+    click(&mut window, "overview-chart-metric-requests-button");
+    render(&mut window);
+    press(&mut window, "left");
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "overview-chart-pinned").as_deref(),
+        Some("已固定 · 20:00 · 请求 0")
+    );
 }
 
 #[gpui_kit::test]
 fn chart_arrows_never_pin_a_day_without_samples(cx: &mut TestAppContext) {
     let dir = TempDir::new("overview-keyboard-all-missing");
-    let mut window = chart_with_missing_tokens(cx, &dir, &(0..24).collect::<Vec<_>>());
+    let samples = (0..24).map(|hour| (hour, None)).collect::<Vec<_>>();
+    let mut window = chart_with_token_samples(cx, &dir, &samples);
     click(&mut window, "overview-chart");
     render(&mut window);
     for key in ["escape", "right", "left"] {

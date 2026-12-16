@@ -34,7 +34,7 @@ use crate::app::components::{
     section_card::SectionCard,
     status_card::StatusCard,
     status_dot::{StatusDot, StatusTone},
-    usage_chart::{self, ChartMetric, ChartMode, UsageChart},
+    usage_chart::{self, ChartMetric, ChartMode, SampleDirection, UsageChart},
 };
 use crate::app::services::Services;
 use crate::app::RequestPreset;
@@ -1395,7 +1395,7 @@ impl Render for OverviewPage {
             if usage.buckets.is_empty() {
                 return;
             }
-            let delta = match event.keystroke.key.as_str() {
+            let direction = match event.keystroke.key.as_str() {
                 "escape" | "esc" => {
                     if this.pinned.is_some() || this.hovered.is_some() {
                         this.pinned = None;
@@ -1405,25 +1405,16 @@ impl Render for OverviewPage {
                     }
                     return;
                 }
-                "left" | "arrowleft" => -1isize,
-                "right" | "arrowright" => 1isize,
+                "left" | "arrowleft" => SampleDirection::Previous,
+                "right" | "arrowright" => SampleDirection::Next,
                 _ => return,
             };
-            let start = match this.pinned {
-                Some(current) => current as isize + delta,
-                None if delta < 0 => usage.buckets.len() as isize - 1,
-                None => 0,
-            };
-            let mut next = None;
-            let mut cursor = start;
-            while (0..usage.buckets.len() as isize).contains(&cursor) {
-                let candidate = cursor as usize;
-                if usage_chart::has_sample(&usage.buckets[candidate], this.metric) {
-                    next = Some(candidate);
-                    break;
-                }
-                cursor += delta;
-            }
+            let next = usage_chart::adjacent_sample_index(
+                &usage.buckets,
+                this.metric,
+                this.pinned,
+                direction,
+            );
             if let Some(next) = next {
                 this.pinned = Some(next);
                 this.hovered = Some(next);

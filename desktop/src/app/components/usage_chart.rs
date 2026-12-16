@@ -131,6 +131,28 @@ pub fn has_sample(bucket: &Bucket, metric: ChartMetric) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleDirection {
+    Previous,
+    Next,
+}
+
+pub fn adjacent_sample_index(
+    buckets: &[Bucket],
+    metric: ChartMetric,
+    current: Option<usize>,
+    direction: SampleDirection,
+) -> Option<usize> {
+    match direction {
+        SampleDirection::Previous => (0..buckets.len()).rev().find(|&index| {
+            current.is_none_or(|current| index < current) && has_sample(&buckets[index], metric)
+        }),
+        SampleDirection::Next => (0..buckets.len()).find(|&index| {
+            current.is_none_or(|current| index > current) && has_sample(&buckets[index], metric)
+        }),
+    }
+}
+
 pub fn bucket_label(bucket: &Bucket, metric: ChartMetric, pinned: bool) -> String {
     if has_sample(bucket, metric) {
         readout(bucket, metric, pinned)
@@ -634,8 +656,91 @@ impl RenderOnce for UsageChart {
 
 #[cfg(test)]
 mod tests {
-    use super::{bucket_label, line_samples, observed_runs, ChartMetric};
+    use super::{
+        adjacent_sample_index, bucket_label, line_samples, observed_runs, ChartMetric,
+        SampleDirection,
+    };
     use crate::usage::Bucket;
+
+    fn short_sample_pairs(length: usize) -> Vec<Vec<(Option<i64>, Option<i64>)>> {
+        const STATES: [(Option<i64>, Option<i64>); 9] = [
+            (None, None),
+            (None, Some(0)),
+            (None, Some(2)),
+            (Some(0), None),
+            (Some(0), Some(0)),
+            (Some(0), Some(2)),
+            (Some(2), None),
+            (Some(2), Some(0)),
+            (Some(2), Some(2)),
+        ];
+        let count = STATES.len().pow(length as u32);
+        (0..count)
+            .map(|mut code| {
+                (0..length)
+                    .map(|_| {
+                        let state = STATES[code % STATES.len()];
+                        code /= STATES.len();
+                        state
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn short_sequences_navigate_only_current_metric_samples() {
+        // 长度 0..=3 且每格遍历 3x3 个 Token/请求状态，共 820 个短序列。
+        for length in 0..=3 {
+            for pairs in short_sample_pairs(length) {
+                let buckets = pairs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &(tokens, requests))| Bucket {
+                        label: format!("{index:02}:00"),
+                        tokens: tokens.map_or_else(|| "—".into(), |value| value.to_string()),
+                        requests: requests.map_or_else(|| "—".into(), |value| value.to_string()),
+                        token_count: tokens,
+                        request_count: requests,
+                    })
+                    .collect::<Vec<_>>();
+                for metric in [ChartMetric::Tokens, ChartMetric::Requests] {
+                    let valid = buckets
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, bucket)| {
+                            let present = match metric {
+                                ChartMetric::Tokens => bucket.token_count.is_some(),
+                                ChartMetric::Requests => bucket.request_count.is_some(),
+                            };
+                            present.then_some(index)
+                        })
+                        .collect::<Vec<_>>();
+                    let currents = std::iter::once(None).chain((0..buckets.len()).map(Some));
+                    for current in currents {
+                        for direction in [SampleDirection::Previous, SampleDirection::Next] {
+                            let expected = match direction {
+                                SampleDirection::Previous => {
+                                    valid.iter().copied().rev().find(|index| {
+                                        current.is_none_or(|current| *index < current)
+                                    })
+                                }
+                                SampleDirection::Next => valid
+                                    .iter()
+                                    .copied()
+                                    .find(|index| current.is_none_or(|current| *index > current)),
+                            };
+                            assert_eq!(
+                                adjacent_sample_index(&buckets, metric, current, direction),
+                                expected,
+                                "pairs={pairs:?} metric={metric:?} current={current:?} direction={direction:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn missing_samples_and_reported_zero_are_distinct() {
