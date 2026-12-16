@@ -1,0 +1,86 @@
+# Rust 第三方许可材料离线收集
+
+`tools/collect_rust_notices.py` 用于候选打包前从当前工作树和本机 Cargo 缓存收集第三方 Rust 许可原文与清单。工具只核对本地证据，不作法律判断，不修改根 `LICENSE`、`THIRD_PARTY_NOTICES.md`、现有许可声明或打包产物。许可背景见 [许可核查记录](licensing.md) 与 [第三方归属说明](../../THIRD_PARTY_NOTICES.md)。
+
+## 收集范围与规则
+
+五个固定目标对应桌面与云端候选二进制：
+
+| 目标包 | manifest | Rust target |
+|---|---|---|
+| `um-desktop` | `desktop/Cargo.toml` | `x86_64-pc-windows-msvc` |
+| `um-gateway` | `rust/Cargo.toml` | `x86_64-pc-windows-msvc` |
+| `um-console` | `rust/Cargo.toml` | `x86_64-pc-windows-msvc` |
+| `um-gateway` | `rust/Cargo.toml` | `x86_64-unknown-linux-gnu` |
+| `um-console` | `rust/Cargo.toml` | `x86_64-unknown-linux-gnu` |
+
+- 闭包来自 `cargo tree --locked --offline -e normal --manifest-path <manifest> --target <target> -p <package> --prefix none --format '{p}|{l}|{r}'`，只包含当前启用的 normal 依赖，含 proc-macro，不按全量锁文件猜测，也不纳入 dev、build 或未启用包。
+- 包目录、许可表达式、来源、仓库链接与 `license-file` 来自带 `--locked --offline --filter-platform <target>` 的 `cargo metadata`。本地项目包计入闭包统计，但不进入第三方清单。
+- 第三方包按包名、版本与来源去重，合并各自适用目标。清单记录仓库链接、许可表达式、原文相对文件名与 SHA-256；原文按包与版本写入输出目录的 `licenses/` 下。
+- 元数据声明了 `license-file` 时只使用该文件。否则检查包根目录中 `LICENSE`、`LICENCE`、`COPYING`、`NOTICE`、`UNLICENSE`、`COPYRIGHT` 及其扩展名或后缀变体。
+- 缺失、歧义、空文件、越界路径、符号链接或缓存不完整都会写入 `issues`，并将 `complete` 置为 `false`。默认严格模式遇到任何问题都返回非零且不创建输出目录。显式 `--inventory` 可写出盘点清单与可读取原文，但 `complete=false` 不代表校验通过；Cargo 命令失败或输出不可解析时仍返回非零。
+- `complete=true` 只表示按上述机械规则找到了非空许可样式文件并记录了元数据，不证明许可表达式中的每项义务都已满足，也不替代人工复核。
+- 只有清单文件实际位于本工作树内的无来源包才视作本地项目。仓库和注册表链接不接受用户信息、查询串或片段。Git 来源要有十六进制提交标识，查询串只接受一个十六进制 `rev`。无法核对的值记录为问题，报告中省略原值。工具检查这些格式，不验证域名归属或链接是否公开可用。
+- 输出目录必须是当前工作树 `tmp/` 下尚不存在的新子目录。已有目录、文件、符号链接、`tmp` 本身及越界路径都会被拒绝。清单不写主机绝对路径或隐私字段，按确定排序生成，重复运行可得到相同清单；生成的第三方原文只留在 `tmp/`，暂不入库。
+
+## 使用
+
+在工作树根执行：
+
+```powershell
+python tools/collect_rust_notices.py --output tmp/rust-notices-s7
+python tools/collect_rust_notices.py --output tmp/rust-notices-s7-inventory --inventory
+python -B tools/test_collect_rust_notices.py -v
+```
+
+输出目录包含 `manifest.json` 和 `licenses/<包名>-<版本>-<来源哈希>/<原文件名>`。`manifest.json` 的 `summary` 给出动态计数与缺口数，`packages` 记录每个第三方包的适用目标、仓库链接、许可表达式、proc-macro 标记、原文相对路径与 SHA-256，`issues` 记录未通过项。重新收集前须使用新的 `tmp/` 子目录，工具不会覆盖已有目录。
+
+## 当前五目标盘点
+
+2026-12-17 在当前工作树分支 `codex/um2api-s7-notices`、起点提交 `744ced6b29ce15750e973d0474c2e8382a64adb3` 上运行。环境为 `cargo 1.100.0 (3acc79c0c 2026-11-05)` 与 `rustc 1.100.0 (0ef1bc386 2026-11-09)`。
+
+- 盘点命令：`python -B tools/collect_rust_notices.py --output tmp/rust-notices-s7-inventory --inventory`，退出码 `0`，清单保留在 `tmp/rust-notices-s7-inventory/manifest.json`，`complete=false`。
+- 复跑到 `tmp/rust-notices-s7-inventory-repro` 退出码 `0`，两份 `manifest.json` 逐字节一致，SHA-256 均为 `03ae1719a57723f11f1226d36ad4414e5edb90becabf477848e00bc3203b63f6`。
+- 严格命令：`python -B tools/collect_rust_notices.py --output tmp/rust-notices-s7-strict`，退出码 `1`，未创建 `tmp/rust-notices-s7-strict`。
+- 当前闭包共 411 个包，其中 405 个第三方 crate、6 个本地项目 crate；405 个第三方 crate 中有 30 个 proc-macro。共复制 723 个许可原文文件，390 个第三方包有许可原文，15 个没有。
+- 旧快照为 405 个第三方包与 15 个许可原文缺口。本次仍为 405 个与 15 个，包数和许可原文缺口数量未变；15 个缺失包与 `THIRD_PARTY_NOTICES.md` 所列一致。当前 `desktop/Cargo.toml` 新增 `image` 依赖与 `windows` 的 `Win32_System_WindowsProgramming` 特性，`desktop/Cargo.lock` 只新增 `image` 直接依赖引用，本次五目标闭包仍为 411 包（405 个第三方、6 个本地）。
+- 当前另有 2 个仓库链接缺口：`gpui-component-macros 0.13.0` 与 `zune-inflate 0.2.54` 的 metadata 未提供 `repository`，旧文档已记录这两项。许可表达式缺口为 0，总 `issues` 为 17（15 个许可原文缺口加 2 个仓库链接缺口）。
+- `gpui-kit-assets 0.13.0` 当前只复制到 `LICENSE-LUCIDE`，清单按机械规则记为有许可原文；它是否覆盖声明的 Apache-2.0 仍属人工核查范围，工具不作法律判断。
+- 离线盘点不验证外部链接，也不检查链接器裁剪结果、嵌入资源、安装包或 Windows 运行库。锁文件或缓存变化后须换新目录重跑。
+
+### 收集工具回归
+
+在上述票枝根目录补测外部路径、本机文件链接、带用户信息和查询参数的来源。旧逻辑会把测试标记写进清单，或把树外路径误判为本地包。修正后，`python -B tools/test_collect_rust_notices.py -v` 的 12 项测试通过。对 `tools/collect_rust_notices.py` 和 `tools/test_collect_rust_notices.py` 运行 `python -B -m ruff check` 和 `python -B -m ruff format --check` 均通过。
+
+将上述严格检查和盘点命令分别改用新目录 `tmp/rust-notices-strict60`、`tmp/rust-notices-green60`。严格检查退出码为 1，没有写出目录。盘点退出码为 0，保留 17 个问题。按相对路径逐一比对，清单和 723 份原文的 SHA-256 与首轮盘点完全相同。未将临时盘点文件放入发行包。
+
+## 按发布版本补查上游
+
+2026-12-17 以本页盘点的版本为准，另行只读核对了 15 个原文缺口和 2 个关联包。收集工具本身仍完全离线。以下链接指向当时核对的提交，仓库首页或最新分支不能代替对应版本。
+
+在集成工作树 `a657b5d` 下运行 `cargo metadata --offline --locked --format-version 1 --manifest-path desktop/Cargo.toml --filter-platform x86_64-pc-windows-msvc`。按包名和版本定位原始发布包，从 `.cargo_vcs_info.json` 读取提交和包内路径。`mac` 的发布包缺这份元数据，改用同名版本标签对应的提交。对每个包逐字节比较上游 `Cargo.toml` 与发布包 `Cargo.toml.orig`（无该文件时用 `Cargo.toml`），再比对 `src/lib.rs`。17 个包的 34 份文件全部相符。
+
+其中 13 个缺口有可核对的上游根目录文件。GitHub Trees API 返回的文件对象 ID 与下载原文的 Git blob 摘要一致。另对原文计算 SHA-256，原始文件与摘要保留在本机核查目录。表中保留声明、附加归属和许可原文之间的区别，未据此改变离线清单的状态。
+
+| 缓存缺少原文的包 | 对应上游提交的文件 |
+| --- | --- |
+| `accesskit 0.25.2`、`accesskit_consumer 0.39.2`、`accesskit_windows 0.35.2` | [LICENSE-APACHE](https://github.com/AccessKit/accesskit/blob/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE-APACHE) · [LICENSE-MIT](https://github.com/AccessKit/accesskit/blob/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE-MIT) · [LICENSE.chromium](https://github.com/AccessKit/accesskit/blob/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE.chromium) |
+| `gpui-kit 0.13.0` | [LICENSE-APACHE](https://github.com/longbridge/gpui-kit/blob/24bbe05a8345e463355792e6d070f2269aec2e7a/LICENSE-APACHE) |
+| `lyon_geom 1.0.20` | [LICENSE-APACHE](https://github.com/nical/lyon/blob/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-APACHE) · [LICENSE-MIT](https://github.com/nical/lyon/blob/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-MIT) |
+| `lyon_path 1.0.19` | [LICENSE-APACHE](https://github.com/nical/lyon/blob/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-APACHE) · [LICENSE-MIT](https://github.com/nical/lyon/blob/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-MIT) |
+| `profiling 1.0.18`、`profiling-procmacros 1.0.18` | [LICENSE-APACHE](https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE) · [LICENSE-MIT](https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT) |
+| `rust-i18n-macro 4.2.4`、`rust-i18n-support 4.2.4` | [LICENSE](https://github.com/longbridge/rust-i18n/blob/5f3ea5ba03395f2f2908e3587e01788cfdfd3555/LICENSE) |
+| `svg_fmt 0.4.5` | [LICENSE](https://github.com/nical/rust_debug/blob/93f414cd572b5c2781df93dbdc068ed13443d05a/LICENSE) |
+| `taffy 0.16.1` | [LICENSE](https://github.com/DioxusLabs/taffy/blob/d0ab9cf7344d702d2d24774d31e5237bde989c14/LICENSE) |
+| `zune-inflate 0.2.54` | [LICENSE-ZLIB](https://github.com/etemesi254/zune-image/blob/69502ce83fdfecdd0beefd677e2abb3781b29d98/LICENSE-ZLIB) · [LICENSE.md](https://github.com/etemesi254/zune-image/blob/69502ce83fdfecdd0beefd677e2abb3781b29d98/LICENSE.md) |
+
+- `gpui-kit-assets 0.13.0` 与 `gpui-component-macros 0.13.0` 同属表中 `gpui-kit` 的提交。额外核对了这两个包的清单与库入口。`LICENSE-DOCS.md` 对应文档，未计作代码许可。`LICENSE-LUCIDE` 及其他图标的来源仍需单独核对。
+- 两处缺失的仓库地址有了版本证据。`gpui-component-macros` 对应 [GPUI Kit 的宏目录](https://github.com/longbridge/gpui-kit/tree/24bbe05a8345e463355792e6d070f2269aec2e7a/crates/component-macros)，`zune-inflate` 对应 [zune-image 的压缩库目录](https://github.com/etemesi254/zune-image/tree/69502ce83fdfecdd0beefd677e2abb3781b29d98/zune-inflate)。元数据中的空值仍如实保留。
+- 两个 `lyon` 包的 `LICENSE-APACHE` 是简短声明，旁边另有 MIT 文本。`zune-inflate` 的 `LICENSE.md` 是声明，仓库另有 Zlib 文本。仓库中的文件名不能单独证明覆盖了发行包内的所有内容。
+
+### 仍缺少原文的两个包
+
+- [mac 0.1.1](https://github.com/reem/rust-mac/tree/66afc663b68a65633ea165c742b5a9c6734581c2) 的发布标签对应 13 条递归树记录。`Cargo.toml` 与 `README.md` 声明 MIT/Apache-2.0，未找到独立许可文本。
+- [seahash 4.1.0](https://gitlab.redox-os.org/redox-os/seahash/-/tree/94b632aeac099031c373599313d5b5f0acbbaec0) 的发布提交对应 17 条递归树记录。`Cargo.toml` 声明 MIT，未找到独立许可文本。
+
+这两项保留为待核实。没有把通用许可模板、其他版本文件或自行推断的版权人补进发行材料。候选打包时还应按实际分发内容核查文件覆盖关系、版权行、附加声明和最终安装包。
