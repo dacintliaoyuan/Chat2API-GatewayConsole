@@ -9,6 +9,11 @@ use serde_json::{json, Value};
 
 use crate::retention::RetentionConfig;
 
+mod appearance;
+
+pub(crate) use appearance::{format_rgb, is_local_absolute_path, parse_rgb};
+pub use appearance::{BackgroundTint, DarkStyle, Look, Material};
+
 pub const DEFAULT_MODEL_API_PORT: u16 = 7999;
 pub const MODEL_API_HOST: &str = "127.0.0.1";
 pub const CONFIG_VERSION: i64 = 2;
@@ -536,6 +541,7 @@ pub struct Settings {
     /// The primary accent color: the theme's restrained default, or the Windows
     /// accent color when the platform provides one.
     pub accent: AccentMode,
+    pub look: Look,
     /// Whether the app is registered to start with Windows.
     pub launch_at_login: bool,
     /// Where the usage CSV export is written. `None` means
@@ -920,6 +926,7 @@ fn parse_settings(body: &Value) -> (Settings, Vec<String>) {
             None => warnings.push(invalid_setting("accent", "unified 或 system", "unified")),
         }
     }
+    parse_look(body, &mut settings.look, &mut warnings);
     if let Some(raw) = body.get("gateway_limits") {
         match serde_json::from_value::<um_gateway::config::DesktopLimits>(raw.clone()) {
             Ok(limits) if limits.validate().is_ok() => settings.gateway_limits = limits,
@@ -980,6 +987,79 @@ fn invalid_setting(field: &str, expected: &str, default: &str) -> String {
     format!("配置 {field} 无效（需要 {expected}），已使用默认值 {default}")
 }
 
+fn parse_look(body: &Value, look: &mut Look, warnings: &mut Vec<String>) {
+    let Some(value) = body.get("look") else {
+        return;
+    };
+    let Some(values) = value.as_object() else {
+        warnings.push(invalid_setting("look", "对象", "默认外观"));
+        return;
+    };
+    if let Some(value) = values.get("dark") {
+        match value.as_str().and_then(DarkStyle::parse) {
+            Some(parsed) => look.dark = parsed,
+            None => warnings.push(invalid_setting("look.dark", "gray 或 black", "gray")),
+        }
+    }
+    if let Some(value) = values.get("material") {
+        match value.as_str().and_then(Material::parse) {
+            Some(parsed) => look.material = parsed,
+            None => warnings.push(invalid_setting(
+                "look.material",
+                "mica、mica_alt、acrylic 或 solid",
+                "mica",
+            )),
+        }
+    }
+    if let Some(value) = values.get("tint") {
+        match value.as_str().and_then(BackgroundTint::parse) {
+            Some(parsed) => look.tint = parsed,
+            None => warnings.push(invalid_setting(
+                "look.tint",
+                "default、accent、paper、white 或 #RRGGBB",
+                "default",
+            )),
+        }
+    }
+    if let Some(value) = values.get("accent_rgb") {
+        match value {
+            Value::Null => look.accent_rgb = None,
+            Value::String(text) => match parse_rgb(text) {
+                Some(rgb) => look.accent_rgb = Some(rgb),
+                None => warnings.push(invalid_setting(
+                    "look.accent_rgb",
+                    "#RRGGBB 或 null",
+                    "默认",
+                )),
+            },
+            _ => warnings.push(invalid_setting(
+                "look.accent_rgb",
+                "#RRGGBB 或 null",
+                "默认",
+            )),
+        }
+    }
+    if let Some(value) = values.get("image") {
+        match value {
+            Value::Null => look.image = None,
+            Value::String(text) if !text.is_empty() && is_local_absolute_path(Path::new(text)) => {
+                look.image = Some(PathBuf::from(text));
+            }
+            _ => warnings.push(invalid_setting(
+                "look.image",
+                "本地绝对路径或 null",
+                "未设置",
+            )),
+        }
+    }
+    if let Some(value) = values.get("image_opacity") {
+        match value.as_u64().and_then(|value| u8::try_from(value).ok()) {
+            Some(opacity) if opacity <= 100 => look.image_opacity = opacity,
+            _ => warnings.push(invalid_setting("look.image_opacity", "0-100 的整数", "18")),
+        }
+    }
+}
+
 pub fn load_from(path: &Path) -> LoadOutcome {
     load_from_with_warnings(path).0
 }
@@ -1024,6 +1104,7 @@ pub fn write_blocker(path: &Path) -> Option<String> {
 pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
     config.settings.gateway_limits.validate()?;
     config.retention.validate()?;
+    config.settings.look.validate()?;
     if config.model_api_port == 0 {
         return Err("端口必须在 1-65535".to_string());
     }
@@ -1052,6 +1133,12 @@ pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
         "reduced_motion": settings.reduced_motion.key(),
         "reduce_transparency": settings.reduce_transparency,
         "accent": settings.accent.key(),
+        "look": {
+            "dark": settings.look.dark.key(),
+            "material": settings.look.material.key(),
+            "tint": settings.look.tint.storage(),
+            "image_opacity": settings.look.image_opacity,
+        },
         "notifications":settings.notifications.json(),
         "gateway_limits":settings.gateway_limits,
         "auto_recovery":!settings.disable_recovery,
@@ -1064,6 +1151,12 @@ pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
     // Preserve the distinction between the default and a manual expansion.
     if let Some(collapsed) = settings.request_chart_collapsed {
         body["request_chart_collapsed"] = json!(collapsed);
+    }
+    if let Some(rgb) = settings.look.accent_rgb {
+        body["look"]["accent_rgb"] = json!(format_rgb(rgb));
+    }
+    if let Some(image) = &settings.look.image {
+        body["look"]["image"] = json!(image.to_string_lossy());
     }
     let text =
         serde_json::to_string_pretty(&body).map_err(|error| format!("序列化配置失败：{error}"))?;
