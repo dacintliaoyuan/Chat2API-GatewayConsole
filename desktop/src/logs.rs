@@ -372,6 +372,8 @@ fn secret_key_match(bytes: &[u8], cursor: usize, in_json_string: bool) -> Option
             quoted_value_end(bytes, value_start)
         } else if in_json_string {
             bytes.len()
+        } else if is_management_secret_key(key) {
+            management_value_end(bytes, value_start)
         } else if bytes
             .get(value_start)
             .is_some_and(|byte| matches!(byte, b'{' | b'['))
@@ -399,6 +401,45 @@ fn secret_key_match(bytes: &[u8], cursor: usize, in_json_string: bool) -> Option
         }
     }
     None
+}
+
+// A bare header value can contain punctuation. Preserve a following log
+// field only when its name and separator give us a definite boundary.
+fn management_value_end(bytes: &[u8], start: usize) -> usize {
+    // Copying already displayed text sees the escaped line break.
+    let masked = b"[redacted]";
+    if let Some(tail) = bytes[start..].strip_prefix(masked) {
+        if tail.starts_with(br"\u{000d}") || tail.starts_with(br"\u{000a}") {
+            return start + masked.len();
+        }
+    }
+    let mut cursor = start;
+    while let Some(&byte) = bytes.get(cursor) {
+        if matches!(byte, b'\r' | b'\n') {
+            break;
+        }
+        if !matches!(byte, b' ' | b'\t' | b',' | b';' | b'&' | b'|') {
+            cursor += 1;
+            continue;
+        }
+        let name = skip_spaces(bytes, cursor + 1);
+        let mut end = name;
+        while bytes
+            .get(end)
+            .is_some_and(|&b| is_word_byte(b) || b == b'-')
+        {
+            end += 1;
+        }
+        let separator = skip_spaces(bytes, end);
+        if end > name
+            && matches!(bytes.get(separator), Some(b'=' | b':'))
+            && bytes.get(separator + 1) != Some(&b'=')
+        {
+            break;
+        }
+        cursor = end;
+    }
+    cursor
 }
 
 fn authorization_value_end(bytes: &[u8], start: usize) -> usize {

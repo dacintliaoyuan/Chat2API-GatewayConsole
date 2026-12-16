@@ -47,6 +47,32 @@ fn gateway_control_and_api_headers_stay_out_of_display_and_diagnostics() {
 }
 
 #[test]
+fn bare_management_values_end_at_the_next_field_or_line() {
+    for key in ["X-Api-Key", "x-admin-control", "control_token"] {
+        for value in [
+            "first;TEST-TAIL",
+            "first,TEST-TAIL",
+            "first&TEST-TAIL",
+            "first|TEST-TAIL",
+            "first)TEST-TAIL",
+            "first TEST-TAIL",
+            "{first}TEST-TAIL",
+            "字节;TEST-TAIL==",
+        ] {
+            for delimiter in [" ", ", ", "; ", "\t", "\r\n"] {
+                let raw = format!("KEEP-ME {key}: {value}{delimiter}input_tokens=123");
+                let display = sanitize_text(&raw);
+                for text in [&display, &diagnostic_text(&raw), &diagnostic_text(&display)] {
+                    assert!(!text.contains("TEST-"), "{key} {value} {text}");
+                    assert!(text.contains("input_tokens=123"), "{key} {value} {text}");
+                    assert!(text.contains("KEEP-ME"), "{key} {value} {text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn diagnostic_keeps_whole_line_hidden_for_mixed_or_unrecognized_sensitive_text() {
     let counts = "input_tokens=123";
     for line in [
