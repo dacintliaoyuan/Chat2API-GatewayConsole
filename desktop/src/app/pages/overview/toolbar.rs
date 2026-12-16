@@ -1,7 +1,7 @@
 //! The two address shortcuts and read-only actions always remain in the header.
 use super::OverviewPage;
 use crate::app::components::{address_chip::AddressChip, icon_button, refresh_button};
-use crate::app::{shell, theme};
+use crate::app::theme;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -54,13 +54,13 @@ impl OverviewPage {
             })
     }
 
-    pub(super) fn toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let width = window.viewport_size().width;
-        let icons = self.services.config_snapshot().settings.sidebar
-            == crate::config::SidebarMode::IconsOnly;
-        let rail = shell::sidebar_width(shell::effective_collapsed(icons, width));
+    pub(super) fn toolbar(
+        &self,
+        width: gpui_kit::Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         // Includes the page title and horizontal padding at the current zoom.
-        let compact = width - rail < theme::metric(cx, 672., 640.);
+        let compact = width < theme::metric(cx, 672., 640.);
         let mut actions = h_flex()
             .min_w_0()
             .items_center()

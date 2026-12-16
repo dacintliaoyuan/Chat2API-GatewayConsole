@@ -1123,7 +1123,40 @@ fn issue_row(
 }
 
 impl Render for OverviewPage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 侧栏可以拖动和反向展开，工具栏应按本帧的实际剩余宽度排版。
+        let page = cx.entity().clone();
+        v_flex()
+            .id("page-overview")
+            .test_support()
+            .aria_label("总览")
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "escape" | "esc") && this.pinned.is_some()
+                {
+                    this.pinned = None;
+                    this.hovered = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(gpui_kit::container_query(move |size, window, cx| {
+                page.update(cx, |page, cx| {
+                    page.render_in(size.width, window, cx).into_any_element()
+                })
+            }))
+    }
+}
+
+impl OverviewPage {
+    fn render_in(
+        &mut self,
+        width: gpui_kit::Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let narrow = window.viewport_size().width < crate::app::theme::metric(cx, 800., 800.);
         let loading = !self.loaded_once;
         let credentials = self
@@ -1244,7 +1277,7 @@ impl Render for OverviewPage {
         let mono = cx.theme().mono_font_family.clone();
         let muted = cx.theme().muted_foreground;
 
-        let header_actions = self.toolbar(window, cx);
+        let header_actions = self.toolbar(width, cx);
 
         let restart_action = if gateway_tone == Tone::Bad {
             Some(restart_controls(&self.restart, cx))
@@ -1433,22 +1466,9 @@ impl Render for OverviewPage {
             (Some(div().px_5().pt_4().pb_2().child(header)), None)
         };
         v_flex()
-            .id("page-overview")
-            .test_support()
-            .aria_label("总览")
             .size_full()
             .min_w_0()
             .min_h_0()
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "escape" | "esc")
-                    && this.pinned.is_some()
-                {
-                    this.pinned = None;
-                    this.hovered = None;
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
             .children(fixed)
             .child(
                 gpui_kit::component::v_flex().relative().w_full().min_h_0().min_w_0().flex_1()

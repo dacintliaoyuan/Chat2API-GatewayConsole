@@ -303,6 +303,38 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn toolbar_uses_space_available_to_the_page_without_subtracting_an_absent_sidebar(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("toolbar-width");
+    let (mut w, _) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(json!({"state":"valid"}), json!({}), json!({})))),
+    );
+    let handle = w.update(|window, _| window.window_handle());
+    for (width, compact) in [(704., false), (650., true), (704., false)] {
+        w.cx.simulate_window_resize(handle, size(px(width), px(700.)));
+        render(&mut w);
+        w.update(|window, _| {
+            assert_eq!(
+                window.try_find("overview-more").is_some(),
+                compact,
+                "{width}"
+            );
+            for id in [
+                "overview-address-base-copy-button",
+                "overview-address-v1-copy-button",
+            ] {
+                assert!(window.find(id).visible());
+                assert!(window.find(id).bounds().right() <= px(width));
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn overview_toolbar_keeps_direct_actions_and_moves_secondary_ones_in_and_out(
     cx: &mut TestAppContext,
 ) {
