@@ -916,49 +916,69 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAdd
         };
         let model_dispatch = ModelDispatch::new(&state, &request, &stream);
         let (outcome, admission) = dispatch(&state, &request, &mut stream, &model_dispatch);
-        let mut shutdown_chat_write = false;
-        let (close, write_ok) = match outcome {
-            RouteOutcome::Response(response) => {
-                let close = response.close;
-                // The ingress can close its worker connection as soon as it
-                // has the full response. Check for cancellation before writing.
-                let cancelled = model_dispatch.permit.borrow().is_some()
-                    && model_dispatch.cancelled();
-                let written = !cancelled && write_response(&mut stream, &response).is_ok();
-                model_dispatch.finish_capture(if written {
-                    model_dispatch.capture_response(&response);
-                    CaptureState::Complete
-                } else {
-                    CaptureState::Interrupted
-                });
-                if path == DESKTOP_PORT_SWITCH_PATH && response.status == 202 {
-                    state.shutdown_request.store(true, Ordering::SeqCst);
-                }
-                (close, written)
-            }
-            RouteOutcome::Written { close } => {
-                let (written, route_shutdown_chat_write) =
-                    model_dispatch.settle_written(close, is_chat_path(&path));
-                shutdown_chat_write = route_shutdown_chat_write;
-                (close, written)
-            }
-            RouteOutcome::ClientDisconnected => {
-                model_dispatch.finish_capture(CaptureState::Interrupted);
-                (true, false)
-            }
-        };
-        model_dispatch.complete(write_ok);
-        release_admission(&state, admission);
-        if shutdown_chat_write {
-            // Settlement and permit completion are final above. A failed
-            // half-close falls back to dropping the connection, without a retry
-            // or a second settlement.
-            let _ = stream.shutdown(Shutdown::Write);
-        }
+        let (close, write_ok) = settle_route(
+            &state,
+            &path,
+            &mut stream,
+            &model_dispatch,
+            outcome,
+            admission,
+        );
         if close || !write_ok {
             return;
         }
     }
+}
+
+fn settle_route(
+    state: &AppState,
+    path: &str,
+    stream: &mut TcpStream,
+    model_dispatch: &ModelDispatch<'_>,
+    outcome: RouteOutcome,
+    admission: Option<Admission>,
+) -> (bool, bool) {
+    let mut shutdown_chat_write = false;
+    let (close, write_ok) = match outcome {
+        RouteOutcome::Response(response) => {
+            let close = response.close;
+            // The ingress can close its worker connection as soon as it
+            // has the full response. Check for cancellation before writing.
+            let cancelled = model_dispatch.permit.borrow().is_some()
+                && model_dispatch.cancelled();
+            let written = !cancelled && write_response(stream, &response).is_ok();
+            model_dispatch.finish_capture(if written {
+                model_dispatch.capture_response(&response);
+                CaptureState::Complete
+            } else {
+                CaptureState::Interrupted
+            });
+            if path == DESKTOP_PORT_SWITCH_PATH && response.status == 202 {
+                state.shutdown_request.store(true, Ordering::SeqCst);
+            }
+            shutdown_chat_write = close && is_chat_path(path) && written;
+            (close, written)
+        }
+        RouteOutcome::Written { close } => {
+            let (written, route_shutdown_chat_write) =
+                model_dispatch.settle_written(close, is_chat_path(path));
+            shutdown_chat_write = route_shutdown_chat_write;
+            (close, written)
+        }
+        RouteOutcome::ClientDisconnected => {
+            model_dispatch.finish_capture(CaptureState::Interrupted);
+            (true, false)
+        }
+    };
+    model_dispatch.complete(write_ok);
+    release_admission(state, admission);
+    if shutdown_chat_write {
+        // Settlement and permit completion are final above. A failed
+        // half-close falls back to dropping the connection, without a retry
+        // or a second settlement.
+        let _ = stream.shutdown(Shutdown::Write);
+    }
+    (close, write_ok)
 }
 
 /// The request has not reached dispatch. Use static bodies so constructing
@@ -2644,5 +2664,160 @@ mod tests {
             dispatch.authorize_send(),
             Err(ChatResult::ClientDisconnected)
         ));
+    }
+
+    #[test]
+    fn closing_chat_response_half_closes_after_settlement() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = request();
+        let dispatch = ModelDispatch::new(&state, &request, &stream);
+        let response = GatewayError::new(502, "upstream failed", "upstream_stream_error")
+            .response_for(ErrorProtocol::OpenAi);
+        assert!(response.close, "fixture must require connection close");
+
+        let (close, write_ok) = settle_route(
+            &state,
+            request.path(),
+            &mut stream,
+            &dispatch,
+            RouteOutcome::Response(response),
+            None,
+        );
+        assert!(close);
+        assert!(write_ok);
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("bound peer read timeout");
+        let mut raw = Vec::new();
+        peer.read_to_end(&mut raw)
+            .expect("closing chat response must half-close the write side");
+        assert!(raw
+            .windows(b"HTTP/1.1 502 Bad Gateway".len())
+            .any(|window| window == b"HTTP/1.1 502 Bad Gateway"));
+    }
+
+    #[test]
+    fn closing_non_chat_response_does_not_half_close_chat_write() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = request();
+        let dispatch = ModelDispatch::new(&state, &request, &stream);
+        let response = GatewayError::new(404, "not found", "unknown_path")
+            .response_for(ErrorProtocol::Anthropic);
+        assert!(response.close, "fixture must require connection close");
+
+        let (close, write_ok) = settle_route(
+            &state,
+            "/v1/messages",
+            &mut stream,
+            &dispatch,
+            RouteOutcome::Response(response),
+            None,
+        );
+        assert!(close);
+        assert!(write_ok);
+        peer.set_nonblocking(true).expect("nonblocking peer");
+        let mut raw = Vec::new();
+        let mut buffer = [0u8; 2048];
+        loop {
+            match peer.read(&mut buffer) {
+                Ok(0) => panic!("non-chat response unexpectedly half-closed the write side"),
+                Ok(read) => raw.extend_from_slice(&buffer[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("read non-chat response: {error}"),
+            }
+        }
+        assert!(raw
+            .windows(b"HTTP/1.1 404 Not Found".len())
+            .any(|window| window == b"HTTP/1.1 404 Not Found"));
+    }
+
+    #[test]
+    fn written_chat_outcome_still_half_closes_after_settlement() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = request();
+        let dispatch = ModelDispatch::new(&state, &request, &stream);
+
+        let (close, write_ok) = settle_route(
+            &state,
+            request.path(),
+            &mut stream,
+            &dispatch,
+            RouteOutcome::Written { close: true },
+            None,
+        );
+        assert!(close);
+        assert!(write_ok);
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("bound peer read timeout");
+        let mut raw = Vec::new();
+        peer.read_to_end(&mut raw)
+            .expect("written chat outcome must half-close the write side");
+        assert!(raw.is_empty());
+    }
+
+    #[test]
+    fn cancelled_trial_is_released_without_completing_recovery() {
+        static SEQUENCE: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::SeqCst);
+        let capture_dir = std::env::temp_dir().join(format!(
+            "um-gateway-cancelled-settlement-{}-{sequence}",
+            std::process::id()
+        ));
+        let mut config = GatewayConfig::default();
+        config.upstream_base_url = "http://127.0.0.1:9".to_string();
+        config.role = Role::Local;
+        config.run_mode = RunMode::Worker;
+        config.capture_dir = Some(capture_dir.clone());
+        let state = test_state_with(config);
+        let store = Arc::clone(state.capture.as_ref().expect("capture store"));
+        let owner = "0123456789abcdef0123456789abcdef";
+        store
+            .start_at(owner, 5, crate::capture::now_ms())
+            .expect("capture session");
+        let recovery = state.proxy.recovery.as_ref().expect("recovery");
+        recovery.observe_failure(true);
+        let generation = recovery.take_probe(Instant::now()).expect("probe");
+        recovery.finish_probe(
+            generation,
+            crate::upstream_recovery::ProbeEvidence::Valid,
+        );
+
+        let (mut stream, _peer) = loopback_pair();
+        let mut request = request();
+        request.request_id = owner.to_string();
+        let dispatch = ModelDispatch::new(&state, &request, &stream);
+        assert!(dispatch.capture.is_some());
+        assert!(
+            dispatch
+                .wait(Instant::now() + Duration::from_secs(1))
+                .is_ok(),
+            "trial permit"
+        );
+        assert!(dispatch.permit.borrow().is_some());
+        recovery.business_succeeded(&request.request_id);
+
+        let (close, write_ok) = settle_route(
+            &state,
+            request.path(),
+            &mut stream,
+            &dispatch,
+            RouteOutcome::ClientDisconnected,
+            None,
+        );
+        assert!(close);
+        assert!(!write_ok);
+        assert!(dispatch.permit.borrow().is_none(), "permit released");
+        assert!(
+            !recovery.can_send(None),
+            "cancelled trial must not complete recovery"
+        );
+        let record = store
+            .read(owner, &request.request_id, crate::capture::now_ms())
+            .expect("capture record");
+        assert_eq!(record.state, "interrupted");
+        let _ = std::fs::remove_dir_all(&capture_dir);
     }
 }
