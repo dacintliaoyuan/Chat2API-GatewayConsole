@@ -829,13 +829,30 @@ impl RequestLogs {
         note
     }
 
+    fn last_result_state(&self) -> Option<RequestLogsState> {
+        self.previous_state
+            .filter(|state| Self::is_retained_result(*state))
+            .or_else(|| Self::is_retained_result(self.state).then_some(self.state))
+    }
+
+    fn is_retained_result(state: RequestLogsState) -> bool {
+        matches!(
+            state,
+            RequestLogsState::Ready
+                | RequestLogsState::Partial
+                | RequestLogsState::Corrupt
+                | RequestLogsState::Empty
+                | RequestLogsState::NoMatch
+        )
+    }
+
     fn previous_damage_note(&self) -> String {
-        match self.previous_state.unwrap_or(self.state) {
-            RequestLogsState::Partial if self.damaged_lines > 0 => format!(
+        match self.last_result_state() {
+            Some(RequestLogsState::Partial) if self.damaged_lines > 0 => format!(
                 "该数据部分损坏，另有 {} 条完整记录无法解析。",
                 self.damaged_lines
             ),
-            RequestLogsState::Corrupt if self.damaged_lines > 0 => format!(
+            Some(RequestLogsState::Corrupt) if self.damaged_lines > 0 => format!(
                 "该数据全部损坏，{} 条完整记录均无法解析。",
                 self.damaged_lines
             ),
@@ -843,12 +860,41 @@ impl RequestLogs {
         }
     }
 
+    fn previous_result_note(&self, loading: bool) -> String {
+        if !self.lines.is_empty() {
+            return format!("当前仍显示上次数据。{}", self.previous_damage_note());
+        }
+        match self.last_result_state() {
+            Some(RequestLogsState::Empty) => {
+                "上次读取结果为空文件，当前没有可显示的旧行。".to_string()
+            }
+            Some(RequestLogsState::NoMatch) => {
+                "上次读取没有匹配记录，当前没有可显示的旧行。".to_string()
+            }
+            Some(RequestLogsState::Partial) => format!(
+                "上次读取没有可确认的匹配记录，当前没有可显示的旧行。{}",
+                self.previous_damage_note()
+            ),
+            Some(RequestLogsState::Corrupt) => format!(
+                "上次读取结果：{}当前没有可显示的旧行。",
+                self.previous_damage_note()
+            ),
+            _ if loading && self.state == RequestLogsState::Missing => {
+                "上次读取时日志尚未生成，当前没有可显示的旧行。".to_string()
+            }
+            _ if loading && self.state == RequestLogsState::Failed => {
+                "上次读取失败，当前没有可显示的旧行。".to_string()
+            }
+            _ => "当前没有可显示的旧行。".to_string(),
+        }
+    }
+
     pub fn as_previous_loading(&self) -> Self {
         let mut previous = self.clone();
-        previous.previous_state = Some(self.previous_state.unwrap_or(self.state));
+        previous.previous_state = self.last_result_state();
         previous.message = format!(
-            "正在重新读取。当前仍显示上次数据。{}{}",
-            previous.previous_damage_note(),
+            "正在重新读取。{}{}",
+            previous.previous_result_note(true),
             previous.scope_note()
         );
         previous
@@ -856,12 +902,11 @@ impl RequestLogs {
 
     pub fn as_previous_after_failure(&self, reason: &str) -> Self {
         let mut previous = self.clone();
-        previous.previous_state = Some(self.previous_state.unwrap_or(self.state));
-        let damage_note = previous.previous_damage_note();
+        previous.previous_state = self.last_result_state();
+        let previous_note = previous.previous_result_note(false);
         previous.state = RequestLogsState::Failed;
         previous.message = format!(
-            "本次重新读取失败。{reason} 当前仍显示上次数据。{}{}",
-            damage_note,
+            "本次重新读取失败。{reason} {previous_note}{}",
             previous.scope_note()
         );
         previous
@@ -1745,7 +1790,7 @@ pub fn read_request_logs(
         }
     };
 
-    let mut complete_lines = 0usize;
+    let mut content_lines = 0usize;
     let mut readable_lines = 0usize;
     let mut damaged_lines = 0usize;
     let mut lines = Vec::new();
@@ -1760,11 +1805,11 @@ pub fn read_request_logs(
             line_limit_reached = true;
             break;
         }
-        complete_lines += 1;
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
         if raw.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
+        content_lines += 1;
         let Ok(line) = std::str::from_utf8(raw) else {
             damaged_lines += 1;
             continue;
@@ -1784,7 +1829,7 @@ pub fn read_request_logs(
         lines.push(format!("{}  {}", format_at(entry.at), entry.text));
     }
 
-    let (state, status) = if complete_lines == 0 {
+    let (state, status) = if content_lines == 0 {
         (
             RequestLogsState::Empty,
             "最近读取窗口内还没有完整记录。".to_string(),

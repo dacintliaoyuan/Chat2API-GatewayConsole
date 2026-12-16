@@ -9,7 +9,7 @@ use um_desktop::usage::{
     export_request_rows_with_cancel, export_requests_csv, export_requests_csv_with_cancel,
     export_usage_csv, keep_previous_on_failure, read_request_logs, read_requests, read_usage,
     request_detail, write_export_with_cancel, Coverage, ExportCancel, ExportError, Range,
-    RequestFilters, RequestLogsState, RequestNav, RequestReadOutcome, RequestSummary,
+    RequestFilters, RequestLogs, RequestLogsState, RequestNav, RequestReadOutcome, RequestSummary,
 };
 
 const REQUEST: &str = "f314e7d8c7526367baec95ac155b6406";
@@ -1363,6 +1363,46 @@ fn request_log_states_distinguish_missing_empty_no_match_invalid_id_and_read_err
 }
 
 #[test]
+fn whitespace_only_complete_lines_are_empty_not_no_match() {
+    let tmp = common::TempDir::new("request-log-whitespace");
+    let log = tmp.path().join("gateway.log");
+    let now = time("2026-11-20T19:00:00+08:00");
+
+    for content in [
+        "\n",
+        "   \n",
+        "\n \n",
+        " \n{\"request_id\":\"f314e7d8c7526367baec95ac155b6406\",\"event\":\"unfinished\"",
+    ] {
+        std::fs::write(&log, content).unwrap();
+        let logs = read_request_logs(&log, Some(REQUEST), now);
+        assert_eq!(
+            logs.state,
+            RequestLogsState::Empty,
+            "content {content:?}: {}",
+            logs.message
+        );
+        assert!(logs.lines.is_empty(), "{:?}", logs.lines);
+        assert!(
+            logs.message.contains("还没有完整记录"),
+            "content {content:?}: {}",
+            logs.message
+        );
+    }
+
+    write_rows(
+        &log,
+        &[json!({
+            "time": "2026-11-20T00:01:00+08:00",
+            "request_id": OTHER_REQUEST,
+            "event": "other",
+        })],
+    );
+    let no_match = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(no_match.state, RequestLogsState::NoMatch);
+}
+
+#[test]
 fn request_logs_keep_confirmed_matches_and_report_damaged_complete_lines() {
     let tmp = common::TempDir::new("request-log-damage");
     let log = tmp.path().join("gateway.log");
@@ -1619,6 +1659,233 @@ fn previous_log_data_keeps_partial_damage_across_loading_and_repeated_failures()
     assert_eq!(failed_after_ready.lines, ready.lines);
     assert!(failed_after_ready.message.contains("上次数据"));
     assert!(!failed_after_ready.message.contains("部分损坏"));
+}
+
+#[test]
+fn previous_zero_row_log_results_keep_their_outcome_without_claiming_rows() {
+    let tmp = common::TempDir::new("request-log-previous-zero");
+    let ledger = tmp.path().join("usage.jsonl");
+    let log = tmp.path().join("gateway.log");
+    let now = time("2026-11-20T19:00:00+08:00");
+    write_rows(&ledger, &[row("2026-11-20T00:01:00+08:00", "ok", 8, 2)]);
+    let request = read_requests(&ledger, Range::Today, None, 0, "", None, now)
+        .rows
+        .remove(0);
+    let failure = "本实例运行日志暂不可读，日志路径不是文件。";
+
+    std::fs::write(&log, "").unwrap();
+    let empty = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(empty.state, RequestLogsState::Empty);
+    assert!(empty.lines.is_empty());
+
+    std::fs::remove_file(&log).unwrap();
+    write_rows(
+        &log,
+        &[json!({
+            "time": "2026-11-20T00:01:00+08:00",
+            "request_id": OTHER_REQUEST,
+            "event": "other",
+        })],
+    );
+    let no_match = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(no_match.state, RequestLogsState::NoMatch);
+    assert!(no_match.lines.is_empty());
+
+    let mut partial_bytes = std::fs::read(&log).unwrap();
+    partial_bytes.extend_from_slice(b"{\"broken\":\n");
+    std::fs::write(&log, partial_bytes).unwrap();
+    let partial_zero = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(partial_zero.state, RequestLogsState::Partial);
+    assert!(partial_zero.lines.is_empty());
+
+    std::fs::write(&log, "{\"broken\":\n").unwrap();
+    let corrupt = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(corrupt.state, RequestLogsState::Corrupt);
+    assert!(corrupt.lines.is_empty());
+
+    std::fs::remove_file(&log).unwrap();
+    let missing = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(missing.state, RequestLogsState::Missing);
+    assert!(missing.lines.is_empty());
+
+    std::fs::create_dir(&log).unwrap();
+    let failed = read_request_logs(&log, Some(REQUEST), now);
+    assert_eq!(failed.state, RequestLogsState::Failed);
+    assert!(failed.lines.is_empty());
+
+    let check_zero_row_retry = |logs: &RequestLogs, expected: &[&str], label: &str| {
+        let loading = logs.as_previous_loading();
+        assert!(loading.lines.is_empty());
+        assert!(
+            loading.message.contains("正在重新读取"),
+            "{}",
+            loading.message
+        );
+        assert!(
+            loading.message.contains("没有可显示的旧行"),
+            "{}",
+            loading.message
+        );
+        assert!(
+            !loading.message.contains("上次数据") && !loading.message.contains("仍显示"),
+            "{}",
+            loading.message
+        );
+        for &needle in expected {
+            assert!(
+                loading.message.contains(needle),
+                "missing {needle:?}: {}",
+                loading.message
+            );
+        }
+        assert_eq!(request_detail(&request, Some(&loading)).log_label, label);
+        assert_eq!(
+            loading.message.matches("部分损坏").count(),
+            usize::from(expected.contains(&"部分损坏")),
+            "{}",
+            loading.message
+        );
+
+        let failed = loading.as_previous_after_failure(failure);
+        assert_eq!(failed.state, RequestLogsState::Failed);
+        assert!(failed.lines.is_empty());
+        assert!(
+            failed.message.contains("本次重新读取失败"),
+            "{}",
+            failed.message
+        );
+        assert!(failed.message.contains(failure), "{}", failed.message);
+        assert!(
+            failed.message.contains("没有可显示的旧行"),
+            "{}",
+            failed.message
+        );
+        assert!(
+            !failed.message.contains("上次数据") && !failed.message.contains("仍显示"),
+            "{}",
+            failed.message
+        );
+        for &needle in expected {
+            assert!(
+                failed.message.contains(needle),
+                "missing {needle:?}: {}",
+                failed.message
+            );
+        }
+        assert_eq!(
+            failed.message.matches("部分损坏").count(),
+            usize::from(expected.contains(&"部分损坏")),
+            "{}",
+            failed.message
+        );
+
+        let repeated = failed
+            .as_previous_loading()
+            .as_previous_after_failure(failure);
+        assert_eq!(repeated.state, RequestLogsState::Failed);
+        assert_eq!(
+            repeated.message.matches("本次重新读取失败").count(),
+            1,
+            "{}",
+            repeated.message
+        );
+        assert_eq!(
+            repeated.message.matches("没有可显示的旧行").count(),
+            1,
+            "{}",
+            repeated.message
+        );
+        assert_eq!(
+            repeated.message.matches("部分损坏").count(),
+            usize::from(expected.contains(&"部分损坏")),
+            "{}",
+            repeated.message
+        );
+        for &needle in expected {
+            assert!(
+                repeated.message.contains(needle),
+                "missing {needle:?}: {}",
+                repeated.message
+            );
+        }
+        assert!(
+            !repeated.message.contains("上次数据") && !repeated.message.contains("仍显示"),
+            "{}",
+            repeated.message
+        );
+    };
+
+    check_zero_row_retry(&empty, &["空文件"], "原始日志（0 条）");
+    check_zero_row_retry(&no_match, &["没有匹配"], "原始日志（0 条）");
+    check_zero_row_retry(
+        &partial_zero,
+        &["没有可确认的匹配", "部分损坏", "1 条完整记录"],
+        "原始日志（0 条可确认）",
+    );
+    check_zero_row_retry(&corrupt, &["全部损坏", "1 条完整记录"], "原始日志");
+
+    let missing_loading = missing.as_previous_loading();
+    assert!(
+        missing_loading.message.contains("正在重新读取")
+            && missing_loading.message.contains("尚未生成")
+            && missing_loading.message.contains("没有可显示的旧行"),
+        "{}",
+        missing_loading.message
+    );
+    assert!(
+        !missing_loading.message.contains("上次数据")
+            && !missing_loading.message.contains("仍显示"),
+        "{}",
+        missing_loading.message
+    );
+    let failed_after_missing = missing_loading.as_previous_after_failure(failure);
+    assert!(
+        failed_after_missing.message.contains("本次重新读取失败")
+            && failed_after_missing.message.contains(failure)
+            && failed_after_missing.message.contains("没有可显示的旧行"),
+        "{}",
+        failed_after_missing.message
+    );
+    assert!(
+        !failed_after_missing.message.contains("上次数据")
+            && !failed_after_missing.message.contains("仍显示"),
+        "{}",
+        failed_after_missing.message
+    );
+
+    let failed_loading = failed.as_previous_loading();
+    assert!(
+        failed_loading.message.contains("正在重新读取")
+            && failed_loading.message.contains("没有可显示的旧行"),
+        "{}",
+        failed_loading.message
+    );
+    assert!(
+        !failed_loading.message.contains("上次数据") && !failed_loading.message.contains("仍显示"),
+        "{}",
+        failed_loading.message
+    );
+    let failed_again = failed_loading.as_previous_after_failure(failure);
+    assert_eq!(failed_again.state, RequestLogsState::Failed);
+    assert_eq!(
+        failed_again.message.matches("本次重新读取失败").count(),
+        1,
+        "{}",
+        failed_again.message
+    );
+    assert_eq!(
+        failed_again.message.matches(failure).count(),
+        1,
+        "{}",
+        failed_again.message
+    );
+    assert!(
+        failed_again.message.contains("没有可显示的旧行")
+            && !failed_again.message.contains("上次数据")
+            && !failed_again.message.contains("仍显示"),
+        "{}",
+        failed_again.message
+    );
 }
 
 #[test]
