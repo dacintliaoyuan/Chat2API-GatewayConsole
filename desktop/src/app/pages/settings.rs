@@ -8,9 +8,9 @@
 //! a live gateway or the real startup registry.
 
 mod capture;
-mod navigation;
 mod limits;
 mod migration;
+mod navigation;
 mod retention;
 
 use navigation::Navigation;
@@ -19,10 +19,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::app::components::switch::Switch;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
 };
@@ -1421,7 +1421,7 @@ impl SettingsPage {
                 "settings-density",
                 IconName::Settings,
                 "信息密度",
-                "",
+                "紧凑模式可在一屏内显示更多内容。",
                 [
                     ("density-standard", "标准", !config.settings.compact),
                     ("density-compact", "紧凑", config.settings.compact),
@@ -1518,7 +1518,7 @@ impl SettingsPage {
                 "settings-transparency-row",
                 IconName::Eye,
                 "降低透明",
-                "",
+                "用纯色背景提高文字对比度。",
                 h_flex()
                     .gap_1()
                     .child(info_button(
@@ -1823,13 +1823,14 @@ fn setting_group_title(title: &'static str, cx: &App) -> impl IntoElement {
 }
 
 fn setting_row_card(
-    id: &'static str,
+    id: impl Into<gpui_kit::SharedString>,
     icon: IconName,
     title: &'static str,
     subtitle: &'static str,
     control: impl IntoElement,
     cx: &App,
 ) -> impl IntoElement {
+    let id = id.into();
     h_flex()
         .id(id)
         .test_support()
@@ -1837,7 +1838,7 @@ fn setting_row_card(
         .min_w_0()
         .items_center()
         .justify_between()
-        .gap_4()
+        .gap_3()
         .flex_wrap()
         .rounded_lg()
         .border_1()
@@ -1848,7 +1849,8 @@ fn setting_row_card(
         .child(
             h_flex()
                 .flex_1()
-                .min_w(px(200.))
+                .min_w(px(180.))
+                .max_w_full()
                 .items_center()
                 .gap_3()
                 .child(
@@ -1893,35 +1895,14 @@ fn choice_row<F, const N: usize>(
 where
     F: Fn(&mut SettingsPage, usize, &mut Window, &mut Context<SettingsPage>) + Clone + 'static,
 {
-    let mut row = h_flex()
-        .id(format!("{id}-row"))
-        .test_support()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded_md()
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().background.opacity(0.65))
-        .flex_wrap();
+    let mut row = crate::app::components::segmented::Segmented::new(format!("{id}-row"));
     for (index, (choice_id, choice_label, selected)) in choices.into_iter().enumerate() {
-        let mut button = Button::new(format!("{choice_id}-button"))
-            .compact()
-            .label(choice_label);
-        button = if selected {
-            button.primary()
-        } else {
-            button.ghost()
-        };
         let on_click = on_click.clone();
-        row = row.child(
-            div()
-                .id(choice_id)
-                .test_support()
-                .aria_label(choice_label)
-                .child(button.on_click(
-                    cx.listener(move |this, _, window, cx| on_click(this, index, window, cx)),
-                )),
-        );
+        let button = Button::new(format!("{choice_id}-button"))
+            .compact()
+            .label(choice_label)
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, index, window, cx)));
+        row = row.item(choice_id, choice_label, selected, button);
     }
     setting_row_card(id, icon, label, subtitle, row, cx)
 }

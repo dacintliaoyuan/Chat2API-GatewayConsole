@@ -139,29 +139,33 @@ impl SettingsPage {
                     .w_full()
                     .gap_2();
                 for (index, (key, title, _)) in config::NOTICES.iter().enumerate() {
-                    items = items.child(
-                        h_flex()
-                            .w_full()
-                            .p_3()
-                            .justify_between()
-                            .items_center()
-                            .child(*title)
-                            .child(
-                                Switch::new(format!("notify-{key}"))
-                                    .accessibility_label(*title)
-                                    .checked(settings.0[index])
-                                    .disabled(index != 0 && !settings.0[0])
-                                    .on_change(cx.listener(move |page, value, _, cx| {
-                                        let mut cfg = page.services.config_snapshot();
-                                        cfg.settings.notifications.0[index] = *value;
-                                        page.preference_status = Some(save_message(
-                                            "通知偏好已更新",
-                                            page.services.save_config(&cfg),
-                                        ));
-                                        cx.notify();
-                                    })),
-                            ),
-                    );
+                    let (icon, hint) = match *key {
+                        "enabled" => (IconName::Bell, "关闭后保留各项通知的选择。"),
+                        "duo" | "manual" | "password" | "auth_restored" => (IconName::User, ""),
+                        "batch" => (IconName::Bot, ""),
+                        "request_failed" => (IconName::ChartPie, ""),
+                        _ => (IconName::Globe, ""),
+                    };
+                    items = items.child(setting_row_card(
+                        format!("notify-row-{key}"),
+                        icon,
+                        title,
+                        hint,
+                        Switch::new(format!("notify-{key}"))
+                            .accessibility_label(*title)
+                            .checked(settings.0[index])
+                            .disabled(index != 0 && !settings.0[0])
+                            .on_change(cx.listener(move |page, value, _, cx| {
+                                let mut cfg = page.services.config_snapshot();
+                                cfg.settings.notifications.0[index] = *value;
+                                page.preference_status = Some(save_message(
+                                    "通知偏好已更新",
+                                    page.services.save_config(&cfg),
+                                ));
+                                cx.notify();
+                            })),
+                        cx,
+                    ));
                 }
                 items.into_any_element()
             }

@@ -6,7 +6,7 @@
 //! config files live under a temp directory.
 
 mod common;
-#[path="common/retention_panel.rs"]
+#[path = "common/retention_panel.rs"]
 mod retention_panel;
 
 use std::collections::HashSet;
@@ -1798,6 +1798,102 @@ fn data_inventory_refresh_has_a_target_and_sanitized_export_can_be_cancelled(
 }
 
 #[gpui_kit::test]
+fn appearance_controls_follow_the_saved_value_without_blue_selection_blocks(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-controls");
+    let svc = services(
+        &dir,
+        Some(dir.path().join("desktop.json")),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut window, _) = open_sized_page(cx, svc.clone(), isolated_sources(), 1120., 1600.);
+    render(&mut window);
+    click(&mut window, "settings-nav-appearance");
+    render(&mut window);
+
+    window.update(|w, cx| theme::apply_theme_mode(ThemeMode::Dark, Some(w), cx));
+    render(&mut window);
+    for (id, compact) in [("density-standard", false), ("density-compact", true)] {
+        if compact {
+            click(&mut window, "density-compact-button");
+            render(&mut window);
+        }
+        assert_eq!(svc.config_snapshot().settings.compact, compact);
+        window.update(|w, _| {
+            let button = w.find(id).bounds().scale(w.scale_factor());
+            let fills: Vec<_> = w
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| quad.bounds == button)
+                .filter_map(|quad| quad.background.as_solid())
+                .filter(|color| color.a > 0.)
+                .collect();
+            assert!(
+                !fills.is_empty(),
+                "the selected segment has a visible background"
+            );
+            assert!(fills.iter().all(|color| color.s < 0.01), "{id} / {fills:?}");
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn switch_has_a_named_track_and_moves_its_thumb_without_changing_its_hit_area(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-toggle");
+    let svc = services(
+        &dir,
+        Some(dir.path().join("desktop.json")),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut window, _) = open_sized_page(cx, svc.clone(), isolated_sources(), 1120., 1600.);
+    render(&mut window);
+    click(&mut window, "settings-nav-appearance");
+    render(&mut window);
+    let bounds = |v: &mut VisualTestContext| {
+        v.update(|w, _| {
+            let control = w.find("settings-reduce-transparency");
+            assert_eq!(control.label(), Some("降低透明"));
+            let track = w.find("settings-reduce-transparency-track").bounds();
+            let thumb = w.find("settings-reduce-transparency-thumb").bounds();
+            assert_eq!(track.size, size(px(40.), px(20.)));
+            assert!(track.contains(&thumb.center()));
+            (control.bounds(), thumb)
+        })
+    };
+    let (hit, idle) = bounds(&mut window);
+    assert_eq!(idle.size, size(px(12.), px(12.)));
+    window.simulate_mouse_move(hit.center(), None, Default::default());
+    render(&mut window);
+    assert_eq!(bounds(&mut window).1.size, size(px(14.), px(14.)));
+    window.simulate_mouse_down(
+        hit.center(),
+        gpui_kit::MouseButton::Left,
+        Default::default(),
+    );
+    render(&mut window);
+    assert_eq!(bounds(&mut window).1.size, size(px(17.), px(14.)));
+    window.simulate_mouse_up(
+        hit.center(),
+        gpui_kit::MouseButton::Left,
+        Default::default(),
+    );
+    render(&mut window);
+    let (same, on) = bounds(&mut window);
+    assert_eq!(hit, same);
+    assert!(on.center().x > idle.center().x);
+    assert!(svc.config_snapshot().settings.reduce_transparency);
+}
+
+#[gpui_kit::test]
 fn settings_wide_categories_show_only_selected_rows_and_version(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(true));
@@ -1926,6 +2022,41 @@ fn settings_narrow_keyboard_and_back_preserve_gateway_draft(cx: &mut TestAppCont
         .contains("1-65535"));
     press(&mut window, "escape");
     assert!(visible(&mut window, "settings-nav-gateway"));
+}
+
+#[gpui_kit::test]
+fn notification_rows_preserve_the_name_and_disabled_value_of_each_switch(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("notification-rows");
+    let svc = services(
+        &dir,
+        Some(dir.path().join("desktop.json")),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut w, _) = open_sized_page(cx, svc.clone(), isolated_sources(), 540., 860.);
+    render(&mut w);
+    click(&mut w, "settings-nav-notifications");
+    render(&mut w);
+    click(&mut w, "notify-enabled");
+    render(&mut w);
+    let at = w.update(|w, _| {
+        let row = w.find("notify-row-duo").bounds();
+        let switch = w.find("notify-duo");
+        assert_eq!(switch.label(), Some("Duo 需要确认"));
+        assert_eq!(switch.disabled(), Some(true));
+        assert!(row.contains(&switch.bounds().center()));
+        switch.bounds().center()
+    });
+    w.simulate_click(at, Default::default());
+    render(&mut w);
+    let notifications = svc.config_snapshot().settings.notifications;
+    assert!(!notifications.0[0]);
+    assert!(notifications.0[1]);
+    click(&mut w, "notify-enabled");
+    render(&mut w);
+    click(&mut w, "notify-duo");
+    assert!(!svc.config_snapshot().settings.notifications.0[1]);
 }
 
 #[gpui_kit::test]
