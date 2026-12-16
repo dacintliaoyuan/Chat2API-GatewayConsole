@@ -1367,6 +1367,75 @@ fn narrow_diagnostics_keep_per_model_readings_under_their_own_label(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn filtering_requests_updates_readings_without_flashing_the_card_background(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::ActiveTheme as _;
+    use um_desktop::{app::theme, config::ThemeMode, overview::Tone};
+
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("request-metric-refresh");
+    let data = sources(&dir);
+    let mut failed = ledger_row(
+        &beijing(noon_ms(), 3),
+        "alpha",
+        "upstream_unavailable",
+        REQUEST_B,
+    );
+    failed["duration_ms"] = json!(7100);
+    write_rows(
+        &data.ledger,
+        &[
+            ledger_row(&beijing(noon_ms(), 1), "alpha", "ok", REQUEST_A),
+            ledger_row(
+                &beijing(noon_ms(), 2),
+                "alpha",
+                "ok",
+                "cccccccccccccccccccccccccccccccc",
+            ),
+            failed,
+        ],
+    );
+    let (mut window, page, _) = open_page(cx, services(&dir), data);
+    refresh(&mut window, &page);
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        window.update(|w, cx| theme::apply_theme_mode(mode, Some(w), cx));
+        render(&mut window);
+        for (result, total, failures, duration) in [
+            ("requests-result-failed", "1", "1", "7100 ms"),
+            ("requests-result-success", "2", "0", "1000 ms"),
+        ] {
+            click(&mut window, "requests-result-menu");
+            click(&mut window, result);
+            render(&mut window);
+            window.update(|w, cx| {
+                let cards = page.read(cx).kpi_cards();
+                assert_eq!(cards[0].value, total);
+                assert_eq!(cards[1].value, failures);
+                assert_eq!(cards[2].value, duration);
+                let quads = w.painted_quads();
+                for key in ["requests", "failed", "duration", "first-token", "speed"] {
+                    let bounds = w
+                        .find(format!("requests-kpi-{key}"))
+                        .bounds()
+                        .scale(w.scale_factor());
+                    let color = quads
+                        .iter()
+                        .find(|quad| quad.bounds == bounds)
+                        .and_then(|quad| quad.background.as_solid());
+                    let expected = if key == "failed" && failures != "0" {
+                        theme::heat_tint(Tone::Bad, cx.theme())
+                    } else {
+                        cx.theme().background.opacity(0.45)
+                    };
+                    assert_eq!(color, Some(expected), "{mode:?} / {result} / {key}");
+                }
+            });
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn diagnostics_metrics_cover_the_whole_filter_and_ignore_missing_durations(
     cx: &mut TestAppContext,
 ) {
