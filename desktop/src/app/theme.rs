@@ -1,13 +1,16 @@
 //! Console appearance: Argus-inspired Windows 11 Fluent palette, system-following
 //! theme, Mica or opaque fallback, and the saved sidebar/auto-refresh defaults.
 
+mod appearance;
 pub mod backdrop;
+pub(crate) use appearance::{panel_surface, set_wallpaper};
 
 use gpui_kit::component::{Theme, ThemeMode as ComponentThemeMode};
 use gpui_kit::{App, Hsla, Rgba, Window, WindowBackgroundAppearance};
 
 use crate::config::{
-    AccentMode, AutoRefresh, DesktopConfig, MotionPreference, SidebarMode, ThemeMode,
+    AccentMode, AutoRefresh, BackgroundTint, DarkStyle, DesktopConfig, MotionPreference,
+    SidebarMode, ThemeMode,
 };
 use crate::overview::Tone;
 
@@ -204,12 +207,13 @@ pub fn shell_background(config: &DesktopConfig) -> Hsla {
 /// The current-theme surface used by the title bar, sidebar and content root.
 pub fn shell_surface(config: &DesktopConfig, cx: &App) -> Hsla {
     let base = Theme::global(cx).background;
-    if config.settings.reduce_transparency {
-        base
-    } else if Theme::global(cx).is_dark() {
-        base.opacity(0.68)
-    } else {
-        base.opacity(0.62)
+    match appearance::effective(config, cx) {
+        crate::config::Material::Solid => base,
+        _ => base.opacity(if Theme::global(cx).is_dark() {
+            0.68
+        } else {
+            0.62
+        }),
     }
 }
 
@@ -336,11 +340,11 @@ pub fn apply_palette(cx: &mut App) {
             theme.popover_foreground = hex(0x181a1f);
 
             // Unified restrained Windows cobalt accent
-            theme.primary = hex(0x005fb8);
+            theme.primary = hex(LIGHT_PRIMARY);
             theme.primary_hover = hex(0x0052a0);
             theme.primary_active = hex(0x004485);
             theme.primary_foreground = hex(0xffffff);
-            theme.button_primary = hex(0x005fb8);
+            theme.button_primary = theme.primary;
             theme.button_primary_hover = hex(0x0052a0);
             theme.button_primary_active = hex(0x004485);
             theme.button_primary_foreground = hex(0xffffff);
@@ -450,42 +454,11 @@ pub fn system_accent_color() -> Option<Hsla> {
     None
 }
 
-/// Applies the saved accent choice.
-///
-/// `Unified` reloads the current theme's restrained cobalt accent; `System`
-/// replaces the primary and accent colors with the Windows accent when readable.
-pub fn apply_accent_mode(mode: AccentMode, window: Option<&mut Window>, cx: &mut App) {
-    match mode {
-        AccentMode::Unified => {
-            let current = Theme::global(cx).mode;
-            Theme::change(current, window, cx);
-            apply_palette(cx);
-        }
-        AccentMode::System => {
-            apply_palette(cx);
-            if let Some(color) = system_accent_color() {
-                Theme::update(cx, |theme| {
-                    theme.primary = color;
-                    theme.primary_hover = color;
-                    theme.primary_active = color;
-                    theme.button_primary = color;
-                    theme.button_primary_hover = color;
-                    theme.button_primary_active = color;
-                    theme.accent = color.opacity(if theme.is_dark() { 0.16 } else { 0.10 });
-                });
-            }
-        }
-    }
-}
-
-/// Applies the saved theme and window backdrop.
+/// Applies one consistent snapshot at startup, import and each edit.
 pub fn apply_appearance(config: &DesktopConfig, window: &mut Window, cx: &mut App) {
     apply_theme_mode(config.theme, Some(window), cx);
-    if config.settings.accent == AccentMode::System {
-        apply_accent_mode(config.settings.accent, Some(window), cx);
-    }
+    appearance::apply(config, window, cx);
     apply_metrics(config, window, cx);
-    window.set_background_appearance(window_background(config.settings.reduce_transparency));
 }
 
 /// The saved auto-refresh interval in seconds; `Off` is 0.
@@ -564,4 +537,175 @@ pub fn highlight(
         });
     }
     progress(state.read(cx).1, 250, window, cx) < 1.
+}
+
+const LIGHT_PRIMARY: u32 = 0x005fb8;
+
+pub(crate) const SWATCHES: [(&str, &str, u32); 9] = [
+    ("ocean", "海蓝", LIGHT_PRIMARY),
+    ("indigo", "靛蓝", 0x5a60c9),
+    ("violet", "紫色", 0x8650c7),
+    ("rose", "玫红", 0xcf307b),
+    ("red", "朱红", 0xc73b44),
+    ("honey", "琥珀", 0xc27c0e),
+    ("leaf", "草绿", 0x32863e),
+    ("teal", "青色", 0x008788),
+    ("graphite", "石墨", 0x67787d),
+];
+
+fn blend(base: Hsla, tint: Hsla, t: f32) -> Hsla {
+    let (a, b) = (Rgba::from(base), Rgba::from(tint));
+    Hsla::from(Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: 1.,
+    })
+}
+fn luminance(c: Hsla) -> f32 {
+    let c = Rgba::from(c);
+    let linear = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    linear(c.r) * 0.2126 + linear(c.g) * 0.7152 + linear(c.b) * 0.0722
+}
+fn ink(surface: Hsla) -> Hsla {
+    if luminance(surface) > 0.179 {
+        hex(0)
+    } else {
+        hex(0xffffff)
+    }
+}
+fn legible(mut color: Hsla, background: Hsla) -> Hsla {
+    let base = luminance(background);
+    let target = if base < 0.179 { 1. } else { 0. };
+    for _ in 0..100 {
+        let value = luminance(color);
+        if (value.max(base) + 0.05) / (value.min(base) + 0.05) >= 4.5 {
+            break;
+        }
+        color.l = (color.l + if target > 0. { 0.01 } else { -0.01 }).clamp(0., 1.);
+    }
+    color
+}
+
+fn palette(theme: &mut Theme, config: &DesktopConfig, custom: Option<Hsla>) {
+    let dark = theme.is_dark();
+    let look = &config.settings.look;
+    if dark && look.dark == DarkStyle::Black {
+        theme.background = hex(0x101114);
+        theme.secondary = hex(0x191b1f);
+        theme.secondary_hover = hex(0x24272d);
+        theme.secondary_active = hex(0x30333a);
+        theme.muted = theme.secondary_hover;
+        theme.button = hex(0x212327);
+        theme.button_secondary = theme.button;
+        theme.table = theme.secondary;
+        theme.popover = hex(0x202227);
+    }
+    if let Some(color) = custom {
+        let primary = legible(color, theme.secondary);
+        let text = ink(primary);
+        // Keep the same ink across pointer states. Move the background
+        // toward the end opposite the ink to preserve contrast.
+        let away = if text.l > 0.5 { hex(0) } else { hex(0xffffff) };
+        let hover = blend(primary, away, 0.08);
+        let down = blend(primary, away, 0.15);
+        theme.primary = primary;
+        theme.primary_hover = hover;
+        theme.primary_active = down;
+        theme.primary_foreground = text;
+        theme.button_primary = primary;
+        theme.button_primary_hover = hover;
+        theme.button_primary_active = down;
+        theme.button_primary_foreground = text;
+        theme.switch_thumb = text;
+        theme.accent = primary.opacity(if dark { 0.15 } else { 0.10 });
+        theme.accent_foreground = primary;
+    }
+    let tint = match look.tint {
+        BackgroundTint::Default => None,
+        BackgroundTint::Accent => Some(theme.primary),
+        BackgroundTint::Color(rgb) => Some(hex(rgb)),
+        BackgroundTint::Paper => Some(hex(0xc49145)),
+        BackgroundTint::White => None,
+    };
+    if let Some(tint) = tint {
+        let amount = if dark { 0.115 } else { 0.085 };
+        theme.background = blend(theme.background, tint, amount);
+        theme.secondary = blend(theme.secondary, tint, amount * 0.35);
+        theme.popover = blend(theme.popover, tint, amount * 0.4);
+    }
+    if !dark && look.tint == BackgroundTint::White {
+        theme.background = hex(0xffffff);
+    }
+    theme.sidebar = theme.background;
+}
+
+pub(crate) fn wallpaper_ink(dark: bool) -> Hsla {
+    hex(if dark { 0xc9ced8 } else { 0x363d48 })
+}
+
+fn default_muted_ink(dark: bool) -> Hsla {
+    hex(if dark { 0x9aa1ad } else { 0x5f6672 })
+}
+
+#[cfg(test)]
+pub(crate) fn worst_wallpaper_background(dark: bool, alpha: f32) -> Rgba {
+    let base = if dark { 0x38393c } else { 0xdedfe1 };
+    let tint = if dark { 0xffffff } else { 0x000000 };
+    gpui_kit::rgb(base).blend(gpui_kit::Rgba {
+        a: alpha,
+        ..gpui_kit::rgb(tint)
+    })
+}
+
+/// Accent preferences store RGB only. Flatten the picker's optional alpha
+/// once against the card it is previewed on, before checking text contrast.
+pub(crate) fn picker_rgb(value: Hsla, cx: &App) -> u32 {
+    rgb(blend(panel_surface(cx), value, value.a.clamp(0., 1.)))
+}
+
+pub(crate) fn rgb(value: Hsla) -> u32 {
+    let c = Rgba::from(value);
+    let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+    (byte(c.r) << 16) | (byte(c.g) << 8) | byte(c.b)
+}
+
+pub(crate) fn preview_colors(dark: bool, black: bool) -> (Hsla, Hsla, Hsla) {
+    if !dark {
+        (hex(0xf0f2f5), hex(0xffffff), hex(0x5a6370))
+    } else if black {
+        (hex(0x101114), hex(0x191b1f), hex(0xaaaaaf))
+    } else {
+        (hex(0x1c1d20), hex(0x292b30), hex(0xb8bec9))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn custom_accents_work_on_light_and_dark_surfaces() {
+        for bg in [0xfefefe, 0x222324, 0x191b1f] {
+            for col in SWATCHES
+                .iter()
+                .map(|&(_, _, rgb)| rgb)
+                .chain([0xffffff, 0x000000, 0xfffc1a, 0x787878])
+            {
+                let c = legible(hex(col), hex(bg));
+                for other in [hex(bg), ink(c)] {
+                    let (a, b) = (luminance(c), luminance(other));
+                    assert!(
+                        (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5,
+                        "{bg:x} {col:x}"
+                    );
+                }
+            }
+        }
+    }
 }

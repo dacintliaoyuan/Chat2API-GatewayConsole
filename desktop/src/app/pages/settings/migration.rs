@@ -208,9 +208,7 @@ impl SettingsPage {
                                 });
                             }
                             theme::apply_appearance(&config, window, cx);
-                            if config.settings.accent != AccentMode::System {
-                                theme::apply_accent_mode(config.settings.accent, Some(window), cx);
-                            }
+                            page.sync_look(&config,true,window,cx);
                             page.services.bump_refresh();
                             if switching {
                                 page.refresh_access(cx);
@@ -255,12 +253,21 @@ impl SettingsPage {
             .rounded_lg()
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().background)
+            .bg(theme::panel_surface(cx))
             .child(
                 h_flex()
+                    .min_w_0()
+                    .w_full()
+                    .gap_3()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .child(div().font_semibold().child("迁移桌面设置"))
+                    .child(setting_label(
+                        IconName::File,
+                        "迁移桌面设置",
+                        "仅迁移普通偏好，不含账号、登录状态、密钥和对话正文。",
+                        cx,
+                    ))
                     .child(export_button(
                         "migration-export",
                         "导出全部普通设置为 JSON",
@@ -270,19 +277,14 @@ impl SettingsPage {
                         cx.listener(|page, _, _, cx| page.export_settings(cx)),
                     )),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("仅迁移普通偏好，不含账号、登录状态、密钥和对话正文。"),
-            )
             .when_some(panel.file.as_ref(), |card, input| {
                 card.child(
                     h_flex()
                         .items_center()
+                        .flex_wrap()
                         .gap_2()
                         .child(
-                            div().flex_1().min_w_0().child(
+                            div().flex_1().min_w(px(160.)).max_w_full().child(
                                 Input::new(input)
                                     .id("migration-file")
                                     .aria_label("设置文件路径")
