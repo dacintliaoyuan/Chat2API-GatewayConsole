@@ -1555,7 +1555,23 @@ fn forward_aggregate(
 ) -> ChatResult {
     let mut stats = AttemptStats::default();
     let result = forward_aggregate_inner(context, stream, request_body, via_messages, &mut stats);
-    log_final_failure(context, &stats, &result);
+    finish_aggregate(context, stream, &stats, result)
+}
+
+fn finish_aggregate(
+    context: &ResponsesContext<'_, '_>,
+    stream: &TcpStream,
+    stats: &AttemptStats,
+    result: ChatResult,
+) -> ChatResult {
+    log_final_failure(context, stats, &result);
+    // Aggregation has not written any bytes yet. Log the upstream outcome
+    // first, but do not send the buffered response after cancellation.
+    if matches!(result, ChatResult::Response(_))
+        && peer_disconnected_nonblocking_preserving_timeout(stream)
+    {
+        return ChatResult::ClientDisconnected;
+    }
     result
 }
 
@@ -2206,7 +2222,7 @@ fn forward_stream_with_inner(
         if !state.failure_written
             && state.status != "ok"
             && state.status != "incomplete"
-            && !peer_disconnected_nonblocking_preserving_timeout(stream)
+            && !context.dispatch.delivery_failed()
         {
             let failure = state.failure.clone().unwrap_or_else(|| {
                 ResponsesStreamFailure::local(
@@ -2223,10 +2239,13 @@ fn forward_stream_with_inner(
                 context.http_request_id,
                 &failure,
             );
-            if write_sse_event(stream, "response.failed", &payload).is_err() {
-                context.dispatch.capture_write_failed();
+            if peer_disconnected_nonblocking_preserving_timeout(stream)
+                || write_sse_event(stream, "response.failed", &payload).is_err()
+            {
+                context.dispatch.mark_delivery_failed();
+            } else {
+                state.failure_written = true;
             }
-            state.failure_written = true;
         }
         record_stream_usage(
             context,
@@ -2400,6 +2419,7 @@ fn handle_responses_stream_event(
     if peer_disconnected_nonblocking_preserving_timeout(stream) {
         if upstream_error {
             // Retain the observed error without claiming its frame was sent.
+            context.dispatch.mark_delivery_failed();
             state.terminal = true;
             return true;
         }
@@ -2409,6 +2429,11 @@ fn handle_responses_stream_event(
     let event = encode_sse_event(name, payload);
     if state.committed {
         if write_chunk(stream, &event).is_err() {
+            if upstream_error {
+                context.dispatch.mark_delivery_failed();
+                state.terminal = true;
+                return true;
+            }
             state.status = "client_disconnected".to_string();
             context.dispatch.capture_write_failed();
             return false;
@@ -3654,13 +3679,54 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_failure_is_not_sent_after_unread_half_close() {
+        for closed in [false, true] {
+            let state = test_state();
+            let (stream, peer) = loopback_pair();
+            let request = test_request("/v1/responses");
+            let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+            let context = test_context(&state, &dispatch);
+            if closed {
+                half_close_with_unread_bytes(&stream, &peer);
+            }
+            let response = aggregate_failure_response("upstream_explicit_error", None);
+            let result = finish_aggregate(
+                &context,
+                &stream,
+                &AttemptStats::default(),
+                ChatResult::Response(response),
+            );
+            if closed {
+                assert!(matches!(result, ChatResult::ClientDisconnected));
+            } else {
+                assert_eq!(result.final_failure_status().as_deref(), Some("HTTP502"));
+            }
+        }
+    }
+
+    #[test]
     fn response_failed_is_not_written_after_unread_half_close() {
+        check_responses_error_delivery(true);
+    }
+
+    #[test]
+    fn responses_write_error_keeps_the_observed_upstream_failure() {
+        check_responses_error_delivery(false);
+    }
+
+    fn check_responses_error_delivery(half_closed: bool) {
         let state = test_state();
         let (mut stream, mut peer) = loopback_pair();
         let request = test_request("/v1/responses");
         let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
         let context = test_context(&state, &dispatch);
-        half_close_with_unread_bytes(&stream, &peer);
+        if half_closed {
+            half_close_with_unread_bytes(&stream, &peer);
+        } else {
+            stream
+                .shutdown(Shutdown::Write)
+                .expect("force message write failure");
+        }
         let mut responses = ResponsesStreamState::new(Vec::new());
         responses.committed = true;
 
@@ -3675,7 +3741,16 @@ mod tests {
         assert_eq!(responses.status, "upstream_stream_error");
         assert!(responses.terminal);
         assert!(!responses.failure_written);
-        assert_no_peer_bytes(&mut peer);
+        if half_closed {
+            assert_no_peer_bytes(&mut peer);
+        } else {
+            peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            assert_eq!(std::io::Read::read(&mut peer, &mut [0]).unwrap(), 0);
+        }
+        assert!(
+            dispatch.delivery_failed(),
+            "an unsent upstream error cannot complete a trial"
+        );
     }
 
     #[test]
@@ -3768,6 +3843,7 @@ mod tests {
         let mut peer = peer.try_clone().expect("clone peer");
         peer.write_all(b"unread").expect("write unread bytes");
         peer.shutdown(Shutdown::Write).expect("close client");
+        assert!(!dispatch.delivery_failed());
         assert_eq!(
             responses.status, "upstream_stream_error",
             "closing after delivery must not overwrite the upstream failure outcome"

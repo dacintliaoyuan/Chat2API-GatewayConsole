@@ -987,6 +987,7 @@ fn process_event(
     }
     if peer_disconnected_nonblocking_preserving_timeout(stream) {
         return EventAction::Stop(if upstream_error {
+            context.dispatch.mark_delivery_failed();
             state.status
         } else {
             MessagesStreamStatus::ClientDisconnected
@@ -994,6 +995,10 @@ fn process_event(
     }
     if state.committed {
         if write_chunk(stream, &wire).is_err() {
+            if upstream_error {
+                context.dispatch.mark_delivery_failed();
+                return EventAction::Stop(state.status);
+            }
             context.dispatch.capture_write_failed();
             return EventAction::Stop(MessagesStreamStatus::ClientDisconnected);
         }
@@ -1152,8 +1157,10 @@ fn write_stream_error(
         event.extend_from_slice(&raw);
     }
     event.extend_from_slice(b"\n\n");
-    if write_chunk(stream, &event).is_err() {
-        context.dispatch.capture_write_failed();
+    if peer_disconnected_nonblocking_preserving_timeout(stream)
+        || write_chunk(stream, &event).is_err()
+    {
+        context.dispatch.mark_delivery_failed();
     }
 }
 
@@ -1236,6 +1243,47 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_message_error_skips_a_closed_peer_without_changing_the_failure() {
+        for status in [
+            MessagesStreamStatus::UpstreamReadError,
+            MessagesStreamStatus::UpstreamEofWithoutEvent,
+        ] {
+            for closed in [false, true] {
+                let state = test_state();
+                let (mut stream, mut peer) = loopback_pair();
+                let request = test_request("/v1/messages");
+                let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+                let context = test_context(&state, &dispatch);
+                if closed {
+                    half_close_with_unread_bytes(&stream, &peer);
+                }
+                let outcome = MessagesStreamOutcome {
+                    committed: true,
+                    first_token_ms: Some(1),
+                    output: StreamOutputTiming::default(),
+                    body_end: BodyEndEvidence::default(),
+                    message_stop_seen: false,
+                    status,
+                    usage: Some(json!({"input_tokens": 11, "output_tokens": 7})),
+                    output_chars: 1,
+                    exception: None,
+                    elapsed: Duration::ZERO,
+                };
+                write_stream_error(&mut stream, &outcome, "request-id", &context);
+                if closed {
+                    assert_no_peer_bytes(&mut peer);
+                } else {
+                    let bytes = read_peer_available(&mut peer);
+                    let wire = String::from_utf8_lossy(&bytes);
+                    assert!(wire.contains("event: error\n") && wire.contains(status.reason()));
+                }
+                assert_eq!(dispatch.delivery_failed(), closed);
+                assert_eq!(outcome.status, status);
+            }
+        }
+    }
+
+    #[test]
     fn message_stop_is_not_written_after_unread_half_close() {
         let state = test_state();
         let (mut stream, mut peer) = loopback_pair();
@@ -1283,12 +1331,27 @@ mod tests {
 
     #[test]
     fn explicit_upstream_error_is_not_masked_by_unread_half_close() {
+        check_messages_error_delivery(true);
+    }
+
+    #[test]
+    fn messages_write_error_keeps_the_observed_upstream_failure() {
+        check_messages_error_delivery(false);
+    }
+
+    fn check_messages_error_delivery(half_closed: bool) {
         let state = test_state();
         let (mut stream, mut peer) = loopback_pair();
         let request = test_request("/v1/messages");
         let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
         let context = test_context(&state, &dispatch);
-        half_close_with_unread_bytes(&stream, &peer);
+        if half_closed {
+            half_close_with_unread_bytes(&stream, &peer);
+        } else {
+            stream
+                .shutdown(Shutdown::Write)
+                .expect("force message write failure");
+        }
         let mut sse = MessagesSseState::new();
         sse.committed = true;
         sse.event_lines = vec![
@@ -1302,7 +1365,16 @@ mod tests {
             action,
             EventAction::Stop(MessagesStreamStatus::UpstreamStreamError)
         ));
-        assert_no_peer_bytes(&mut peer);
+        if half_closed {
+            assert_no_peer_bytes(&mut peer);
+        } else {
+            peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            assert_eq!(std::io::Read::read(&mut peer, &mut [0]).unwrap(), 0);
+        }
+        assert!(
+            dispatch.delivery_failed(),
+            "an unsent upstream error cannot complete a trial"
+        );
     }
 
     #[test]
@@ -1365,6 +1437,7 @@ mod tests {
         let mut peer = peer.try_clone().expect("clone peer");
         peer.write_all(b"unread").expect("write unread bytes");
         peer.shutdown(Shutdown::Write).expect("close client");
+        assert!(!dispatch.delivery_failed());
         assert_eq!(
             sse.status,
             MessagesStreamStatus::UpstreamStreamError,

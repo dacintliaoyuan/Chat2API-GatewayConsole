@@ -5,7 +5,6 @@
 
 mod support;
 
-use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -434,7 +433,6 @@ fn run_unread_half_close_before_terminal(protocol: Protocol) {
         .write_all(b"extra request bytes")
         .expect("write unread bytes");
     client.shutdown_write().expect("half-close client");
-    thread::sleep(Duration::from_millis(120));
     release.signal();
     wait_until(Duration::from_secs(2), || stub.closed());
 

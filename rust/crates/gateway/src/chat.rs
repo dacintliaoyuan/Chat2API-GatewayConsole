@@ -1415,7 +1415,9 @@ fn write_stream_error_result(
     request_id: &str,
     on_delivery_failed: impl FnOnce(),
 ) -> ChatResult {
-    if write_stream_error_event(stream, outcome, request_id).is_err() {
+    // Business failure and delivery are separate: never send a synthetic
+    // frame to a peer whose cancellation we can already observe.
+    if peer_disconnected(stream) || write_stream_error_event(stream, outcome, request_id).is_err() {
         on_delivery_failed();
     }
     ChatResult::Written {
@@ -1728,6 +1730,33 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_chat_error_skips_a_closed_peer_without_changing_the_failure() {
+        for status in [
+            StreamStatus::UpstreamStreamError,
+            StreamStatus::UpstreamReadError,
+            StreamStatus::UpstreamEofWithoutDone,
+        ] {
+            let (mut stream, mut peer) = loopback_pair();
+            half_close_with_unread_bytes(&stream, &peer);
+            let outcome = StreamOutcome {
+                status,
+                ..failed_stream_outcome()
+            };
+            let mut delivery_failed = false;
+            let result = write_stream_error_result(&mut stream, &outcome, "request-id", || {
+                delivery_failed = true;
+            });
+            assert_no_peer_bytes(&mut peer);
+            assert!(delivery_failed);
+            assert_eq!(outcome.status, status);
+            assert_eq!(
+                result.final_failure_status().as_deref(),
+                Some("stream_error")
+            );
+        }
+    }
+
+    #[test]
     fn delivered_error_event_keeps_the_business_failure_result() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -1969,6 +1998,12 @@ mod tests {
 
     #[test]
     fn delivered_done_stays_ok_when_client_closes_after_receiving_it() {
+        for extra in [false, true] {
+            delivered_done_then_closed(extra);
+        }
+    }
+
+    fn delivered_done_then_closed(extra: bool) {
         let state = test_state();
         let (mut stream, mut peer) = loopback_pair();
         let request = test_request("/v1/chat/completions");
@@ -2001,7 +2036,12 @@ mod tests {
         assert!(raw
             .windows(b"data: [DONE]\n\n".len())
             .any(|window| window == b"data: [DONE]\n\n"));
-        peer.shutdown(Shutdown::Write).expect("close client");
+        if extra {
+            half_close_with_unread_bytes(&stream, &peer);
+        } else {
+            peer.shutdown(Shutdown::Write).expect("close client");
+        }
+        assert!(!dispatch.delivery_failed());
         assert_eq!(status, StreamStatus::Ok);
     }
 }
