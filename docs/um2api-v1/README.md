@@ -20,6 +20,7 @@ UM2API 面向 UM 用户，提供 Windows 本机模型网关与桌面管理工具
 | 哪些历史修复还缺直接测试？ | [历史缺陷与回归缺口](stage3-history.md) |
 | 怎样复测客户端取消和重试用量？ | [阶段 3 修复与验证](stage3.md) · [重试规则与边界](../invariants/retry.md) |
 | 取消后上游有没有关闭，如何确认尾部内容完整？ | [静默上游验证](stage3-streams.md) · [取消和队列规则](../invariants/stream-cancellation.md) |
+| 启动失败后能否退出，端口被其他实例占用时如何处置？ | [桌面启动、实例归属与退出](stage3-desktop.md) |
 | 账本读到哪里，分页和内存优化是否改变查询结果？ | [账本窗口与请求分页](stage4-ledger.md) |
 | 怎样证明改动有效，哪些结果能支持发布？ | [验收标准](acceptance.md) |
 | 上次停在哪里，恢复前要核对什么？ | [进度记录](progress.md) |
