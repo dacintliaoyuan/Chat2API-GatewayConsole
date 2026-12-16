@@ -1258,7 +1258,7 @@ fn write_stream_error_result(
     request_id: &str,
     on_delivery_failed: impl FnOnce(),
 ) -> ChatResult {
-    if write_stream_error_event(stream, outcome.status, outcome, request_id).is_err() {
+    if write_stream_error_event(stream, outcome, request_id).is_err() {
         on_delivery_failed();
     }
     ChatResult::Written {
@@ -1269,13 +1269,18 @@ fn write_stream_error_result(
 
 fn write_stream_error_event(
     stream: &mut TcpStream,
-    status: StreamStatus,
     outcome: &StreamOutcome,
     request_id: &str,
 ) -> std::io::Result<()> {
-    let payload = json!({"error": GatewayError::new(502, status.message(), status.reason())
+    let payload = json!({
+        "error": GatewayError::new(
+            502,
+            outcome.status.message(),
+            outcome.status.reason()
+        )
         .with_detail(stream_error_detail(outcome, request_id))
-        .object()});
+        .object()
+    });
     let raw = serde_json::to_vec(&payload).unwrap_or_default();
     let mut event = Vec::new();
     event.extend_from_slice(b"data: ");
@@ -1419,28 +1424,39 @@ impl Drop for ClientWatcher {
 }
 
 #[cfg(test)]
+fn failed_stream_outcome() -> StreamOutcome {
+    StreamOutcome {
+        committed: true,
+        output: StreamOutputTiming::default(),
+        body_end: BodyEndEvidence::default(),
+        finish_reason_seen: false,
+        done_seen: false,
+        status: StreamStatus::UpstreamEofWithoutDone,
+        usage: None,
+        completion_chars: 1,
+        reasoning_chars: 0,
+        data_lines: 1,
+        exception: None,
+        explicit_reason: None,
+        elapsed: Duration::ZERO,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn write_failed_stream_error_for_test(
+    stream: &mut TcpStream,
+    request_id: &str,
+    on_delivery_failed: impl FnOnce(),
+) -> ChatResult {
+    let outcome = failed_stream_outcome();
+    write_stream_error_result(stream, &outcome, request_id, on_delivery_failed)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read;
     use std::net::{Shutdown, TcpListener};
-
-    fn failed_stream_outcome() -> StreamOutcome {
-        StreamOutcome {
-            committed: true,
-            output: StreamOutputTiming::default(),
-            body_end: BodyEndEvidence::default(),
-            finish_reason_seen: false,
-            done_seen: false,
-            status: StreamStatus::UpstreamEofWithoutDone,
-            usage: None,
-            completion_chars: 1,
-            reasoning_chars: 0,
-            data_lines: 1,
-            exception: None,
-            explicit_reason: None,
-            elapsed: Duration::ZERO,
-        }
-    }
 
     #[test]
     fn error_event_write_failure_marks_delivery_but_keeps_business_result() {
@@ -1491,6 +1507,9 @@ mod tests {
             || delivery_failed = true,
         );
         stream.shutdown(Shutdown::Write).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         let mut raw = Vec::new();
         client.read_to_end(&mut raw).unwrap();
         assert!(

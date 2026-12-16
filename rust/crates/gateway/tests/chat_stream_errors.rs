@@ -190,9 +190,10 @@ fn a_delivered_post_commit_error_preserves_upstream_usage_and_truncated_capture(
     start_desktop_capture(&gateway, OWNER);
 
     let mut client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
-    let raw = client
-        .read_all(Duration::from_secs(5))
+    let (raw, eof) = client
+        .read_to_eof(Duration::from_secs(5))
         .expect("gateway closes after the delivered error event");
+    assert!(eof, "gateway did not close after the delivered error event");
     let (status, headers, body) = parse_raw_response(&raw);
     assert_eq!(status, 200);
     assert!(body.starts_with(&content), "content was forwarded");

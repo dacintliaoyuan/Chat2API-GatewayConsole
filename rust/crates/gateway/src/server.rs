@@ -691,6 +691,21 @@ impl<'a> ModelDispatch<'a> {
         self.delivery_failed.get()
     }
 
+    /// Settle a route that wrote its response itself. A failed delivery
+    /// interrupts capture, skips the chat half-close, and reports the write as
+    /// unsuccessful so the permit cannot complete a trial.
+    fn settle_written(&self, close: bool, chat_path: bool) -> (bool, bool) {
+        let delivery_failed = self.delivery_failed();
+        self.finish_capture(if delivery_failed {
+            CaptureState::Interrupted
+        } else {
+            CaptureState::Complete
+        });
+        let write_ok = !delivery_failed;
+        let shutdown_chat_write = close && chat_path && write_ok;
+        (write_ok, shutdown_chat_write)
+    }
+
     pub(crate) fn attempt_elapsed(&self, started_at: Instant) -> Duration {
         started_at.elapsed().saturating_sub(self.waiting.replace(Duration::ZERO))
     }
@@ -922,14 +937,10 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAdd
                 (close, written)
             }
             RouteOutcome::Written { close } => {
-                let delivery_failed = model_dispatch.delivery_failed();
-                model_dispatch.finish_capture(if delivery_failed {
-                    CaptureState::Interrupted
-                } else {
-                    CaptureState::Complete
-                });
-                shutdown_chat_write = close && is_chat_path(&path) && !delivery_failed;
-                (close, !delivery_failed)
+                let (written, route_shutdown_chat_write) =
+                    model_dispatch.settle_written(close, is_chat_path(&path));
+                shutdown_chat_write = route_shutdown_chat_write;
+                (close, written)
             }
             RouteOutcome::ClientDisconnected => {
                 model_dispatch.finish_capture(CaptureState::Interrupted);
@@ -2335,12 +2346,17 @@ pub fn auth_mode(config: &GatewayConfig) -> AuthMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     use std::net::{Ipv4Addr, Shutdown};
 
-    fn test_state() -> Arc<AppState> {
-        let mut config = GatewayConfig::default();
-        config.upstream_base_url = "http://127.0.0.1:9".to_string();
+    fn test_state_with(config: GatewayConfig) -> Arc<AppState> {
         let proxy = Arc::new(ProxyState::new(&config).expect("proxy state"));
+        let capture = config.capture_dir.as_ref().map(|path| {
+            Arc::new(
+                CaptureStore::new(path.clone(), config.capture_retention_hours)
+                    .expect("capture store"),
+            )
+        });
         Arc::new(AppState {
             config: config.clone(),
             ledger: Arc::clone(&proxy.ledger),
@@ -2357,9 +2373,15 @@ mod tests {
             login: None,
             watch: Arc::new(WatchStatus::new()),
             shutdown_request: Arc::new(AtomicBool::new(false)),
-            capture: None,
+            capture,
             desktop_drain: None,
         })
+    }
+
+    fn test_state() -> Arc<AppState> {
+        let mut config = GatewayConfig::default();
+        config.upstream_base_url = "http://127.0.0.1:9".to_string();
+        test_state_with(config)
     }
 
     fn loopback_pair() -> (TcpStream, TcpStream) {
@@ -2419,15 +2441,165 @@ mod tests {
     #[test]
     fn delivery_failure_is_recorded_without_capture() {
         let state = test_state();
-        let (stream, _peer) = loopback_pair();
+        let (mut stream, _peer) = loopback_pair();
         let request = request();
         let dispatch = ModelDispatch::new(&state, &request, &stream);
         assert!(dispatch.capture.is_none());
         assert!(!dispatch.delivery_failed());
+        stream.shutdown(Shutdown::Write).expect("shut write half");
 
-        dispatch.mark_delivery_failed();
-
+        let result = crate::chat::write_failed_stream_error_for_test(
+            &mut stream,
+            "request-id",
+            || dispatch.mark_delivery_failed(),
+        );
+        assert!(matches!(
+            result,
+            ChatResult::Written {
+                close: true,
+                failed: true
+            }
+        ));
+        assert_eq!(
+            result.final_failure_status().as_deref(),
+            Some("stream_error"),
+            "transport failure must not overwrite the business failure"
+        );
         assert!(dispatch.delivery_failed());
+
+        let (write_ok, shutdown_chat_write) = dispatch.settle_written(true, true);
+        assert!(!write_ok, "failed delivery must not report write_ok");
+        assert!(!shutdown_chat_write, "failed delivery must not half-close chat");
+        dispatch.complete(write_ok);
+        assert!(dispatch.capture.is_none());
+    }
+
+    #[test]
+    fn delivered_business_failure_keeps_server_settlement_and_chat_half_close() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = request();
+        let dispatch = ModelDispatch::new(&state, &request, &stream);
+        assert!(dispatch.capture.is_none());
+
+        let result = crate::chat::write_failed_stream_error_for_test(
+            &mut stream,
+            "request-id",
+            || dispatch.mark_delivery_failed(),
+        );
+        assert!(matches!(
+            result,
+            ChatResult::Written {
+                close: true,
+                failed: true
+            }
+        ));
+        assert_eq!(
+            result.final_failure_status().as_deref(),
+            Some("stream_error")
+        );
+        assert!(
+            !dispatch.delivery_failed(),
+            "delivered error frame is not a write failure"
+        );
+
+        let (write_ok, shutdown_chat_write) = dispatch.settle_written(true, true);
+        assert!(write_ok, "delivered error frame keeps write_ok");
+        assert!(shutdown_chat_write, "chat failure half-closes after settlement");
+        dispatch.complete(write_ok);
+        stream
+            .shutdown(Shutdown::Write)
+            .expect("half-close after settlement");
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("bound peer read timeout");
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match peer.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => raw.extend_from_slice(&chunk[..read]),
+                Err(error) => panic!("read delivered error frame: {error}"),
+            }
+        }
+        assert!(
+            raw.windows(b"upstream_eof_without_done".len())
+                .any(|window| window == b"upstream_eof_without_done"),
+            "peer must receive the delivered business error event"
+        );
+    }
+
+    #[test]
+    fn written_delivery_failure_interrupts_capture_and_keeps_trial_undelivered() {
+        static SEQUENCE: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::SeqCst);
+        let capture_dir = std::env::temp_dir().join(format!(
+            "um-gateway-written-settlement-{}-{sequence}",
+            std::process::id()
+        ));
+        let mut config = GatewayConfig::default();
+        config.upstream_base_url = "http://127.0.0.1:9".to_string();
+        config.role = Role::Local;
+        config.run_mode = RunMode::Worker;
+        config.capture_dir = Some(capture_dir.clone());
+        let state = test_state_with(config);
+        let store = Arc::clone(state.capture.as_ref().expect("capture store"));
+        let owner = "0123456789abcdef0123456789abcdef";
+        store
+            .start_at(owner, 5, crate::capture::now_ms())
+            .expect("capture session");
+        let recovery = state.proxy.recovery.as_ref().expect("recovery");
+        recovery.observe_failure(true);
+        let generation = recovery.take_probe(Instant::now()).expect("probe");
+        recovery.finish_probe(
+            generation,
+            crate::upstream_recovery::ProbeEvidence::Valid,
+        );
+
+        let (mut stream, _peer) = loopback_pair();
+        let mut request = request();
+        request.request_id = owner.to_string();
+        let dispatch = ModelDispatch::new(&state, &request, &stream);
+        assert!(dispatch.capture.is_some());
+        assert!(
+            dispatch
+                .wait(Instant::now() + Duration::from_secs(1))
+                .is_ok(),
+            "trial permit"
+        );
+        assert!(dispatch.permit.borrow().is_some());
+        recovery.business_succeeded(&request.request_id);
+        stream.shutdown(Shutdown::Write).expect("shut write half");
+
+        let result = crate::chat::write_failed_stream_error_for_test(
+            &mut stream,
+            &request.request_id,
+            || dispatch.mark_delivery_failed(),
+        );
+        assert!(matches!(
+            result,
+            ChatResult::Written {
+                close: true,
+                failed: true
+            }
+        ));
+        assert!(dispatch.delivery_failed());
+
+        let (write_ok, shutdown_chat_write) = dispatch.settle_written(true, true);
+        assert!(!write_ok);
+        assert!(!shutdown_chat_write);
+        dispatch.complete(write_ok);
+        assert!(dispatch.permit.borrow().is_none(), "permit released");
+        assert!(
+            !recovery.can_send(None),
+            "failed delivery must not complete the recovery trial"
+        );
+        let record = store
+            .read(owner, &request.request_id, crate::capture::now_ms())
+            .expect("capture record");
+        assert_eq!(record.state, "interrupted");
+        assert!(record.response_truncated);
+        let _ = std::fs::remove_dir_all(&capture_dir);
     }
 
     #[test]
