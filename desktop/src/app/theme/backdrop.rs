@@ -11,11 +11,11 @@ use image::{DynamicImage, Frame, ImageDecoder as _, ImageFormat, ImageReader, Li
 const MAX_FILE: u64 = 32 * 1024 * 1024;
 const MAX_EDGE: u32 = 16_384;
 const MAX_PIXELS: u64 = 36_000_000;
-// 36M pixels at 16 bits per channel (RGBA16) is 288 MB; keep decoder headroom
-// above that worst case so the pixel limit is the effective size boundary.
+// Budget for the encoded file and the two largest image buffers.
 const MAX_DECODE_BYTES: u64 = 320 * 1024 * 1024;
 const SIZE_ERROR: &str =
     "图片尺寸或解码内存超出限制，请选择不超过 3600 万像素、单边不超过 16384 像素的图片。";
+const DECODE_ERROR: &str = "图片损坏或格式不受支持，请选择 PNG、JPEG 或 WebP 文件。";
 const FILE_ERROR: &str = "图片超过 32 MB，请选择更小的文件。";
 const LOCAL_ERROR: &str = "请选择本机上的图片文件。";
 const LINK_ERROR: &str = "请选择图片文件，不能使用文件夹或链接。";
@@ -38,7 +38,7 @@ fn file_error(error: io::Error) -> String {
 fn decode_error(error: image::ImageError) -> String {
     match error {
         image::ImageError::Limits(_) => SIZE_ERROR.into(),
-        _ => "图片损坏或格式不受支持，请选择 PNG、JPEG 或 WebP 文件。".into(),
+        _ => DECODE_ERROR.into(),
     }
 }
 
@@ -441,21 +441,48 @@ fn open_local_file(path: &Path) -> Result<LocalFile, String> {
     })
 }
 
+// The WebP backend can seek beyond EOF while indexing metadata. Check all
+// padded ranges against their enclosing slice before it reads EXIF or pixels.
+fn webp_chunks(mut bytes: &[u8], in_frame: bool) -> Option<()> {
+    while !bytes.is_empty() {
+        let (header, body) = bytes.split_at_checked(8)?;
+        let len = u32::from_le_bytes(header[4..].try_into().ok()?) as usize;
+        let (payload, rest) = body.split_at_checked(len)?;
+        match &header[..4] {
+            b"VP8X" if len != 10 => return None,
+            b"ANMF" if in_frame => return None,
+            b"ANMF" => webp_chunks(payload.get(16..)?, true)?,
+            _ => {}
+        }
+        bytes = rest.get(len & 1..)?;
+    }
+    Some(())
+}
+
+fn valid_webp_container(bytes: &[u8]) -> bool {
+    let Some(header) = bytes.first_chunk::<12>() else {
+        return false;
+    };
+    let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    &header[..4] == b"RIFF"
+        && &header[8..] == b"WEBP"
+        && len as usize == bytes.len() - 8
+        && webp_chunks(&bytes[12..], false).is_some()
+}
+
 pub fn read(path: &Path) -> Result<Arc<RenderImage>, String> {
     let mut source = open_local_file(path)?;
     if source.len > MAX_FILE {
         return Err(FILE_ERROR.into());
     }
-    // Bound the read itself in case the file grows after the metadata check.
-    let mut bytes = Vec::new();
-    (&mut source.file)
-        .take(MAX_FILE + 1)
+    // Sniff the supported signatures before buffering the rest. Keep the
+    // entire read bounded even if the file grows after the metadata check.
+    let mut bytes = Vec::with_capacity(12);
+    let mut input = (&mut source.file).take(MAX_FILE + 1);
+    (&mut input)
+        .take(12)
         .read_to_end(&mut bytes)
         .map_err(file_error)?;
-    drop(source);
-    if bytes.len() as u64 > MAX_FILE {
-        return Err(FILE_ERROR.into());
-    }
     let format = image::guess_format(&bytes).map_err(decode_error)?;
     if !matches!(
         format,
@@ -463,18 +490,32 @@ pub fn read(path: &Path) -> Result<Arc<RenderImage>, String> {
     ) {
         return Err("请选择 PNG、JPEG 或 WebP 图片。".into());
     }
+    bytes.reserve_exact((source.len as usize + 1).saturating_sub(bytes.len()));
+    input.read_to_end(&mut bytes).map_err(file_error)?;
+    drop(source);
+    let encoded = bytes.len() as u64;
+    if encoded > MAX_FILE {
+        return Err(FILE_ERROR.into());
+    }
+    if format == ImageFormat::WebP && !valid_webp_container(&bytes) {
+        return Err(DECODE_ERROR.into());
+    }
+    let budget = MAX_DECODE_BYTES - encoded;
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_EDGE);
     limits.max_image_height = Some(MAX_EDGE);
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    limits.max_alloc = Some(budget);
     reader.limits(limits);
     let mut decoder = reader.into_decoder().map_err(decode_error)?;
     let (w, h) = decoder.dimensions();
-    if u64::from(w) * u64::from(h) > MAX_PIXELS {
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels > MAX_PIXELS {
         return Err(SIZE_ERROR.into());
     }
-    if decoder.total_bytes() > MAX_DECODE_BYTES {
+    // Rotation can keep two original buffers live, and conversion can
+    // require four channels even when the source is grayscale.
+    if decoder.total_bytes().max(pixels * 4) > budget / 2 {
         return Err(SIZE_ERROR.into());
     }
     let orientation = decoder.orientation().map_err(decode_error)?;

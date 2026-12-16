@@ -256,3 +256,34 @@ fn the_decoder_refuses_the_pixel_cap_before_decoding_pixels() {
     assert!(message.contains("3600 万"));
     assert!(message.contains("16384"));
 }
+
+#[test]
+fn image_budget_includes_the_second_buffer_for_high_precision_pixels() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("PRIVATE.png");
+    // A header is enough. Refuse before asking the decoder for the pixels.
+    fs::write(&path, png_header(5800, 5800, 16, 6)).unwrap();
+    assert!(rejected(&path).contains("解码内存"));
+}
+
+#[test]
+fn a_static_webp_must_fit_its_declared_container_and_chunks() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("PRIVATE.webp");
+    sample_wallpaper(&path);
+    let valid = fs::read(&path).unwrap();
+    assert!(backdrop::read(&path).is_ok());
+    // A valid first frame cannot turn a truncated container into a success.
+    let mut short = valid.clone();
+    let original = u32::from_le_bytes(short[4..8].try_into().unwrap());
+    short[4..8].copy_from_slice(&(original + 8).to_le_bytes());
+    fs::write(&path, &short).unwrap();
+    assert!(rejected(&path).contains("损坏"));
+    let mut incomplete = short;
+    incomplete.extend_from_slice(b"EXIF");
+    incomplete.extend_from_slice(&16u32.to_le_bytes());
+    fs::write(&path, incomplete).unwrap();
+    assert!(rejected(&path).contains("损坏"));
+    fs::write(&path, valid).unwrap();
+    assert!(backdrop::read(&path).is_ok());
+}
