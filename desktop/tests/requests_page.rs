@@ -292,6 +292,55 @@ fn a_failed_read_keeps_the_last_result_and_retry_recovers(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn drawer_scrim_consumes_the_full_click_before_the_next_row_can_open(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-page-scrim");
+    let sources = sources(&dir);
+    write_rows(
+        &sources.ledger,
+        &[
+            ledger_row(&beijing(noon_ms(), 1), "alpha", "ok", REQUEST_A),
+            ledger_row(&beijing(noon_ms(), 2), "beta", "ok", REQUEST_B),
+        ],
+    );
+    let (mut window, page, _) = open_page(cx, services(&dir), sources);
+    refresh(&mut window, &page);
+    let (a, b, filters) = window.update(|w, cx| {
+        (
+            w.find("requests-cell-0-0").bounds().center(),
+            w.find("requests-cell-1-0").bounds().center(),
+            page.read(cx).filters().clone(),
+        )
+    });
+    window.simulate_click(a, Default::default());
+    render(&mut window);
+    let inside = window.update(|w, cx| {
+        assert_eq!(page.read(cx).detail_request_id(), Some(REQUEST_A));
+        w.find("requests-drawer-request-id").bounds().center()
+    });
+    window.simulate_click(inside, Default::default());
+    render(&mut window);
+    window.update(|_, cx| assert_eq!(page.read(cx).detail_request_id(), Some(REQUEST_A)));
+
+    // Use the row's coordinates so both phases hit the real overlapping layers.
+    // Dispatching directly to the overlay would bypass hit testing.
+    window.simulate_mouse_down(b, gpui_kit::MouseButton::Left, Default::default());
+    render(&mut window);
+    window.update(|_, cx| assert_eq!(page.read(cx).detail_request_id(), Some(REQUEST_A)));
+    window.simulate_mouse_up(b, gpui_kit::MouseButton::Left, Default::default());
+    render(&mut window);
+    window.update(|w, cx| {
+        assert_eq!(page.read(cx).detail_request_id(), None);
+        assert!(w.try_find("requests-drawer").is_none());
+        assert_eq!(page.read(cx).filters(), &filters);
+        assert_eq!(w.find("requests-cell-1-0").bounds().center(), b);
+    });
+    window.simulate_click(b, Default::default());
+    render(&mut window);
+    window.update(|_, cx| assert_eq!(page.read(cx).detail_request_id(), Some(REQUEST_B)));
+}
+
+#[gpui_kit::test]
 fn reopening_details_drops_late_logs_for_an_earlier_request(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("requests-page-detail");
