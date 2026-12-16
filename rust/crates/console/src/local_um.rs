@@ -17,6 +17,9 @@ use crate::local_summary::{day_start_ms, parse_ts_ms};
 use crate::operations::OperationsReader;
 use um_gateway::login::history::{read_records, sanitize_reason, LoginRoundRecord};
 
+mod overview;
+pub use overview::{desktop_overview, DesktopOverview};
+
 pub const UM_LEDGER_SOURCE: &str = "chat2api";
 pub const UM_WINDOWS: [&str; 5] = ["today", "24h", "7d", "30d", "all"];
 pub const UM_TREND_RANGES: [&str; 3] = ["7d", "14d", "30d"];
@@ -1674,6 +1677,13 @@ impl RequestSource {
     pub const CHOICES:[(Self,&'static str,&'static str);3]=[
         (Self::All,"all","全部用量"),(Self::Daily,"daily","日常调用"),(Self::Test,"test","测试用量")
     ];
+    fn matches(self,event:&Event)->bool {
+        match self {
+            Self::All=>true,
+            Self::Daily=>event.request_source.as_deref()==Some("daily"),
+            Self::Test=>matches!(event.request_source.as_deref(),Some("speed_test"|"context_probe")),
+        }
+    }
     fn read_usage(self,path:&Path)->LedgerRead {
         let mut read=self.read(path);
         read.events.retain(Event::visible_in_usage);
@@ -1686,11 +1696,7 @@ impl RequestSource {
     }
     fn read(self,path:&Path)->LedgerRead {
         let mut read=read_ledger(path);
-        read.events.retain(|e|match self{
-            Self::All=>true,
-            Self::Daily=>e.request_source.as_deref()==Some("daily"),
-            Self::Test=>matches!(e.request_source.as_deref(),Some("speed_test"|"context_probe")),
-        });
+        read.events.retain(|e|self.matches(e));
         read
     }
 }
@@ -1707,14 +1713,28 @@ impl Event {
 pub fn desktop_trend(ledger: &Path, range: &str, now_ms: f64) -> Result<Value, UmQueryError> {
     scoped_trend(ledger,range,now_ms,RequestSource::All)
 }
-pub fn scoped_trend(ledger:&Path,range:&str,now_ms:f64,source:RequestSource)->Result<Value,UmQueryError>{
+fn validate_usage_query(range:&str,now_ms:f64)->Result<(),UmQueryError>{
     if !matches!(range, "today" | "24h" | "7d" | "30d" | "all") || !now_ms.is_finite() {
         return Err(UmQueryError(
             "invalid desktop usage range or time".to_string(),
         ));
     }
+    Ok(())
+}
+pub fn scoped_trend(ledger:&Path,range:&str,now_ms:f64,source:RequestSource)->Result<Value,UmQueryError>{
+    validate_usage_query(range, now_ms)?;
     let read = source.read_usage(ledger);
     let (status, note) = ledger_status(&read);
+    desktop_trend_value(read.events.iter(), status, &note, range, now_ms)
+}
+
+fn desktop_trend_value<'a>(
+    events: impl Iterator<Item = &'a Event> + Clone,
+    status: &'static str,
+    note: &str,
+    range: &str,
+    now_ms: f64,
+) -> Result<Value, UmQueryError> {
     let hourly = range == "today" || range == "24h";
     let step = if hourly { 3_600_000.0 } else { 86_400_000.0 };
     let (start, end) = if range == "all" {
@@ -1722,9 +1742,8 @@ pub fn scoped_trend(ledger:&Path,range:&str,now_ms:f64,source:RequestSource)->Re
             .first()
             .and_then(|day| day_start_ms(day))
             .unwrap_or(now_ms);
-        let earliest = read
-            .events
-            .iter()
+        let earliest = events
+            .clone()
             .filter_map(|event| event.ms)
             .reduce(f64::min);
         let start = earliest
@@ -1744,14 +1763,14 @@ pub fn scoped_trend(ledger:&Path,range:&str,now_ms:f64,source:RequestSource)->Re
     };
     let mut groups = vec![Vec::new(); count];
     let mut scanned = 0;
-    for event in &read.events {
+    for event in events {
         if let Some(at) = event.ms.filter(|at| start <= *at && *at < end) {
             groups[((at - start) / step) as usize].push(event);
             scanned += 1;
         }
     }
     let mut buckets = Vec::with_capacity(count);
-    for (index, events) in groups.iter().enumerate() {
+    for (index, group_events) in groups.iter().enumerate() {
         let label = if hourly {
             beijing_hour(Some(start + index as f64 * step))
                 .unwrap_or_else(|| format!("{index:02}:00"))
@@ -1759,13 +1778,13 @@ pub fn scoped_trend(ledger:&Path,range:&str,now_ms:f64,source:RequestSource)->Re
             beijing_day(Some(start + index as f64 * step)).unwrap_or_default()
         };
         let mut bucket = if matches!(status, "missing" | "unavailable") {
-            let missing = Reading::missing(&note).to_json();
+            let missing = Reading::missing(note).to_json();
             json!({ "tokens": missing, "requests": missing, "models": [] })
         } else {
             json!({
-                "tokens": sum_readings(&events.iter().map(|event| total_reading(event)).collect::<Vec<_>>()).to_json(),
-                "requests": Reading::exact_int(events.iter().filter(|event| !is_retry(event)).count() as i64).to_json(),
-                "models": if events.is_empty() { Vec::new() } else { trend_models(events) },
+                "tokens": sum_readings(&group_events.iter().map(|event| total_reading(event)).collect::<Vec<_>>()).to_json(),
+                "requests": Reading::exact_int(group_events.iter().filter(|event| !is_retry(event)).count() as i64).to_json(),
+                "models": if group_events.is_empty() { Vec::new() } else { trend_models(group_events) },
             })
         };
         bucket["label"] = json!(label);
@@ -1774,14 +1793,14 @@ pub fn scoped_trend(ledger:&Path,range:&str,now_ms:f64,source:RequestSource)->Re
     let mut total = merge_buckets(&buckets);
     if status == "partial" {
         for bucket in &mut buckets {
-            mark_trend_bucket(bucket, &note);
+            mark_trend_bucket(bucket, note);
             if let Some(models) = bucket.get_mut("models").and_then(Value::as_array_mut) {
                 for model in models {
-                    mark_trend_bucket(model, &note);
+                    mark_trend_bucket(model, note);
                 }
             }
         }
-        mark_trend_bucket(&mut total, &note);
+        mark_trend_bucket(&mut total, note);
     }
     Ok(json!({
         "range": range,
@@ -2551,6 +2570,16 @@ fn validate_request_query(
     Ok(retried)
 }
 
+fn mask_none_output_placeholders(read: &mut LedgerRead) {
+    // 与 token_reading 一致，none 行的 0 是占位值。桌面汇总、图表和单条
+    // 请求共用这份读视图。保留耗时和请求数，有输出读数才参与速度计算。
+    for event in &mut read.events {
+        if event.usage_source.as_deref() == Some("none") {
+            event.output_tokens = None;
+        }
+    }
+}
+
 fn read_request_snapshot(
     ledger: &Path,
     desktop_analytics: bool,
@@ -2558,13 +2587,7 @@ fn read_request_snapshot(
 ) -> (LedgerRead, &'static str, String) {
     let mut read = source.read_requests(ledger);
     if desktop_analytics {
-        // 与 token_reading 一致，none 行的 0 是占位值。桌面汇总、图表和单条
-        // 请求共用这份读视图。保留耗时和请求数，有输出读数才参与速度计算。
-        for event in &mut read.events {
-            if event.usage_source.as_deref() == Some("none") {
-                event.output_tokens = None;
-            }
-        }
+        mask_none_output_placeholders(&mut read);
     }
     let (status, note) = ledger_status(&read);
     (read, status, note)
@@ -2683,6 +2706,47 @@ pub fn visit_request_export_rows<E>(
     Ok(RequestExportCoverage::Complete)
 }
 
+fn missing_request_summary(note: &str) -> Value {
+    let missing = Reading::missing(note);
+    json!({
+        "tokens": {
+            "total": missing.to_json(),
+            "input": missing.to_json(),
+            "output": missing.to_json(),
+        },
+        "requests": {
+            "recorded": missing.to_json(),
+            "failed": missing.to_json(),
+            "counts": {},
+        },
+        "cache": {"hitRate": missing.to_json()},
+        "speed": {"value": missing.to_json(), "basis": "whole_request", "samples": 0},
+        "firstTokenMs": missing.to_json(),
+    })
+}
+
+fn request_analytics<'a>(
+    logical: Vec<&'a Event>,
+    retries: &[&'a Event],
+) -> RequestAnalytics<'a> {
+    let selected_ids = logical
+        .iter()
+        .filter_map(|event| valid_request_id(event.request_id.as_deref()))
+        .collect::<BTreeSet<_>>();
+    let analytics_retries = retries
+        .iter()
+        .copied()
+        .filter(|event| {
+            valid_request_id(event.request_id.as_deref())
+                .is_some_and(|id| selected_ids.contains(&id))
+        })
+        .collect();
+    RequestAnalytics {
+        logical,
+        retries: analytics_retries,
+    }
+}
+
 fn read_request_page(
     ledger: &Path,
     window: &str,
@@ -2730,22 +2794,7 @@ fn read_request_page(
             "checked_epoch": (now_ms / 1000.0).floor() as i64,
         });
         if desktop_analytics {
-            let missing = Reading::missing(&note);
-            payload["summary"] = json!({
-                "tokens": {
-                    "total": missing.to_json(),
-                    "input": missing.to_json(),
-                    "output": missing.to_json(),
-                },
-                "requests": {
-                    "recorded": missing.to_json(),
-                    "failed": missing.to_json(),
-                    "counts": {},
-                },
-                "cache": {"hitRate": missing.to_json()},
-                "speed": {"value": missing.to_json(), "basis": "whole_request", "samples": 0},
-                "firstTokenMs": missing.to_json(),
-            });
+            payload["summary"] = missing_request_summary(&note);
             for key in ["modelSpeeds", "buckets", "splitModels"] {
                 payload[key] = json!([]);
             }
@@ -2822,22 +2871,7 @@ fn read_request_page(
         "checked_epoch": (now_ms / 1000.0).floor() as i64,
     });
     if desktop_analytics {
-        let selected_ids = filtered
-            .iter()
-            .filter_map(|event| valid_request_id(event.request_id.as_deref()))
-            .collect::<BTreeSet<_>>();
-        let analytics_retries = retries
-            .iter()
-            .copied()
-            .filter(|event| {
-                valid_request_id(event.request_id.as_deref())
-                    .is_some_and(|id| selected_ids.contains(&id))
-            })
-            .collect();
-        let analytics = RequestAnalytics {
-            logical: filtered,
-            retries: analytics_retries,
-        };
+        let analytics = request_analytics(filtered, &retries);
         let (buckets, split_models) = request_buckets(&analytics, window, now_ms);
         payload["summary"] = requests_summary(&analytics);
         payload["modelSpeeds"] = model_speeds(&analytics);
