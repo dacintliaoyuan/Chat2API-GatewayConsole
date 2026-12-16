@@ -161,7 +161,6 @@ pub struct OverviewPage {
     protection: Option<protection::Protection>,
     maintenance_open: bool,
     maintenance_confirm: Option<i32>,
-    copy_diagnostic: Entity<CopyButton>,
     manual_refresh: bool,
     maintenance_result: Option<String>,
     records_open: bool,
@@ -231,9 +230,6 @@ impl OverviewPage {
             protection: None,
             maintenance_open: false,
             maintenance_confirm: None,
-            copy_diagnostic: cx.new(|cx| {
-                CopyButton::new("copy-service-diagnostic", "", cx).diagnostic("复制服务诊断信息")
-            }),
             manual_refresh: false,
             maintenance_result: None,
             records_open: false,
@@ -393,9 +389,6 @@ impl OverviewPage {
             return;
         }
         self.last_refresh = Some(read.now);
-        self.copy_diagnostic.update(cx, |copy, cx| {
-            copy.set_text(toolbar::diagnostic(&read.overview), cx);
-        });
         self.overview = Some(read.overview);
         self.health = read.health;
         self.changed_usage = self
