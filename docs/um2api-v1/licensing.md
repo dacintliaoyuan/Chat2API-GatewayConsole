@@ -146,4 +146,4 @@
 - `cargo metadata --locked --offline --format-version 1 --manifest-path desktop/Cargo.toml`：退出码 101，因本机缓存缺少 `accesskit_atspi_common v0.19.1` 且指定 `--offline` 而停止，未发起网络请求；增加 `--filter-platform x86_64-pc-windows-msvc` 后退出码 0。
 - 在工作树根设置 `$env:Path='C:/Program Files/Git/bin;'+$env:Path` 与 `$env:PYTHONUTF8='1'`，所用 `python` 为 `C:\Users\dacint\AppData\Local\Programs\Python\Python314\python.exe`（3.14.10）：`python scripts/check_docs_references.py` 退出码 0；`python scripts/check_line_endings.py` 退出码 0；`git -c core.whitespace=cr-at-eol diff --check` 退出码 0。
 
-实际改动范围只包含 `THIRD_PARTY_NOTICES.md` 与 `docs/um2api-v1/licensing.md`。未运行应用、桌面、构建、打包、真实服务或联网测试；未验证 Windows 与云端发布包、前端产物、最终二进制符号、随包许可原文、签名与运行库。本轮未重新读取本机 Python 安装元数据（含用户级 `site-packages`），本文件第 68 行的用户级目录差异为前次记录，留待主控复核。
+实际改动范围只包含 `THIRD_PARTY_NOTICES.md` 与 `docs/um2api-v1/licensing.md`。未运行应用、桌面、构建、打包、真实服务或联网测试；未验证 Windows 与云端发布包、前端产物、最终二进制符号、随包许可原文、签名与运行库。本轮未重新读取本机 Python 安装元数据（含用户级 `site-packages`），上文「Python 与云端环境」一节的用户级目录差异来自前次记录，仍需复核。
