@@ -1023,27 +1023,8 @@ impl SettingsPage {
                 });
             }
         }
-        if changed && !superseded {
-            self.access = None;
-            self.copy_address
-                .update(cx, |copy, cx| copy.set_text("", cx));
-            self.refresh_auth(cx);
-            self.refresh_access(cx);
-        } else if superseded {
-            let auth_in_flight = self
-                .auth_read
-                .as_ref()
-                .is_some_and(|(_, read)| Some(read) == snapshot.identity.as_ref());
-            if !auth_in_flight && self.auth_synced_snapshot.as_ref() != Some(&snapshot) {
-                self.refresh_auth(cx);
-            }
-            let access_in_flight = self
-                .access_read
-                .as_ref()
-                .is_some_and(|(_, read)| Some(read) == snapshot.identity.as_ref());
-            if !access_in_flight && self.access_synced_snapshot.as_ref() != Some(&snapshot) {
-                self.refresh_access(cx);
-            }
+        if changed || superseded {
+            self.refresh_port_reads_if_needed(&snapshot, cx);
         } else if matches!(outcome, PortSwitch::Rejected { .. }) {
             self.refresh_auth(cx);
             self.refresh_access(cx);
@@ -1054,6 +1035,27 @@ impl SettingsPage {
             switch_message(&outcome)
         });
         cx.notify();
+    }
+
+    fn refresh_port_reads_if_needed(
+        &mut self,
+        snapshot: &GatewaySnapshotKey,
+        cx: &mut Context<Self>,
+    ) {
+        let auth_in_flight = self
+            .auth_read
+            .as_ref()
+            .is_some_and(|(_, read)| Some(read) == snapshot.identity.as_ref());
+        if !auth_in_flight && self.auth_synced_snapshot.as_ref() != Some(snapshot) {
+            self.refresh_auth(cx);
+        }
+        let access_in_flight = self
+            .access_read
+            .as_ref()
+            .is_some_and(|(_, read)| Some(read) == snapshot.identity.as_ref());
+        if !access_in_flight && self.access_synced_snapshot.as_ref() != Some(snapshot) {
+            self.refresh_access(cx);
+        }
     }
 
     fn open_port_audit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2271,4 +2273,115 @@ fn port_audit_body(rows: Vec<PortAuditRow>) -> impl IntoElement {
                 .child("只检查已知回环端口；「本实例」不探测，避免把当前网关误报为占用。"),
         )
         .child(list)
+}
+
+#[cfg(test)]
+mod port_callback_tests {
+    use super::*;
+    use crate::config::DesktopConfig;
+    use crate::gateway::{GatewayStatus, InstancePaths, Ownership};
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{size, AppContext, TestAppContext, VisualTestContext};
+
+    #[gpui_kit::test]
+    fn port_completion_keeps_same_instance_reads_and_invalidates_stale_ones(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = InstancePaths::under(dir.path());
+        let (from, to) = (41930, 41931);
+        let status = GatewayStatus {
+            state: GatewayState::Running {
+                ownership: Ownership::Managed,
+            },
+            port: to,
+            base_url: paths.base_url(to),
+            supervision_log: paths.supervision_log.clone(),
+        };
+        let services = Arc::new(Services::new(
+            paths,
+            None,
+            DesktopConfig::default(),
+            LoadOutcome::Missing,
+            Arc::new(Mutex::new(status.clone())),
+            Arc::new(Mutex::new(None)),
+        ));
+        let generation = services.publish_gateway_status(status.clone());
+        let page = cx.new(|cx| SettingsPage::new(cx, services.clone()));
+        let handle = cx.open_window(size(px(1100.), px(900.)), |w, cx| {
+            Root::new(page.clone(), w, cx)
+        });
+        let mut window = VisualTestContext::from_window(handle.into(), cx);
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("page-settings").visible());
+            w.click("settings-nav-gateway", cx);
+            w.render_frame(cx);
+            let view = access_info::parse_connection(&serde_json::json!({
+                "base_url": format!("{}/v1", status.base_url), "port": to
+            }))
+            .unwrap();
+            // The supervisor has published the new instance. A refresh can
+            // finish either read before the port completion reaches the UI.
+            for (auth_pending, access_pending) in [(false, false), (true, false), (false, true)] {
+                page.update(cx, |p, cx| {
+                    let snapshot = p.gateway_snapshot_key();
+                    let instance = snapshot.identity.clone().expect("running instance");
+                    p.auth_read = auth_pending.then_some((p.auth_generation, instance.clone()));
+                    p.auth_synced_snapshot = (!auth_pending).then_some(snapshot.clone());
+                    p.access_read = access_pending.then_some((p.access_generation, instance));
+                    p.access_synced_snapshot = (!access_pending).then_some(snapshot);
+                    if access_pending {
+                        p.access = None;
+                        p.copy_address.update(cx, |b, cx| b.set_text("", cx));
+                    } else {
+                        p.show_access(view.clone(), cx);
+                    }
+                    let before = (p.auth_generation, p.access_generation);
+                    p.switching_port = true;
+                    p.finish_port_switch(PortSwitch::Switched { from, to }, generation, w, cx);
+                    assert_eq!(
+                        (p.auth_generation, p.access_generation),
+                        before,
+                        "same-instance reads must not restart"
+                    );
+                    assert_eq!(p.auth_read.is_some(), auth_pending);
+                    assert_eq!(p.access_read.is_some(), access_pending);
+                    assert_eq!(p.access.as_ref(), (!access_pending).then_some(&view));
+                    assert_eq!(
+                        p.copy_address.read(cx).text(),
+                        if access_pending { "" } else { &view.address }
+                    );
+                    assert!(!p.switching_port);
+                });
+                w.render_frame(cx);
+                assert!(w.find("settings-gateway-address").visible());
+                let button = w.find("settings-gateway-copy-button");
+                assert!(button.visible());
+                assert_eq!(button.disabled(), access_pending.then_some(true));
+            }
+            // A new instance at the same port must not inherit either value.
+            // There is no control file in this fixture, so refresh stops before IO.
+            page.update(cx, |p, cx| {
+                p.show_access(view, cx);
+                let current = services.publish_gateway_status(status);
+                let before = (p.auth_generation, p.access_generation);
+                p.finish_port_switch(PortSwitch::Switched { from, to }, current, w, cx);
+                assert_ne!(p.auth_generation, before.0);
+                assert_ne!(p.access_generation, before.1);
+                assert!(!p
+                    .access
+                    .as_ref()
+                    .is_some_and(|value| value.address_available));
+                assert_eq!(p.copy_address.read(cx).text(), "");
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("settings-gateway-copy-button").disabled(),
+                Some(true)
+            );
+        });
+    }
 }

@@ -2639,6 +2639,21 @@ fn check_port_switch(cx: &mut TestAppContext, switch_again_before_callback: bool
         assert!(!port_status(&mut window, &page).contains("已从 7999 切换到"));
         return;
     }
+    for _ in 0..128 {
+        if !window.cx.update(|cx| page.read(cx).switching_port()) {
+            break;
+        }
+        assert!(window.cx.dispatcher.tick(false));
+    }
+    assert!(!window.cx.update(|cx| page.read(cx).switching_port()));
+    assert!(
+        window.cx.update(|cx| page.read(cx).access().is_none()),
+        "未同步的新快照不能保留旧地址"
+    );
+    assert_eq!(
+        window.update(|window, _| window.find("settings-gateway-copy-button").disabled()),
+        Some(true)
+    );
     window.cx.run_until_parked();
     render(&mut window);
 
