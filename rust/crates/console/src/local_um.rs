@@ -486,7 +486,7 @@ pub fn read_ledger(path: &Path) -> LedgerRead {
         // Drop the first partial line when the window begins inside a record.
         let _ = lines.next();
     }
-    let mut events = Vec::with_capacity(UM_LEDGER_RECORD_LIMIT);
+    let mut events = Vec::new();
     let mut bad_lines = 0usize;
     let mut omitted_valid_record = false;
     for line in lines.rev() {

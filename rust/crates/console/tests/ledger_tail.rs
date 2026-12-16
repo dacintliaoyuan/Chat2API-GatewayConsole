@@ -306,6 +306,23 @@ fn ledger_records_remain_sorted_by_time() {
 }
 
 #[test]
+fn small_ledgers_do_not_reserve_the_full_event_window() {
+    let temp = TempDataDir::new("um-ledger-tail-").expect("temp dir");
+    let path = temp.path().join("usage-chat2api.jsonl");
+    for count in [0, 5] {
+        fs::write(&path, "{}\n".repeat(count)).expect("write ledger");
+        let read = read_ledger(&path);
+        assert!(read.trusted && read.errors.is_empty() && !read.truncated);
+        assert_eq!(read.events.len(), count);
+        assert!(
+            read.events.capacity() < UM_LEDGER_RECORD_LIMIT / 10,
+            "{count} records reserved space for {} events",
+            read.events.capacity()
+        );
+    }
+}
+
+#[test]
 fn record_limit_is_inclusive_and_excess_marks_truncated() {
     let temp = TempDataDir::new("um-ledger-tail-").expect("temp dir");
     let path = temp.path().join("usage-chat2api.jsonl");
