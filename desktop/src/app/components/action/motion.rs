@@ -126,7 +126,13 @@ pub(super) fn track<T: StatefulInteractiveElement>(element: T, state: Entity<Fee
             });
         })
         .on_mouse_down(MouseButton::Left, move |_, _, cx| set_held(&down, true, cx))
-        .on_mouse_up(MouseButton::Left, move |_, _, cx| set_held(&up, false, cx))
+        // Window controls can hide the view and stop the click during
+        // bubbling. Release the glyph before the click can consume mouse-up.
+        .capture_any_mouse_up(move |event, _, cx| {
+            if event.button == MouseButton::Left {
+                set_held(&up, false, cx);
+            }
+        })
         .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
             if outside.read(cx).held {
                 set_held(&outside, false, cx);
@@ -137,6 +143,48 @@ pub(super) fn track<T: StatefulInteractiveElement>(element: T, state: Entity<Fee
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui_kit::test]
+    fn releasing_a_button_that_stops_clicks_clears_its_pressed_feedback(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{div, AppContext, Context, Render, VisualTestContext};
+        use std::{cell::Cell, rc::Rc};
+
+        struct Close(Entity<Feedback>, Rc<Cell<bool>>);
+        impl Render for Close {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicked = self.1.clone();
+                let button = div().id("close").size(px(44.)).on_click(move |_, _, cx| {
+                    clicked.set(true);
+                    cx.stop_propagation();
+                });
+                track(button, self.0.clone())
+            }
+        }
+        cx.update(gpui_kit::init);
+        let clicked = Rc::new(Cell::new(false));
+        let state = cx.new(|_| Feedback::default());
+        let build = |window: &mut Window, cx: &mut Context<Root>| {
+            Root::new(
+                cx.new(|_| Close(state.clone(), clicked.clone())),
+                window,
+                cx,
+            )
+        };
+        let handle = cx.open_window(size(px(160.), px(160.)), build);
+        let mut window = VisualTestContext::from_window(handle.into(), cx);
+        window.update(|w, cx| w.render_frame(cx));
+        let at = point(px(16.), px(16.));
+        window.simulate_mouse_move(at, None, Default::default());
+        window.simulate_mouse_down(at, MouseButton::Left, Default::default());
+        assert!(window.update(|_, cx| state.read(cx).held));
+        window.simulate_mouse_up(at, MouseButton::Left, Default::default());
+        assert!(clicked.get());
+        assert!(!window.update(|_, cx| state.read(cx).held));
+    }
 
     #[test]
     fn each_action_moves_in_its_direction_and_press_does_not_change_its_layout() {
