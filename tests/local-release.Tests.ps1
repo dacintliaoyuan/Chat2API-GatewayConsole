@@ -5,11 +5,11 @@ $shellExe = (Get-Process -Id $PID).Path
 
 function Assert-Equal {
     param($Actual, $Expected, [string]$Name)
-    if ($Actual -cne $Expected) { throw "$Name：期望 [$Expected]，实际 [$Actual]" }
+    if ($Actual -cne $Expected) { throw "${Name}：期望 [$Expected]，实际 [$Actual]" }
 }
 
 function New-ReleaseFixture {
-    param([string]$Name, [hashtable]$Overrides)
+    param([string]$Name, [hashtable]$Overrides, [switch]$WithNpmCmd)
     $fixture = Join-Path $root "tmp/local-release-test-$PID-$Name"
     foreach ($path in @('scripts', 'lib', 'fixture/tools', 'web/node_modules', 'data/runtime/bin', 'web/dist/assets', 'fixture/web/assets')) {
         [void][IO.Directory]::CreateDirectory((Join-Path $fixture $path))
@@ -56,6 +56,28 @@ if ($args[1] -eq 'build') {
 'fixture web command completed'
 exit 0
 '@ | Set-Content (Join-Path $fixture 'fixture/tools/npm.ps1')
+    if ($WithNpmCmd) {
+        @'
+$fixture = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+[IO.File]::WriteAllText((Join-Path $fixture 'fixture/npm-ps1-invoked.txt'), ($args -join '|'))
+exit 41
+'@ | Set-Content (Join-Path $fixture 'fixture/tools/npm.ps1')
+        @'
+@echo off
+setlocal
+for %%I in ("%~dp0..\..") do set "FIXTURE=%%~fI"
+if /I not "%CD%"=="%FIXTURE%\web" exit /b 90
+>>"%FIXTURE%\fixture\npm-cmd-args.txt" echo(%*
+>"%CD%\npm-cmd-ran.txt" echo isolated-npm-cmd
+if not "%~1"=="run" exit /b 2
+if not "%~2"=="build" exit /b 0
+mkdir "%FIXTURE%\web\release\staged-local\assets" 2>nul
+copy /Y "%FIXTURE%\fixture\web\index.html" "%FIXTURE%\web\release\staged-local\index.html" >nul
+copy /Y "%FIXTURE%\fixture\web\candidate-build.json" "%FIXTURE%\web\release\staged-local\candidate-build.json" >nul
+copy /Y "%FIXTURE%\fixture\web\assets\candidate.js" "%FIXTURE%\web\release\staged-local\assets\candidate.js" >nul
+exit /b %ERRORLEVEL%
+'@ | Set-Content -LiteralPath (Join-Path $fixture 'fixture/tools/npm.cmd') -Encoding ascii
+    }
     & git -C $fixture init -q
     & git -C $fixture -c user.name=fixture -c user.email=fixture@example.invalid commit --allow-empty -qm fixture
     if ($LASTEXITCODE -ne 0) { throw '初始化测试仓库失败' }
@@ -68,15 +90,44 @@ exit 0
 }
 
 function Invoke-FixtureDeploy {
-    param([string]$Fixture, [string[]]$Extra = @())
+    param([string]$Fixture, [string[]]$Extra = @(), [switch]$Ps1First, [string]$Name = '夹具')
     $previous = $env:PATH
+    $previousPathExt = $env:PATHEXT
     $env:PATH = (Join-Path $Fixture 'fixture/tools') + [IO.Path]::PathSeparator + $previous
+    if ($Ps1First) {
+        $env:PATHEXT = '.PS1;' + (($previousPathExt -split ';' | Where-Object { $_ -and $_ -ine '.PS1' }) -join ';')
+    }
     try {
+        if ($Ps1First) {
+            $resolved = Get-Command npm -ErrorAction Stop
+            Assert-Equal $resolved.CommandType 'ExternalScript' "${Name} 前置条件应为 PowerShell 脚本"
+            Assert-Equal ([IO.Path]::GetFullPath($resolved.Source)) ([IO.Path]::GetFullPath((Join-Path $Fixture 'fixture/tools/npm.ps1'))) "${Name} 前置条件应由 npm.ps1 优先解析"
+        }
         $output = & $shellExe -NoProfile -File (Join-Path $Fixture 'scripts/deploy-local-gateway.ps1') -SkipShortcut -NoOpen @Extra 2>&1
         $code = $LASTEXITCODE
         $output | Write-Host
         $code
-    } finally { $env:PATH = $previous }
+    } finally {
+        $env:PATH = $previous
+        $env:PATHEXT = $previousPathExt
+    }
+}
+
+function Assert-NpmCmdInvocations {
+    param([string]$Fixture, [string[]]$Expected, [string]$Name)
+    $argsPath = Join-Path $Fixture 'fixture/npm-cmd-args.txt'
+    $actual = if (Test-Path -LiteralPath $argsPath) { @(Get-Content -LiteralPath $argsPath) } else { @() }
+    $actualText = if ($actual.Count) { $actual -join "`n" } else { '<未调用 npm.cmd>' }
+    $expectedText = $Expected -join "`n"
+    $argsMatch = $actual.Count -eq $Expected.Count
+    if ($argsMatch) {
+        for ($index = 0; $index -lt $Expected.Count; $index++) {
+            if ($actual[$index] -cne $Expected[$index]) { $argsMatch = $false; break }
+        }
+    }
+    if (-not $argsMatch) {
+        throw "${Name}：npm.cmd 参数或顺序不符。`n期望：`n$expectedText`n实际：`n$actualText"
+    }
 }
 
 function Read-FixtureReceipt {
@@ -102,6 +153,19 @@ function Read-Installed {
     param([string]$Fixture, [string]$Entry)
     [IO.File]::ReadAllText((Join-Path $Fixture $Entry))
 }
+
+$fixture = New-ReleaseFixture -Name 'npm-cmd-priority' -Overrides @{} -WithNpmCmd
+Assert-Equal (Test-Path -LiteralPath (Join-Path $fixture 'fixture/tools/npm.ps1') -PathType Leaf) $true '双入口夹具应包含 npm.ps1'
+Assert-Equal (Test-Path -LiteralPath (Join-Path $fixture 'fixture/tools/npm.cmd') -PathType Leaf) $true '双入口夹具应包含 npm.cmd'
+Assert-Equal (Invoke-FixtureDeploy $fixture -Ps1First -Name '双入口夹具') 0 '同目录 npm.cmd 应优先完成本机发布'
+$expectedNpmCalls = @(
+    'run build -- --mode=production-local-stage'
+    'run check:local-release'
+)
+Assert-NpmCmdInvocations -Fixture $fixture -Expected $expectedNpmCalls -Name '双入口夹具'
+Assert-Equal (Read-Installed $fixture 'web/npm-cmd-ran.txt').Trim() 'isolated-npm-cmd' 'npm.cmd 应只在隔离 web 目录写入 ASCII 标记'
+Assert-Equal (Test-Path -LiteralPath (Join-Path $fixture 'fixture/npm-ps1-invoked.txt')) $false '存在 npm.cmd 时不应执行 npm.ps1'
+Write-Host 'PASS 同目录 npm.cmd 优先，完整参数、顺序与隔离目录均正确'
 
 $fixture = New-ReleaseFixture 'crashed-gateway' @{ chat2api = 0; worker = 0; incomplete_stream = $true }
 Assert-Equal (Invoke-FixtureDeploy $fixture) 1 '候选流失败时恢复发布前网关'
