@@ -112,7 +112,7 @@ impl Range {
         }
     }
 
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Self::Today | Self::Yesterday => "today",
             Self::Day => "24h",
@@ -123,7 +123,7 @@ impl Range {
     }
 
     // 北京时间没有夏令时，复用自然日查询及其小时桶。
-    fn query_time(self, now: i64) -> f64 {
+    pub(crate) fn query_time(self, now: i64) -> f64 {
         if self == Self::Yesterday {
             now.saturating_sub(86_400_000) as f64
         } else {
@@ -1207,20 +1207,13 @@ pub fn read_usage(ledger: &Path, range: Range, now_ms: i64) -> UsageView {
     scoped_usage(ledger, range, now_ms, RequestSource::All)
 }
 pub fn scoped_usage(ledger: &Path, range: Range, now_ms: i64, source: RequestSource) -> UsageView {
-    let value = match scoped_trend(ledger, range.key(), range.query_time(now_ms), source) {
-        Ok(value) => value,
-        Err(error) => {
-            return UsageView {
-                buckets: Vec::new(),
-                by_model: Vec::new(),
-                token_total: "—".into(),
-                request_total: "—".into(),
-                coverage: Coverage::Unavailable,
-                message: format!("无法读取选定时间的用量：{error}"),
-                scanned: 0,
-            };
-        }
-    };
+    match scoped_trend(ledger, range.key(), range.query_time(now_ms), source) {
+        Ok(value) => usage_view(&value),
+        Err(error) => usage_failure(&error.to_string()),
+    }
+}
+
+pub(crate) fn usage_view(value: &Value) -> UsageView {
     let rows = value["buckets"]
         .as_array()
         .map(Vec::as_slice)
@@ -1270,6 +1263,18 @@ pub fn scoped_usage(ledger: &Path, range: Range, now_ms: i64, source: RequestSou
         coverage,
         message,
         scanned: value["coverage"]["scanned"].as_u64().unwrap_or(0),
+    }
+}
+
+pub(crate) fn usage_failure(error: &str) -> UsageView {
+    UsageView {
+        buckets: Vec::new(),
+        by_model: Vec::new(),
+        token_total: "—".into(),
+        request_total: "—".into(),
+        coverage: Coverage::Unavailable,
+        message: format!("无法读取选定时间的用量：{error}"),
+        scanned: 0,
     }
 }
 
@@ -1669,7 +1674,7 @@ pub fn read_scoped_requests(
     }
 }
 
-fn request_summary(value: &Value, models: &Value) -> RequestSummary {
+pub(crate) fn request_summary(value: &Value, models: &Value) -> RequestSummary {
     let count = |name: &str| {
         value["requests"]["counts"][name]
             .as_u64()
@@ -2081,9 +2086,259 @@ fn indent(text: &str) -> String {
 }
 
 #[cfg(test)]
+pub(crate) mod ledger_fixture {
+    use serde_json::{json, Value};
+    pub(crate) fn sample_time() -> i64 {
+        let text = "2026-11-20T19:00:00+08:00";
+        chrono::DateTime::parse_from_rfc3339(text)
+            .expect("timestamp")
+            .timestamp_millis()
+    }
+
+    pub(crate) fn ledger_row(
+        at: &str,
+        status: &str,
+        model: &str,
+        source: Option<&str>,
+        request_id: u64,
+        (input, output): (u64, u64),
+    ) -> Value {
+        let mut row = json!({
+            "time": at,
+            "service": "chat2api",
+            "model": model,
+            "stream": false,
+            "status": status,
+            "input_tokens": input,
+            "output_tokens": output,
+            "cached_input_tokens": 0,
+            "cache_report_status": "reported",
+            "reasoning_tokens": 0,
+            "total_tokens": input + output,
+            "estimated": false,
+            "duration_ms": 1000,
+            "usage_source": "upstream",
+            "protocol": "chat",
+            "key_id": null,
+            "request_id": format!("{request_id:032x}"),
+            "attribution": "absent",
+        });
+        if let Some(source) = source {
+            row["request_source"] = json!(source);
+        }
+        row
+    }
+
+    pub(crate) fn write_rows(path: &std::path::Path, rows: &[Value]) {
+        let content = rows
+            .iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>();
+        std::fs::write(path, content).expect("write ledger");
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::ledger_fixture::{ledger_row, sample_time, write_rows};
     use super::*;
     use serde_json::json;
+    use um_console::local_um::{scoped_requests, scoped_trend};
+
+    #[test]
+    fn usage_view_reuses_scoped_usage_parsing_and_failure_semantics() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let ledger = temp.path().join("usage.jsonl");
+        let rows = [
+            ledger_row(
+                "2026-11-19T23:30:00+08:00",
+                "ok",
+                "yesterday-daily",
+                Some("daily"),
+                1,
+                (100, 20),
+            ),
+            ledger_row(
+                "2026-11-20T09:00:00+08:00",
+                "ok",
+                "daily-model",
+                Some("daily"),
+                2,
+                (50, 10),
+            ),
+            ledger_row(
+                "2026-11-20T09:05:00+08:00",
+                "ok",
+                "speed-model",
+                Some("speed_test"),
+                3,
+                (30, 15),
+            ),
+            ledger_row(
+                "2026-11-20T09:10:00+08:00",
+                "ok",
+                "probe-model",
+                Some("context_probe"),
+                4,
+                (20, 5),
+            ),
+            ledger_row(
+                "2026-11-20T09:15:00+08:00",
+                "ok",
+                "legacy-model",
+                None,
+                5,
+                (10, 5),
+            ),
+            ledger_row(
+                "2026-11-20T09:20:00+08:00",
+                "upstream_unavailable",
+                "failed-model",
+                Some("daily"),
+                6,
+                (40, 0),
+            ),
+            ledger_row(
+                "2026-11-20T09:20:01+08:00",
+                "upstream_transient_retried",
+                "failed-model",
+                Some("daily"),
+                6,
+                (10, 5),
+            ),
+        ];
+        write_rows(&ledger, &rows);
+        let now = sample_time();
+
+        for range in [
+            Range::Today,
+            Range::Yesterday,
+            Range::Day,
+            Range::Week,
+            Range::Month,
+            Range::All,
+        ] {
+            for source in [
+                RequestSource::All,
+                RequestSource::Daily,
+                RequestSource::Test,
+            ] {
+                let trend = scoped_trend(&ledger, range.key(), range.query_time(now), source)
+                    .expect("scoped trend");
+                assert_eq!(
+                    usage_view(&trend),
+                    scoped_usage(&ledger, range, now, source),
+                    "usage view mismatch for {range:?}/{source:?}"
+                );
+                let requests = scoped_requests(
+                    &ledger,
+                    range.key(),
+                    None,
+                    "all",
+                    "",
+                    None,
+                    60,
+                    range.query_time(now),
+                    source,
+                )
+                .expect("scoped requests");
+                let summary = request_summary(&requests["summary"], &requests["modelSpeeds"]);
+                let legacy =
+                    read_scoped_requests(&ledger, range, None, 0, "", None, now, source).summary;
+                assert_eq!(
+                    summary, legacy,
+                    "request summary mismatch for {range:?}/{source:?}"
+                );
+            }
+        }
+
+        let yesterday = scoped_usage(&ledger, Range::Yesterday, now, RequestSource::Daily);
+        assert_eq!(yesterday.token_total, "120");
+        assert_eq!(yesterday.request_total, "1");
+        let test = scoped_usage(&ledger, Range::Today, now, RequestSource::Test);
+        assert_eq!(test.token_total, "70");
+        assert_eq!(test.request_total, "2");
+        let daily = read_scoped_requests(
+            &ledger,
+            Range::Today,
+            None,
+            0,
+            "",
+            None,
+            now,
+            RequestSource::Daily,
+        )
+        .summary;
+        assert_eq!(daily.request_total, "2");
+        assert_eq!(daily.request_failed_count, Some(1));
+        assert!(daily
+            .shares
+            .iter()
+            .any(|(model, _)| model == "failed-model"));
+        assert!(!daily.shares.iter().any(|(model, _)| model == "speed-model"));
+
+        let missing_path = temp.path().join("missing.jsonl");
+        let missing_trend = scoped_trend(&missing_path, "today", now as f64, RequestSource::All)
+            .expect("missing trend");
+        let missing = usage_view(&missing_trend);
+        assert_eq!(missing.coverage, Coverage::Empty);
+        assert_eq!(missing.token_total, "—");
+        assert!(missing.message.contains("尚未生成"), "{}", missing.message);
+        assert_eq!(
+            missing,
+            scoped_usage(&missing_path, Range::Today, now, RequestSource::All)
+        );
+
+        let empty_path = temp.path().join("empty.jsonl");
+        std::fs::write(&empty_path, "").expect("empty ledger");
+        let empty_trend = scoped_trend(&empty_path, "today", now as f64, RequestSource::All)
+            .expect("empty trend");
+        let empty = usage_view(&empty_trend);
+        assert_eq!(empty.coverage, Coverage::Empty);
+        assert_eq!(empty.token_total, "0");
+        assert_eq!(
+            empty,
+            scoped_usage(&empty_path, Range::Today, now, RequestSource::All)
+        );
+
+        let corrupt_path = temp.path().join("corrupt.jsonl");
+        std::fs::write(&corrupt_path, format!("{}\n{{bad JSON\n", rows[1]))
+            .expect("corrupt ledger");
+        let corrupt_trend = scoped_trend(&corrupt_path, "today", now as f64, RequestSource::All)
+            .expect("partial trend");
+        let corrupt = usage_view(&corrupt_trend);
+        assert_eq!(corrupt.coverage, Coverage::Partial);
+        assert!(
+            corrupt.token_total.starts_with('≥'),
+            "{}",
+            corrupt.token_total
+        );
+        assert!(corrupt.message.contains("坏行"), "{}", corrupt.message);
+        assert_eq!(
+            corrupt,
+            scoped_usage(&corrupt_path, Range::Today, now, RequestSource::All)
+        );
+
+        let unreadable = temp.path().join("unreadable.jsonl");
+        std::fs::create_dir(&unreadable).expect("unreadable path");
+        let unreadable_trend = scoped_trend(&unreadable, "today", now as f64, RequestSource::All)
+            .expect("unavailable trend");
+        let unreadable_view = usage_view(&unreadable_trend);
+        assert_eq!(unreadable_view.coverage, Coverage::Unavailable);
+        assert_eq!(unreadable_view.token_total, "—");
+        assert_eq!(
+            unreadable_view,
+            scoped_usage(&unreadable, Range::Today, now, RequestSource::All)
+        );
+
+        let failed = usage_failure("synthetic failure");
+        assert_eq!(failed.coverage, Coverage::Unavailable);
+        assert_eq!(failed.token_total, "—");
+        assert_eq!(failed.request_total, "—");
+        assert!(failed.buckets.is_empty());
+        assert!(failed.by_model.is_empty());
+        assert_eq!(failed.message, "无法读取选定时间的用量：synthetic failure");
+    }
 
     #[test]
     fn export_rows_stops_between_rows_when_cancelled() {
