@@ -1090,17 +1090,17 @@ fn live_source_picker_sanitizes_display_and_preserves_raw_source_filters(cx: &mu
         let first_option = window.find("logs-live-source-0");
         let second_option = window.find("logs-live-source-1");
         let normal_option = window.find("logs-live-source-2");
-        assert_eq!(first_option.label(), Some("api_key=[redacted]"));
-        assert_eq!(first_option.description(), Some("api_key=[redacted]"));
-        assert_eq!(second_option.label(), Some("api_key=[redacted]"));
-        assert_eq!(second_option.description(), Some("api_key=[redacted]"));
+        assert_eq!(first_option.label(), Some("1 · api_key=[redacted]"));
+        assert_eq!(first_option.description(), Some("1 · api_key=[redacted]"));
+        assert_eq!(second_option.label(), Some("2 · api_key=[redacted]"));
+        assert_eq!(second_option.description(), Some("2 · api_key=[redacted]"));
         assert_eq!(normal_option.label(), Some("chat2api"));
         assert_eq!(normal_option.description(), Some("chat2api"));
         window.click("logs-live-source-1", cx);
         window.render_frame(cx);
         assert_eq!(
             window.find("logs-live-source-menu").label(),
-            Some("来源，api_key=[redacted]")
+            Some("来源，2 · api_key=[redacted]")
         );
     });
 
@@ -1124,8 +1124,8 @@ fn live_source_picker_sanitizes_display_and_preserves_raw_source_filters(cx: &mu
         window.click("logs-filter", cx);
         window.render_frame(cx);
         let chip = window.find("logs-live-remove-source");
-        assert_eq!(chip.label(), Some("移除筛选 api_key=[redacted]"));
-        assert_eq!(chip.description(), Some("移除筛选 api_key=[redacted]"));
+        assert_eq!(chip.label(), Some("移除筛选 2 · api_key=[redacted]"));
+        assert_eq!(chip.description(), Some("移除筛选 2 · api_key=[redacted]"));
     });
     assert_accessible_ui_does_not_contain(
         &mut window,
@@ -1190,10 +1190,10 @@ fn history_source_picker_sanitizes_display_and_preserves_raw_source_queries(
         let first_option = window.find("logs-history-source-0");
         let second_option = window.find("logs-history-source-1");
         let normal_option = window.find("logs-history-source-2");
-        assert_eq!(first_option.label(), Some("api_key=[redacted]"));
-        assert_eq!(first_option.description(), Some("api_key=[redacted]"));
-        assert_eq!(second_option.label(), Some("api_key=[redacted]"));
-        assert_eq!(second_option.description(), Some("api_key=[redacted]"));
+        assert_eq!(first_option.label(), Some("1 · api_key=[redacted]"));
+        assert_eq!(first_option.description(), Some("1 · api_key=[redacted]"));
+        assert_eq!(second_option.label(), Some("2 · api_key=[redacted]"));
+        assert_eq!(second_option.description(), Some("2 · api_key=[redacted]"));
         assert_eq!(normal_option.label(), Some("chat2api"));
         assert_eq!(normal_option.description(), Some("chat2api"));
         window.click("logs-history-source-1", cx);
@@ -1208,25 +1208,25 @@ fn history_source_picker_sanitizes_display_and_preserves_raw_source_queries(
         window.render_frame(cx);
         assert_eq!(
             window.find("logs-history-source-menu").label(),
-            Some("来源，api_key=[redacted]")
+            Some("来源，2 · api_key=[redacted]")
         );
         window.click("logs-history-source-menu", cx);
         window.render_frame(cx);
         assert_eq!(
             window.find("logs-history-source-0").label(),
-            Some("api_key=[redacted]")
+            Some("1 · api_key=[redacted]")
         );
         assert_eq!(
             window.find("logs-history-source-1").label(),
-            Some("api_key=[redacted]")
+            Some("2 · api_key=[redacted]")
         );
         window.click("logs-history-source-menu", cx);
         window.render_frame(cx);
         window.click("logs-filter", cx);
         window.render_frame(cx);
         let chip = window.find("logs-history-remove-source");
-        assert_eq!(chip.label(), Some("移除筛选 api_key=[redacted]"));
-        assert_eq!(chip.description(), Some("移除筛选 api_key=[redacted]"));
+        assert_eq!(chip.label(), Some("移除筛选 2 · api_key=[redacted]"));
+        assert_eq!(chip.description(), Some("移除筛选 2 · api_key=[redacted]"));
     });
     assert_accessible_ui_does_not_contain(
         &mut window,
@@ -1308,17 +1308,17 @@ fn live_source_filter_keeps_raw_keys_after_trim_and_refresh(cx: &mut TestAppCont
         window.render_frame(cx);
         assert_eq!(
             window.find("logs-live-source-0").label(),
-            Some("api_key=[redacted]")
+            Some("1 · api_key=[redacted]")
         );
         assert_eq!(
             window.find("logs-live-source-1").label(),
-            Some("api_key=[redacted]")
+            Some("2 · api_key=[redacted]")
         );
         window.click("logs-live-source-1", cx);
         window.render_frame(cx);
         assert_eq!(
             window.find("logs-live-source-menu").label(),
-            Some("来源，api_key=[redacted]")
+            Some("来源，2 · api_key=[redacted]")
         );
     });
     assert_eq!(
@@ -1385,11 +1385,11 @@ fn live_source_filter_keeps_raw_keys_after_trim_and_refresh(cx: &mut TestAppCont
         window.render_frame(cx);
         assert_eq!(
             window.find("logs-live-source-0").label(),
-            Some("api_key=[redacted]")
+            Some("1 · api_key=[redacted]")
         );
         assert_eq!(
             window.find("logs-live-source-1").label(),
-            Some("api_key=[redacted]")
+            Some("2 · api_key=[redacted]")
         );
         assert_eq!(
             window.find("logs-live-source-2").label(),
@@ -1403,7 +1403,7 @@ fn live_source_filter_keeps_raw_keys_after_trim_and_refresh(cx: &mut TestAppCont
         window.render_frame(cx);
         assert_eq!(
             window.find("logs-live-source-menu").label(),
-            Some("来源，api_key=[redacted]")
+            Some("来源，1 · api_key=[redacted]")
         );
         assert!(window
             .try_find(format!("logs-live-row-{first_refreshed_offset}"))
