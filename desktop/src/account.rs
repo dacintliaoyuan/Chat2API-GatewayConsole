@@ -1,11 +1,11 @@
 //! UM account credentials and authentication state (#125).
 //!
-//! The app owns `%LOCALAPPDATA%\Chat2API\credentials.json` (plain text, current
-//! user ACL) and hands the pair to its own gateway through
-//! `CHAT2API_UM_ACCOUNT` / `CHAT2API_UM_PASSWORD`. The gateway performs the
-//! automatic re-login; this module only stores the credentials and reads the
-//! gateway's `/admin/auth/status`. Neither the password nor the token is ever
-//! logged.
+//! The app owns `%LOCALAPPDATA%\Chat2API\credentials.json` (current-user ACL;
+//! current-user DPAPI on Windows, plain text on other platforms) and hands the
+//! pair to its own gateway through `CHAT2API_UM_ACCOUNT` /
+//! `CHAT2API_UM_PASSWORD`. The gateway performs the automatic re-login; this
+//! module only stores the credentials and reads the gateway's `/admin/auth/status`.
+//! Neither the password nor the token is ever logged.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,9 @@ use serde_json::Value;
 
 use crate::gateway::ControlToken;
 use crate::overview::Tone;
+
+#[cfg(windows)]
+mod protection;
 
 pub const CREDENTIALS_VERSION: i64 = 1;
 pub const CREDENTIALS_FILE: &str = "credentials.json";
@@ -198,13 +201,27 @@ pub fn parse_credentials(text: &str) -> Result<Credentials, String> {
 }
 
 pub fn load_from(path: &Path) -> LoadOutcome {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match parse_credentials(&text) {
-            Ok(credentials) => LoadOutcome::Loaded(credentials),
-            Err(error) => LoadOutcome::Unusable(error),
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => LoadOutcome::Missing,
-        Err(error) => LoadOutcome::Unusable(format!("读取凭据失败：{error}")),
+    #[cfg(windows)]
+    {
+        match std::fs::read(path) {
+            Ok(bytes) => match protection::decode_credentials(&bytes) {
+                Ok(credentials) => LoadOutcome::Loaded(credentials),
+                Err(message) => LoadOutcome::Unusable(message),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => LoadOutcome::Missing,
+            Err(_) => LoadOutcome::Unusable("读取凭据文件失败，请检查访问权限后重新登录".into()),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match parse_credentials(&text) {
+                Ok(credentials) => LoadOutcome::Loaded(credentials),
+                Err(error) => LoadOutcome::Unusable(error),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => LoadOutcome::Missing,
+            Err(error) => LoadOutcome::Unusable(format!("读取凭据失败：{error}")),
+        }
     }
 }
 
@@ -214,23 +231,27 @@ pub fn load_from(path: &Path) -> LoadOutcome {
 /// with the inherited profile ACL. A failed hardening removes the temp file and
 /// reports the error instead of leaving a half-protected credential behind.
 pub fn save_to(path: &Path, credentials: &Credentials) -> Result<(), String> {
-    let validated = Credentials {
-        account: credentials.account.trim().to_string(),
-        password: credentials.password.clone(),
-    };
-    if validated.account.is_empty() {
+    if credentials.account.trim().is_empty() {
         return Err("账号不能为空".to_string());
     }
-    if validated.password.is_empty() {
+    if credentials.password.is_empty() {
         return Err("密码不能为空".to_string());
     }
-    let text = serde_json::to_string_pretty(&serde_json::json!({
-        "version": CREDENTIALS_VERSION,
-        "account": validated.account,
-        "password": validated.password,
-    }))
-    .map_err(|error| format!("序列化凭据失败：{error}"))?;
-    write_private_bytes(path, format!("{text}\n").as_bytes())
+    #[cfg(windows)]
+    {
+        let encoded = protection::encode_credentials(credentials)?;
+        write_private_bytes(path, encoded.as_bytes())
+    }
+    #[cfg(not(windows))]
+    {
+        let text = serde_json::to_string_pretty(&serde_json::json!({
+            "version": CREDENTIALS_VERSION,
+            "account": credentials.account.trim(),
+            "password": credentials.password,
+        }))
+        .map_err(|error| format!("序列化凭据失败：{error}"))?;
+        write_private_bytes(path, format!("{text}\n").as_bytes())
+    }
 }
 
 fn write_private_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
