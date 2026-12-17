@@ -59,6 +59,9 @@ pub struct ConsoleApp {
     login_result: Option<String>,
     // None only while the initial local session is being checked.
     account_state: Option<AuthState>,
+    // Once a private status read has settled, public health can no longer
+    // replace it, even if the private read could not confirm a session.
+    auth_polled: bool,
     pub(super) auth_status: Option<AuthStatus>,
     login_generation: u64,
     account_menu: bool,
@@ -130,6 +133,7 @@ impl ConsoleApp {
             paused_login: None,
             login_result: None,
             account_state,
+            auth_polled: false,
             auth_status: None,
             login_generation: 0,
             account_menu: false,
@@ -182,6 +186,7 @@ impl ConsoleApp {
                     // An untouched first-run prompt can be skipped at any time.
                     // Its presence alone does not make the health answer stale.
                     if this.login.as_ref().is_none_or(login::Dialog::is_idle_intro)
+                        && !this.auth_polled
                         && this.auth_status.is_none()
                         && matches!(this.account_state, None | Some(AuthState::Unknown))
                     {
@@ -612,6 +617,7 @@ impl ConsoleApp {
         if recovered && paused {
             self.post_notice("auth_restored", "UM 已自动恢复", "登录核验通过", cx);
         }
+        self.auth_polled = true;
         self.auth_status = Some(auth.clone());
         self.account_state = Some(auth.state);
         if auth.state != AuthState::Valid {
@@ -754,6 +760,7 @@ impl ConsoleApp {
                         app.handle_auth_notification(&status, services.paused(), cx);
                     }
                     Err(_) => {
+                        app.auth_polled = true;
                         app.auth_status = None;
                         app.account_state = Some(AuthState::Unknown);
                         app.account_menu = false;

@@ -711,6 +711,9 @@ impl ConsoleApp {
 
     fn finish_intro(&mut self, first: bool, cx: &mut Context<Self>) {
         if first {
+            // An explicit skip must leave the entry usable even before the
+            // first health response. Do not infer that this user is signed out.
+            self.account_state.get_or_insert(AuthState::Unknown);
             let mut config = self.services.config_snapshot();
             config.intro_dismissed = true;
             if let Err(reason) = self.services.save_config(&config) {
