@@ -1251,6 +1251,13 @@ fn make_directory_link(link: &Path, target: &Path) {
     assert!(status.success(), "mklink /J should create a local junction");
 }
 
+fn remove_directory_link(link: &Path) {
+    #[cfg(windows)]
+    fs::remove_dir(link).expect("移除合成目录联接");
+    #[cfg(unix)]
+    fs::remove_file(link).expect("移除目录符号链接");
+}
+
 #[cfg(unix)]
 fn make_directory_link(link: &Path, target: &Path) {
     std::os::unix::fs::symlink(target, link).expect("create directory symlink");
@@ -1348,7 +1355,7 @@ fn backup_directory_replacement_is_rejected_before_old_files_move() {
     assert_user_files(&portable);
     assert!(fs::read_dir(&target).unwrap().next().is_none());
     assert_eq!(backup_dirs(&portable).len(), 1);
-    fs::remove_dir(&backup).unwrap();
+    remove_directory_link(&backup);
 }
 
 #[test]
@@ -1394,7 +1401,7 @@ fn root_ancestor_replacement_is_rejected_before_mutation() {
         fs::read(moved.join("portable").join("data").join("state.bin")).unwrap(),
         b"user-data"
     );
-    fs::remove_dir(&container).unwrap();
+    remove_directory_link(&container);
 }
 
 #[cfg(windows)]

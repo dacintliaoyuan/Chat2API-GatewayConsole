@@ -126,6 +126,8 @@ pub struct Replacement {
     entries: Vec<Entry>,
     phase: Phase,
     lock: Option<TransactionLock>,
+    #[cfg(unix)]
+    identity_pins: Vec<File>,
 }
 
 #[derive(Debug)]
@@ -555,6 +557,20 @@ where
             });
         }
     }
+    // Unix 允许移除仍然打开的文件。持有原件能防止 inode 在提交或回滚前被复用。
+    #[cfg(unix)]
+    let identity_pins = {
+        let mut pins = Vec::with_capacity(1 + old.len() + new.len());
+        pins.push(
+            hold_identity(&portable_root.join(PORTABLE_FLAG), flag.identity).map_err(invalid)?,
+        );
+        for (root, proofs) in [(portable_root, &old), (staged_root, &new)] {
+            for (name, proof) in PAYLOAD_FILES.iter().zip(proofs) {
+                pins.push(hold_identity(&root.join(name), proof.identity).map_err(invalid)?);
+            }
+        }
+        pins
+    };
     drop(validation_guard);
     if cancelled() {
         return Err(BeginError::Cancelled {
@@ -613,6 +629,8 @@ where
         entries,
         phase: Phase::Pending,
         lock: Some(lock),
+        #[cfg(unix)]
+        identity_pins,
     };
     match transaction.install(&mut cancelled) {
         Ok(()) => Ok(transaction),
@@ -988,6 +1006,8 @@ impl Replacement {
     }
 
     fn release_lock(&mut self) {
+        #[cfg(unix)]
+        self.identity_pins.clear();
         self.lock = None;
     }
 
@@ -1235,10 +1255,20 @@ fn pin_verified_file(path: &Path, expected: FileProof) -> Result<File, String> {
     Ok(file)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn hold_identity(path: &Path, expected: FileIdentity) -> Result<File, String> {
+    let file = File::open(path).map_err(|error| io_reason("打开程序文件", error))?;
+    if inspect_open_identity(&file)? != (expected, 1) {
+        return Err("文件身份发生变化".into());
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
 fn pin_verified_file(path: &Path, expected: FileProof) -> Result<File, String> {
+    let held = hold_identity(path, expected.identity)?;
     verify_proof(path, expected)?;
-    File::open(path).map_err(|error| io_reason("打开新文件", error))
+    Ok(held)
 }
 
 fn verify_proof(path: &Path, expected: FileProof) -> Result<(), String> {
@@ -1639,8 +1669,6 @@ fn is_reserved_device_name(part: &[u16]) -> bool {
 
 #[cfg(unix)]
 fn validate_local_absolute(path: &Path) -> Result<(), BeginError> {
-    use std::os::unix::ffi::OsStrExt;
-
     let bytes = path.as_os_str().as_encoded_bytes();
     if !bytes.starts_with(b"/") || bytes.starts_with(b"//") || bytes.contains(&0) || bytes == b"/" {
         return Err(invalid("路径必须是本机绝对路径"));
