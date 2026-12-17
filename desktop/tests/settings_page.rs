@@ -5272,6 +5272,7 @@ fn appearance_only_uses_the_accent_even_with_legacy_picture_and_tint(cx: &mut Te
     let mut initial = DesktopConfig::default();
     initial.settings.look.tint = BackgroundTint::White;
     initial.settings.look.image = Some(legacy.clone());
+    let initial_theme = initial.clone();
     let svc = services(
         &dir,
         Some(dir.path().join("desktop.json")),
@@ -5294,11 +5295,27 @@ fn appearance_only_uses_the_accent_even_with_legacy_picture_and_tint(cx: &mut Te
         window.update(|w, _| assert!(w.try_find(id).is_none(), "仍有旧控件 {id}"));
     }
     assert!(visible(&mut window, "look-custom"));
-    let before = window.cx.update(|cx| Theme::global(cx).background);
+    // 夹具直接打开设置页，先像主窗口一样应用主题，避免与 GPUI 默认配色比较。
+    window.update(|w, cx| theme::apply_appearance(&initial_theme, w, cx));
+    render(&mut window);
+    let colors = |cx: &gpui_kit::App| {
+        let theme = Theme::global(cx);
+        (
+            (
+                theme.background,
+                theme.sidebar,
+                theme.secondary,
+                theme.popover,
+            ),
+            theme.primary,
+        )
+    };
+    let before = window.cx.update(|cx| colors(cx));
     click(&mut window, "look-swatch-rose");
     render(&mut window);
-    let after = window.cx.update(|cx| Theme::global(cx).background);
-    assert_ne!(before, after, "背景必须随强调色改变");
+    let after = window.cx.update(|cx| colors(cx));
+    assert_eq!(before.0, after.0, "背景和卡片应保持主题底色");
+    assert_ne!(before.1, after.1, "仅切换强调色");
     assert_eq!(std::fs::read(legacy).unwrap(), b"not an image");
     let changes = label(&mut window, "look-reset").unwrap();
     assert!(changes.contains("强调色"));

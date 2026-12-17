@@ -45,15 +45,25 @@ pub use self::token::{TokenDocument, TokenStore as TokenStoreSeam};
 
 pub(crate) fn production_browser_factory(config: &GatewayConfig) -> Arc<dyn LoginBrowserFactory> {
     #[cfg(windows)]
-    if !config.candidate && config.role == crate::config::Role::Local {
-        if let Some(python) =
-            std::env::var_os("CHAT2API_LOGIN_PLAYWRIGHT_PYTHON").filter(|python| !python.is_empty())
-        {
-            return Arc::new(playwright::PlaywrightFactory(python.into()));
-        }
+    if let Some(factory) = local_playwright(config, std::env::var_os("CHAT2API_LOGIN_PLAYWRIGHT_PYTHON")) {
+        return factory;
     }
     let _ = config;
     Arc::new(SystemBrowserFactory)
+}
+
+#[cfg(windows)]
+fn local_playwright(
+    config: &GatewayConfig,
+    python: Option<std::ffi::OsString>,
+) -> Option<Arc<dyn LoginBrowserFactory>> {
+    // 只有原生驱动支持在同一最小化窗口完成提交并按需展示 Duo。
+    if !config.desktop_instance && !config.candidate && config.role == crate::config::Role::Local {
+        if let Some(python) = python.filter(|python| !python.is_empty()) {
+            return Some(Arc::new(playwright::PlaywrightFactory(python.into())));
+        }
+    }
+    None
 }
 
 pub const MANUAL_TAKEOVER_REQUIRED_PREFIX: &str = "manual_takeover_required:";
@@ -2178,11 +2188,18 @@ fn run_browser_session(
             reason: "visible_login_unavailable".to_string(),
         };
     }
-    let headful = visible || display.is_some();
+    // Windows 桌面巡检与主动登录共用可恢复的最小化会话。仅在确认需要
+    // 本人处理 Duo 时显示同一个窗口，不重开浏览器，也不再次提交密码。
+    let start_minimized = inner.config.desktop_instance
+        && (cfg!(windows) || session.supplied.is_some())
+        && !visible
+        && (visible_login_supported() || display.is_some());
+    let headful = visible || display.is_some() || start_minimized;
     let mut request = LaunchRequest {
         executable: browser_path,
         profile_dir: inner.config.profile_dir.clone(),
         headful,
+        start_minimized,
         display,
         initial_url: inner.config.base_url.clone(),
     };
@@ -2208,6 +2225,15 @@ fn run_browser_session(
             upstream_status,
         } => match close_error {
             None => commit_token(inner, round, session, &token, verified_at, upstream_status),
+            // 已核验的令牌独立保存。仅桌面端已确认浏览器退出且验证成功时，
+            // 不因浏览器配置文件可能未写完而丢弃令牌。其他清理错误仍失败。
+            Some(detail) if inner.config.desktop_instance
+                && detail == "browser_graceful_close_timeout"
+                && matches!(upstream_status, Some(200..=299)) =>
+            {
+                inner.history.note_detail(round, Some("browser_graceful_close_timeout"));
+                commit_token(inner, round, session, &token, verified_at, upstream_status)
+            }
             Some(detail) => LoginOutcome::Terminal {
                 reason: format!("browser_cleanup_failed: {detail}"),
             },
@@ -2224,10 +2250,10 @@ fn run_browser_session(
     }
 }
 
-fn navigate_login_page(inner: &Arc<LoginInner>, round: u64, page: &dyn LoginPage) {
+fn navigate_login_page(inner: &Arc<LoginInner>, round: u64, page: &dyn LoginPage, foreground: bool) {
     let mut navigation_error = None;
     for _ in 0..inner.config.navigation_attempts.max(1) {
-        if page.bring_to_front().is_err() {
+        if foreground && page.bring_to_front().is_err() {
             // A missing front-most window is not a credential verdict.
         }
         match page.goto(&inner.config.base_url) {
@@ -2322,7 +2348,7 @@ fn drive_login(
     if inner.config.desktop_instance {
         note_entry_progress(inner, round, "opening_login_page", None, None, None);
     }
-    navigate_login_page(inner, round, page);
+    navigate_login_page(inner, round, page, !request.start_minimized);
     let deadline = session.deadline;
     let mut idle_deadline = Instant::now() + inner.config.idle_timeout;
     let mut last_url = page.url();
@@ -2349,6 +2375,7 @@ fn drive_login(
     let mut last_click_swallowed = false;
     let mut saw_umpass_form = false;
     let mut manual_account_takeover = false;
+    let mut manual_input = session.manual_browser;
 
     while Instant::now() < deadline {
         if session.cancel.load(Ordering::SeqCst) {
@@ -2360,6 +2387,13 @@ fn drive_login(
             && inner.config.role == Role::Local
             && inner.state.lock().expect("login state poisoned").recovery.visible
         {
+            if request.start_minimized {
+                let page = browser.as_ref().expect("active login browser").page();
+                if page.reveal_for_confirmation().is_err() {
+                    return stop_for_manual(inner, round, page, "visible_login_unavailable");
+                }
+                manual_input = true;
+            }
             visible = true;
             if !request.headful {
                 if let Err(outcome) = reopen_visible_browser(inner, session, browser, request) {
@@ -2369,7 +2403,7 @@ fn drive_login(
                 if inner.config.desktop_instance {
                     note_entry_progress(inner, round, "opening_login_page", None, None, None);
                 }
-                navigate_login_page(inner, round, page);
+                navigate_login_page(inner, round, page, !request.start_minimized);
                 if session.cancel.load(Ordering::SeqCst) {
                     return LoginOutcome::Cancelled {
                         reason: "cancelled".to_string(),
@@ -2617,6 +2651,12 @@ fn drive_login(
                 let since = *duo_manual_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= inner.config.click_observe_timeout {
                     if !duo_manual_published {
+                        if request.start_minimized && !visible {
+                            if page.reveal_for_confirmation().is_err() {
+                                return stop_for_manual(inner, round, page, "duo_prompt_waiting");
+                            }
+                            visible = true;
+                        }
                         duo_manual_published = true;
                         note_progress(
                             inner,
@@ -2694,7 +2734,12 @@ fn drive_login(
                 );
             } else if let Some(target) = observation.as_ref().and_then(|sample| sample.target.as_ref()) {
                 *count += 1;
-                match click_and_observe(inner, session, page, target, &url) {
+                if request.start_minimized {
+                    let _ = page.activate_background_sso(target, &url);
+                } else {
+                    let _ = page.click(target);
+                }
+                match observe_click(inner, session, page, target, &url) {
                     ClickOutcome::Cancelled => {
                         return LoginOutcome::Cancelled {
                             reason: "cancelled".to_string(),
@@ -2752,7 +2797,7 @@ fn drive_login(
             }) {
                 saw_umpass_form = true;
             }
-            if session.manual_browser {
+            if manual_input {
                 let fields_trusted = !fields.iter().any(|field| {
                     matches!(
                         field,
@@ -2939,9 +2984,15 @@ fn drive_login(
                     );
                 }
             } else if fields != [CredentialField::Filled; 2] {
-                if seen.elapsed() < inner.config.stage_settle_timeout {
-                    // 页面渲染和浏览器已保存密码的自动填充都是异步的。
-                    // 使用既有稳定预算等待，不能因没有明文环境配置而提前判缺失。
+                // 只有一对可编辑的空字段才能立即填入。若 Edge 正在预填，
+                // 继续观察，避免在它写入账号和密码之间覆盖字段。
+                let ready_to_fill = desktop
+                    && trusted_umpass_credential_origin(&url)
+                    && !um_account.is_empty()
+                    && !um_password.is_empty()
+                    && fields == [CredentialField::Empty; 2];
+                if !ready_to_fill && seen.elapsed() < inner.config.stage_settle_timeout {
+                    // 下一轮重新读取字段，避免在表单就绪前写入或误报缺少凭据。
                 } else {
                     // Only type credentials into the exact HTTPS SSO origins.
                     if !trusted_umpass_credential_origin(&url) {
@@ -3039,8 +3090,12 @@ fn drive_login(
             } else if let Some(target) = page.one_visible(&UMPASS_SUBMIT_SELECTORS) {
                 auto_submissions += 1;
                 note_submission(inner, round, Some(&url), auto_submissions);
-                last_click_swallowed = match click_and_observe(inner, session, page, &target, &url)
-                {
+                if request.start_minimized && !visible {
+                    let _ = page.submit_background_form(&target, &url);
+                } else {
+                    let _ = page.click(&target);
+                }
+                last_click_swallowed = match observe_click(inner, session, page, &target, &url) {
                     ClickOutcome::Cancelled => {
                         return LoginOutcome::Cancelled {
                             reason: "cancelled".to_string(),
@@ -3518,14 +3573,13 @@ enum ClickOutcome {
     Cancelled,
 }
 
-fn click_and_observe(
+fn observe_click(
     inner: &Arc<LoginInner>,
     session: &Arc<LoginSession>,
     page: &dyn LoginPage,
     target: &VisibleTarget,
     before_url: &str,
 ) -> ClickOutcome {
-    let _ = page.click(target);
     let deadline = Instant::now() + inner.config.click_observe_timeout;
     while Instant::now() < deadline {
         if session.cancel.load(Ordering::SeqCst) {
@@ -3607,6 +3661,23 @@ fn origin_without_query(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_credentials_do_not_inherit_the_visible_playwright_driver() {
+        let mut config = GatewayConfig {
+            role: crate::config::Role::Local,
+            candidate: false,
+            desktop_instance: true,
+            ..GatewayConfig::default()
+        };
+        let choose = |config: &GatewayConfig| local_playwright(config, Some("fixture".into()));
+        assert!(choose(&config).is_none());
+        config.desktop_instance = false;
+        assert_eq!(choose(&config).unwrap().driver_name(), "playwright");
+        config.candidate = true;
+        assert!(choose(&config).is_none());
+    }
 
     #[test]
     fn hosts_match_only_the_exact_host_or_a_subdomain() {

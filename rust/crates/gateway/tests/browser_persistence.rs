@@ -126,6 +126,7 @@ fn real_edge_persists_cookie_across_close_and_reopen() {
         executable: factory.resolve_browser().expect("installed Edge"),
         profile_dir: temp.path().join("isolated-profile"),
         headful: false,
+        start_minimized: false,
         display: None,
         initial_url: "about:blank".into(),
     };
@@ -158,6 +159,7 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
             executable: factory.resolve_browser().expect("installed Edge"),
             profile_dir: temp.path().join("isolated-profile"),
             headful: false,
+            start_minimized: false,
             display: None,
             initial_url: "about:blank".into(),
         })
@@ -168,6 +170,11 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
           <input id="account" value="old-fixture-account">
           <input id="password" type="password" value="old-fixture-password">
           <input id="empty">
+          <input id="hydrating" disabled>
+          <input id="disabled-filled" disabled value="fixture">
+          <input id="aria-filled" aria-disabled="true" value="fixture">
+          <input id="zero-width-filled" style="width:0;padding:0;border:none" value="fixture">
+          <input id="pending" readonly>
           <input class="duplicate" value="first"><input class="duplicate" value="second">
           <input id="locked" readonly value="read-only">
           <button id="submit">Sign in</button>
@@ -242,6 +249,16 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
     assert!(page.any_visible(&["#protected-replaced"]));
     assert_eq!(page.credential_field(&["#account"]), CredentialField::Filled);
     assert_eq!(page.credential_field(&["#empty"]), CredentialField::Empty);
+    for selector in [
+        "#hydrating",
+        "#pending",
+        "#disabled-filled",
+        "#aria-filled",
+        "#zero-width-filled",
+        "#locked",
+    ] {
+        assert_eq!(page.credential_field(&[selector]), CredentialField::Missing);
+    }
     assert_eq!(page.credential_field(&["#absent"]), CredentialField::Missing);
     assert_eq!(
         page.credential_field(&[".duplicate"]),
@@ -267,4 +284,62 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
     assert!(page.click(&clicked).is_err(), "replacement page has no selected target");
     assert!(!page.any_visible(&["#accepted"]));
     browser.close().expect("close isolated browser");
+}
+
+#[test]
+#[ignore = "isolated real Edge with an interactive window"]
+fn real_edge_hides_login_form_until_confirmation() {
+    let temp = support::TempDir::new("um-quiet-form-");
+    let factory = SystemBrowserFactory;
+    let mut browser = factory.launch(&LaunchRequest {
+        executable: factory.resolve_browser().unwrap(),
+        profile_dir: temp.path().join("profile"),
+        headful: true,
+        start_minimized: true,
+        display: None,
+        initial_url: "about:blank".into(),
+    }).unwrap();
+    let page = browser.page();
+    let html = r#"<button id="entry" style="position:fixed;left:48%;top:52%" onclick="if (event.detail===0 &amp;&amp; document.hidden) this.hidden=true">Continue with UMPASS</button>
+        <input id="user"><input type="password" id="pass">
+        <span id="submitButton" tabindex="4" role="button">Sign in</span>
+        <div id="prompt" hidden>Confirm</div>
+        <script>
+        let early = !document.hidden;
+        let submitted = 0;
+        document.querySelector('#submitButton').onclick = event => {
+            submitted++;
+            if (event.detail === 0 && document.hidden && window.ready && submitted === 1)
+                document.body.id = 'submitted';
+        };
+        document.onvisibilitychange = () => {
+            if (!document.hidden && !window.ready) early = true;
+            if (!document.hidden && window.ready && !early) document.querySelector('#prompt').hidden = false;
+        };
+        document.querySelector('#pass').oninput = () => {
+            window.ready = document.hidden && !early;
+            document.body.id = window.ready ? 'quiet' : 'early';
+        };
+        </script>"#;
+    let encoded = html.bytes().map(|byte| format!("%{byte:02X}")).collect::<String>();
+    page.goto(&format!("data:text/html,{encoded}")).unwrap();
+    let entry = page.observe_controls(&["#entry"]).unwrap().target.unwrap();
+    assert!(page.activate_background_sso(&entry, "about:blank").is_err());
+    assert!(page.any_visible(&["#entry"]));
+    page.activate_background_sso(&entry, &page.url()).unwrap();
+    assert!(!page.any_visible(&["#entry"]));
+    page.fill(&["#user"], "fixture").unwrap();
+    page.fill(&["#pass"], "fixture").unwrap();
+    assert!(page.any_visible(&["body#quiet"]), "form surfaced before confirmation");
+    let submit = page.one_visible(&["span#submitButton[role=\"button\"]"]).unwrap();
+    assert!(page.submit_background_form(&submit, "about:blank").is_err());
+    page.submit_background_form(&submit, &page.url()).unwrap();
+    assert!(page.any_visible(&["body#submitted"]), "minimized custom submit was lost");
+    page.reveal_for_confirmation().unwrap();
+    for _ in 0..40 {
+        if page.any_visible(&["#prompt"]) { break; }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(page.any_visible(&["#prompt"]));
+    browser.close().unwrap();
 }

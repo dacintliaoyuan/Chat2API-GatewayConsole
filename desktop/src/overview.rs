@@ -340,6 +340,12 @@ fn read_overview_from_result(
                 .map(|status| format!(" · HTTP {status}"))
                 .unwrap_or_default();
             match state {
+                _ if matches!(reachability["upstream_status"].as_u64(), Some(500..=599)) => Card {
+                    label: "上游",
+                    value: "服务异常".into(),
+                    detail: format!("{name}{status}"),
+                    tone: Tone::Bad,
+                },
                 Some("ok") => Card {
                     label: "上游",
                     value: "可达".to_string(),
@@ -349,7 +355,11 @@ fn read_overview_from_result(
                 Some("unknown") => Card {
                     label: "上游",
                     value: "未知".to_string(),
-                    detail: reason.unwrap_or("探测未定").to_string(),
+                    detail: match reason {
+                        Some("no_local_credential") => "上次检查时尚无凭据，等待重新核验",
+                        other => other.unwrap_or("探测未定"),
+                    }
+                    .to_string(),
                     tone: Tone::Warn,
                 },
                 Some(other) => Card {
@@ -529,16 +539,44 @@ pub struct FaultHistory {
     pub tone: Tone,
     pub check: String,
     pub active: Option<FaultRow>,
+    active_card: Option<Card>,
+    recovered_ms: Option<u64>,
     pub history: Vec<FaultRow>,
 }
 
 impl FaultHistory {
+    /// 当前故障优先于单次连通探测。恢复记录只覆盖更早的探测结果。
+    pub fn apply_to(&self, overview: &mut Overview, health: &Value) {
+        if health["status"] != "ok" {
+            return;
+        }
+        if let Some(card) = &self.active_card {
+            overview.upstream = card.clone();
+            return;
+        }
+        let checked = health["upstream_reachability"]["checked_epoch"].as_f64();
+        if let (Some(ms), Some(checked)) = (self.recovered_ms, checked) {
+            if ms as f64 > checked * 1000.0 {
+                let when = fault_time(ms as f64 / 1000.0);
+                let time = when.split_whitespace().last().unwrap_or(&when);
+                overview.upstream = Card {
+                    label: "上游",
+                    value: format!("已恢复 {time}"),
+                    detail: format!("上游于 {when} 恢复"),
+                    tone: Tone::Good,
+                };
+            }
+        }
+    }
+
     fn empty() -> Self {
         Self {
             status: "当前无上游故障".to_string(),
             tone: Tone::Good,
             check: "尚无上游核验".to_string(),
             active: None,
+            active_card: None,
+            recovered_ms: None,
             history: Vec::new(),
         }
     }
@@ -549,6 +587,8 @@ impl FaultHistory {
             tone: Tone::Bad,
             check: String::new(),
             active: None,
+            active_card: None,
+            recovered_ms: None,
             history: Vec::new(),
         }
     }
@@ -606,6 +646,36 @@ pub fn read_fault_history(path: &Path) -> FaultHistory {
             Tone::Good
         },
         check,
+        active_card: active.as_ref().map(|_| {
+            let fault = &object["active"];
+            let message = match fault["classification"].as_str() {
+                Some("timeout") => "请求超时",
+                Some("network_error") => "网络异常",
+                Some("stream_error") => "响应中断",
+                _ => "服务异常",
+            };
+            let code = fault["upstream_status"]
+                .as_u64()
+                .filter(|n| (400..=599).contains(n))
+                .map(|n| format!("HTTP {n} · "))
+                .unwrap_or_default();
+            let count = fault["failures"].as_u64().unwrap_or_default();
+            Card {
+                label: "上游",
+                value: message.to_string(),
+                detail: format!("{code}失败 {count} 次"),
+                tone: Tone::Bad,
+            }
+        }),
+        recovered_ms: object
+            .get("history")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|row| matches!(row["recovery_status"].as_u64(), Some(200..=299)))
+            .filter_map(|row| row["recovered_epoch"].as_f64())
+            .map(|epoch| (epoch * 1000.0) as u64)
+            .max(),
         active,
         history,
     }

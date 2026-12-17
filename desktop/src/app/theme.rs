@@ -628,11 +628,7 @@ fn palette(theme: &mut Theme, config: &DesktopConfig, custom: Option<Hsla>) {
         theme.accent = primary.opacity(if dark { 0.15 } else { 0.10 });
         theme.accent_foreground = primary;
     }
-    // 旧配置中的独立色调只保留兼容读取，界面统一从当前强调色取色。
-    let amount = if dark { 0.105 } else { 0.075 };
-    theme.background = blend(theme.background, theme.primary, amount);
-    theme.secondary = blend(theme.secondary, theme.primary, amount * 0.28);
-    theme.popover = blend(theme.popover, theme.primary, amount * 0.32);
+    // 强调色只用于交互控件，保留当前主题的中性表面。
     theme.sidebar = theme.background;
 }
 
