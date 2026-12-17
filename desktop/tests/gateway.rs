@@ -588,7 +588,9 @@ impl FakeLauncher {
 
 struct FakeHttp {
     pending_health: AtomicBool,
+    pending_health_checks: AtomicUsize,
     unconfirmed: AtomicBool,
+    unconfirmed_port: Mutex<Option<u16>>,
     fail_ports: Mutex<HashSet<u16>>,
     healthy: Mutex<HashMap<u16, bool>>,
     shutdown_calls: Mutex<Vec<u16>>,
@@ -599,6 +601,7 @@ struct FakeHttp {
     drain_counts: Mutex<VecDeque<usize>>,
     drain_error: Mutex<Option<String>>,
     lose_drain_reply: Mutex<Option<DrainAction>>,
+    listener_down_after: AtomicUsize,
     processes: Arc<Mutex<Vec<Arc<Mutex<FakeProcessState>>>>>,
 }
 
@@ -606,7 +609,9 @@ impl FakeHttp {
     fn new(processes: Arc<Mutex<Vec<Arc<Mutex<FakeProcessState>>>>>) -> Self {
         Self {
             pending_health: AtomicBool::new(false),
+            pending_health_checks: AtomicUsize::new(0),
             unconfirmed: AtomicBool::new(false),
+            unconfirmed_port: Mutex::new(None),
             fail_ports: Mutex::new(HashSet::new()),
             healthy: Mutex::new(HashMap::new()),
             shutdown_calls: Mutex::new(Vec::new()),
@@ -617,6 +622,7 @@ impl FakeHttp {
             drain_counts: Mutex::new(VecDeque::new()),
             drain_error: Mutex::new(None),
             lose_drain_reply: Mutex::new(None),
+            listener_down_after: AtomicUsize::new(usize::MAX),
             processes,
         }
     }
@@ -627,6 +633,10 @@ impl FakeHttp {
 
     fn fail_port(&self, port: u16) {
         self.fail_ports.lock().unwrap().insert(port);
+    }
+
+    fn stop_listener_after(&self, checks: usize) {
+        self.listener_down_after.store(checks, Ordering::SeqCst);
     }
 
     fn healthy_instance(&self, port: u16) {
@@ -671,8 +681,16 @@ impl GatewayHttp for FakeHttp {
     ) -> Result<(), String> {
         assert_eq!(token.expose().len(), 64);
         self.health(base_url)?;
+        let port = Self::port_of(base_url);
         if self.unconfirmed.load(Ordering::SeqCst)
+            || *self.unconfirmed_port.lock().unwrap() == Some(port)
             || self.pending_health.swap(false, Ordering::SeqCst)
+            || self
+                .pending_health_checks
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                    count.checked_sub(1)
+                })
+                .is_ok()
         {
             return Err("fixture: unconfirmed instance".into());
         }
@@ -720,7 +738,7 @@ impl GatewayHttp for FakeHttp {
         assert_eq!(lease.len(), 32);
         self.drain_calls.lock().unwrap().push(action);
         if *self.lose_drain_reply.lock().unwrap() == Some(action) {
-            self.unconfirmed.store(true, Ordering::SeqCst);
+            *self.unconfirmed_port.lock().unwrap() = Some(Self::port_of(base_url));
             return Err("fixture: lost reply".into());
         }
         match action {
@@ -734,6 +752,19 @@ impl GatewayHttp for FakeHttp {
     }
 
     fn listener_down(&self, base_url: &str) -> bool {
+        let remaining = self.listener_down_after.load(Ordering::SeqCst);
+        if remaining != usize::MAX {
+            if remaining <= 1 {
+                self.listener_down_after.store(usize::MAX, Ordering::SeqCst);
+                self.healthy
+                    .lock()
+                    .unwrap()
+                    .insert(Self::port_of(base_url), false);
+            } else {
+                self.listener_down_after
+                    .store(remaining - 1, Ordering::SeqCst);
+            }
+        }
         self.health(base_url).is_err()
     }
 }
@@ -1035,6 +1066,7 @@ fn identity_changed_before_stop_or_drain_prevents_control_and_save() {
             assert_eq!(supervisor.port(), 7997);
             assert!(saved.is_empty());
         }
+        assert_eq!(world.sleeper.total(), Duration::ZERO);
         assert_eq!(world.launcher.spawn_count(), 0);
         assert!(world.http.shutdown_calls().is_empty());
         assert!(world.http.drain_calls.lock().unwrap().is_empty());
@@ -1465,10 +1497,13 @@ fn loses_proof_while_draining(switching: bool, quit: bool) {
         &|| quitting.load(Ordering::SeqCst),
     );
     assert_eq!(*world.http.drain_calls.lock().unwrap(), [DrainAction::Wait]);
-    assert!(
-        matches!(outcome, PortSwitch::Rejected { .. }),
-        "{outcome:?}"
-    );
+    match outcome {
+        PortSwitch::Unconfirmed { reason, .. } => {
+            assert!(reason.contains("排空状态未确认"), "{reason}");
+        }
+        other => panic!("an unconfirmed drain lease must be reported, got {other:?}"),
+    }
+    assert_eq!(world.sleeper.total(), Duration::from_secs(8));
     assert!(matches!(
         supervisor.status().state,
         GatewayState::HealthTimeout { .. }
@@ -1524,30 +1559,194 @@ fn recheck_drain_quit_while_switching_cancels_instead_of_committing() {
 
 #[test]
 fn recheck_drain_does_not_cancel_against_a_replacement_after_a_lost_reply() {
-    for failed in [DrainAction::Wait, DrainAction::Commit] {
-        let dir = TempDir::new("recheck-lost-reply");
-        seed_instance_token(&dir);
-        let world = FakeWorld::new();
-        world.http.healthy_instance(7997);
-        let mut supervisor = world.supervisor(&dir, 7997);
-        supervisor.start_or_attach();
-        *world.http.lose_drain_reply.lock().unwrap() = Some(failed);
-        let outcome = supervisor.switch_port(7996, &mut |_| panic!("unexpected save"));
-        let expected = match failed {
-            DrainAction::Wait => vec![DrainAction::Wait],
-            DrainAction::Commit => vec![DrainAction::Wait, DrainAction::Commit],
-            DrainAction::Cancel => unreachable!(),
-        };
-        assert_eq!(*world.http.drain_calls.lock().unwrap(), expected);
-        assert!(matches!(outcome, PortSwitch::Rejected { .. }));
-        assert_eq!(supervisor.port(), 7997);
-        assert!(world.http.shutdown_calls().is_empty());
-        assert_eq!(world.launcher.spawn_count(), 0);
-        assert!(matches!(
-            supervisor.status().state,
-            GatewayState::HealthTimeout { .. }
-        ));
+    let dir = TempDir::new("recheck-lost-reply");
+    seed_instance_token(&dir);
+    let world = FakeWorld::new();
+    world.http.healthy_instance(7997);
+    let mut supervisor = world.supervisor(&dir, 7997);
+    supervisor.start_or_attach();
+    *world.http.lose_drain_reply.lock().unwrap() = Some(DrainAction::Wait);
+    let outcome = supervisor.switch_port(7996, &mut |_| panic!("unexpected save"));
+    assert_eq!(*world.http.drain_calls.lock().unwrap(), [DrainAction::Wait]);
+    assert!(matches!(outcome, PortSwitch::Rejected { .. }));
+    assert_eq!(supervisor.port(), 7997);
+    assert!(world.http.shutdown_calls().is_empty());
+    assert_eq!(world.launcher.spawn_count(), 0);
+    assert_eq!(world.sleeper.total(), Duration::ZERO);
+    assert!(matches!(
+        supervisor.status().state,
+        GatewayState::HealthTimeout { .. }
+    ));
+}
+
+#[test]
+fn lost_commit_reply_waits_for_attached_listener_and_continues_switch() {
+    let dir = TempDir::new("lost-commit-listener-stop");
+    seed_instance_token(&dir);
+    let world = FakeWorld::new();
+    world.http.healthy_instance(7997);
+    let mut supervisor = world.supervisor(&dir, 7997);
+    assert!(matches!(
+        supervisor.start_or_attach().state,
+        GatewayState::Running {
+            ownership: Ownership::Attached
+        }
+    ));
+    *world.http.drain_counts.lock().unwrap() = [0].into();
+    *world.http.lose_drain_reply.lock().unwrap() = Some(DrainAction::Commit);
+    world.http.stop_listener_after(3);
+
+    let mut saved = Vec::new();
+    let outcome = supervisor.switch_port(7996, &mut |port| {
+        saved.push(port);
+        Ok(())
+    });
+
+    assert_eq!(
+        outcome,
+        PortSwitch::Switched {
+            from: 7997,
+            to: 7996
+        }
+    );
+    assert_eq!(
+        *world.http.drain_calls.lock().unwrap(),
+        [DrainAction::Wait, DrainAction::Commit]
+    );
+    assert!(world.http.shutdown_calls().is_empty());
+    assert_eq!(saved, [7996]);
+    assert_eq!(world.sleeper.total(), Duration::from_millis(100));
+    assert_eq!(supervisor.port(), 7996);
+    assert_eq!(world.launcher.spawn_count(), 1);
+    assert_eq!(
+        supervisor.status().state,
+        GatewayState::Running {
+            ownership: Ownership::Managed
+        }
+    );
+    assert!(world.http.health("http://127.0.0.1:7997").is_err());
+    assert!(world.http.health("http://127.0.0.1:7996").is_ok());
+}
+
+#[test]
+fn lost_commit_reply_reports_unconfirmed_stop_without_cancelling() {
+    let dir = TempDir::new("lost-commit-stop-unconfirmed");
+    seed_instance_token(&dir);
+    let world = FakeWorld::new();
+    world.http.healthy_instance(7997);
+    let mut supervisor = world.supervisor(&dir, 7997);
+    supervisor.start_or_attach();
+    *world.http.drain_counts.lock().unwrap() = [0].into();
+    *world.http.lose_drain_reply.lock().unwrap() = Some(DrainAction::Commit);
+
+    let outcome = supervisor.switch_port(7996, &mut |_| panic!("unexpected save"));
+    match outcome {
+        PortSwitch::Unconfirmed { reason, .. } => {
+            assert!(reason.contains("停止未确认"), "{reason}");
+        }
+        other => panic!("a lost commit reply must report an unconfirmed stop, got {other:?}"),
     }
+    assert_eq!(
+        *world.http.drain_calls.lock().unwrap(),
+        [DrainAction::Wait, DrainAction::Commit]
+    );
+    assert!(world.http.shutdown_calls().is_empty());
+    assert_eq!(world.sleeper.total(), Duration::from_secs(10));
+    assert_eq!(supervisor.port(), 7997);
+    assert_eq!(world.launcher.spawn_count(), 0);
+    assert!(matches!(
+        supervisor.status().state,
+        GatewayState::StopFailed { .. }
+    ));
+}
+
+#[test]
+fn drain_lease_retries_owner_probe_and_cancels_after_transient_failure() {
+    let dir = TempDir::new("drain-owner-retry");
+    seed_instance_token(&dir);
+    let world = FakeWorld::new();
+    world.http.healthy_instance(7997);
+    let mut supervisor = world.supervisor(&dir, 7997);
+    supervisor.start_or_attach();
+    *world.http.drain_counts.lock().unwrap() = [1].into();
+    let mut saved = Vec::new();
+    let outcome = supervisor.switch_port_with_progress(
+        7996,
+        &mut |port| {
+            saved.push(port);
+            Ok(())
+        },
+        &mut |step| {
+            if step == (PortSwitchProgress::Waiting { in_flight: 1 }) {
+                world.http.pending_health_checks.store(2, Ordering::SeqCst);
+                world.http.fail_drain("fixture: wait failed");
+            }
+        },
+        &|| false,
+    );
+
+    match outcome {
+        PortSwitch::Rejected { reason, .. } => {
+            assert!(reason.contains("旧端口未通过本机网关校验"), "{reason}");
+        }
+        other => panic!("a cancelled drain lease must be released, got {other:?}"),
+    }
+    assert_eq!(
+        *world.http.drain_calls.lock().unwrap(),
+        [DrainAction::Wait, DrainAction::Cancel]
+    );
+    assert_eq!(world.sleeper.total(), Duration::from_millis(500));
+    assert!(saved.is_empty());
+    assert_eq!(supervisor.port(), 7997);
+    assert_eq!(world.launcher.spawn_count(), 0);
+    assert_eq!(
+        supervisor.status().state,
+        GatewayState::Running {
+            ownership: Ownership::Attached
+        }
+    );
+}
+
+#[test]
+fn drain_lease_owner_retry_stops_at_the_eight_second_ttl() {
+    let dir = TempDir::new("drain-owner-ttl");
+    seed_instance_token(&dir);
+    let world = FakeWorld::new();
+    world.http.healthy_instance(7997);
+    let mut supervisor = world.supervisor(&dir, 7997);
+    supervisor.start_or_attach();
+    *world.http.drain_counts.lock().unwrap() = [1].into();
+    let mut saved = Vec::new();
+    let outcome = supervisor.switch_port_with_progress(
+        7996,
+        &mut |port| {
+            saved.push(port);
+            Ok(())
+        },
+        &mut |step| {
+            if step == (PortSwitchProgress::Waiting { in_flight: 1 }) {
+                world.http.unconfirmed.store(true, Ordering::SeqCst);
+            }
+        },
+        &|| false,
+    );
+
+    match outcome {
+        PortSwitch::Unconfirmed { reason, .. } => {
+            assert!(reason.contains("排空状态未确认"), "{reason}");
+            assert!(reason.contains("8 秒"), "{reason}");
+        }
+        other => panic!("an unconfirmed drain lease must be reported, got {other:?}"),
+    }
+    assert_eq!(*world.http.drain_calls.lock().unwrap(), [DrainAction::Wait]);
+    assert_eq!(world.sleeper.total(), Duration::from_secs(8));
+    assert!(saved.is_empty());
+    assert_eq!(supervisor.port(), 7997);
+    assert_eq!(world.launcher.spawn_count(), 0);
+    assert!(matches!(
+        supervisor.status().state,
+        GatewayState::HealthTimeout { .. }
+    ));
 }
 
 #[test]

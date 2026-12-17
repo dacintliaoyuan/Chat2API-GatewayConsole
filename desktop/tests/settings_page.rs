@@ -947,6 +947,19 @@ fn every_switch_progress_and_result_has_visible_copy() {
         .1,
         Tone::Bad
     );
+    for reason in [
+        "停止未确认：旧网关未在限定时间内停止",
+        "排空状态未确认：旧网关已取得排空租约，但无法确认其归属",
+    ] {
+        let (message, tone) = switch_message(&PortSwitch::Unconfirmed {
+            from: 7999,
+            to: 8001,
+            reason: reason.into(),
+        });
+        assert_eq!(tone, Tone::Bad);
+        assert!(message.contains(reason), "{message}");
+        assert!(!message.contains("仍使用"), "{message}");
+    }
 }
 
 #[gpui_kit::test]
