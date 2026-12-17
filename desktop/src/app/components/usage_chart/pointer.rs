@@ -8,7 +8,7 @@ use gpui_kit::component::plot::{
 };
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, ThemeStyled as _};
 use gpui_kit::prelude::*;
-use gpui_kit::{anchored, div, Anchor, Edges, Hsla, TestSupportExt as _};
+use gpui_kit::{anchored, div, Hsla, TestSupportExt as _};
 use gpui_kit::{
     point, px, AnyElement, App, Bounds, ElementId, IntoElement, Pixels, Point, SharedString, Window,
 };
@@ -18,6 +18,7 @@ pub(super) struct Pointer {
     pub id: SharedString,
     pub models: Rc<Projection>,
     pub buckets: Vec<Bucket>,
+    pub axis_width: Pixels,
     pub metric: ChartMetric,
     pub mode: ChartMode,
     pub max: i64,
@@ -117,25 +118,33 @@ impl Plot for Pointer {
             .visible()
             .filter(|(_, s)| s.count(state.index).is_some())
             .map(|(_, s)| s.color(cx));
-        // The plain plot tooltip flips at the plot's midpoint. In a
-        // scrolled pane that can still put a multi-row box under the status
-        // bar. Let GPUI fit the measured box to the actual window instead.
+        // GPUI's snap margin only applies after the panel leaves the window.
+        // Fit inside this chart's columns and leave both window bars exposed.
         let view = window.viewport_size();
         let pos = bounds.origin + cursor;
-        let right = pos.x < view.width * 0.5;
-        let below = pos.y < view.height * 0.5;
-        let corner = match (right, below) {
-            (true, true) => Anchor::TopLeft,
-            (true, false) => Anchor::BottomLeft,
-            (false, true) => Anchor::TopRight,
-            (false, false) => Anchor::BottomRight,
-        };
-        let offset = point(
-            px(if right { 10. } else { -10. }),
-            px(if below { 8. } else { -8. }),
-        );
+        let left = (bounds.left() - self.axis_width).max(px(8.));
+        let right = bounds.right().min(view.width - px(8.));
+        let width = crate::app::theme::metric(cx, 284., 272.).min((right - left).max(px(0.)));
+        let items = self.models.values_at(state.index).collect::<Vec<_>>();
         let row_height = crate::app::theme::metric(cx, 22., 21.);
         let capacity = row_capacity(window, cx);
+        // Two fixed rows and p_2 above and below. The scroll hint, if any,
+        // takes the place of the last visible model.
+        let height = row_height * (2 + items.len().min(capacity)) as f32 + window.rem_size();
+        let x = if pos.x < (left + right) * 0.5 {
+            pos.x + px(10.)
+        } else {
+            pos.x - px(10.) - width
+        };
+        let y = if pos.y < view.height * 0.5 {
+            pos.y + px(8.)
+        } else {
+            pos.y - px(8.) - height
+        };
+        let origin = point(
+            x.min(right - width).max(left),
+            y.min(view.height - px(34.) - height).max(px(38.)),
+        );
         let display_row = |dot: Option<Hsla>, name: String, value: String| {
             h_flex()
                 .w_full()
@@ -168,7 +177,7 @@ impl Plot for Pointer {
         let mut panel = v_flex()
             .id("usage-tooltip")
             .test_support()
-            .w(crate::app::theme::metric(cx, 284., 272.).min((view.width - px(24.)).max(px(0.))))
+            .w(width)
             .popover_style(cx)
             .p_2()
             .text_xs()
@@ -180,7 +189,6 @@ impl Plot for Pointer {
                     .child(format!("{} · {}", bucket.label, self.metric.label())),
             )
             .child(display_row(None, label.into(), count));
-        let items = self.models.values_at(state.index).collect::<Vec<_>>();
         let overflowing = items.len() > capacity;
         let mut labels = vec![summary];
         let mut values = v_flex().id("usage-tooltip-values").w_full().min_w_0();
@@ -226,18 +234,7 @@ impl Plot for Pointer {
                     .stroke(cx.theme().background)
                     .fill(color)
             }))
-            .child(
-                anchored()
-                    .anchor(corner)
-                    .position(pos + offset)
-                    .snap_to_window_with_margin(Edges {
-                        top: px(38.),
-                        bottom: px(34.),
-                        left: px(8.),
-                        right: px(8.),
-                    })
-                    .child(panel),
-            );
+            .child(anchored().position(origin).child(panel));
         Some(tip.into_any_element())
     }
 }

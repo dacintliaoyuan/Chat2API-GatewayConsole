@@ -3747,6 +3747,73 @@ fn model_trend_keeps_one_identity_and_exact_values_across_modes(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn zoomed_tooltip_stays_inside_the_page_when_the_plot_is_scrolled(cx: &mut TestAppContext) {
+    use gpui_kit::{point, ScrollDelta};
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("overview-tooltip-zoomed");
+    let rows: Vec<_> = (1..=8)
+        .map(|i| {
+            ledger_row(
+                &beijing(noon_ms()),
+                "ok",
+                &format!("model-{i}"),
+                &format!("{i:032x}"),
+            )
+        })
+        .collect();
+    write_ledger(&dir, &rows);
+    let (mut window, page) = open_page(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":1}),
+        ))),
+    );
+    let handle = window.update(|w, cx| {
+        let mut config = DesktopConfig::default();
+        config.settings.zoom = um_desktop::config::Zoom::new(150).unwrap();
+        um_desktop::app::theme::apply_metrics(&config, w, cx);
+        w.window_handle()
+    });
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(464.), px(420.)));
+    read(cx, &page);
+    render(&mut window);
+    for y in [312., 102.] {
+        window.update(|w, cx| {
+            let target = w.find("overview-chart-interval-12").bounds().center().y;
+            w.scroll(
+                "page-overview-scroll",
+                ScrollDelta::Pixels(point(px(0.), px(y) - target)),
+                cx,
+            );
+        });
+        render(&mut window);
+        window.update(|w, cx| w.hover("overview-chart-interval-12", cx));
+        render(&mut window);
+        render(&mut window);
+        window.update(|w, _| {
+            let plot = w.find("overview-chart").bounds();
+            let tick = w.find("overview-chart-scale").bounds();
+            let tip = w.find("usage-tooltip").bounds();
+            let height = w.viewport_size().height;
+            assert!(
+                tip.top() >= px(38.) && tip.bottom() <= height - px(34.),
+                "读数不能压到标题栏或状态栏 {tip:?} {plot:?}"
+            );
+            assert!(
+                tip.left() >= tick.left() - px(1.) && tip.right() <= plot.right() + px(1.),
+                "读数须在图表区域内 {tip:?} {plot:?} {tick:?}"
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn crowded_tooltip_scrolls_every_model_without_pinning_or_moving_the_plot(cx: &mut TestAppContext) {
     use gpui_kit::{point, InputEvent as _, ScrollDelta, ScrollEvent};
     cx.update(gpui_kit::init);
