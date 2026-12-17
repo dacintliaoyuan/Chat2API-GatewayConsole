@@ -125,6 +125,19 @@ class PackageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify.inventory_files(self.manifest)
 
+    def test_accepts_only_known_dotted_license_names_without_unsafe_suffixes(self):
+        for name in ("LICENSE.chromium", "COPYING.LESSER", "LICENSE.MIT",
+                     "legal/license.CHROMIUM", "LEGAL/Copying.Lesser", "docs/LICENSE.mit"):
+            self.record.update(name=name, path="licenses/demo/" + name)
+            with self.subTest(name=name):
+                self.assertEqual(verify.license_path(self.record), self.record["path"])
+        for name in ("LICENSE.chromium.ps1", "COPYING.LESSER.exe", "LICENSE.MIT.zip",
+                     "LICENSE.chromium.svg", "COPYING.LESSER.json", "LICENSE.MIT.toml",
+                     "LICENSE.unknown", "COPYING.LESSER.unknown", "LICENSE.credentials"):
+            self.record.update(name=name, path="licenses/demo/" + name)
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                verify.license_path(self.record)
+
     def test_rejects_another_preview_number_before_compiling(self):
         with self.assertRaises(ValueError):
             build.build_preview(self.desktop, self.gateway, self.inventory, self.output, 5,

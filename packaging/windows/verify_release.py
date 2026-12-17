@@ -15,6 +15,11 @@ SETUP = "UM2API-Setup-x64.exe"
 ARCHIVE = "UM2API-Windows-x64.zip"
 CHECKSUMS = "SHA256SUMS.txt"
 PAYLOAD = ("UM2API.exe", "um-gateway.exe", "ThirdParty.zip", "Readme.txt")
+KNOWN_LICENSE_NAMES = frozenset({
+    "copying.lesser",
+    "license.chromium",
+    "license.mit",
+})
 
 
 def file_digest(path: Path) -> str:
@@ -62,9 +67,12 @@ def license_path(entry) -> str:
     suffix = PureWindowsPath(parts[-1]).suffix.lower()
     # Dotted version numbers (e.g. LICENSE-APACHE-2.0) are part of the
     # license name. A license prefix cannot override an unrelated extension.
-    named_license = re.fullmatch(
-        r"(?:LICEN[CS]E|UNLICENSE|COPYING|COPYRIGHT|NOTICE)(?:[-_][A-Za-z0-9+_-]+(?:\.[0-9]+[A-Za-z0-9+_-]*)*)?",
-        parts[-1], re.IGNORECASE | re.ASCII,
+    named_license = (
+        parts[-1].casefold() in KNOWN_LICENSE_NAMES
+        or re.fullmatch(
+            r"(?:LICEN[CS]E|UNLICENSE|COPYING|COPYRIGHT|NOTICE)(?:[-_][A-Za-z0-9+_-]+(?:\.[0-9]+[A-Za-z0-9+_-]*)*)?",
+            parts[-1], re.IGNORECASE | re.ASCII,
+        )
     )
     if (not named_license and suffix not in (".txt", ".md", ".rst")) or re.search(
         r"(?:^|[._ /-])(?:token|credentials?|password|secret|logs?|config)(?:$|[._ /-])",
