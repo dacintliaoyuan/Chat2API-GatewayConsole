@@ -354,6 +354,82 @@ fn manual_refresh_shows_a_busy_action_then_the_failure_and_keeps_rows(cx: &mut T
 }
 
 #[gpui_kit::test]
+fn catalog_uses_the_remaining_height_and_reflows_with_history(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("catalog-available-height");
+    let mut catalog = catalog_payload();
+    let items = catalog["models"].as_array_mut().unwrap();
+    for suffix in ['c', 'd', 'e', 'f', 'g', 'h'] {
+        let mut item = items[0].clone();
+        item["id"] = json!(format!("fixture-model-{suffix}"));
+        item["name"] = json!(format!("Fixture {suffix}"));
+        items.push(item);
+    }
+    let sources = ModelSources {
+        catalog: Arc::new(FakeCatalog::new(catalog)),
+        probe: Arc::new(FakeProbe::new(history_probe_snapshot())),
+    };
+    let (mut window, _, handle) = open_page(cx, services(&dir), sources);
+    let remaining_height = |win: &mut VisualTestContext| {
+        win.update(|w, _| {
+            let area = w.find("page-models-scroll").bounds();
+            let table = w.find("models-table").bounds();
+            assert_eq!(
+                w.find("models-catalog-status").bounds().bottom(),
+                table.bottom(),
+                "列放得下时不用留滚动条间隙"
+            );
+            let gap = area.bottom() - table.bottom();
+            assert!(
+                gap >= px(0.) && gap <= px(24.),
+                "表体需填满可用高度，底部空隙 {gap:?}"
+            );
+            table.size.height
+        })
+    };
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(1060.), px(860.)));
+    render(&mut window);
+    let tall = remaining_height(&mut window);
+    assert!(tall > px(400.));
+    window.update(|w, _| {
+        let table = w.find("models-table").bounds();
+        let last = w.find("model-row-fixture-model-h");
+        assert!(last.visible() && last.bounds().bottom() <= table.bottom());
+    });
+    click(&mut window, "models-history-toggle");
+    render(&mut window);
+    assert!(find(&mut window, "models-history-row-0").visible());
+    assert!(remaining_height(&mut window) < tall);
+    click(&mut window, "models-history-toggle");
+    render(&mut window);
+    assert_eq!(remaining_height(&mut window), tall);
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(1060.), px(610.)));
+    render(&mut window);
+    let shorter = remaining_height(&mut window);
+    assert_eq!(tall - shorter, px(250.));
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(540.), px(420.)));
+    render(&mut window);
+    window.update(|w, _| {
+        let table = w.find("models-table").bounds();
+        let area = w.find("models-catalog-status").bounds();
+        assert!(table.size.height >= px(120.));
+        let rail = area.bottom() - table.bottom();
+        assert!(
+            rail >= px(12.) && rail <= px(16.),
+            "横向滚动条不能压住模型行，预留高度 {rail:?}"
+        );
+    });
+    assert!(find(&mut window, "models-refresh").visible());
+}
+
+#[gpui_kit::test]
 fn vertical_wheel_over_the_catalog_does_not_hide_the_model_ids(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("catalog-scroll-axis");
