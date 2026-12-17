@@ -240,6 +240,10 @@ impl ChildProcess for RecoverableChild {
 }
 
 impl GatewayHttp for RecoverableGatewayHttp {
+    fn instance_health(&self, base_url: &str, _token: &ControlToken) -> Result<(), String> {
+        self.health(base_url)
+    }
+
     fn health(&self, _base_url: &str) -> Result<(), String> {
         if self.spawned.load(Ordering::SeqCst) > 0 {
             Ok(())

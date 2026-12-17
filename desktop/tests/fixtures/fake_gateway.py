@@ -6,8 +6,10 @@ It records the received CLI arguments and the login-history environment, answers
 `POST /admin/shutdown`. It never prints the control token.
 """
 
+import hmac
 import json
 import os
+import re
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -59,6 +61,14 @@ def main():
                 {"status": "ok", "chat2api_version": "test", "backend": "fake"}
             ).encode("utf-8")
             self.send_response(200)
+            challenge = self.headers.get("X-UM2API-Desktop-Challenge", "")
+            if re.fullmatch(r"[0-9a-fA-F]{64}", challenge) and "Origin" not in self.headers:
+                proof = hmac.digest(
+                    expected_token.encode("ascii"),
+                    b"um2api.desktop.health.v1\0" + challenge.encode("ascii"),
+                    "sha256",
+                )
+                self.send_header("X-UM2API-Desktop-Proof", proof.hex())
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
