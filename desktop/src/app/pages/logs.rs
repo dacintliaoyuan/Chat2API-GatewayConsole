@@ -177,6 +177,7 @@ struct RoundsState {
 }
 
 pub struct LogsPage {
+    reference_time: Option<chrono::DateTime<Local>>,
     // Page entities survive evidence navigation. Window-owned offsets do not.
     page_scroll: gpui_kit::ScrollHandle,
     history_scroll: gpui_kit::ScrollHandle,
@@ -216,6 +217,7 @@ impl LogsPage {
             services,
             sources,
             tab: LogsTab::Live,
+            reference_time: None,
             export_status: None,
             exporting: None,
             live: LiveState {
@@ -323,6 +325,17 @@ impl LogsPage {
     /// One refresh tick: poll the live tail and load the active tab's first read
     /// when it has not produced a view yet. Hidden windows pause the whole page.
     pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
+        self.reference_time = None;
+        self.refresh(cx);
+    }
+
+    /// Keep relative date labels anchored to the same instant while filtering a snapshot.
+    pub fn refresh_at(&mut self, now: chrono::DateTime<Local>, cx: &mut Context<Self>) {
+        self.reference_time = Some(now);
+        self.refresh(cx);
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.services.is_paused() {
             cx.notify();
             return;
@@ -1224,7 +1237,7 @@ impl LogsPage {
             })
             .collect::<Vec<_>>();
         let entity = cx.entity();
-        let now = Local::now();
+        let now = self.reference_time.unwrap_or_else(Local::now);
         let mono = theme.mono_font_family.clone();
         let list = v_virtual_list(
             entity,
@@ -1369,7 +1382,7 @@ impl LogsPage {
             .map(|view| view.tone == Tone::Bad)
             .unwrap_or(false);
         let earlier = view.as_ref().and_then(|view| view.earlier.clone());
-        let now = Local::now();
+        let now = self.reference_time.unwrap_or_else(Local::now);
         let mono = theme.mono_font_family.clone();
         let expanded = self.expanded_history.clone();
 

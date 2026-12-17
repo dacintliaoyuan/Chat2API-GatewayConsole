@@ -1059,10 +1059,15 @@ fn live_source_picker_sanitizes_display_and_preserves_raw_source_filters(cx: &mu
     let dir = TempDir::new("logs-live-source-sanitized");
     let svc = services(&dir);
     let log = svc.paths.service_log.clone();
+    let noon = chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00+08:00")
+        .unwrap()
+        .with_timezone(&chrono::Local);
     fs::create_dir_all(log.parent().unwrap()).unwrap();
-    let first = r#"{"source":"api_key\u003dfixture-live-one","text":"first"}"#.to_string() + "\n";
-    let second = r#"{"source":"api_key\u003dfixture-live-two","text":"second"}"#.to_string() + "\n";
-    let third = r#"{"source":"chat2api","text":"third"}"#.to_string() + "\n";
+    let first = r#"{"time":"2026-12-10T12:00:00+08:00","source":"api_key\u003dfixture-live-one","text":"first"}"#.to_string() + "\n";
+    let second = r#"{"time":"2026-12-10T12:00:00+08:00","source":"api_key\u003dfixture-live-two","text":"second"}"#.to_string() + "\n";
+    let third = r#"{"time":"2026-12-10T12:00:00+08:00","source":"chat2api","text":"third"}"#
+        .to_string()
+        + "\n";
     fs::write(&log, format!("{first}{second}{third}")).unwrap();
     let (mut window, page) = open_logs_window(
         cx,
@@ -1072,7 +1077,7 @@ fn live_source_picker_sanitizes_display_and_preserves_raw_source_filters(cx: &mu
             Arc::new(FakeRounds::new(Vec::new())),
         ),
     );
-    page.update(cx, |page, cx| page.refresh_now(cx));
+    page.update(cx, |page, cx| page.refresh_at(noon, cx));
     let second_offset = first.len();
     let third_offset = first.len() + second.len();
 
@@ -1269,14 +1274,19 @@ fn live_source_filter_keeps_raw_keys_after_trim_and_refresh(cx: &mut TestAppCont
     let dir = TempDir::new("logs-live-source-trim-refresh");
     let svc = services(&dir);
     let log = svc.paths.service_log.clone();
+    let noon = chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00+08:00")
+        .unwrap()
+        .with_timezone(&chrono::Local);
     fs::create_dir_all(log.parent().unwrap()).unwrap();
-    let first = r#"{"source":"api_key\u003dfixture-trim-one","text":"first"}"#.to_string() + "\n";
-    let second = r#"{"source":"api_key\u003dfixture-trim-two","text":"second"}"#.to_string() + "\n";
-    let normal = r#"{"source":"chat2api","text":"third"}"#.to_string() + "\n";
+    let first = r#"{"time":"2026-12-10T12:00:00+08:00","source":"api_key\u003dfixture-trim-one","text":"first"}"#.to_string() + "\n";
+    let second = r#"{"time":"2026-12-10T12:00:00+08:00","source":"api_key\u003dfixture-trim-two","text":"second"}"#.to_string() + "\n";
+    let normal = r#"{"time":"2026-12-10T12:00:00+08:00","source":"chat2api","text":"third"}"#
+        .to_string()
+        + "\n";
     let mut seed = format!("{first}{second}{normal}");
     for index in 0..397 {
         seed.push_str(&format!(
-            "{{\"source\":\"filler\",\"text\":\"f-{index}\"}}\n"
+            "{{\"time\":\"2026-12-10T12:00:00+08:00\",\"source\":\"filler\",\"text\":\"f-{index}\"}}\n"
         ));
     }
     fs::write(&log, &seed).unwrap();
@@ -1288,7 +1298,7 @@ fn live_source_filter_keeps_raw_keys_after_trim_and_refresh(cx: &mut TestAppCont
             Arc::new(FakeRounds::new(Vec::new())),
         ),
     );
-    page.update(cx, |page, cx| page.refresh_now(cx));
+    page.update(cx, |page, cx| page.refresh_at(noon, cx));
 
     window.update(|window, cx| {
         window.render_frame(cx);
@@ -1319,11 +1329,11 @@ fn live_source_filter_keeps_raw_keys_after_trim_and_refresh(cx: &mut TestAppCont
     let mut trimmings = String::new();
     for index in 0..400 {
         trimmings.push_str(&format!(
-            "{{\"source\":\"filler-new\",\"text\":\"n-{index}\"}}\n"
+            "{{\"time\":\"2026-12-10T12:00:00+08:00\",\"source\":\"filler-new\",\"text\":\"n-{index}\"}}\n"
         ));
     }
     append(&log, &trimmings);
-    page.update(cx, |page, cx| page.refresh_now(cx));
+    page.update(cx, |page, cx| page.refresh_at(noon, cx));
     assert_eq!(
         with_page(cx, &page, |page| page.live_status()),
         "匹配 0 / 400 条 · 跟随中"
@@ -1346,10 +1356,11 @@ fn live_source_filter_keeps_raw_keys_after_trim_and_refresh(cx: &mut TestAppCont
     });
 
     let refreshed_first =
-        r#"{"source":"api_key\u003dfixture-trim-one","text":"first-refreshed"}"#.to_string() + "\n";
-    let refreshed_second = r#"{"source":"api_key\u003dfixture-trim-two","text":"second-refreshed"}"#
+        r#"{"time":"2026-12-10T12:00:00+08:00","source":"api_key\u003dfixture-trim-one","text":"first-refreshed"}"#.to_string() + "\n";
+    let refreshed_second = r#"{"time":"2026-12-10T12:00:00+08:00","source":"api_key\u003dfixture-trim-two","text":"second-refreshed"}"#
         .to_string() + "\n";
-    let refreshed_new = r#"{"source":"new-source","text":"new"}"#.to_string() + "\n";
+    let refreshed_new = r#"{"time":"2026-12-10T12:00:00+08:00","source":"new-source","text":"new"}"#
+        .to_string() + "\n";
     let first_refreshed_offset = seed.len() + trimmings.len();
     let second_refreshed_offset = first_refreshed_offset + refreshed_first.len();
     let new_source_offset = second_refreshed_offset + refreshed_second.len();
@@ -1357,7 +1368,7 @@ fn live_source_filter_keeps_raw_keys_after_trim_and_refresh(cx: &mut TestAppCont
         &log,
         &format!("{refreshed_first}{refreshed_second}{refreshed_new}"),
     );
-    page.update(cx, |page, cx| page.refresh_now(cx));
+    page.update(cx, |page, cx| page.refresh_at(noon, cx));
     assert_eq!(
         with_page(cx, &page, |page| page.live_status()),
         "匹配 1 / 400 条 · 跟随中"
