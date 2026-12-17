@@ -1,5 +1,9 @@
 //! GitHub Releases 更新清单与附件校验。
 
+pub mod flow;
+pub mod source;
+pub mod staging;
+
 use std::cmp::Ordering;
 use std::fmt;
 use std::io::{self, Read, Write};
