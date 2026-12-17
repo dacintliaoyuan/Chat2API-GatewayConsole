@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -17,6 +18,11 @@ ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = 1
 DEFAULT_OUTPUT = "tmp/rust-notices"
 CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+SUPPLEMENT_RELATIVE_DIR = PurePosixPath("tools", "rust_notices")
+SUPPLEMENT_SCHEMA_VERSION = 1
+SUPPLEMENT_PURPOSES = ("license_text", "repository_evidence")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+GIT_OBJECT_RE = re.compile(r"^[0-9a-f]{40}$")
 LICENSE_FILE_RE = re.compile(
     r"^(?:LICENSE|LICENCE|COPYING|NOTICE|UNLICENSE|COPYRIGHT)(?:$|[._-].*)",
     re.IGNORECASE,
@@ -222,6 +228,118 @@ def _load_metadata_packages(
     if not isinstance(packages, list):
         return None, _cache_issue(target, "metadata", "离线 cargo metadata 缺少 packages 列表")
     return packages, None
+
+
+def _load_lock_checksums(
+    repo_root: Path,
+    manifest: str,
+) -> tuple[dict[tuple[str, str, str], str], list[dict[str, Any]]]:
+    manifest_path = Path(manifest)
+    if not manifest_path.is_absolute():
+        manifest_path = repo_root / manifest_path
+    lock_path = manifest_path.parent / "Cargo.lock"
+    try:
+        lock_exists = lock_path.exists()
+    except OSError:
+        lock_exists = True
+    if not lock_exists:
+        return {}, []
+    if _path_has_link(lock_path):
+        return {}, [
+            _issue(
+                "invalid_lockfile",
+                message="Cargo.lock 路径包含重解析路径",
+                fatal=True,
+            )
+        ]
+    resolved_root = _resolve_path(repo_root)
+    resolved_lock = _resolve_path(lock_path)
+    if (
+        resolved_root is None
+        or resolved_lock is None
+        or not resolved_lock.is_relative_to(resolved_root)
+    ):
+        return {}, [
+            _issue(
+                "invalid_lockfile",
+                message="Cargo.lock 解析后越出当前工作树",
+                fatal=True,
+            )
+        ]
+    try:
+        lock_stat = lock_path.stat()
+    except OSError:
+        return {}, [_issue("invalid_lockfile", message="无法读取 Cargo.lock", fatal=True)]
+    if not stat.S_ISREG(lock_stat.st_mode):
+        return {}, [_issue("invalid_lockfile", message="Cargo.lock 不是普通文件", fatal=True)]
+    try:
+        text = lock_path.read_text(encoding="utf-8")
+    except OSError, UnicodeError:
+        return {}, [_issue("invalid_lockfile", message="无法读取 Cargo.lock", fatal=True)]
+
+    checksums: dict[tuple[str, str, str], str] = {}
+    current: dict[str, str] = {}
+    in_package = False
+
+    def finish_package() -> dict[str, Any] | None:
+        if not current:
+            return None
+        checksum = current.get("checksum")
+        if checksum is None:
+            return None
+        name = current.get("name")
+        version = current.get("version")
+        source = current.get("source")
+        if (
+            name is None
+            or version is None
+            or source is None
+            or SHA256_RE.fullmatch(checksum) is None
+        ):
+            return _issue(
+                "invalid_lockfile",
+                message="Cargo.lock 的包来源、版本或校验和无效",
+                fatal=True,
+            )
+        key = (name, version, source)
+        previous = checksums.get(key)
+        if previous is not None and previous != checksum:
+            return _issue(
+                "invalid_lockfile",
+                message="Cargo.lock 对同一包记录了冲突校验和",
+                package=name,
+                version=version,
+                source=source,
+                fatal=True,
+            )
+        checksums[key] = checksum
+        return None
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line == "[[package]]":
+            issue = finish_package()
+            if issue is not None:
+                return {}, [issue]
+            current = {}
+            in_package = True
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            issue = finish_package()
+            if issue is not None:
+                return {}, [issue]
+            current = {}
+            in_package = False
+            continue
+        if not in_package:
+            continue
+        match = re.fullmatch(r'(name|version|source|checksum)\s*=\s*"([^"]*)"', line)
+        if match is not None:
+            current[match.group(1)] = match.group(2)
+    issue = finish_package()
+    if issue is not None:
+        return {}, [issue]
+    return checksums, []
 
 
 def _parse_tree_entry(
@@ -543,12 +661,476 @@ def _package_slug(name: str, version: str, source: str) -> str:
     return f"{clean(name)}-{clean(version)}-{source_hash}"
 
 
+def _load_supplements(
+    repo_root: Path,
+) -> tuple[dict[tuple[str, str, str, str], dict[str, Any]], list[dict[str, Any]]]:
+    supplement_dir = repo_root.joinpath(*SUPPLEMENT_RELATIVE_DIR.parts)
+    try:
+        supplement_exists = supplement_dir.exists()
+    except OSError:
+        supplement_exists = True
+    if not supplement_exists:
+        return {}, []
+    if _path_has_link(supplement_dir):
+        return {}, [_issue("invalid_supplement", message="许可补录目录包含重解析路径", fatal=True)]
+    try:
+        supplement_is_dir = supplement_dir.is_dir()
+    except OSError:
+        supplement_is_dir = False
+    if not supplement_is_dir:
+        return {}, [_issue("invalid_supplement", message="许可补录目录不是普通目录", fatal=True)]
+
+    manifest_path = supplement_dir / "manifest.json"
+    if _path_has_link(manifest_path):
+        return {}, [_issue("invalid_supplement", message="许可补录清单包含重解析路径", fatal=True)]
+    try:
+        manifest_stat = manifest_path.stat()
+    except OSError:
+        return {}, [_issue("invalid_supplement", message="无法读取许可补录清单", fatal=True)]
+    if not stat.S_ISREG(manifest_stat.st_mode):
+        return {}, [_issue("invalid_supplement", message="许可补录清单不是普通文件", fatal=True)]
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except OSError, UnicodeError, json.JSONDecodeError:
+        return {}, [_issue("invalid_supplement", message="无法读取许可补录清单", fatal=True)]
+    if (
+        not isinstance(data, dict)
+        or set(data) != {"schema_version", "entries"}
+        or data.get("schema_version") != SUPPLEMENT_SCHEMA_VERSION
+        or not isinstance(data.get("entries"), list)
+    ):
+        return {}, [_issue("invalid_supplement", message="许可补录清单格式无效", fatal=True)]
+
+    try:
+        top_level_entries = sorted(supplement_dir.iterdir(), key=lambda item: item.name)
+    except OSError:
+        return {}, [_issue("invalid_supplement", message="无法读取许可补录目录", fatal=True)]
+    for entry in top_level_entries:
+        if _is_link(entry):
+            return {}, [
+                _issue("invalid_supplement", message="许可补录目录包含重解析路径", fatal=True)
+            ]
+        if entry.name not in {"manifest.json", "licenses"}:
+            return {}, [
+                _issue(
+                    "invalid_supplement",
+                    message="许可补录目录包含未登记材料",
+                    file=entry.name,
+                    fatal=True,
+                )
+            ]
+    licenses_dir = supplement_dir / "licenses"
+    if licenses_dir.exists():
+        try:
+            licenses_is_dir = licenses_dir.is_dir()
+        except OSError:
+            licenses_is_dir = False
+        if _path_has_link(licenses_dir) or not licenses_is_dir:
+            return {}, [_issue("invalid_supplement", message="许可补录原文目录无效", fatal=True)]
+
+    supplements: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    referenced_paths: set[tuple[str, ...]] = set()
+    referenced_files: dict[tuple[str, ...], tuple[str, int, str, str]] = {}
+    for entry in data["entries"]:
+        if not isinstance(entry, dict):
+            return {}, [_issue("invalid_supplement", message="许可补录条目格式无效", fatal=True)]
+        required_fields = {
+            "name",
+            "version",
+            "source",
+            "checksum",
+            "license",
+            "repository",
+            "commit",
+            "purposes",
+            "documents",
+        }
+        if set(entry) != required_fields:
+            return {}, [_issue("invalid_supplement", message="许可补录条目缺少唯一键", fatal=True)]
+
+        name = _exact_text(entry.get("name"))
+        version = _exact_text(entry.get("version"))
+        source = _exact_text(entry.get("source"))
+        checksum = _exact_text(entry.get("checksum"))
+        license_expression = _exact_text(entry.get("license"))
+        repository = _exact_text(entry.get("repository"))
+        commit = _exact_text(entry.get("commit"))
+        if (
+            name is None
+            or version is None
+            or source != CRATES_IO_SOURCE
+            or checksum is None
+            or SHA256_RE.fullmatch(checksum) is None
+            or license_expression is None
+            or repository is None
+            or not _is_safe_repository_url(repository)
+            or commit is None
+            or GIT_OBJECT_RE.fullmatch(commit) is None
+        ):
+            return {}, [
+                _issue(
+                    "invalid_supplement",
+                    message="许可补录条目的来源、版本、校验和或对照链接无效",
+                    fatal=True,
+                )
+            ]
+
+        raw_purposes = entry.get("purposes")
+        if (
+            not isinstance(raw_purposes, list)
+            or not raw_purposes
+            or any(not isinstance(item, str) for item in raw_purposes)
+            or len(set(raw_purposes)) != len(raw_purposes)
+            or any(item not in SUPPLEMENT_PURPOSES for item in raw_purposes)
+        ):
+            return {}, [_issue("invalid_supplement", message="许可补录条目的用途无效", fatal=True)]
+        purposes = set(raw_purposes)
+        raw_documents = entry.get("documents")
+        if not isinstance(raw_documents, list):
+            return {}, [_issue("invalid_supplement", message="许可补录原文列表无效", fatal=True)]
+        if ("license_text" in purposes) != bool(raw_documents):
+            return {}, [
+                _issue("invalid_supplement", message="许可补录用途与原文列表不一致", fatal=True)
+            ]
+
+        key = (name, version, source, checksum)
+        if key in supplements:
+            return {}, [_issue("invalid_supplement", message="许可补录条目缺少唯一键", fatal=True)]
+        documents = []
+        for document in raw_documents:
+            if not isinstance(document, dict) or set(document) != {
+                "name",
+                "path",
+                "sha256",
+                "length",
+                "git_blob",
+            }:
+                return {}, [
+                    _issue("invalid_supplement", message="许可补录原文记录格式无效", fatal=True)
+                ]
+            document_name = _exact_text(document.get("name"))
+            document_path = _exact_text(document.get("path"))
+            document_sha256 = _exact_text(document.get("sha256"))
+            document_length = document.get("length")
+            document_blob = _exact_text(document.get("git_blob"))
+            if (
+                document_name is None
+                or LICENSE_FILE_RE.fullmatch(document_name) is None
+                or "/" in document_name
+                or "\\" in document_name
+                or document_path is None
+                or document_sha256 is None
+                or SHA256_RE.fullmatch(document_sha256) is None
+                or not isinstance(document_length, int)
+                or isinstance(document_length, bool)
+                or document_length <= 0
+                or document_blob is None
+                or GIT_OBJECT_RE.fullmatch(document_blob) is None
+            ):
+                return {}, [
+                    _issue("invalid_supplement", message="许可补录原文记录字段无效", fatal=True)
+                ]
+            parts, path_error = _safe_license_parts(document_path)
+            if (
+                parts is None
+                or path_error is not None
+                or tuple(parts) != ("licenses", commit, document_name)
+            ):
+                return {}, [
+                    _issue("invalid_supplement", message="许可补录原文路径无效", fatal=True)
+                ]
+            raw, file_issue = _read_supplement_file(
+                supplement_dir,
+                parts,
+                sha256=document_sha256,
+                length=document_length,
+                git_blob=document_blob,
+            )
+            if file_issue is not None:
+                return {}, [file_issue]
+            path_key = tuple(parts)
+            metadata_key = (
+                document_sha256,
+                document_length,
+                document_blob,
+                document_name,
+            )
+            previous = referenced_files.get(path_key)
+            if previous is not None and previous != metadata_key:
+                return {}, [
+                    _issue(
+                        "invalid_supplement",
+                        message="同一许可补录原文的锁定元数据不一致",
+                        file=document_path,
+                        fatal=True,
+                    )
+                ]
+            referenced_files[path_key] = metadata_key
+            referenced_paths.add(path_key)
+            documents.append({**document, "_data": raw})
+        if not raw_documents and "license_text" in purposes:
+            return {}, [_issue("invalid_supplement", message="许可补录原文列表为空", fatal=True)]
+        supplements[key] = {
+            **entry,
+            "purposes": sorted(purposes, key=SUPPLEMENT_PURPOSES.index),
+            "documents": documents,
+        }
+
+    unexpected = _supplement_unreferenced_material(supplement_dir, referenced_paths)
+    if unexpected is not None:
+        return {}, [unexpected]
+    return supplements, []
+
+
+def _exact_text(value: Any) -> str | None:
+    if not isinstance(value, str) or not value or value != value.strip():
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return None
+    return value
+
+
+def _git_blob_digest(data: bytes) -> str:
+    header = f"blob {len(data)}\0".encode("ascii")
+    return hashlib.sha1(header + data).hexdigest()
+
+
+def _read_supplement_file(
+    supplement_dir: Path,
+    parts: Sequence[str],
+    *,
+    sha256: str,
+    length: int,
+    git_blob: str,
+) -> tuple[bytes | None, dict[str, Any] | None]:
+    relative_name = "/".join(parts)
+    current = supplement_dir
+    for part in parts:
+        current = current / part
+        if _is_link(current):
+            return None, _issue(
+                "invalid_supplement",
+                message="许可补录原文路径包含重解析路径",
+                file=relative_name,
+                fatal=True,
+            )
+    resolved_root = _resolve_path(supplement_dir)
+    resolved_file = _resolve_path(current)
+    if (
+        resolved_root is None
+        or resolved_file is None
+        or not resolved_file.is_relative_to(resolved_root)
+    ):
+        return None, _issue(
+            "invalid_supplement",
+            message="许可补录原文解析后越出补录目录",
+            file=relative_name,
+            fatal=True,
+        )
+    try:
+        file_stat = current.stat()
+    except OSError:
+        return None, _issue(
+            "invalid_supplement",
+            message="无法读取许可补录原文",
+            file=relative_name,
+            fatal=True,
+        )
+    if not stat.S_ISREG(file_stat.st_mode):
+        return None, _issue(
+            "invalid_supplement",
+            message="许可补录原文不是普通文件",
+            file=relative_name,
+            fatal=True,
+        )
+    if file_stat.st_size != length:
+        return None, _issue(
+            "invalid_supplement",
+            message="许可补录原文大小与锁定值不一致",
+            file=relative_name,
+            fatal=True,
+        )
+    try:
+        raw = current.read_bytes()
+    except OSError:
+        return None, _issue(
+            "invalid_supplement",
+            message="无法读取许可补录原文",
+            file=relative_name,
+            fatal=True,
+        )
+    if (
+        len(raw) != length
+        or hashlib.sha256(raw).hexdigest() != sha256
+        or _git_blob_digest(raw) != git_blob
+    ):
+        return None, _issue(
+            "invalid_supplement",
+            message="许可补录原文的哈希、大小或 Git blob 与锁定值不一致",
+            file=relative_name,
+            fatal=True,
+        )
+    return raw, None
+
+
+def _supplement_unreferenced_material(
+    supplement_dir: Path,
+    referenced_paths: set[tuple[str, ...]],
+) -> dict[str, Any] | None:
+    licenses_dir = supplement_dir / "licenses"
+    if not licenses_dir.exists():
+        if referenced_paths:
+            return _issue(
+                "invalid_supplement",
+                message="许可补录清单引用的原文目录不存在",
+                fatal=True,
+            )
+        return None
+    if _path_has_link(licenses_dir):
+        return _issue(
+            "invalid_supplement",
+            message="许可补录原文目录包含重解析路径",
+            fatal=True,
+        )
+    referenced_directories = {
+        parts[:index] for parts in referenced_paths for index in range(1, len(parts))
+    }
+    pending = [licenses_dir]
+    while pending:
+        current = pending.pop()
+        try:
+            entries = sorted(current.iterdir(), key=lambda item: item.name)
+        except OSError:
+            return _issue(
+                "invalid_supplement",
+                message="无法读取许可补录原文目录",
+                fatal=True,
+            )
+        for entry in entries:
+            relative = entry.relative_to(supplement_dir).as_posix()
+            if _is_link(entry):
+                return _issue(
+                    "invalid_supplement",
+                    message="许可补录原文目录包含重解析路径",
+                    file=relative,
+                    fatal=True,
+                )
+            relative_parts = tuple(entry.relative_to(supplement_dir).parts)
+            try:
+                is_dir = entry.is_dir()
+                is_file = entry.is_file()
+            except OSError:
+                is_dir = False
+                is_file = False
+            if is_dir:
+                if relative_parts not in referenced_directories:
+                    return _issue(
+                        "invalid_supplement",
+                        message="许可补录原文目录包含未引用目录",
+                        file=relative,
+                        fatal=True,
+                    )
+                pending.append(entry)
+                continue
+            if not is_file or relative_parts not in referenced_paths:
+                return _issue(
+                    "invalid_supplement",
+                    message="许可补录原文目录包含未引用或非常规文件",
+                    file=relative,
+                    fatal=True,
+                )
+    return None
+
+
 def _file_record(name: str, data: bytes) -> dict[str, Any]:
     return {
         "name": name,
         "sha256": hashlib.sha256(data).hexdigest(),
         "_data": data,
     }
+
+
+def _apply_supplement(
+    package: dict[str, Any],
+    *,
+    files: list[dict[str, Any]],
+    package_issues: list[dict[str, Any]],
+    package_name: str,
+    version: str,
+    source: str,
+    targets: Sequence[str],
+    supplement: dict[str, Any],
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    str | None,
+    dict[str, Any] | None,
+]:
+    def mismatch(message: str) -> dict[str, Any]:
+        return _issue(
+            "supplement_mismatch",
+            message=message,
+            package=package_name,
+            version=version,
+            source=source,
+            targets=targets,
+        )
+
+    license_expression = _text_or_none(package.get("license"))
+    repository = _text_or_none(package.get("repository"))
+    if repository is not None and not _is_safe_repository_url(repository):
+        repository = None
+    if license_expression != supplement.get("license"):
+        return (
+            files,
+            [*package_issues, mismatch("补录清单与 metadata 的许可表达式不一致")],
+            repository,
+            None,
+        )
+    if repository is not None and repository != supplement.get("repository"):
+        return (
+            files,
+            [*package_issues, mismatch("补录清单与 metadata 的仓库链接不一致")],
+            repository,
+            None,
+        )
+
+    issue_codes = {issue["code"] for issue in package_issues}
+    purposes = set(supplement.get("purposes", []))
+    applied_purposes: list[str] = []
+    if (
+        "missing_license_file" in issue_codes
+        and package.get("license_file") is None
+        and not files
+        and "license_text" in purposes
+        and supplement.get("documents")
+    ):
+        files = [
+            _file_record(document["name"], document["_data"])
+            for document in supplement["documents"]
+        ]
+        package_issues = [
+            issue for issue in package_issues if issue["code"] != "missing_license_file"
+        ]
+        applied_purposes.append("license_text")
+    if (
+        "missing_repository" in issue_codes
+        and repository is None
+        and "repository_evidence" in purposes
+    ):
+        repository = supplement["repository"]
+        package_issues = [
+            issue for issue in package_issues if issue["code"] != "missing_repository"
+        ]
+        applied_purposes.append("repository_evidence")
+    applied = None
+    if applied_purposes:
+        applied = {
+            "repository": supplement["repository"],
+            "commit": supplement["commit"],
+            "purposes": [purpose for purpose in SUPPLEMENT_PURPOSES if purpose in applied_purposes],
+        }
+    return files, package_issues, repository, applied
 
 
 def _read_license_file(
@@ -837,10 +1419,17 @@ def collect_notices(
     ] = {}
     third_party: dict[tuple[str, str, str], dict[str, Any]] = {}
     local_packages: set[tuple[str, str, str]] = set()
-    issues: list[dict[str, Any]] = []
+    supplements, supplement_issues = _load_supplements(repo_root)
+    used_supplements: set[tuple[str, str, str, str]] = set()
+    issues: list[dict[str, Any]] = [*supplement_issues]
     target_order = {target.label: index for index, target in enumerate(targets)}
+    lock_cache: dict[str, tuple[dict[tuple[str, str, str], str], list[dict[str, Any]]]] = {}
 
     for target in targets:
+        if target.manifest not in lock_cache:
+            lock_cache[target.manifest] = _load_lock_checksums(repo_root, target.manifest)
+        lock_checksums, lock_issues = lock_cache[target.manifest]
+        issues.extend(lock_issues)
         cache_key = (target.manifest, target.target)
         if cache_key not in metadata_cache:
             metadata_cache[cache_key] = _load_metadata_packages(repo_root, cargo_prefix, target)
@@ -904,6 +1493,28 @@ def collect_notices(
                     )
                 )
                 continue
+            locked_checksum = lock_checksums.get((entry.name, entry.version, source))
+            metadata_checksum = _text_or_none(selected.get("checksum"))
+            if (
+                metadata_checksum is not None
+                and locked_checksum is not None
+                and metadata_checksum != locked_checksum
+            ):
+                issues.append(
+                    _issue(
+                        "incomplete_cache",
+                        message="metadata 与 Cargo.lock 的校验和不一致",
+                        package=entry.name,
+                        version=entry.version,
+                        source=source,
+                        targets=[target.label],
+                        fatal=True,
+                    )
+                )
+                continue
+            selected_with_checksum = dict(selected)
+            if metadata_checksum is None and locked_checksum is not None:
+                selected_with_checksum["checksum"] = locked_checksum
             key = (entry.name, entry.version, source)
             existing = third_party.get(key)
             if existing is None:
@@ -911,7 +1522,7 @@ def collect_notices(
                     "name": entry.name,
                     "version": entry.version,
                     "source": source,
-                    "package": selected,
+                    "package": selected_with_checksum,
                     "targets": {target.label},
                     "proc_macro": entry.proc_macro,
                     "issues": [],
@@ -921,8 +1532,17 @@ def collect_notices(
             if entry.proc_macro:
                 existing["proc_macro"] = True
             existing_package = existing["package"]
-            identity_fields = ("license", "repository", "license_file", "manifest_path")
-            if any(existing_package.get(field) != selected.get(field) for field in identity_fields):
+            identity_fields = (
+                "license",
+                "repository",
+                "license_file",
+                "manifest_path",
+                "checksum",
+            )
+            if any(
+                existing_package.get(field) != selected_with_checksum.get(field)
+                for field in identity_fields
+            ):
                 existing["issues"].append(
                     _issue(
                         "ambiguous_package",
@@ -956,6 +1576,27 @@ def collect_notices(
             targets=target_labels,
         )
         package_issues = [*entry["issues"], *package_issues]
+        checksum = _text_or_none(package.get("checksum")) or ""
+        supplement_key = (
+            entry["name"],
+            entry["version"],
+            entry["source"],
+            checksum,
+        )
+        supplement = supplements.get(supplement_key)
+        supplement_record = None
+        if supplement is not None:
+            used_supplements.add(supplement_key)
+            files, package_issues, repository, supplement_record = _apply_supplement(
+                package,
+                files=files,
+                package_issues=package_issues,
+                package_name=entry["name"],
+                version=entry["version"],
+                source=entry["source"],
+                targets=target_labels,
+                supplement=supplement,
+            )
         issues.extend(package_issues)
         slug = _package_slug(entry["name"], entry["version"], entry["source"])
         serialized_files = []
@@ -968,20 +1609,35 @@ def collect_notices(
                     "sha256": file["sha256"],
                 }
             )
-        manifest_packages.append(
-            {
-                "name": entry["name"],
-                "version": entry["version"],
-                "source": entry["source"],
-                "repository": repository,
-                "license": license_expression,
-                "proc_macro": entry["proc_macro"],
-                "targets": target_labels,
-                "files": serialized_files,
-                "complete": not package_issues,
-            }
-        )
+        manifest_package = {
+            "name": entry["name"],
+            "version": entry["version"],
+            "source": entry["source"],
+            "repository": repository,
+            "license": license_expression,
+            "proc_macro": entry["proc_macro"],
+            "targets": target_labels,
+            "files": serialized_files,
+            "complete": not package_issues,
+        }
+        if supplement_record is not None:
+            manifest_package["supplement"] = supplement_record
+        manifest_packages.append(manifest_package)
         package_files.append((entry, files))
+
+    for supplement_key in sorted(supplements):
+        if supplement_key in used_supplements:
+            continue
+        name, version, source, _checksum = supplement_key
+        issues.append(
+            _issue(
+                "unused_supplement",
+                message="许可补录条目未匹配锁定依赖的 registry 来源、版本和校验和",
+                package=name,
+                version=version,
+                source=source,
+            )
+        )
 
     sorted_issues = _sorted_issues(issues)
     fatal = any(issue.get("fatal") for issue in sorted_issues)
@@ -1008,6 +1664,18 @@ def collect_notices(
         "packages_with_license_file_issues": len(license_issue_packages),
         "packages_missing_repository": len(missing_repo_packages),
         "packages_missing_license_expression": len(missing_expr_packages),
+        "supplement_packages": sum(1 for package in manifest_packages if package.get("supplement")),
+        "supplement_license_files": sum(
+            len(package["files"])
+            for package in manifest_packages
+            if package.get("supplement") and "license_text" in package["supplement"]["purposes"]
+        ),
+        "supplement_repositories": sum(
+            1
+            for package in manifest_packages
+            if package.get("supplement")
+            and "repository_evidence" in package["supplement"]["purposes"]
+        ),
         "issue_count": len(sorted_issues),
         "complete": complete,
     }
