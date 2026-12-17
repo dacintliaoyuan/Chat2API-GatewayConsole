@@ -2763,6 +2763,11 @@ fn the_usage_chart_switches_metric_and_mode_and_pins_a_bucket(cx: &mut TestAppCo
 
     assert!(visible(&mut window, "overview-chart-line-point-0"));
     window.update(|w, _| {
+        assert!(
+            w.find("usage-performance").bounds().bottom()
+                <= w.find("overview-chart").bounds().top(),
+            "宽窗先显示用量分析，再显示用量趋势"
+        );
         let chart = w.find("overview-chart").bounds();
         let first = w.find("overview-chart-line-point-0").bounds();
         let last = w.find("overview-chart-line-point-23").bounds();
@@ -3014,6 +3019,11 @@ fn usage_metrics_stack_without_success_in_a_narrow_window(cx: &mut TestAppContex
         let output = w.find("usage-output").bounds();
         assert!(input.top() >= requests.bottom());
         assert!(output.top() >= input.bottom());
+        assert!(
+            w.find("usage-performance").bounds().bottom()
+                <= w.find("overview-chart").bounds().top(),
+            "窄窗的用量分析也应完整排在用量趋势之前"
+        );
     });
 }
 
