@@ -1575,9 +1575,9 @@ pub fn tray_tooltip(auth: Option<&AuthRead>, paused: bool) -> String {
         _ => "尚未登录",
     };
     if paused {
-        format!("本机控制台 · {state} · 日志已暂停")
+        format!("UM2API · {state} · 日志已暂停")
     } else {
-        format!("本机控制台 · {state}")
+        format!("UM2API · {state}")
     }
 }
 

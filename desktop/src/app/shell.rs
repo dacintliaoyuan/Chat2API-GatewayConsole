@@ -124,6 +124,10 @@ impl RailMotion {
     }
 }
 
+fn title_bar_brand() -> &'static str {
+    "UM2API"
+}
+
 /// Keep navigation in the sidebar and reserve the caption for dragging.
 pub fn render_title_bar(
     surface: Hsla,
@@ -137,7 +141,8 @@ pub fn render_title_bar(
         .child(
             h_flex()
                 .id("title-bar-app")
-                .aria_label("AI 网关控制台")
+                .aria_label(title_bar_brand())
+                .test_support()
                 .items_center()
                 .gap_2()
                 .child(
@@ -159,7 +164,7 @@ pub fn render_title_bar(
                         .text_sm()
                         .font_semibold()
                         .text_color(cx.theme().foreground)
-                        .child("AI 网关控制台"),
+                        .child(title_bar_brand()),
                 ),
         );
     // GPUI chooses the first matching window control. TitleBar registers its
@@ -584,5 +589,33 @@ mod tests {
         assert_eq!(rail_width_at(px(56.), px(180.), 1.), px(180.));
         assert_eq!(rail_width_at(px(56.), px(180.), 0.5), px(118.));
         assert_eq!(rail_width_at(px(56.), px(240.), 0.5), px(148.));
+    }
+
+    struct TitleBarFixture;
+
+    impl Render for TitleBarFixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            render_title_bar(gpui_kit::transparent_black(), false, |_, _| {}, cx)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn title_bar_uses_um2api_brand_for_visible_text_and_accessibility(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{size, AppContext, VisualTestContext};
+
+        assert_eq!(title_bar_brand(), "UM2API");
+        cx.update(gpui_kit::init);
+        let handle = cx.open_window(size(px(640.), px(120.)), |window, cx| {
+            Root::new(cx.new(|_| TitleBarFixture), window, cx)
+        });
+        let mut window = VisualTestContext::from_window(handle.into(), cx);
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("title-bar-app").label(), Some("UM2API"));
+        });
     }
 }
