@@ -607,6 +607,7 @@ impl RenderOnce for UsageChart {
                 .clone()
         });
         let pointer = pointer::Pointer {
+            axis_width,
             scroll: scroll.clone(),
             id: format!("{id}-pointer").into(),
             models: self.models,
