@@ -199,6 +199,7 @@ impl ConnectivityProbe for FakeConnectivity {
 fn auth_status(reason: &str, phase: Option<&str>) -> AuthStatus {
     AuthStatus {
         round: None,
+        retry_at: None,
         state: if reason == "duo_prompt_waiting" {
             AuthState::LoggingIn
         } else {
@@ -215,6 +216,7 @@ fn auth_status(reason: &str, phase: Option<&str>) -> AuthStatus {
 fn plain_status() -> AuthStatus {
     AuthStatus {
         round: None,
+        retry_at: None,
         state: AuthState::NeedsLogin,
         label: "需要登录".to_string(),
         error: None,
@@ -1643,6 +1645,7 @@ fn notification_targets_only_manual_takeover_or_duo_wait() {
     let duo = auth_status("duo_prompt_waiting", Some("awaiting_duo"));
     let valid = AuthStatus {
         round: None,
+        retry_at: None,
         state: AuthState::Valid,
         label: "认证有效".to_string(),
         error: None,
@@ -1652,6 +1655,7 @@ fn notification_targets_only_manual_takeover_or_duo_wait() {
     };
     let logging_in = AuthStatus {
         round: None,
+        retry_at: None,
         state: AuthState::LoggingIn,
         label: "登录中".to_string(),
         error: None,

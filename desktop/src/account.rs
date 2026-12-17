@@ -16,6 +16,7 @@ use serde_json::Value;
 use crate::gateway::ControlToken;
 use crate::overview::Tone;
 
+mod login_progress;
 #[cfg(windows)]
 mod protection;
 
@@ -562,6 +563,7 @@ impl AuthState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthStatus {
     pub round: Option<u64>,
+    pub retry_at: Option<chrono::DateTime<chrono::Local>>,
     pub state: AuthState,
     pub label: String,
     pub error: Option<String>,
@@ -599,7 +601,11 @@ impl AuthStatus {
             .or_else(|| {
                 error
                     .as_deref()
-                    .and_then(|error| error.strip_prefix("manual_takeover_required:"))
+                    .and_then(|error| {
+                        error.strip_prefix("manual_takeover_required:").or_else(|| {
+                            (state == "failed" && error == "umpass_form_notice").then_some(error)
+                        })
+                    })
                     .map(str::to_string)
             });
         let detail = login
@@ -608,6 +614,7 @@ impl AuthStatus {
             .map(str::to_string);
         Ok(Self {
             round: body["recovery"]["round"].as_u64().filter(|v| *v > 0),
+            retry_at: login_progress::retry_at(body),
             state: AuthState::from_gateway(state),
             label,
             error,
@@ -654,6 +661,12 @@ fn text_field(value: Option<&Value>) -> Option<String> {
 pub fn manual_reason_label(reason: &str) -> String {
     match reason {
         "duo_prompt_waiting" => "等待本人确认 Duo 推送".to_string(),
+        "umpass_form_notice" => format!(
+            "{}，{}",
+            login_progress::NOTICE_TITLE,
+            login_progress::NOTICE_ACTION
+        ),
+        "umpass_mfa_required" => "UM 需要额外验证，请使用浏览器登录".to_string(),
         "umpass_prefill_missing" => "UMPASS 登录表单缺少账号或密码，需要人工补填".to_string(),
         "umpass_credentials_untrusted_origin" => {
             "登录页不是可信的 UMPASS 官方页，已暂停自动填写".to_string()

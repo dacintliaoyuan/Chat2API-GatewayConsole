@@ -223,6 +223,7 @@ impl AuthAdmin for FakeAuthAdmin {
 fn auth_status(state: AuthState, manual_reason: Option<&str>) -> AuthStatus {
     AuthStatus {
         round: None,
+        retry_at: None,
         state,
         label: state.label().to_string(),
         error: None,

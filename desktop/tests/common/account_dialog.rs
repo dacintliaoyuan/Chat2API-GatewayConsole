@@ -60,6 +60,21 @@ impl Upstream {
         }
     }
     fn gateway(&self, svc: &Services, edge: Arc<Edge>, timeout: Duration) -> ServerHandle {
+        self.gateway_with_limit(
+            svc,
+            edge,
+            timeout,
+            GatewayConfig::default().reauth_max_attempts_per_window,
+        )
+    }
+
+    fn gateway_with_limit(
+        &self,
+        svc: &Services,
+        edge: Arc<Edge>,
+        timeout: Duration,
+        attempts: usize,
+    ) -> ServerHandle {
         let p = &svc.paths;
         p.ensure_dirs().unwrap();
         um_desktop::gateway::ensure_control_token(&p.control_token).unwrap();
@@ -77,6 +92,7 @@ impl Upstream {
             service_log: Some(p.service_log.clone()),
             usage_log: Some(p.usage_log.clone()),
             upstream_fault_log: Some(p.upstream_faults.clone()),
+            reauth_max_attempts_per_window: attempts,
             login_timeout: timeout,
             login_idle_timeout: timeout,
             login_stage_settle_timeout: Duration::ZERO,
@@ -409,6 +425,115 @@ fn unremembered_login_and_browser_do_not_persist_a_password(cx: &mut TestAppCont
                 std::fs::read_to_string(dir.path().join("desktop.json")).unwrap_or_default();
             assert!(!preferences.contains(ACCOUNT) && !preferences.contains(PASSWORD));
         }
+    }
+}
+
+#[gpui_kit::test]
+fn reopening_a_saved_form_observes_the_current_shared_login_limit(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("login-resume-limit");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let (mut window, app, _) = open_window(cx, svc.clone(), size(px(1060.), px(720.)));
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        w.click("login-close", cx);
+        let blocked = account::AuthStatus::parse(&serde_json::json!({
+            "state":"needs_login", "error":"reauth_refused:global_attempt_cap",
+            "recovery":{"next_attempt_epoch":chrono::Local::now().timestamp()+180}
+        }))
+        .unwrap();
+        app.update(cx, |app, cx| {
+            app.handle_auth_notification(&blocked, false, cx);
+        });
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        w.render_frame(cx);
+        assert!(w.find("login-error").label().unwrap().contains("共用次数"));
+        for id in ["login-submit", "login-browser"] {
+            assert_eq!(w.find(id).disabled(), Some(true), "{id}");
+        }
+        w.click("login-close", cx);
+        let released =
+            account::AuthStatus::parse(&serde_json::json!({"state":"needs_login"})).unwrap();
+        app.update(cx, |app, cx| {
+            app.handle_auth_notification(&released, false, cx);
+        });
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("login-error").is_none());
+        for id in ["login-submit", "login-browser"] {
+            assert_ne!(w.find(id).disabled(), Some(true), "{id}");
+        }
+        w.click("login-close", cx);
+        app.update(cx, |app, cx| {
+            app.handle_auth_notification(&blocked, false, cx);
+        });
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("login-browser").disabled(), Some(true));
+        w.click("login-close", cx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        svc.set_port(listener.local_addr().unwrap().port());
+        let ready =
+            account::AuthStatus::parse(&serde_json::json!({"state":"needs_login"})).unwrap();
+        app.update(cx, |app, cx| {
+            app.handle_auth_notification(&ready, false, cx);
+        });
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("login-error").is_none());
+        for id in ["login-submit", "login-browser"] {
+            assert_ne!(w.find(id).disabled(), Some(true), "{id}");
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn both_login_entries_explain_the_shared_limit_before_any_more_launches(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    for browser in [true, false] {
+        let dir = TempDir::new("login-rate-limit");
+        let upstream = Upstream::start();
+        let edge = Arc::new(Edge::default());
+        let svc = services(&dir, LoadOutcome::Missing);
+        let _server = upstream.gateway_with_limit(&svc, edge.clone(), Duration::from_secs(20), 1);
+        let (mut window, _, _) = open_window(cx, svc, size(px(1060.), px(720.)));
+        submit(&mut window, true);
+        until(&mut window, |w| {
+            w.find("login-progress").label().unwrap().contains("Duo")
+        });
+        window.update(|w, cx| w.click("login-cancel", cx));
+        until(&mut window, |w| w.try_find("login-error").is_some());
+        if browser {
+            window.update(|w, cx| w.click("login-browser", cx));
+        } else {
+            window.update(|w, cx| {
+                w.click("login-account", cx);
+                w.input(ACCOUNT, cx);
+                w.press("tab", cx);
+                w.input(PASSWORD, cx);
+                w.click("login-submit", cx);
+            });
+        }
+        until(&mut window, |w| w.try_find("login-error").is_some());
+        window.update(|w, _| {
+            let hint = w.find("login-error");
+            let message = hint.label().unwrap();
+            assert!(
+                message.contains("次数")
+                    && message.contains("浏览器")
+                    && message.contains("再试")
+                    && message.contains(':'),
+                "{message}"
+            );
+            assert!(!message.contains("Duo"));
+        });
+        assert_eq!(edge.launches.load(SeqCst), 1);
+        assert!(!account::credentials_path(dir.path()).exists());
     }
 }
 
