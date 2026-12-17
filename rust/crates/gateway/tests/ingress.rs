@@ -9,7 +9,7 @@
 mod support;
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -288,6 +288,41 @@ fn write_request(stream: &mut TcpStream, addr: SocketAddr, target: &str, body: &
     stream.flush().expect("flush request");
 }
 
+fn read_until_eof(stream: &mut TcpStream, timeout: Duration) -> (Vec<u8>, bool) {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .expect("client read timeout");
+    let deadline = Instant::now() + timeout;
+    let mut raw = Vec::new();
+    let mut buffer = [0u8; 1024];
+    loop {
+        if Instant::now() >= deadline {
+            return (raw, false);
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => return (raw, true),
+            Ok(read) => raw.extend_from_slice(&buffer[..read]),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::TimedOut
+                    || error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                continue;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                return (raw, true);
+            }
+            Err(error) => panic!("client read error: {error}"),
+        }
+    }
+}
+
 fn error_code(response: &ClientResponse) -> String {
     response.json()["error"]["code"]
         .as_str()
@@ -430,6 +465,46 @@ fn cancelled_request_is_removed_and_never_forwarded() {
     );
     thread::sleep(Duration::from_millis(300));
     assert!(worker.seen().is_empty());
+}
+
+#[test]
+fn cancelled_request_with_unread_bytes_is_removed_and_never_forwarded() {
+    let temp = TempDir::new(unique_temp_prefix());
+    let port = reserve_port();
+    let ingress = start_ingress_with_state(&temp, port, &running_state_json(), |config| {
+        config.recovery_wait = Duration::from_secs(5);
+        config.poll_interval = Duration::from_millis(10);
+    });
+    let addr = ingress.addr;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect");
+    write_request(&mut stream, addr, "/v1/chat/completions", "{}");
+    wait_until(Duration::from_secs(2), || {
+        ingress.handle.state().enqueued_total() == 1
+    });
+    stream
+        .write_all(b"extra request bytes")
+        .expect("write unread bytes");
+    stream.shutdown(Shutdown::Write).expect("half-close client");
+    wait_until(Duration::from_secs(1), || {
+        ingress.handle.state().queued_requests() == 0
+    });
+    assert_eq!(
+        ingress.handle.state().queued_requests(),
+        0,
+        "a half-closed client with unread bytes must be removed from the recovery queue"
+    );
+    let worker = FakeWorker::start(
+        port,
+        FakeBehaviour::Json {
+            status: 200,
+            body: br#"{"ok":true}"#.to_vec(),
+        },
+    );
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        worker.seen().is_empty(),
+        "a cancelled request must never be forwarded"
+    );
 }
 
 #[test]
@@ -690,6 +765,157 @@ fn disconnected_client_closes_the_worker_socket_after_the_first_sse_frame() {
             .expect_err("request was not resent")
             .kind(),
         std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn disconnected_client_with_unread_bytes_closes_worker_during_a_partial_head() {
+    let temp = TempDir::new(unique_temp_prefix());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("worker listener");
+    let worker_timeout = Duration::from_secs(10);
+    let (_ingress, mut client, mut worker) =
+        forward_to_waiting_worker(&temp, &listener, worker_timeout, worker_timeout);
+    worker
+        .write_all(b"HTTP/1.1 200 OK\r\n")
+        .expect("partial response head");
+    client
+        .write_all(b"extra request bytes")
+        .expect("write unread bytes");
+    client.shutdown(Shutdown::Write).expect("half-close client");
+
+    worker
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .expect("worker read timeout");
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut byte = [0u8; 1];
+    loop {
+        match worker.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => panic!("worker unexpectedly received bytes after client disconnect"),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::TimedOut
+                    || error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "the worker socket was not closed before the deadline"
+                );
+            }
+            Err(error) => panic!("worker read error: {error}"),
+        }
+    }
+    assert_eq!(
+        listener
+            .accept()
+            .expect_err("request was not resent")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn connected_client_with_unread_bytes_still_receives_worker_response() {
+    let temp = TempDir::new(unique_temp_prefix());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("worker listener");
+    let worker_timeout = Duration::from_secs(10);
+    let (_ingress, mut client, mut worker) =
+        forward_to_waiting_worker(&temp, &listener, worker_timeout, worker_timeout);
+    client
+        .write_all(b"extra request bytes")
+        .expect("write unread bytes without closing");
+    worker
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+              Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .expect("worker response");
+
+    let response = read_client_response(&mut client).expect("connected response");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"{}");
+}
+
+#[test]
+fn disconnected_client_with_unread_bytes_closes_silent_worker() {
+    let temp = TempDir::new(unique_temp_prefix());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("worker listener");
+    let worker_timeout = Duration::from_secs(10);
+    let (_ingress, mut client, mut worker) =
+        forward_to_waiting_worker(&temp, &listener, worker_timeout, worker_timeout);
+    let first = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                  Transfer-Encoding: chunked\r\n\r\nD\r\ndata: first\n\n\r\n";
+    worker
+        .write_all(first)
+        .expect("response head and first frame");
+    let mut received = vec![0; first.len()];
+    client.read_exact(&mut received).expect("first SSE frame");
+    assert_eq!(&received, first);
+    client
+        .write_all(b"extra request bytes")
+        .expect("write unread bytes");
+    client.shutdown(Shutdown::Write).expect("half-close client");
+
+    worker
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .expect("worker read timeout");
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut byte = [0u8; 1];
+    loop {
+        match worker.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => panic!("worker unexpectedly received bytes after client disconnect"),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::TimedOut
+                    || error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "the silent worker socket was not closed before the deadline"
+                );
+            }
+            Err(error) => panic!("worker read error: {error}"),
+        }
+    }
+    let (raw, eof) = read_until_eof(&mut client, Duration::from_secs(1));
+    assert!(eof, "the gateway must close the half-closed client");
+    assert!(
+        raw.is_empty(),
+        "the gateway must not write a worker-lost error after client disconnect: {}",
+        String::from_utf8_lossy(&raw)
+    );
+}
+
+#[test]
+fn disconnected_client_with_unread_bytes_does_not_receive_final_sse_frame() {
+    let temp = TempDir::new(unique_temp_prefix());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("worker listener");
+    let worker_timeout = Duration::from_secs(10);
+    let (_ingress, mut client, mut worker) =
+        forward_to_waiting_worker(&temp, &listener, worker_timeout, worker_timeout);
+    let first = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                  Transfer-Encoding: chunked\r\n\r\nD\r\ndata: first\n\n\r\n";
+    worker
+        .write_all(first)
+        .expect("response head and first frame");
+    let mut received = vec![0; first.len()];
+    client.read_exact(&mut received).expect("first SSE frame");
+    assert_eq!(&received, first);
+    client
+        .write_all(b"extra request bytes")
+        .expect("write unread bytes");
+    client.shutdown(Shutdown::Write).expect("half-close client");
+    thread::sleep(Duration::from_millis(120));
+    let _ = worker.write_all(b"D\r\ndata: final\n\n\r\n0\r\n\r\n");
+    let _ = worker.flush();
+
+    let (raw, eof) = read_until_eof(&mut client, Duration::from_secs(1));
+    assert!(eof, "the gateway must close the half-closed client");
+    assert!(
+        !raw
+            .windows(b"data: final".len())
+            .any(|window| window == b"data: final"),
+        "the final SSE frame must not be forwarded after client disconnect: {}",
+        String::from_utf8_lossy(&raw)
     );
 }
 
