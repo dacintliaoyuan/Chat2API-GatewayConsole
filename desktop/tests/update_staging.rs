@@ -342,6 +342,7 @@ fn create_file_failure_removes_the_empty_private_stage_and_keeps_the_original_er
     assert!(fs::read_dir(&base).unwrap().next().is_none());
 }
 
+#[cfg(not(windows))]
 #[test]
 fn directory_open_failure_reports_unconfirmed_cleanup_and_preserves_replacement() {
     let test_dir = TestDir::new("directory-open-cleanup");
@@ -430,6 +431,55 @@ fn post_open_failure_removes_verified_stage_and_keeps_original_error() {
     );
     assert!(!stage.exists(), "已确认身份的空暂存目录必须清理");
     assert!(fs::read_dir(&base).unwrap().next().is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn created_directory_handle_blocks_empty_stage_replacement_before_post_open_failure() {
+    let test_dir = TestDir::new("atomic-directory-replacement");
+    let base = test_dir.path.join("base");
+    fs::create_dir(&base).expect("创建合成基础目录");
+    let token = [11u8; 16];
+    let stage = base.join(format!("um2api-update-{}", hex(&token)));
+    let moved = base.join("um2api-update-moved");
+    let sentinel = base.join("keep.txt");
+    fs::write(&sentinel, b"keep").expect("写入合成哨兵文件");
+    let mut rename_rejected = false;
+    let mut replaced = false;
+
+    let error = StagedDownload::create_with_test_directory_hooks(
+        &base,
+        ArtifactKind::Installer,
+        16,
+        || Ok(token),
+        |_| {},
+        |directory| {
+            assert!(
+                fs::remove_dir(directory).is_err(),
+                "原子创建句柄必须阻止删除新建暂存目录"
+            );
+            rename_rejected = fs::rename(directory, &moved).is_err();
+            if !rename_rejected {
+                fs::create_dir(directory).expect("创建同名替换目录");
+                replaced = true;
+            }
+            Ok(())
+        },
+        |_| Err(StagingError::Io(io::Error::other("模拟打开后失败"))),
+    )
+    .err()
+    .expect("打开后失败必须返回错误");
+
+    assert!(rename_rejected, "原子创建句柄必须阻止移动新建暂存目录");
+    assert!(!replaced, "不应创建替换目录");
+    assert!(matches!(
+        error,
+        StagingError::Io(ref error) if error.to_string().contains("模拟打开后失败")
+    ));
+    assert!(!stage.exists(), "原暂存目录必须按已核实句柄清理");
+    assert!(!moved.exists(), "不得留下其他目录");
+    assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(&base).unwrap().count(), 1);
 }
 
 #[test]

@@ -290,36 +290,17 @@ where
         .verify(&destination_snapshot)
         .map_err(PortableArchiveError::InvalidDestination)?;
     check_new_root(&root)?;
-    match fs::create_dir(&root) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            return Err(PortableArchiveError::ExistingTarget(
-                PORTABLE_DIRECTORY.to_owned(),
-            ));
-        }
-        Err(error) => return Err(PortableArchiveError::Io(error)),
-    }
+    let (root_guard, root_snapshot) = DirectoryGuard::create_new(&root)?;
     if let Err(error) = after_root_created(&root) {
+        drop(root_guard);
         return Err(created_root_failure(
             &root,
             &destination_snapshot,
-            None,
+            Some(&root_snapshot),
             error,
             &mut cleanup_observer,
         ));
     }
-    let (root_guard, root_snapshot) = match DirectoryGuard::open_new(&root) {
-        Ok(value) => value,
-        Err(error) => {
-            return Err(created_root_failure(
-                &root,
-                &destination_snapshot,
-                None,
-                error,
-                &mut cleanup_observer,
-            ));
-        }
-    };
     if let Err(reason) = verify_directory(&root_snapshot) {
         drop(root_guard);
         return Err(created_root_failure(
@@ -911,26 +892,36 @@ impl DirectoryGuard {
         Ok(guard)
     }
 
-    fn open_new(root: &Path) -> Result<(Self, DirectorySnapshot), PortableArchiveError> {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-            FILE_SHARE_WRITE,
+    fn create_new(root: &Path) -> Result<(Self, DirectorySnapshot), PortableArchiveError> {
+        let handle = match super::staging::create_locked_directory(root) {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(PortableArchiveError::ExistingTarget(
+                    PORTABLE_DIRECTORY.to_owned(),
+                ));
+            }
+            Err(error) => return Err(PortableArchiveError::Io(error)),
         };
-
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(root)
-            .map_err(PortableArchiveError::Io)?;
-        let information = handle_information(&file)
-            .ok_or_else(|| PortableArchiveError::Io(io::Error::other("无法确认新建根目录身份")))?;
+        let file = File::from(handle);
+        let information = match handle_information(&file) {
+            Some(information) => information,
+            None => {
+                return Err(PortableArchiveError::CleanupFailed {
+                    cause: Box::new(PortableArchiveError::Io(io::Error::other(
+                        "无法确认新建根目录身份",
+                    ))),
+                    reason: "无法确认新建根目录身份，未执行清理".to_owned(),
+                });
+            }
+        };
         if !information.is_directory || information.is_reparse_point {
-            return Err(PortableArchiveError::InvalidDestination(format!(
-                "新建根目录不是普通目录：{}",
-                root.display()
-            )));
+            return Err(PortableArchiveError::CleanupFailed {
+                cause: Box::new(PortableArchiveError::InvalidDestination(format!(
+                    "新建根目录不是普通目录：{}",
+                    root.display()
+                ))),
+                reason: "新建根目录类型或重解析属性异常，未执行清理".to_owned(),
+            });
         }
         let snapshot = DirectorySnapshot {
             path: root.to_path_buf(),
@@ -968,9 +959,22 @@ impl DirectoryGuard {
         Ok(Self)
     }
 
-    fn open_new(root: &Path) -> Result<(Self, DirectorySnapshot), PortableArchiveError> {
-        let snapshot = capture_real_directory(root, PORTABLE_DIRECTORY)
-            .map_err(PortableArchiveError::InvalidDestination)?;
+    fn create_new(root: &Path) -> Result<(Self, DirectorySnapshot), PortableArchiveError> {
+        match fs::create_dir(root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(PortableArchiveError::ExistingTarget(
+                    PORTABLE_DIRECTORY.to_owned(),
+                ));
+            }
+            Err(error) => return Err(PortableArchiveError::Io(error)),
+        }
+        let snapshot = capture_real_directory(root, PORTABLE_DIRECTORY).map_err(|reason| {
+            PortableArchiveError::CleanupFailed {
+                cause: Box::new(PortableArchiveError::InvalidDestination(reason)),
+                reason: "无法确认新建根目录身份，未执行清理".to_owned(),
+            }
+        })?;
         Ok((Self, snapshot))
     }
 

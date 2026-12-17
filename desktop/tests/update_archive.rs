@@ -1,5 +1,9 @@
 #[path = "../src/updates/archive.rs"]
 mod archive;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/updates/staging.rs"]
+mod staging;
 
 use std::fs;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
@@ -754,12 +758,12 @@ fn cancels_before_writing_anything() {
 }
 
 #[test]
-fn reports_unconfirmed_cleanup_when_root_open_fails_after_creation() {
+fn reports_cleanup_failure_when_created_root_contains_foreign_content() {
     let temp = tempfile::tempdir().expect("temp dir");
     let destination = temp.path().join("fresh");
     fs::create_dir(&destination).expect("create destination");
     let root = destination.join("UM2API");
-    let moved = destination.join("UM2API.created");
+    let foreign = root.join("foreign.txt");
     let archive_bytes = archive_with_stored_first_entry();
 
     let error = archive::extract_portable_archive_with_root_hooks(
@@ -767,30 +771,28 @@ fn reports_unconfirmed_cleanup_when_root_open_fails_after_creation() {
         &destination,
         || false,
         |created| {
-            fs::rename(created, &moved).expect("move newly created root");
-            fs::write(created, b"foreign replacement").expect("replace root with foreign file");
-            Ok(())
+            assert!(created.is_dir());
+            fs::write(created.join("foreign.txt"), b"foreign content")
+                .expect("write foreign content inside created root");
+            Err(PortableArchiveError::InvalidDestination(
+                "模拟创建后失败".to_owned(),
+            ))
         },
         |_| Ok(()),
     )
-    .expect_err("root open failure must be reported");
+    .expect_err("post-creation failure must be reported");
 
     assert!(
         matches!(
             error,
             PortableArchiveError::CleanupFailed { ref cause, ref reason }
-                if matches!(
-                    cause.as_ref(),
-                    PortableArchiveError::InvalidDestination(_) | PortableArchiveError::Io(_)
-                ) && reason.contains("无法确认新建根目录身份")
+                if matches!(cause.as_ref(), PortableArchiveError::InvalidDestination(_))
+                    && reason.contains("无法移除解压根目录")
         ),
         "unexpected error: {error:?}"
     );
-    assert_eq!(fs::read(&root).unwrap(), b"foreign replacement");
-    assert!(
-        moved.is_dir(),
-        "created root must be preserved when identity is unconfirmed"
-    );
+    assert_eq!(fs::read(&foreign).unwrap(), b"foreign content");
+    assert!(root.is_dir(), "foreign content must keep the created root");
 }
 
 #[test]
@@ -858,6 +860,57 @@ fn reports_cleanup_failure_when_root_changes_after_open() {
     assert!(root.is_dir(), "replacement root must be preserved");
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     assert!(moved.is_dir(), "moved created root must be preserved");
+}
+
+#[cfg(windows)]
+#[test]
+fn created_root_handle_blocks_empty_directory_replacement_before_cancel() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let root = destination.join("UM2API");
+    let moved = destination.join("UM2API.created");
+    let sentinel = destination.join("keep.txt");
+    fs::write(&sentinel, b"keep").expect("write sentinel");
+    let archive_bytes = archive_with_stored_first_entry();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut rename_rejected = false;
+    let mut replaced = false;
+
+    let error = archive::extract_portable_archive_with_root_hooks(
+        &archive_bytes,
+        &destination,
+        || cancelled.load(Ordering::SeqCst),
+        |created| {
+            assert!(created.is_dir(), "atomic create must create a directory");
+            assert!(
+                fs::remove_dir(created).is_err(),
+                "atomic root handle must block removing the created directory"
+            );
+            rename_rejected = fs::rename(created, &moved).is_err();
+            if !rename_rejected {
+                fs::create_dir(created).expect("create same-name replacement directory");
+                replaced = true;
+            }
+            cancelled.store(true, Ordering::SeqCst);
+            Ok(())
+        },
+        |_| Ok(()),
+    )
+    .expect_err("cancel after root creation");
+
+    assert!(
+        rename_rejected,
+        "atomic root handle must block moving the created directory"
+    );
+    assert!(!replaced, "no replacement directory should be created");
+    assert!(matches!(error, PortableArchiveError::Cancelled));
+    assert!(
+        !root.exists(),
+        "created root must be removed by verified handle"
+    );
+    assert!(!moved.exists(), "no other directory may remain");
+    assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
 }
 
 fn archive_with_stored_first_entry() -> Vec<u8> {

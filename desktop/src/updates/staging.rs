@@ -549,6 +549,9 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(windows)]
+pub(crate) use platform::create_locked_directory;
+
+#[cfg(windows)]
 mod platform {
     use std::ffi::c_void;
     use std::fs::File;
@@ -561,7 +564,7 @@ mod platform {
 
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
-        ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE,
+        ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE,
     };
     use windows::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows::Win32::Security::{
@@ -570,9 +573,9 @@ mod platform {
         TOKEN_USER,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateDirectoryW, CreateFileW, FileDispositionInfoEx, GetFileInformationByHandle,
-        SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ALL_ACCESS,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+        CreateFileW, FileDispositionInfoEx, GetFileInformationByHandle, SetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
         FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
         FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAGS_AND_ATTRIBUTES,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
@@ -733,6 +736,132 @@ mod platform {
         Ok(handles)
     }
 
+    #[repr(C)]
+    struct NtObjectAttributes {
+        length: u32,
+        root_directory: windows::Win32::Foundation::HANDLE,
+        object_name: *const windows::Win32::Foundation::UNICODE_STRING,
+        attributes: u32,
+        security_descriptor: *const c_void,
+        security_quality_of_service: *const c_void,
+    }
+
+    #[repr(C)]
+    struct NtIoStatusBlock {
+        status: usize,
+        information: usize,
+    }
+
+    struct NtUnicodePath {
+        value: windows::Win32::Foundation::UNICODE_STRING,
+    }
+
+    impl Drop for NtUnicodePath {
+        fn drop(&mut self) {
+            unsafe {
+                windows::Win32::System::WindowsProgramming::RtlFreeUnicodeString(&mut self.value);
+            }
+        }
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtCreateFile(
+            file_handle: *mut windows::Win32::Foundation::HANDLE,
+            desired_access: u32,
+            object_attributes: *const NtObjectAttributes,
+            io_status_block: *mut NtIoStatusBlock,
+            allocation_size: *const i64,
+            file_attributes: u32,
+            share_access: u32,
+            create_disposition: u32,
+            create_options: u32,
+            ea_buffer: *const c_void,
+            ea_length: u32,
+        ) -> windows::Win32::Foundation::NTSTATUS;
+        fn RtlDosPathNameToNtPathName_U(
+            dos_file_name: PCWSTR,
+            nt_file_name: *mut windows::Win32::Foundation::UNICODE_STRING,
+            file_part: *mut *mut u16,
+            relative_name: *mut c_void,
+        ) -> u8;
+    }
+
+    /// 创建时就取得不可改名的目录句柄，避免先创建再打开时锁住外部替换的空目录。
+    pub(crate) fn create_locked_directory(path: &Path) -> io::Result<OwnedHandle> {
+        use windows::Win32::Foundation::{
+            RtlNtStatusToDosError, HANDLE, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_EXISTS,
+            UNICODE_STRING,
+        };
+        use windows::Win32::Storage::FileSystem::{
+            DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, SYNCHRONIZE,
+        };
+
+        const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+        const FILE_CREATE: u32 = 2;
+        const FILE_DIRECTORY_FILE: u32 = 0x1;
+        const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+
+        let wide = wide_path(path);
+        if wide[..wide.len() - 1].contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut nt_path = UNICODE_STRING::default();
+        let converted = unsafe {
+            RtlDosPathNameToNtPathName_U(
+                PCWSTR(wide.as_ptr()),
+                &mut nt_path,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if converted == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "无法转换新建目录路径",
+            ));
+        }
+        let nt_path = NtUnicodePath { value: nt_path };
+        let object_attributes = NtObjectAttributes {
+            length: std::mem::size_of::<NtObjectAttributes>() as u32,
+            root_directory: HANDLE(std::ptr::null_mut()),
+            object_name: &nt_path.value,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor: std::ptr::null(),
+            security_quality_of_service: std::ptr::null(),
+        };
+        let mut handle = HANDLE(std::ptr::null_mut());
+        let mut io_status = NtIoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                DELETE.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0,
+                &object_attributes,
+                &mut io_status,
+                std::ptr::null(),
+                FILE_ATTRIBUTE_DIRECTORY.0,
+                FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0,
+                FILE_CREATE,
+                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if status == STATUS_OBJECT_NAME_COLLISION || status == STATUS_OBJECT_NAME_EXISTS {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        if status.0 < 0 {
+            let win32 = unsafe { RtlNtStatusToDosError(status) };
+            return Err(io::Error::from_raw_os_error(win32 as i32));
+        }
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle.0 as RawHandle) })
+    }
+
     pub(super) fn create_directory<D, O>(
         parent_paths: &[PathBuf],
         parents: &[OwnedHandle],
@@ -744,32 +873,13 @@ mod platform {
         D: FnMut(&Path) -> Result<(), StagingError>,
         O: FnMut(&Path) -> Result<(), StagingError>,
     {
-        let wide = wide_path(&directory);
-        let result = unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), None) };
-        match result {
-            Ok(()) => {}
-            Err(error) if error.code() == ERROR_ALREADY_EXISTS.to_hresult() => {
+        let handle = match super::create_locked_directory(&directory) {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(CreateDirectoryError::Collision);
             }
             Err(error) => {
-                return Err(CreateDirectoryError::Staging(StagingError::Io(io_error(
-                    error,
-                ))));
-            }
-        }
-        if let Err(reason) = after_create_directory(&directory) {
-            return Err(CreateDirectoryError::CleanupFailed {
-                reason,
-                cleanup: unconfirmed_cleanup(),
-            });
-        }
-        let handle = match open_directory(&directory, true, false) {
-            Ok(handle) => handle,
-            Err(error) => {
-                return Err(CreateDirectoryError::CleanupFailed {
-                    reason: StagingError::Io(io_error(error)),
-                    cleanup: unconfirmed_cleanup(),
-                });
+                return Err(CreateDirectoryError::Staging(StagingError::Io(error)));
             }
         };
         let info = match handle_info(handle.as_raw_handle()) {
@@ -788,6 +898,9 @@ mod platform {
             });
         }
         let identity = Identity::from_info(&info);
+        if let Err(reason) = after_create_directory(&directory) {
+            return Err(cleanup_after_open_failure(&handle, identity, reason));
+        }
         if let Err(reason) = after_open_directory(&directory) {
             return Err(cleanup_after_open_failure(&handle, identity, reason));
         }
