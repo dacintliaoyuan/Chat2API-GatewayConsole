@@ -1757,6 +1757,16 @@ impl GatewaySupervisor {
         self.restore_port(from, new_port, reason, config_restore, progress)
     }
 
+    // Port ownership can change while requests drain, even at the same URL.
+    fn confirm_drain_owner(&mut self) -> Result<(), String> {
+        self.instance_health().map_err(|error| {
+            if self.has_attachment() {
+                self.unconfirmed_attachment();
+            }
+            format!("无法确认当前请求已经结束：旧端口未通过本机网关校验（{error}）")
+        })
+    }
+
     fn drain_before_switch(
         &mut self,
         new_port: u16,
@@ -1778,14 +1788,6 @@ impl GatewaySupervisor {
                 return Ok(());
             }
         }
-        if let Err(error) = self.instance_health() {
-            if self.has_attachment() {
-                self.unconfirmed_attachment();
-            }
-            return Err(format!(
-                "无法确认当前请求已经结束：旧端口未通过本机网关校验（{error}）"
-            ));
-        }
         let token = self
             .token
             .clone()
@@ -1806,6 +1808,10 @@ impl GatewaySupervisor {
             if started.elapsed() >= DRAIN_TIMEOUT {
                 break Err("等候当前模型请求结束超时，旧端口继续服务".to_string());
             }
+            self.confirm_drain_owner()?;
+            if cancelled() {
+                break Err("已取消端口切换".to_string());
+            }
             match self
                 .http
                 .port_switch_drain(&base, &token, &lease, DrainAction::Wait)
@@ -1821,23 +1827,36 @@ impl GatewaySupervisor {
                 Err(error) => break Err(format!("无法确认当前请求已经结束：{error}")),
             }
         };
+        if result.is_ok() && !cancelled() {
+            progress(PortSwitchProgress::Switching);
+        }
+        // Recheck after the progress callback and immediately before sending
+        // either action. Even cancelling a lease sends the control token.
+        self.confirm_drain_owner()?;
         if result.is_err() || cancelled() {
             let _ = self
                 .http
                 .port_switch_drain(&base, &token, &lease, DrainAction::Cancel);
             return Err(result.err().unwrap_or_else(|| "已取消端口切换".to_string()));
         }
-        progress(PortSwitchProgress::Switching);
         let commit = self
             .http
             .port_switch_drain(&base, &token, &lease, DrainAction::Commit);
         if commit.is_err() {
-            // The server might have committed before the reply was lost. A
-            // committed lease cannot be cancelled. Check actual termination
-            // and never force-kill after an ambiguous response.
-            let _ = self
-                .http
-                .port_switch_drain(&base, &token, &lease, DrainAction::Cancel);
+            // A lost reply can mean that the previous listener already stopped.
+            // Never send cleanup to a replacement, or force-kill on ambiguity.
+            match self.confirm_drain_owner() {
+                Ok(()) => {
+                    let _ = self
+                        .http
+                        .port_switch_drain(&base, &token, &lease, DrainAction::Cancel);
+                }
+                Err(reason) if self.has_attachment() && !self.http.listener_down(&base) => {
+                    return Err(reason);
+                }
+                // Observe actual termination via the child handle or free port.
+                Err(_) => {}
+            }
         }
         let committed = commit.is_ok();
         let stopped = self.wait_until_stopped(StopReason::PortSwitch, commit.err(), committed);

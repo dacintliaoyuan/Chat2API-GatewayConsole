@@ -555,6 +555,7 @@ struct FakeHttp {
     drain_calls: Mutex<Vec<DrainAction>>,
     drain_counts: Mutex<VecDeque<usize>>,
     drain_error: Mutex<Option<String>>,
+    lose_drain_reply: Mutex<Option<DrainAction>>,
     processes: Arc<Mutex<Vec<Arc<Mutex<FakeProcessState>>>>>,
 }
 
@@ -572,6 +573,7 @@ impl FakeHttp {
             drain_calls: Mutex::new(Vec::new()),
             drain_counts: Mutex::new(VecDeque::new()),
             drain_error: Mutex::new(None),
+            lose_drain_reply: Mutex::new(None),
             processes,
         }
     }
@@ -674,6 +676,10 @@ impl GatewayHttp for FakeHttp {
     ) -> Result<usize, String> {
         assert_eq!(lease.len(), 32);
         self.drain_calls.lock().unwrap().push(action);
+        if *self.lose_drain_reply.lock().unwrap() == Some(action) {
+            self.unconfirmed.store(true, Ordering::SeqCst);
+            return Err("fixture: lost reply".into());
+        }
         match action {
             DrainAction::Wait => match self.drain_error.lock().unwrap().as_ref() {
                 Some(reason) => Err(reason.clone()),
@@ -1385,6 +1391,121 @@ fn switch_port_stops_the_old_and_starts_the_new_port() {
         world.http.health("http://127.0.0.1:7997").is_err(),
         "the old port must stop after the switch"
     );
+}
+
+fn loses_proof_while_draining(switching: bool, quit: bool) {
+    let dir = TempDir::new("recheck-drain-owner");
+    seed_instance_token(&dir);
+    let world = FakeWorld::new();
+    world.http.healthy_instance(7997);
+    let mut supervisor = world.supervisor(&dir, 7997);
+    assert!(matches!(
+        supervisor.start_or_attach().state,
+        GatewayState::Running {
+            ownership: Ownership::Attached
+        }
+    ));
+    *world.http.drain_counts.lock().unwrap() = if switching { [0].into() } else { [1, 0].into() };
+    let quitting = AtomicBool::new(false);
+    let mut saved = vec![];
+    let outcome = supervisor.switch_port_with_progress(
+        7996,
+        &mut |port| {
+            saved.push(port);
+            Ok(())
+        },
+        &mut |step| {
+            if matches!(step, PortSwitchProgress::Switching) == switching {
+                world.http.unconfirmed.store(true, Ordering::SeqCst);
+                quitting.store(quit, Ordering::SeqCst);
+            }
+        },
+        &|| quitting.load(Ordering::SeqCst),
+    );
+    assert_eq!(*world.http.drain_calls.lock().unwrap(), [DrainAction::Wait]);
+    assert!(
+        matches!(outcome, PortSwitch::Rejected { .. }),
+        "{outcome:?}"
+    );
+    assert!(matches!(
+        supervisor.status().state,
+        GatewayState::HealthTimeout { .. }
+    ));
+    assert!(saved.is_empty());
+    assert_eq!(supervisor.port(), 7997);
+    assert!(world.http.shutdown_calls().is_empty());
+    assert_eq!(world.launcher.spawn_count(), 0);
+}
+
+#[test]
+fn recheck_drain_before_wait() {
+    loses_proof_while_draining(false, false);
+}
+
+#[test]
+fn recheck_drain_before_commit() {
+    loses_proof_while_draining(true, false);
+}
+
+#[test]
+fn recheck_drain_before_cancel() {
+    loses_proof_while_draining(false, true);
+}
+
+#[test]
+fn recheck_drain_quit_while_switching_cancels_instead_of_committing() {
+    let dir = TempDir::new("quit-before-commit");
+    seed_instance_token(&dir);
+    let world = FakeWorld::new();
+    world.http.healthy_instance(7997);
+    let mut supervisor = world.supervisor(&dir, 7997);
+    supervisor.start_or_attach();
+    let quitting = AtomicBool::new(false);
+    let outcome = supervisor.switch_port_with_progress(
+        7996,
+        &mut |_| panic!("a cancelled switch must not be saved"),
+        &mut |step| {
+            if step == PortSwitchProgress::Switching {
+                quitting.store(true, Ordering::SeqCst);
+            }
+        },
+        &|| quitting.load(Ordering::SeqCst),
+    );
+    assert_eq!(
+        *world.http.drain_calls.lock().unwrap(),
+        [DrainAction::Wait, DrainAction::Cancel]
+    );
+    assert!(matches!(outcome, PortSwitch::Rejected { .. }));
+    assert_eq!(supervisor.port(), 7997);
+    assert!(world.http.shutdown_calls().is_empty());
+}
+
+#[test]
+fn recheck_drain_does_not_cancel_against_a_replacement_after_a_lost_reply() {
+    for failed in [DrainAction::Wait, DrainAction::Commit] {
+        let dir = TempDir::new("recheck-lost-reply");
+        seed_instance_token(&dir);
+        let world = FakeWorld::new();
+        world.http.healthy_instance(7997);
+        let mut supervisor = world.supervisor(&dir, 7997);
+        supervisor.start_or_attach();
+        *world.http.lose_drain_reply.lock().unwrap() = Some(failed);
+        let outcome = supervisor.switch_port(7996, &mut |_| panic!("unexpected save"));
+        let expected = match failed {
+            DrainAction::Wait => vec![DrainAction::Wait],
+            DrainAction::Commit => vec![DrainAction::Wait, DrainAction::Commit],
+            DrainAction::Cancel => unreachable!(),
+        };
+        assert_eq!(*world.http.drain_calls.lock().unwrap(), expected);
+        assert!(matches!(outcome, PortSwitch::Rejected { .. }));
+        assert_eq!(supervisor.port(), 7997);
+        assert!(world.http.shutdown_calls().is_empty());
+        assert_eq!(world.launcher.spawn_count(), 0);
+        assert!(matches!(
+            supervisor.status().state,
+            GatewayState::HealthTimeout { .. }
+        ));
+    }
 }
 
 #[test]
