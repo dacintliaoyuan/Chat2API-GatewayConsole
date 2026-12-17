@@ -179,7 +179,9 @@ impl ConsoleApp {
                 pages::overview::PageEvent::InitialAuth(state) => {
                     // The first current overview can settle the sidebar before the
                     // notification poll. A foreground login or later poll owns it after that.
-                    if this.login.is_none()
+                    // An untouched first-run prompt can be skipped at any time.
+                    // Its presence alone does not make the health answer stale.
+                    if this.login.as_ref().is_none_or(login::Dialog::is_idle_intro)
                         && this.auth_status.is_none()
                         && matches!(this.account_state, None | Some(AuthState::Unknown))
                     {

@@ -805,6 +805,10 @@ impl ConsoleApp {
 }
 
 impl Dialog {
+    pub(super) fn is_idle_intro(&self) -> bool {
+        self.first && self.progress.is_none() && !self.saving && !self.changing && !self.recovering
+    }
+
     pub(super) fn render(
         &self,
         window: &mut Window,

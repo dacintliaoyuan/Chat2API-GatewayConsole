@@ -132,6 +132,36 @@ fn until(window: &mut VisualTestContext, done: impl Fn(&mut Window) -> bool) {
     }
 }
 #[gpui_kit::test]
+fn skipping_intro_keeps_the_initial_auth_answer_without_waiting_for_another_poll(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("account-skip-intro");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let mut config = svc.config_snapshot();
+    config.intro_dismissed = false;
+    svc.store_config(&config);
+    svc.paths.ensure_dirs().unwrap();
+    let upstream = Upstream::start();
+    let _server = upstream.gateway(&svc, Arc::new(Edge::default()), Duration::from_secs(20));
+    let (mut window, _, _) = open_window(cx, svc.clone(), size(px(1060.), px(720.)));
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("login-skip").visible());
+        w.click("login-skip", cx);
+        w.render_frame(cx);
+        assert!(svc.config_snapshot().intro_dismissed);
+        assert!(w.try_find("login-dialog").is_none());
+        assert_eq!(w.find("sidebar-account").label(), Some("登录 UM 账号"));
+        w.click("sidebar-account", cx);
+        w.render_frame(cx);
+        assert!(w.find("login-dialog").visible());
+        assert!(w.try_find("login-skip").is_none());
+    });
+}
+
+#[gpui_kit::test]
 fn startup_account_uses_the_first_confirmed_overview_without_waiting_for_poll(
     cx: &mut TestAppContext,
 ) {
