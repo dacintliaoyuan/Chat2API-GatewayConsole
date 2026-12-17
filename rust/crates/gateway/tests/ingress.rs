@@ -683,6 +683,24 @@ fn forward_to_waiting_worker(
     worker_idle_timeout: Duration,
     model_head_timeout: Duration,
 ) -> (Ingress, TcpStream, TcpStream) {
+    forward_request_to_waiting_worker(
+        temp,
+        listener,
+        worker_idle_timeout,
+        model_head_timeout,
+        "/v1/chat/completions",
+        "{}",
+    )
+}
+
+fn forward_request_to_waiting_worker(
+    temp: &TempDir,
+    listener: &TcpListener,
+    worker_idle_timeout: Duration,
+    model_head_timeout: Duration,
+    target: &str,
+    body: &str,
+) -> (Ingress, TcpStream, TcpStream) {
     listener
         .set_nonblocking(true)
         .expect("worker listener mode");
@@ -695,7 +713,7 @@ fn forward_to_waiting_worker(
     client
         .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("client read timeout");
-    write_request(&mut client, ingress.addr, "/v1/chat/completions", "{}");
+    write_request(&mut client, ingress.addr, target, body);
 
     let mut worker = None;
     wait_until(Duration::from_secs(2), || match listener.accept() {
@@ -711,9 +729,28 @@ fn forward_to_waiting_worker(
     worker
         .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("worker fixture read timeout");
-    let request = read_fake_request(&mut worker).expect("forwarded model request");
-    assert_eq!(request.target, "/v1/chat/completions");
-    assert_eq!(request.body, b"{}");
+    let request = read_fake_request(&mut worker).expect("forwarded request");
+    assert_eq!(request.target, target);
+    assert_eq!(request.body, body.as_bytes());
+    (ingress, client, worker)
+}
+
+fn forward_first_sse_frame(
+    temp: &TempDir,
+    listener: &TcpListener,
+    worker_idle_timeout: Duration,
+    model_head_timeout: Duration,
+) -> (Ingress, TcpStream, TcpStream) {
+    let (ingress, mut client, mut worker) =
+        forward_to_waiting_worker(temp, listener, worker_idle_timeout, model_head_timeout);
+    let first = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                  Transfer-Encoding: chunked\r\n\r\nD\r\ndata: first\n\n\r\n";
+    worker
+        .write_all(first)
+        .expect("response head and first frame");
+    let mut received = vec![0; first.len()];
+    client.read_exact(&mut received).expect("first SSE frame");
+    assert_eq!(&received, first);
     (ingress, client, worker)
 }
 
@@ -911,12 +948,111 @@ fn disconnected_client_with_unread_bytes_does_not_receive_final_sse_frame() {
     let (raw, eof) = read_until_eof(&mut client, Duration::from_secs(1));
     assert!(eof, "the gateway must close the half-closed client");
     assert!(
-        !raw
-            .windows(b"data: final".len())
+        !raw.windows(b"data: final".len())
             .any(|window| window == b"data: final"),
         "the final SSE frame must not be forwarded after client disconnect: {}",
         String::from_utf8_lossy(&raw)
     );
+}
+
+#[test]
+fn disconnected_client_with_unread_bytes_does_not_receive_immediate_response_head() {
+    let temp = TempDir::new(unique_temp_prefix());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("worker listener");
+    let worker_timeout = Duration::from_secs(10);
+    let (_ingress, mut client, mut worker) =
+        forward_to_waiting_worker(&temp, &listener, worker_timeout, worker_timeout);
+    client
+        .write_all(b"extra request bytes")
+        .expect("write unread bytes");
+    client.shutdown(Shutdown::Write).expect("half-close client");
+    let _ = worker.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+          Content-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let _ = worker.flush();
+
+    let (raw, eof) = read_until_eof(&mut client, Duration::from_secs(1));
+    assert!(eof, "the gateway must close the half-closed client");
+    assert!(
+        raw.is_empty(),
+        "the immediate response head must not be forwarded after client disconnect: {}",
+        String::from_utf8_lossy(&raw)
+    );
+}
+
+#[test]
+fn disconnected_client_with_unread_bytes_does_not_receive_immediate_final_sse_frame() {
+    let temp = TempDir::new(unique_temp_prefix());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("worker listener");
+    let worker_timeout = Duration::from_secs(10);
+    let (_ingress, mut client, mut worker) =
+        forward_first_sse_frame(&temp, &listener, worker_timeout, worker_timeout);
+    client
+        .write_all(b"extra request bytes")
+        .expect("write unread bytes");
+    client.shutdown(Shutdown::Write).expect("half-close client");
+    let _ = worker.write_all(b"D\r\ndata: final\n\n\r\n0\r\n\r\n");
+    let _ = worker.flush();
+
+    let (raw, eof) = read_until_eof(&mut client, Duration::from_secs(1));
+    assert!(eof, "the gateway must close the half-closed client");
+    assert!(
+        !raw.windows(b"data: final".len())
+            .any(|window| window == b"data: final"),
+        "the immediate final SSE frame must not be forwarded after client disconnect: {}",
+        String::from_utf8_lossy(&raw)
+    );
+}
+
+#[test]
+fn connected_client_with_unread_bytes_receives_immediate_final_sse_frame() {
+    let temp = TempDir::new(unique_temp_prefix());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("worker listener");
+    let worker_timeout = Duration::from_secs(10);
+    let (_ingress, mut client, mut worker) =
+        forward_first_sse_frame(&temp, &listener, worker_timeout, worker_timeout);
+    client
+        .write_all(b"extra request bytes")
+        .expect("write unread bytes without closing");
+    let last = b"D\r\ndata: final\n\n\r\n0\r\n\r\n";
+    worker.write_all(last).expect("immediate final SSE frame");
+    worker.flush().expect("flush final SSE frame");
+
+    let mut received = vec![0; last.len()];
+    client
+        .read_exact(&mut received)
+        .expect("immediate final SSE frame");
+    assert_eq!(&received, last);
+}
+
+#[test]
+fn disconnected_client_with_unread_bytes_still_relays_management_response() {
+    let temp = TempDir::new(unique_temp_prefix());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("worker listener");
+    let worker_timeout = Duration::from_secs(10);
+    let (_ingress, mut client, mut worker) = forward_request_to_waiting_worker(
+        &temp,
+        &listener,
+        worker_timeout,
+        worker_timeout,
+        "/admin/um/services/start",
+        "{}",
+    );
+    client
+        .write_all(b"extra request bytes")
+        .expect("write unread bytes");
+    client.shutdown(Shutdown::Write).expect("half-close client");
+    worker
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+              Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .expect("management response");
+
+    let response = read_client_response(&mut client).expect("relayed management response");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"{}");
 }
 
 #[test]
