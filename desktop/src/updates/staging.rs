@@ -185,10 +185,12 @@ impl StagedDownload {
             after_directory,
             platform::create_file,
             || Ok(()),
+            |_| Ok(()),
+            |_| Ok(()),
         )
     }
 
-    fn create_with_internal_hooks<N, H, C, P>(
+    fn create_with_internal_hooks<N, H, C, P, D, O>(
         parent: &Path,
         kind: ArtifactKind,
         limit: u64,
@@ -196,12 +198,16 @@ impl StagedDownload {
         after_directory: H,
         create_file: C,
         prepare_file: P,
+        mut after_create_directory: D,
+        mut after_open_directory: O,
     ) -> Result<Self, StagingError>
     where
         N: FnMut() -> io::Result<[u8; 16]>,
         H: FnOnce(&Path),
         C: FnOnce(&Path) -> Result<File, StagingError>,
         P: FnOnce() -> Result<(), StagingError>,
+        D: FnMut(&Path) -> Result<(), StagingError>,
+        O: FnMut(&Path) -> Result<(), StagingError>,
     {
         if limit == 0 || limit > MAX_ARTIFACT_BYTES {
             return Err(StagingError::InvalidLimit);
@@ -217,10 +223,22 @@ impl StagedDownload {
                 .last()
                 .expect("父链至少包含卷根")
                 .join(directory_name);
-            match platform::create_directory(&parent_paths, &parent_handles, directory) {
+            match platform::create_directory(
+                &parent_paths,
+                &parent_handles,
+                directory,
+                &mut after_create_directory,
+                &mut after_open_directory,
+            ) {
                 Err(platform::CreateDirectoryError::Collision) => continue,
-                Err(platform::CreateDirectoryError::Io(error)) => {
-                    return Err(StagingError::Io(error));
+                Err(platform::CreateDirectoryError::Staging(error)) => {
+                    return Err(error);
+                }
+                Err(platform::CreateDirectoryError::CleanupFailed { reason, cleanup }) => {
+                    return Err(StagingError::CleanupFailed {
+                        reason: Box::new(reason),
+                        cleanup,
+                    });
                 }
                 Ok(mut location) => {
                     let file_path = location.file_path(kind.file_name());
@@ -292,6 +310,37 @@ impl StagedDownload {
             after_directory,
             create_file,
             prepare_file,
+            |_| Ok(()),
+            |_| Ok(()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_with_test_directory_hooks<N, H, D, O>(
+        parent: &Path,
+        kind: ArtifactKind,
+        limit: u64,
+        next_token: N,
+        after_directory: H,
+        after_create_directory: D,
+        after_open_directory: O,
+    ) -> Result<Self, StagingError>
+    where
+        N: FnMut() -> io::Result<[u8; 16]>,
+        H: FnOnce(&Path),
+        D: FnMut(&Path) -> Result<(), StagingError>,
+        O: FnMut(&Path) -> Result<(), StagingError>,
+    {
+        Self::create_with_internal_hooks(
+            parent,
+            kind,
+            limit,
+            next_token,
+            after_directory,
+            platform::create_file,
+            || Ok(()),
+            after_create_directory,
+            after_open_directory,
         )
     }
 
@@ -566,7 +615,11 @@ mod platform {
 
     pub(super) enum CreateDirectoryError {
         Collision,
-        Io(io::Error),
+        Staging(StagingError),
+        CleanupFailed {
+            reason: StagingError,
+            cleanup: CleanupError,
+        },
     }
 
     pub(super) fn parent_chain_paths(parent: &Path) -> Result<Vec<PathBuf>, StagingError> {
@@ -680,11 +733,17 @@ mod platform {
         Ok(handles)
     }
 
-    pub(super) fn create_directory(
+    pub(super) fn create_directory<D, O>(
         parent_paths: &[PathBuf],
         parents: &[OwnedHandle],
         directory: PathBuf,
-    ) -> Result<Location, CreateDirectoryError> {
+        after_create_directory: &mut D,
+        after_open_directory: &mut O,
+    ) -> Result<Location, CreateDirectoryError>
+    where
+        D: FnMut(&Path) -> Result<(), StagingError>,
+        O: FnMut(&Path) -> Result<(), StagingError>,
+    {
         let wide = wide_path(&directory);
         let result = unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), None) };
         match result {
@@ -693,32 +752,66 @@ mod platform {
                 return Err(CreateDirectoryError::Collision);
             }
             Err(error) => {
-                return Err(CreateDirectoryError::Io(io_error(error)));
+                return Err(CreateDirectoryError::Staging(StagingError::Io(io_error(
+                    error,
+                ))));
             }
         }
-        let handle = open_directory(&directory, true, false)
-            .map_err(|error| CreateDirectoryError::Io(io_error(error)))?;
-        let info = handle_info(handle.as_raw_handle())
-            .map_err(|error| CreateDirectoryError::Io(io::Error::other(error.to_string())))?;
+        if let Err(reason) = after_create_directory(&directory) {
+            return Err(CreateDirectoryError::CleanupFailed {
+                reason,
+                cleanup: unconfirmed_cleanup(),
+            });
+        }
+        let handle = match open_directory(&directory, true, false) {
+            Ok(handle) => handle,
+            Err(error) => {
+                return Err(CreateDirectoryError::CleanupFailed {
+                    reason: StagingError::Io(io_error(error)),
+                    cleanup: unconfirmed_cleanup(),
+                });
+            }
+        };
+        let info = match handle_info(handle.as_raw_handle()) {
+            Ok(info) => info,
+            Err(reason) => {
+                return Err(CreateDirectoryError::CleanupFailed {
+                    reason,
+                    cleanup: unconfirmed_cleanup(),
+                });
+            }
+        };
         if is_reparse(&info) || !is_directory(&info) {
-            return Err(CreateDirectoryError::Io(io::Error::other(
-                "新暂存目录不是普通目录",
-            )));
+            return Err(CreateDirectoryError::CleanupFailed {
+                reason: StagingError::UnsafeDirectory,
+                cleanup: CleanupError::IdentityChanged,
+            });
         }
         let identity = Identity::from_info(&info);
-        if let Err(error) = harden_private_directory(&directory) {
-            let cleanup = mark_delete(handle.as_raw_handle());
-            let message = match cleanup {
-                Ok(()) => error.to_string(),
-                Err(cleanup) => format!("{error}；清理也失败：{cleanup}"),
-            };
-            return Err(CreateDirectoryError::Io(io::Error::other(message)));
+        if let Err(reason) = after_open_directory(&directory) {
+            return Err(cleanup_after_open_failure(&handle, identity, reason));
+        }
+        if let Err(reason) = harden_private_directory(&directory) {
+            return Err(cleanup_after_open_failure(&handle, identity, reason));
         }
         let mut chain = Vec::with_capacity(parents.len() + 1);
         for (path, parent) in parent_paths.iter().zip(parents.iter()) {
-            let parent_info = handle_info(parent.as_raw_handle())
-                .map_err(|error| CreateDirectoryError::Io(io::Error::other(error.to_string())))?;
-            let parent_clone = parent.try_clone().map_err(CreateDirectoryError::Io)?;
+            let parent_info = match handle_info(parent.as_raw_handle()) {
+                Ok(info) => info,
+                Err(reason) => {
+                    return Err(cleanup_after_open_failure(&handle, identity, reason));
+                }
+            };
+            let parent_clone = match parent.try_clone() {
+                Ok(handle) => handle,
+                Err(error) => {
+                    return Err(cleanup_after_open_failure(
+                        &handle,
+                        identity,
+                        StagingError::Io(error),
+                    ));
+                }
+            };
             chain.push(ChainEntry {
                 path: path.clone(),
                 handle: Some(parent_clone),
@@ -736,6 +829,32 @@ mod platform {
             chain,
             file_identity: None,
         })
+    }
+
+    fn unconfirmed_cleanup() -> CleanupError {
+        CleanupError::Io(io::Error::other("无法确认新建暂存目录身份，未执行清理"))
+    }
+
+    fn cleanup_created_directory(handle: &OwnedHandle, identity: Identity) -> CleanupResult {
+        let info = handle_info(handle.as_raw_handle()).map_err(cleanup_error)?;
+        if is_reparse(&info) || !is_directory(&info) {
+            return Err(CleanupError::IdentityChanged);
+        }
+        if Identity::from_info(&info) != identity {
+            return Err(CleanupError::IdentityChanged);
+        }
+        mark_delete(handle.as_raw_handle())
+    }
+
+    fn cleanup_after_open_failure(
+        handle: &OwnedHandle,
+        identity: Identity,
+        reason: StagingError,
+    ) -> CreateDirectoryError {
+        match cleanup_created_directory(handle, identity) {
+            Ok(()) => CreateDirectoryError::Staging(reason),
+            Err(cleanup) => CreateDirectoryError::CleanupFailed { reason, cleanup },
+        }
     }
 
     pub(super) fn create_file(path: &Path) -> Result<File, StagingError> {
@@ -1108,7 +1227,11 @@ mod platform {
 
     pub(super) enum CreateDirectoryError {
         Collision,
-        Io(io::Error),
+        Staging(StagingError),
+        CleanupFailed {
+            reason: StagingError,
+            cleanup: CleanupError,
+        },
     }
 
     pub(super) fn parent_chain_paths(parent: &Path) -> Result<Vec<PathBuf>, StagingError> {
@@ -1171,11 +1294,17 @@ mod platform {
         Ok(handles)
     }
 
-    pub(super) fn create_directory(
+    pub(super) fn create_directory<D, O>(
         parent_paths: &[PathBuf],
         parents: &[File],
         directory: PathBuf,
-    ) -> Result<Location, CreateDirectoryError> {
+        after_create_directory: &mut D,
+        after_open_directory: &mut O,
+    ) -> Result<Location, CreateDirectoryError>
+    where
+        D: FnMut(&Path) -> Result<(), StagingError>,
+        O: FnMut(&Path) -> Result<(), StagingError>,
+    {
         let mut builder = fs::DirBuilder::new();
         builder.mode(0o700);
         match builder.create(&directory) {
@@ -1183,26 +1312,73 @@ mod platform {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(CreateDirectoryError::Collision);
             }
-            Err(error) => return Err(CreateDirectoryError::Io(error)),
+            Err(error) => {
+                return Err(CreateDirectoryError::Staging(StagingError::Io(error)));
+            }
         }
-        let metadata = fs::symlink_metadata(&directory).map_err(CreateDirectoryError::Io)?;
+        if let Err(reason) = after_create_directory(&directory) {
+            return Err(CreateDirectoryError::CleanupFailed {
+                reason,
+                cleanup: unconfirmed_cleanup(),
+            });
+        }
+        let metadata = match fs::symlink_metadata(&directory) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                return Err(CreateDirectoryError::CleanupFailed {
+                    reason: StagingError::Io(error),
+                    cleanup: unconfirmed_cleanup(),
+                });
+            }
+        };
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(CreateDirectoryError::Io(io::Error::other(
-                "新暂存目录不是普通目录",
-            )));
+            return Err(CreateDirectoryError::CleanupFailed {
+                reason: StagingError::UnsafeDirectory,
+                cleanup: CleanupError::IdentityChanged,
+            });
         }
         let identity = Identity::from_metadata(&metadata);
+        if let Err(reason) = after_open_directory(&directory) {
+            return Err(cleanup_after_open_failure(&directory, identity, reason));
+        }
         let mut chain = Vec::with_capacity(parents.len() + 1);
         for (path, handle) in parent_paths.iter().zip(parents.iter()) {
-            let metadata = handle.metadata().map_err(CreateDirectoryError::Io)?;
-            let cloned = handle.try_clone().map_err(CreateDirectoryError::Io)?;
+            let metadata = match handle.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    return Err(cleanup_after_open_failure(
+                        &directory,
+                        identity,
+                        StagingError::Io(error),
+                    ));
+                }
+            };
+            let cloned = match handle.try_clone() {
+                Ok(handle) => handle,
+                Err(error) => {
+                    return Err(cleanup_after_open_failure(
+                        &directory,
+                        identity,
+                        StagingError::Io(error),
+                    ));
+                }
+            };
             chain.push(ChainEntry {
                 path: path.clone(),
                 handle: Some(cloned),
                 identity: Identity::from_metadata(&metadata),
             });
         }
-        let handle = File::open(&directory).map_err(CreateDirectoryError::Io)?;
+        let handle = match File::open(&directory) {
+            Ok(handle) => handle,
+            Err(error) => {
+                return Err(cleanup_after_open_failure(
+                    &directory,
+                    identity,
+                    StagingError::Io(error),
+                ));
+            }
+        };
         chain.push(ChainEntry {
             path: directory.clone(),
             handle: Some(handle),
@@ -1214,6 +1390,32 @@ mod platform {
             chain,
             file_identity: None,
         })
+    }
+
+    fn unconfirmed_cleanup() -> CleanupError {
+        CleanupError::Io(io::Error::other("无法确认新建暂存目录身份，未执行清理"))
+    }
+
+    fn cleanup_created_directory(directory: &Path, identity: Identity) -> CleanupResult {
+        let metadata = fs::symlink_metadata(directory).map_err(cleanup_error)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(CleanupError::IdentityChanged);
+        }
+        if Identity::from_metadata(&metadata) != identity {
+            return Err(CleanupError::IdentityChanged);
+        }
+        fs::remove_dir(directory).map_err(CleanupError::Io)
+    }
+
+    fn cleanup_after_open_failure(
+        directory: &Path,
+        identity: Identity,
+        reason: StagingError,
+    ) -> CreateDirectoryError {
+        match cleanup_created_directory(directory, identity) {
+            Ok(()) => CreateDirectoryError::Staging(reason),
+            Err(cleanup) => CreateDirectoryError::CleanupFailed { reason, cleanup },
+        }
     }
 
     pub(super) fn create_file(path: &Path) -> Result<File, StagingError> {

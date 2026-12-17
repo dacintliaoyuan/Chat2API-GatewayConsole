@@ -343,6 +343,96 @@ fn create_file_failure_removes_the_empty_private_stage_and_keeps_the_original_er
 }
 
 #[test]
+fn directory_open_failure_reports_unconfirmed_cleanup_and_preserves_replacement() {
+    let test_dir = TestDir::new("directory-open-cleanup");
+    let base = test_dir.path.join("base");
+    fs::create_dir(&base).expect("创建合成基础目录");
+    let token = [9u8; 16];
+    let stage = base.join(format!("um2api-update-{}", hex(&token)));
+    let moved = base.join("um2api-update-moved");
+    let mut replaced = false;
+
+    let error = StagedDownload::create_with_test_directory_hooks(
+        &base,
+        ArtifactKind::Installer,
+        16,
+        || Ok(token),
+        |_| {},
+        |directory| {
+            assert_eq!(directory, stage);
+            fs::rename(directory, &moved).expect("移动刚创建的暂存目录");
+            fs::write(directory, b"foreign replacement").expect("用普通文件替换暂存目录");
+            replaced = true;
+            Ok(())
+        },
+        |_| Ok(()),
+    )
+    .err()
+    .expect("目录打开失败必须返回错误");
+
+    assert!(replaced, "替换钩子必须执行");
+    match error {
+        StagingError::CleanupFailed { reason, cleanup } => {
+            assert!(matches!(
+                *reason,
+                StagingError::Io(_) | StagingError::UnsafeDirectory
+            ));
+            match cleanup {
+                CleanupError::IdentityChanged => {}
+                CleanupError::Io(ref error)
+                    if error.to_string().contains("无法确认新建暂存目录身份") => {}
+                other => panic!("清理失败信号不明确：{other}"),
+            }
+        }
+        other => panic!("应区分原错误与未确认清理，实际为：{other}"),
+    }
+    assert_eq!(fs::read(&stage).unwrap(), b"foreign replacement");
+    assert!(moved.is_dir(), "无法证明身份的目录不得删除");
+    fs::remove_file(&stage).unwrap();
+    fs::remove_dir(&moved).unwrap();
+}
+
+#[test]
+fn post_open_failure_removes_verified_stage_and_keeps_original_error() {
+    let test_dir = TestDir::new("post-open-cleanup");
+    let base = test_dir.path.join("base");
+    fs::create_dir(&base).expect("创建合成基础目录");
+    let token = [10u8; 16];
+    let stage = base.join(format!("um2api-update-{}", hex(&token)));
+    let mut opened = false;
+
+    let error = StagedDownload::create_with_test_directory_hooks(
+        &base,
+        ArtifactKind::Installer,
+        16,
+        || Ok(token),
+        |_| {},
+        |_| Ok(()),
+        |directory| {
+            assert_eq!(directory, stage);
+            assert!(directory.is_dir());
+            opened = true;
+            Err(StagingError::Io(io::Error::other("模拟目录打开后失败")))
+        },
+    )
+    .err()
+    .expect("目录打开后失败必须返回错误");
+
+    assert!(opened, "打开后失败钩子必须执行");
+    assert!(
+        matches!(
+            error,
+            StagingError::Io(ref error)
+                if error.kind() == io::ErrorKind::Other
+                    && error.to_string().contains("模拟目录打开后失败")
+        ),
+        "unexpected error: {error}"
+    );
+    assert!(!stage.exists(), "已确认身份的空暂存目录必须清理");
+    assert!(fs::read_dir(&base).unwrap().next().is_none());
+}
+
+#[test]
 fn prepare_file_failure_removes_the_created_file_and_empty_private_stage() {
     let test_dir = TestDir::new("prepare-failure-cleanup");
     let base = test_dir.path.join("base");
