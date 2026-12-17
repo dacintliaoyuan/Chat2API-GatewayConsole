@@ -61,7 +61,7 @@ pub struct RecentIssues {
     /// Sources intentionally not read in this state. They are neither failures nor empty.
     pub unread: Vec<String>,
     /// Today's failed request count, independent of the other issue classes.
-    /// `None` means the ledger could not be read; a legal empty ledger is `Some(0)`
+    /// `None` means the ledger cannot establish a count; a legal empty ledger is `Some(0)`
     /// so the overview can hide the failure signal without claiming zero.
     pub failure_count: Option<i64>,
 }
@@ -169,11 +169,12 @@ pub fn read_recent_issues(
 
 // 模型目录与上下文探测由模型页异步读取。保留两类来源各自的最近结果，
 // 即使自动刷新已关闭，较晚返回的模型结果也能替换「尚未读取」。
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct IssueSources {
     rows: Vec<IssueRow>,
     failures: Vec<String>,
     unread: Vec<String>,
+    request_note: Option<String>,
     failure_count: Option<i64>,
 }
 
@@ -183,18 +184,44 @@ pub(crate) fn read_issue_sources(
     login: &LoginRounds,
     service: Option<&ServiceView>,
 ) -> IssueSources {
-    let mut rows = Vec::new();
-    let mut failures = Vec::new();
-    let mut unread = Vec::new();
-    let failure_count = request_issues(ledger, now_ms, &mut rows, &mut failures);
-    login_issue(login, &mut rows, &mut failures, &mut unread);
-    service_issue(service, &mut rows, &mut failures);
-    IssueSources {
-        rows,
-        failures,
-        unread,
-        failure_count,
-    }
+    let payload = match desktop_requests(ledger, "today", None, "all", "", None, 1, now_ms as f64) {
+        Ok(payload) => payload,
+        Err(error) => return issue_sources_from_error(&error.to_string(), login, service),
+    };
+    let status = payload
+        .pointer("/page/coverage/status")
+        .and_then(Value::as_str)
+        .unwrap_or("unavailable");
+    let note = payload
+        .pointer("/page/coverage/note")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let counts = payload
+        .pointer("/summary/requests/counts")
+        .unwrap_or(&Value::Null);
+    issue_sources_from_today(status, note, counts, login, service)
+}
+
+pub(crate) fn issue_sources_from_today(
+    status: &str,
+    note: &str,
+    counts: &Value,
+    login: &LoginRounds,
+    service: Option<&ServiceView>,
+) -> IssueSources {
+    let mut issues = IssueSources::default();
+    issues.failure_count = request_issues_from_today(status, note, counts, &mut issues);
+    issues.with_local_status(login, service)
+}
+
+pub(crate) fn issue_sources_from_error(
+    error: &str,
+    login: &LoginRounds,
+    service: Option<&ServiceView>,
+) -> IssueSources {
+    let mut issues = IssueSources::default();
+    request_issue_failure(error, &mut issues.rows, &mut issues.failures);
+    issues.with_local_status(login, service)
 }
 
 #[derive(PartialEq, Eq)]
@@ -213,11 +240,18 @@ impl ModelIssues {
 }
 
 impl IssueSources {
+    fn with_local_status(mut self, login: &LoginRounds, service: Option<&ServiceView>) -> Self {
+        login_issue(login, &mut self.rows, &mut self.failures, &mut self.unread);
+        service_issue(service, &mut self.rows, &mut self.failures);
+        self
+    }
+
     pub(crate) fn summarize(&self, models: &ModelIssues) -> RecentIssues {
         let Self {
             mut rows,
             mut failures,
             unread,
+            request_note,
             failure_count,
         } = self.clone();
         rows.extend_from_slice(&models.rows);
@@ -239,6 +273,8 @@ impl IssueSources {
             }
         } else if rows.is_empty() && !unread.is_empty() {
             format!("近期问题未完整读取：{}", unread.join("；"))
+        } else if rows.is_empty() && request_note.is_some() {
+            "近期问题".to_string()
         } else if rows.is_empty() {
             "近期无问题".to_string()
         } else if !unread.is_empty() {
@@ -246,11 +282,16 @@ impl IssueSources {
         } else {
             format!("近期问题 {total} 项")
         };
+        let status = match &request_note {
+            Some(note) => format!("{status} · {note}"),
+            None => status,
+        };
         let tone = if rows.iter().any(|row| row.tone == Tone::Bad)
             || rows.is_empty() && !failures.is_empty()
         {
             Tone::Bad
         } else if rows.iter().any(|row| row.tone == Tone::Warn)
+            || request_note.is_some()
             || rows.is_empty() && !unread.is_empty()
         {
             Tone::Warn
@@ -309,48 +350,27 @@ impl IssueRow {
     }
 }
 
-fn request_issues(
-    ledger: &Path,
-    now_ms: i64,
-    rows: &mut Vec<IssueRow>,
-    failures: &mut Vec<String>,
+fn request_issues_from_today(
+    status: &str,
+    note: &str,
+    counts: &Value,
+    issues: &mut IssueSources,
 ) -> Option<i64> {
-    let payload = match desktop_requests(ledger, "today", None, "all", "", None, 1, now_ms as f64) {
-        Ok(payload) => payload,
-        Err(error) => {
-            failures.push("请求结果读取失败".to_string());
-            rows.push(IssueRow::unavailable(
-                "请求结果读取失败",
-                format!("读取失败：{error}"),
-                "证据不可用：请求结果读取失败".to_string(),
-            ));
-            return None;
-        }
-    };
-    let status = payload
-        .pointer("/page/coverage/status")
-        .and_then(Value::as_str)
-        .unwrap_or("unavailable");
+    let rows = &mut issues.rows;
     if status == "missing" {
         // No ledger file is the legal empty state: no requests were recorded.
         return Some(0);
     }
     if status == "unavailable" {
-        let note = payload
-            .pointer("/page/coverage/note")
-            .and_then(Value::as_str)
-            .unwrap_or("账本读取失败或结构损坏");
-        failures.push("请求结果读取失败".to_string());
-        rows.push(IssueRow::unavailable(
-            "请求结果读取失败",
-            format!("读取失败：{note}"),
-            "证据不可用：请求结果读取失败".to_string(),
-        ));
+        let note = if note.is_empty() {
+            "账本读取失败或结构损坏"
+        } else {
+            note
+        };
+        request_issue_failure(note, rows, &mut issues.failures);
         return None;
     }
-    let counts = payload
-        .pointer("/summary/requests/counts")
-        .and_then(Value::as_object);
+    let counts = counts.as_object();
     let count = |name: &str| {
         counts
             .and_then(|counts| counts.get(name))
@@ -358,17 +378,28 @@ fn request_issues(
             .unwrap_or(0)
     };
     let partial = if status == "partial" {
-        payload
-            .pointer("/page/coverage/note")
-            .and_then(Value::as_str)
-            .map(|note| format!("；账本部分不可读：{note}"))
-            .unwrap_or_default()
+        if note.is_empty() {
+            String::new()
+        } else {
+            format!("；账本部分不可读：{note}")
+        }
     } else {
         String::new()
     };
     let failed = count("failed");
+    let unknown = count("unknown");
+    // With no failure row to hold the warning, keep incomplete evidence
+    // visible in the status without counting it as a failed request.
+    if failed == 0 {
+        let uncertain = format!("{unknown} 条结果未确认");
+        issues.request_note = match (status == "partial", unknown > 0) {
+            (true, true) => Some(format!("账本部分不可读，{uncertain}")),
+            (true, false) => Some("账本部分不可读".to_string()),
+            (false, true) => Some(uncertain),
+            (false, false) => None,
+        };
+    }
     if failed > 0 {
-        let unknown = count("unknown");
         let mut detail =
             format!("今天账本记录了 {failed} 次失败（含上游错误）；重试不重复计请求{partial}");
         if unknown > 0 {
@@ -404,7 +435,16 @@ fn request_issues(
             RequestResult::ClientDisconnected,
         ));
     }
-    Some(failed)
+    issues.request_note.is_none().then_some(failed)
+}
+
+fn request_issue_failure(reason: &str, rows: &mut Vec<IssueRow>, failures: &mut Vec<String>) {
+    failures.push("请求结果读取失败".to_string());
+    rows.push(IssueRow::unavailable(
+        "请求结果读取失败",
+        format!("读取失败：{reason}"),
+        "证据不可用：请求结果读取失败".to_string(),
+    ));
 }
 
 fn login_issue(
@@ -683,4 +723,277 @@ pub fn apply_recent_issues<S: RecentIssuesSurface>(surface: &S, issues: &RecentI
     surface.set_issue_status(&issues.status);
     surface.set_issue_tone(issues.tone);
     surface.set_failure_count(issues.failure_count);
+}
+
+#[cfg(test)]
+pub(crate) mod test_status {
+    use super::*;
+    use serde_json::json;
+    pub(crate) fn running_service() -> ServiceView {
+        ServiceView {
+            state: "运行中".to_string(),
+            detail: "端口 7999 · PID 4321".to_string(),
+            tone: Tone::Good,
+            checked_at: "核对于 10:00:00".to_string(),
+            gateway_missing: false,
+            gateway_detail: String::new(),
+            can_start_gateway: false,
+        }
+    }
+
+    pub(crate) fn login_ok() -> LoginRounds {
+        LoginRounds::Rounds(json!({"status": "ok", "rounds": []}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_status::{login_ok, running_service};
+    use super::*;
+    use serde_json::json;
+
+    fn stopped_service() -> ServiceView {
+        ServiceView {
+            state: "未运行".to_string(),
+            detail: "端口 7999 · 本机网关已停止".to_string(),
+            tone: Tone::Bad,
+            ..running_service()
+        }
+    }
+
+    fn failed_service() -> ServiceView {
+        ServiceView {
+            state: "读取失败".to_string(),
+            detail: "connection refused".to_string(),
+            tone: Tone::Bad,
+            checked_at: "核对时间未知".to_string(),
+            ..running_service()
+        }
+    }
+
+    #[test]
+    fn issue_sources_from_today_keeps_request_login_and_service_issues_distinct() {
+        let today_counts = json!({
+            "success": 2,
+            "failed": 2,
+            "truncated": 1,
+            "client_disconnected": 1,
+            "cancelled": 1,
+            "unknown": 1,
+        });
+        let login = LoginRounds::Rounds(json!({
+            "status": "ok",
+            "rounds": [
+                {
+                    "round": 1,
+                    "state": "completed",
+                    "outcome": "rejected",
+                    "reason": "invalid_credentials",
+                    "startedAt": 1_700_000_000_000i64,
+                },
+                {
+                    "round": 2,
+                    "state": "completed",
+                    "outcome": "manual_takeover",
+                    "reason": "umpass_mfa_required",
+                    "startedAt": 1_700_000_100_000i64,
+                },
+            ],
+        }));
+        let service = stopped_service();
+        let sources = issue_sources_from_today("ok", "", &today_counts, &login, Some(&service));
+
+        assert_eq!(sources.failure_count, Some(2));
+        assert!(sources.failures.is_empty(), "{:?}", sources.failures);
+        let titles: Vec<&str> = sources.rows.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "请求失败",
+                "截断",
+                "客户端断开",
+                "登录失败或人工接管",
+                "本机网关未运行",
+            ]
+        );
+        let failed = &sources.rows[0];
+        assert_eq!(failed.count, "2 次");
+        assert!(
+            failed.detail.contains("另有 1 条结果未确认，未计入失败"),
+            "{:?}",
+            failed.detail
+        );
+        assert_eq!(sources.rows[1].count, "1 次");
+        assert_eq!(sources.rows[2].count, "1 次");
+        let login = &sources.rows[3];
+        assert_eq!(login.count, "2 轮");
+        assert!(login.detail.contains("失败 1 轮"), "{:?}", login.detail);
+        assert!(login.detail.contains("人工接管 1 轮"), "{:?}", login.detail);
+        assert_eq!(sources.rows[4].count, "1 项");
+    }
+
+    #[test]
+    fn incomplete_or_unconfirmed_requests_never_report_a_clean_day() {
+        let service = running_service();
+        let models = ModelIssues {
+            rows: Vec::new(),
+            failures: Vec::new(),
+        };
+        for (coverage, unknown) in [("ok", 2), ("partial", 0), ("partial", 2)] {
+            let counts = json!({"failed":0, "unknown":unknown, "success":1});
+            let issues =
+                issue_sources_from_today(coverage, "有坏行", &counts, &login_ok(), Some(&service))
+                    .summarize(&models);
+            assert!(
+                !issues.status.contains("近期无问题"),
+                "{coverage}/{unknown}: {}",
+                issues.status
+            );
+            assert_eq!(issues.status.contains("2 条结果未确认"), unknown > 0);
+            assert_eq!(
+                issues.status.contains("账本部分不可读"),
+                coverage == "partial"
+            );
+            assert_eq!(issues.tone, Tone::Warn);
+            assert_eq!(issues.failure_count, None);
+            assert_eq!(issues.total, 0);
+            assert!(issues.rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn issue_sources_from_today_preserves_missing_unavailable_partial_and_zero() {
+        let login = login_ok();
+        let service = running_service();
+
+        let missing = issue_sources_from_today(
+            "missing",
+            "账本文件缺席：本来源不出行，不以 0 冒充无用量",
+            &json!({}),
+            &login,
+            Some(&service),
+        );
+        assert_eq!(missing.failure_count, Some(0));
+        assert!(missing.rows.is_empty(), "{:?}", missing.rows);
+        assert!(missing.failures.is_empty(), "{:?}", missing.failures);
+        assert!(missing.unread.is_empty(), "{:?}", missing.unread);
+
+        let empty = issue_sources_from_today(
+            "ok",
+            "",
+            &json!({
+                "success": 0,
+                "failed": 0,
+                "truncated": 0,
+                "client_disconnected": 0,
+                "cancelled": 0,
+                "unknown": 0,
+            }),
+            &login,
+            Some(&service),
+        );
+        assert_eq!(empty.failure_count, Some(0));
+        assert!(empty.rows.is_empty(), "{:?}", empty.rows);
+        assert!(empty.failures.is_empty(), "{:?}", empty.failures);
+
+        let partial = issue_sources_from_today(
+            "partial",
+            "账本有坏行/坏记录，可解析部分照常保留",
+            &json!({
+                "success": 1,
+                "failed": 1,
+                "truncated": 1,
+                "client_disconnected": 0,
+                "cancelled": 0,
+                "unknown": 2,
+            }),
+            &login,
+            Some(&service),
+        );
+        assert_eq!(partial.failure_count, Some(1));
+        let titles: Vec<&str> = partial.rows.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(titles, ["请求失败", "截断"]);
+        let failed = &partial.rows[0];
+        assert_eq!(failed.count, "1 次");
+        assert!(
+            failed
+                .detail
+                .contains("账本部分不可读：账本有坏行/坏记录，可解析部分照常保留"),
+            "{:?}",
+            failed.detail
+        );
+        assert!(
+            failed.detail.contains("另有 2 条结果未确认，未计入失败"),
+            "{:?}",
+            failed.detail
+        );
+        assert_eq!(partial.rows[1].count, "1 次");
+
+        let unavailable = issue_sources_from_today(
+            "unavailable",
+            "账本读取失败或结构损坏：旧缓存不是本次读数",
+            &json!({}),
+            &login,
+            Some(&service),
+        );
+        assert_eq!(unavailable.failure_count, None);
+        let row = unavailable.rows.first().expect("request read failure row");
+        assert_eq!(row.title, "请求结果读取失败");
+        assert_eq!(row.count, "不可用");
+        assert!(
+            row.detail
+                .contains("账本读取失败或结构损坏：旧缓存不是本次读数"),
+            "{:?}",
+            row.detail
+        );
+        assert!(
+            row.evidence_note.contains("证据不可用"),
+            "{:?}",
+            row.evidence_note
+        );
+        assert_eq!(unavailable.failures, ["请求结果读取失败"]);
+
+        let fallback =
+            issue_sources_from_today("unavailable", "", &json!({}), &login, Some(&service));
+        assert_eq!(fallback.failure_count, None);
+        assert!(
+            fallback.rows[0].detail.contains("账本读取失败或结构损坏"),
+            "{:?}",
+            fallback.rows[0].detail
+        );
+    }
+
+    #[test]
+    fn issue_sources_from_error_keeps_request_login_and_service_failures_separate() {
+        let login = LoginRounds::Unavailable("synthetic login failure".to_string());
+        let service = failed_service();
+        let sources =
+            issue_sources_from_error("synthetic overview failure", &login, Some(&service));
+
+        assert_eq!(sources.failure_count, None);
+        let titles: Vec<&str> = sources.rows.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "请求结果读取失败",
+                "登录轮次读取失败",
+                "本机网关状态读取失败",
+            ]
+        );
+        assert!(
+            sources.rows[0]
+                .detail
+                .contains("synthetic overview failure"),
+            "{:?}",
+            sources.rows[0].detail
+        );
+        assert_eq!(
+            sources.failures,
+            [
+                "请求结果读取失败",
+                "登录轮次读取失败",
+                "本机网关状态读取失败",
+            ]
+        );
+    }
 }

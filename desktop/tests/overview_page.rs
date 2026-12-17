@@ -3083,6 +3083,78 @@ fn test_usage_filters_summary_and_model_legend(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn overview_issues_stay_on_today_all_sources_across_range_and_source_filters(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-issues-today");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let now = noon_ms();
+    let yesterday = now - 86_400_000;
+    let rows = [
+        (
+            yesterday,
+            "upstream_unavailable",
+            "yesterday-failed",
+            "daily",
+        ),
+        (now, "ok", "today-daily", "daily"),
+        (now, "upstream_unavailable", "today-daily-failed", "daily"),
+        (
+            now,
+            "upstream_unavailable",
+            "today-test-failed",
+            "speed_test",
+        ),
+        (
+            now,
+            "upstream_missing_finish_reason",
+            "today-test-truncated",
+            "speed_test",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (at, status, model, source))| {
+        let mut row = ledger_row(&beijing(at), status, model, &format!("{:032x}", index + 1));
+        row["request_source"] = json!(source);
+        row
+    })
+    .collect::<Vec<_>>();
+    write_ledger(&dir, &rows);
+
+    let (mut window, page) = open_page(
+        cx,
+        svc,
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":0}),
+        ))),
+    );
+    read(cx, &page);
+    for (filter, expected_requests) in [
+        (None, "4"),
+        (Some("usage-range-yesterday"), "1"),
+        (Some("usage-source-test"), "0"),
+        (Some("usage-range-today"), "2"),
+    ] {
+        if let Some(filter) = filter {
+            click(&mut window, filter);
+            window.cx.run_until_parked();
+        }
+        render(&mut window);
+        assert_eq!(
+            label(&mut window, "usage-requests").as_deref(),
+            Some(expected_requests)
+        );
+        let status = label(&mut window, "overview-issues-status").unwrap();
+        assert!(status.starts_with("近期问题 3 项"), "{filter:?}: {status}");
+        assert!(!status.contains("4 项"), "{filter:?}: {status}");
+    }
+}
+
+#[gpui_kit::test]
 fn activity_uses_current_gateway_not_daily_averages(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("gateway-activity");

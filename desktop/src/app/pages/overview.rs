@@ -50,13 +50,15 @@ use crate::overview::{
     ProbeFailure, Tone,
 };
 use crate::recent_issues::{
-    read_issue_sources, read_login_rounds, HttpLoginRoundsReader, IssueSources, LoginRounds,
-    LoginRoundsReader, ModelIssues,
+    issue_sources_from_error, issue_sources_from_today, read_login_rounds, HttpLoginRoundsReader,
+    IssueSources, LoginRounds, LoginRoundsReader, ModelIssues,
 };
 use crate::um_service::ServiceView;
 use crate::usage::{
-    read_scoped_requests, scoped_usage, Coverage, Range, RequestSource, RequestSummary, UsageView,
+    request_summary, usage_failure, usage_view, Coverage, Range, RequestSource, RequestSummary,
+    UsageView,
 };
+use um_console::local_um::{desktop_overview, DesktopOverview, UmQueryError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageEvent {
@@ -147,6 +149,40 @@ struct OverviewRead {
     scope: RequestSummary,
     issues: IssueSources,
     faults: FaultHistory,
+}
+
+struct LedgerSnapshot {
+    usage: UsageView,
+    scope: RequestSummary,
+    issues: IssueSources,
+}
+
+fn ledger_snapshot_from_overview(
+    overview: Result<DesktopOverview, UmQueryError>,
+    login: &LoginRounds,
+    service: Option<&ServiceView>,
+) -> LedgerSnapshot {
+    match overview {
+        Ok(overview) => LedgerSnapshot {
+            usage: usage_view(&overview.trend),
+            scope: request_summary(&overview.summary, &overview.model_speeds),
+            issues: issue_sources_from_today(
+                overview.today_status,
+                &overview.today_note,
+                &overview.today_counts,
+                login,
+                service,
+            ),
+        },
+        Err(error) => {
+            let error = error.to_string();
+            LedgerSnapshot {
+                usage: usage_failure(&error),
+                scope: RequestSummary::default(),
+                issues: issue_sources_from_error(&error, login, service),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -547,7 +583,13 @@ impl OverviewPage {
                     if ReadSnapshot::current(&read_services).as_ref() != Some(&snapshot) {
                         return None;
                     }
-                    let usage = scoped_usage(&ledger, range, now, source);
+                    let ledger_overview = desktop_overview(
+                        &ledger,
+                        range.key(),
+                        range.query_time(now),
+                        now as f64,
+                        source,
+                    );
                     if ReadSnapshot::current(&read_services).as_ref() != Some(&snapshot) {
                         return None;
                     }
@@ -568,17 +610,17 @@ impl OverviewPage {
                         }
                     };
                     let service = service_view(&overview);
-                    let issues = read_issue_sources(&ledger, now, &login, Some(&service));
+                    let ledger_snapshot =
+                        ledger_snapshot_from_overview(ledger_overview, &login, Some(&service));
                     let faults = read_fault_history(&faults_path);
                     Some(OverviewRead {
                         now,
                         snapshot,
                         overview,
                         health,
-                        usage,
-                        scope: read_scoped_requests(&ledger, range, None, 0, "", None, now, source)
-                            .summary,
-                        issues,
+                        usage: ledger_snapshot.usage,
+                        scope: ledger_snapshot.scope,
+                        issues: ledger_snapshot.issues,
                         faults,
                     })
                 })
@@ -1195,6 +1237,11 @@ fn health_field<'a>(health: Option<&'a Value>, path: &[&str]) -> Option<&'a Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{CatalogView, ModelRow, ProbeHistoryRow, ProbeRow, ProbeView};
+    use crate::recent_issues::read_issue_sources;
+    use crate::recent_issues::test_status::{login_ok, running_service};
+    use crate::usage::ledger_fixture::{ledger_row, sample_time, write_rows};
+    use crate::usage::{read_scoped_requests, scoped_usage};
     use std::path::PathBuf;
 
     fn status(state: crate::gateway::GatewayState) -> crate::gateway::GatewayStatus {
@@ -1204,6 +1251,417 @@ mod tests {
             base_url: "http://127.0.0.1:7999".to_string(),
             supervision_log: PathBuf::from("desktop.log"),
         }
+    }
+
+    fn clean_catalog() -> CatalogView {
+        CatalogView {
+            status: "UM 目录共 1 个模型".to_string(),
+            tone: Tone::Neutral,
+            stale: false,
+            empty: false,
+            models: vec![ModelRow {
+                id: "fixture-model".to_string(),
+                name: "Fixture".to_string(),
+                context: "未知".to_string(),
+                efforts: "未知".to_string(),
+                last_test: "未测".to_string(),
+                detail: String::new(),
+            }],
+        }
+    }
+
+    fn clean_probe() -> ProbeView {
+        ProbeView {
+            status: "尚未执行上下文探测".to_string(),
+            tone: Tone::Neutral,
+            running: false,
+            stop_requested: false,
+            progress: String::new(),
+            budget: "请求预算：不可用".to_string(),
+            rows: Vec::<ProbeRow>::new(),
+            history: Vec::<ProbeHistoryRow>::new(),
+        }
+    }
+
+    fn assert_snapshot_matches_legacy(
+        ledger: &std::path::Path,
+        range: Range,
+        now: i64,
+        source: RequestSource,
+        login: &LoginRounds,
+        service: &ServiceView,
+    ) -> (LedgerSnapshot, crate::recent_issues::RecentIssues) {
+        let overview = um_console::local_um::desktop_overview(
+            ledger,
+            range.key(),
+            range.query_time(now),
+            now as f64,
+            source,
+        )
+        .expect("desktop overview");
+        let snapshot = ledger_snapshot_from_overview(Ok(overview), login, Some(service));
+        assert_eq!(
+            snapshot.usage,
+            scoped_usage(ledger, range, now, source),
+            "usage mismatch for {range:?}/{source:?}"
+        );
+        assert_eq!(
+            snapshot.scope,
+            read_scoped_requests(ledger, range, None, 0, "", None, now, source).summary,
+            "scope mismatch for {range:?}/{source:?}"
+        );
+        let catalog = clean_catalog();
+        let probe = clean_probe();
+        let expected = read_issue_sources(ledger, now, login, Some(service))
+            .summarize(&ModelIssues::new(Some(&catalog), Some(&probe)));
+        let actual = snapshot
+            .issues
+            .summarize(&ModelIssues::new(Some(&catalog), Some(&probe)));
+        assert_eq!(actual, expected, "issues mismatch for {range:?}/{source:?}");
+        (snapshot, actual)
+    }
+
+    #[test]
+    fn ledger_snapshot_matches_legacy_reads_across_calendars_sources_and_today() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let ledger = temp.path().join("usage.jsonl");
+        let mut unknown = ledger_row(
+            "2026-11-20T09:35:00+08:00",
+            "ok",
+            "unknown-model",
+            Some("context_probe"),
+            10,
+            (10, 2),
+        );
+        unknown["status"] = Value::Null;
+        let rows = [
+            ledger_row(
+                "2026-11-19T23:30:00+08:00",
+                "ok",
+                "yesterday-daily",
+                Some("daily"),
+                1,
+                (100, 20),
+            ),
+            ledger_row(
+                "2026-11-19T23:40:00+08:00",
+                "upstream_unavailable",
+                "yesterday-failed",
+                Some("daily"),
+                2,
+                (10, 0),
+            ),
+            ledger_row(
+                "2026-11-20T09:00:00+08:00",
+                "ok",
+                "daily-model",
+                Some("daily"),
+                3,
+                (50, 10),
+            ),
+            ledger_row(
+                "2026-11-20T09:05:00+08:00",
+                "ok",
+                "speed-model",
+                Some("speed_test"),
+                4,
+                (30, 15),
+            ),
+            ledger_row(
+                "2026-11-20T09:10:00+08:00",
+                "ok",
+                "probe-model",
+                Some("context_probe"),
+                5,
+                (20, 5),
+            ),
+            ledger_row(
+                "2026-11-20T09:15:00+08:00",
+                "ok",
+                "legacy-model",
+                None,
+                6,
+                (10, 5),
+            ),
+            ledger_row(
+                "2026-11-20T09:20:00+08:00",
+                "upstream_unavailable",
+                "failed-daily",
+                Some("daily"),
+                7,
+                (40, 0),
+            ),
+            ledger_row(
+                "2026-11-20T09:20:01+08:00",
+                "upstream_transient_retried",
+                "failed-daily",
+                Some("daily"),
+                7,
+                (10, 5),
+            ),
+            ledger_row(
+                "2026-11-20T09:25:00+08:00",
+                "upstream_missing_finish_reason",
+                "failed-test",
+                Some("speed_test"),
+                8,
+                (20, 0),
+            ),
+            ledger_row(
+                "2026-11-20T09:30:00+08:00",
+                "client_disconnected",
+                "disconnect-model",
+                Some("daily"),
+                9,
+                (10, 0),
+            ),
+            unknown,
+            ledger_row(
+                "2026-11-20T09:40:00+08:00",
+                "cancelled",
+                "cancel-model",
+                Some("daily"),
+                11,
+                (5, 0),
+            ),
+        ];
+        write_rows(&ledger, &rows);
+        let now = sample_time();
+        let login = login_ok();
+        let service = running_service();
+
+        for range in [
+            Range::Today,
+            Range::Yesterday,
+            Range::Day,
+            Range::Week,
+            Range::Month,
+            Range::All,
+        ] {
+            for source in [
+                RequestSource::All,
+                RequestSource::Daily,
+                RequestSource::Test,
+            ] {
+                let (snapshot, issues) =
+                    assert_snapshot_matches_legacy(&ledger, range, now, source, &login, &service);
+                if range == Range::Yesterday && source == RequestSource::Daily {
+                    assert_eq!(snapshot.scope.request_total, "2");
+                    assert_eq!(snapshot.scope.token_total, "130");
+                    assert_eq!(snapshot.scope.request_failed_count, Some(1));
+                    assert_eq!(issues.failure_count, Some(1));
+                    assert_eq!(issues.rows.len(), 3);
+                    assert_eq!(issues.rows[0].title, "请求失败");
+                    assert_eq!(issues.rows[0].count, "1 次");
+                    assert!(
+                        issues.rows[0]
+                            .detail
+                            .contains("另有 1 条结果未确认，未计入失败"),
+                        "{:?}",
+                        issues.rows[0].detail
+                    );
+                    assert_eq!(issues.rows[1].title, "截断");
+                    assert_eq!(issues.rows[2].title, "客户端断开");
+                }
+                if range == Range::Today && source == RequestSource::Test {
+                    assert_eq!(snapshot.scope.request_total, "4");
+                    assert_eq!(snapshot.scope.token_total, "102");
+                    assert_eq!(snapshot.scope.request_failed, "≥ 1");
+                    assert_eq!(issues.failure_count, Some(1));
+                    assert!(issues.rows.iter().any(|row| row.title == "请求失败"));
+                }
+                if range == Range::Today && source == RequestSource::All {
+                    assert_eq!(snapshot.scope.request_total, "9");
+                    assert_eq!(snapshot.scope.request_failed, "≥ 2");
+                    assert_ne!(snapshot.scope.speed, "—");
+                    assert!(snapshot
+                        .scope
+                        .shares
+                        .iter()
+                        .any(|(model, _)| model == "speed-model"));
+                    assert!(snapshot
+                        .scope
+                        .shares
+                        .iter()
+                        .any(|(model, _)| model == "failed-daily"));
+                    assert!(snapshot
+                        .usage
+                        .by_model
+                        .iter()
+                        .flatten()
+                        .any(|model| model.model == "speed-model"));
+                    assert_eq!(issues.failure_count, Some(1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ledger_snapshot_preserves_missing_corrupt_and_unavailable_semantics() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let now = sample_time();
+        let login = login_ok();
+        let service = running_service();
+
+        let missing = temp.path().join("missing.jsonl");
+        let (snapshot, issues) = assert_snapshot_matches_legacy(
+            &missing,
+            Range::Today,
+            now,
+            RequestSource::All,
+            &login,
+            &service,
+        );
+        assert_eq!(snapshot.usage.coverage, Coverage::Empty);
+        assert_eq!(snapshot.usage.token_total, "—");
+        assert!(
+            snapshot.usage.message.contains("尚未生成"),
+            "{}",
+            snapshot.usage.message
+        );
+        assert_eq!(issues.failure_count, Some(0));
+        assert!(issues.rows.is_empty(), "{:?}", issues.rows);
+
+        let corrupt = temp.path().join("corrupt.jsonl");
+        let mut unknown = ledger_row(
+            "2026-11-20T09:30:00+08:00",
+            "ok",
+            "unknown-model",
+            Some("daily"),
+            3,
+            (10, 2),
+        );
+        unknown["status"] = Value::Null;
+        let rows = [
+            ledger_row(
+                "2026-11-20T09:00:00+08:00",
+                "upstream_unavailable",
+                "failed-model",
+                Some("daily"),
+                1,
+                (20, 0),
+            ),
+            ledger_row(
+                "2026-11-20T09:10:00+08:00",
+                "upstream_missing_finish_reason",
+                "truncated-model",
+                Some("daily"),
+                2,
+                (20, 0),
+            ),
+            unknown,
+        ];
+        let mut content = rows
+            .iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>();
+        content.push_str("{bad JSON\n");
+        std::fs::write(&corrupt, content).expect("corrupt ledger");
+        let (snapshot, issues) = assert_snapshot_matches_legacy(
+            &corrupt,
+            Range::Today,
+            now,
+            RequestSource::All,
+            &login,
+            &service,
+        );
+        assert_eq!(snapshot.usage.coverage, Coverage::Partial);
+        assert!(
+            snapshot.usage.token_total.starts_with('≥'),
+            "{}",
+            snapshot.usage.token_total
+        );
+        assert!(
+            snapshot.usage.message.contains("坏行"),
+            "{}",
+            snapshot.usage.message
+        );
+        assert_eq!(issues.failure_count, Some(1));
+        let failed = issues
+            .rows
+            .iter()
+            .find(|row| row.title == "请求失败")
+            .expect("failed request row");
+        assert_eq!(failed.count, "1 次");
+        assert!(
+            failed
+                .detail
+                .contains("账本部分不可读：账本有坏行/坏记录，可解析部分照常保留"),
+            "{:?}",
+            failed.detail
+        );
+        assert!(
+            failed.detail.contains("另有 1 条结果未确认，未计入失败"),
+            "{:?}",
+            failed.detail
+        );
+        let truncated = issues
+            .rows
+            .iter()
+            .find(|row| row.title == "截断")
+            .expect("truncated request row");
+        assert_eq!(truncated.count, "1 次");
+        assert!(
+            truncated.detail.contains("账本部分不可读"),
+            "{:?}",
+            truncated.detail
+        );
+
+        let unavailable = temp.path().join("unavailable.jsonl");
+        std::fs::create_dir(&unavailable).expect("unavailable path");
+        let (snapshot, issues) = assert_snapshot_matches_legacy(
+            &unavailable,
+            Range::Today,
+            now,
+            RequestSource::All,
+            &login,
+            &service,
+        );
+        assert_eq!(snapshot.usage.coverage, Coverage::Unavailable);
+        assert_eq!(snapshot.usage.token_total, "—");
+        assert_eq!(issues.failure_count, None);
+        let failed = issues
+            .rows
+            .iter()
+            .find(|row| row.title == "请求结果读取失败")
+            .expect("request read failure row");
+        assert_eq!(failed.count, "不可用");
+        assert!(
+            failed
+                .detail
+                .contains("账本读取失败或结构损坏：旧缓存不是本次读数"),
+            "{:?}",
+            failed.detail
+        );
+
+        let snapshot = ledger_snapshot_from_overview(
+            Err(um_console::local_um::UmQueryError(
+                "synthetic overview failure".to_string(),
+            )),
+            &login,
+            Some(&service),
+        );
+        assert_eq!(snapshot.usage, usage_failure("synthetic overview failure"));
+        assert_eq!(snapshot.scope, RequestSummary::default());
+        assert_eq!(snapshot.scope.request_total, "—");
+        assert_eq!(snapshot.scope.request_failed_count, None);
+        let issues = snapshot.issues.summarize(&ModelIssues::new(
+            Some(&clean_catalog()),
+            Some(&clean_probe()),
+        ));
+        assert_eq!(issues.failure_count, None);
+        let failed = issues
+            .rows
+            .iter()
+            .find(|row| row.title == "请求结果读取失败")
+            .expect("overview error row");
+        assert!(
+            failed
+                .detail
+                .contains("读取失败：synthetic overview failure"),
+            "{:?}",
+            failed.detail
+        );
     }
 
     #[test]
