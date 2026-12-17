@@ -58,3 +58,13 @@ cargo test --locked --offline -j 2 --manifest-path rust/Cargo.toml -p um-gateway
 ```
 
 在集成工作树根目录运行 `python -B -X utf8 <证据目录>/dynamic_proof58.py belong43 proofGate58`。证据目录为主工作树 `tmp/um2api-phase3/silent3/`。旧版 5 次同实例检查均未取得有效应答。候选进程（SHA-256 前缀 `6bd940e85ad6`）的 5 次同实例和 5 次不应答检查都通过，进程正常退出，随即独占重绑动态回环端口成功。详见 `proofRed58belong43.log` 和 `proofGreen58belong43.log`。本轮未验证桌面正式版重新连接或两次连接之间的监听者替换。
+
+## 本机请求遇到 HTTP 跳转
+
+2026-12-17，桌面提交 `ef267ec` 合入本地集成分支 `dba5cda`。本机网关返回 3xx 时，客户端保留状态码并拒绝跳转。即使没有 Location 且响应正文恰好是有效 JSON，也不能把它当成读取成功。错误信息不展示原请求地址、跳转地址或正文。
+
+- 从 `s3-redirect` 工作树根运行 `python scripts/check_desktop_clipboard.py` 和 `cargo test --locked --offline -j 2 --manifest-path desktop/Cargo.toml --lib --tests -- --test-threads=1`，43 组通过 697 项，忽略 4 项。
+- 在隔离合并副本及集成工作树根分别运行剪贴板、桌面 UI 检查和同一 Cargo 命令，把 `--tests` 换成 `--test gateway --test log_history --test access_info --test capture_api --test overview --test recent_issues --test access_modal`。两次各 8 组通过 219 项，忽略 4 项。
+- 额外在合并副本中用 `--test history_redirect_probe` 复测历史日志读取。8 个状态码分别带和不带 Location，总计 16 种情况通过。这里仅验证本机请求拒绝跳转。网关归属另测。
+
+日志位于主工作树 `tmp/um2api-phase3/resume1214/` 下的 `rdHint60All.log`、`rdJoin60check.log`、`rdExtra61check.log`。合并材料按任务名和提交号单独保存。

@@ -141,6 +141,8 @@ Python 的既有 `HTTPError 404` 资源清理警告仍在。最终两轮日志�
 | 网关归属应答 | `5c55897` | `a657b5d` | 本机桌面模式只对合法挑战返回可验证的应答，普通健康检查保持兼容。桌面端的正式核验仍待接入。 |
 | 日志来源 | `93c32fa` | `4fcf2e1` | 菜单、已选标签和提示隐藏敏感内容，查询使用原始来源键。读取错误保留故障类型并隐藏查询地址。 |
 | 设置与外观 | `694150b` | `3e4f6b2` | 统一设置行布局。支持主题、强调色预设和自定义颜色、背景材质、色调、图片与重置。 |
+| 本机 HTTP 跳转 | `ef267ec` | `dba5cda` | [桌面请求检查](stage3-desktop.md)通过。拒绝跳转，错误提示仅保留对应状态码。 |
+| 总览账本计算 | `a5ad7a6` | `86ae32c` | [一次读取对照](stage4-ledger.md)的 5,184 项结果一致。此提交提供计算接口，桌面接入单独验收。 |
 
 - 在 `s3-fin` 票枝根目录运行 `cargo test --locked --offline -j 2 --manifest-path rust/Cargo.toml -p um-gateway --lib` 并在同一命令中逐项附加 `--test <目标>`，末尾加 `-- --test-threads=1`。目标为 `chat_aliases`、`chat_budgets`、`chat_commit_gate`、`chat_completion`、`chat_disconnect`、`chat_forwarding`、`chat_ledger`、`chat_reasoning_commit`、`chat_retry`、`chat_stream_errors`、`client_errors`、`retry_cancel_matrix`、`stream_silent_disconnect`、`upstream_recovery_wait`、`messages_stream`、`responses_stream`。17 组通过 223 项，忽略 1 项。原有 `readonly.rs` 未使用导入警告仍在。命令和输出保留在 `tmp/um2api-phase3/resume1214/finReg56.log`。未用真实 UM，未重跑原生停机全过程。
 - 图标票在该票枝根目录按上面的桌面全套命令通过 653 项，忽略 4 项，记录为 `icon55bAll.log`。本次仅记录票枝结果，尚未在最终集成程序上验收。

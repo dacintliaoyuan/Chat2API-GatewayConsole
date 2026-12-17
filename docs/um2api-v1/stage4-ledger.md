@@ -75,3 +75,25 @@
 `2269753`、`9e83820` 和 `e77ea2a` 均与 `2f40ac0` 一致。每版取得 5,058 份响应，含 4,434 份成功和 624 份预期错误，合计 13,818 行。结果清单的 SHA-256 为 `a0f2120d6cfee308b1288e2356ec7c35fd0afd4b88dc0d7bddf79dc4b25e8459`。
 
 一致只表示这些输入没有看到差异。真实日志形态、页面刷新过程和长期负载还需分别检查。
+
+## 总览共用账本快照
+
+2026-12-17，`a5ad7a6` 新增的总览接口已合入 `86ae32c`。一次读取生成趋势、请求汇总、模型速度和今日故障计数。趋势和请求汇总使用选择的日期与来源，今日故障按实际的北京时间和全部来源计算。其他页面和导出仍可独立调用原接口。
+
+在 `s4-overview` 工作树根目录运行以下命令。8 组通过 88 项，未忽略测试。记录见主工作树 `tmp/um2api-phase3/resume1214/ovtest61.log`。
+
+```sh
+cargo test --locked --offline -j 2 --manifest-path rust/Cargo.toml -p um-console --lib --test desktop_overview --test ledger_pagination --test ledger_row_identity --test ledger_tail --test ledger_time_query --test local_um --test request_boundary -- --test-threads=1
+```
+
+从 `b58f4a7` 和 `a5ad7a6` 导出独立源码，在主工作树 `tmp/um2api-phase3/ledger35/` 下各自的副本根目录运行 `cargo build --offline --locked --release -j 2 --manifest-path rust/Cargo.toml -p um-console --example overview_check`。临时样例逐项调用旧接口或一次调用新接口。在集成工作树根用 `python -B -X utf8 <实验目录>/ov_compare61.py compare ovref61 ovcalc61` 对照。864 组输入共比较 5,184 项结果，差异为零。两份输出摘要前缀均为 `f0514e29299d`。
+
+每档数据使用当天、全部来源的条件，交错改变两版的运行顺序，每版 4 个进程各执行 3 次。下表为 12 次用时的中位数与 4 个进程中的最高内存峰值。
+
+| 合成账本 | 原接口合计 | 单次快照 | 原峰值 | 新峰值 |
+|---|---:|---:|---:|---:|
+| 600 行 | 10.33 ms | 2.98 ms | 7.46 MiB | 5.91 MiB |
+| 1 万行 | 125.32 ms | 36.28 ms | 15.76 MiB | 14.65 MiB |
+| 10 万行 | 1,235.76 ms | 384.26 ms | 80.07 MiB | 77.71 MiB |
+
+详细记录为实验目录下的 `ovref61-build.log`、`ovcalc61-build.log` 和 `ovcalc61run.log`。结果仅涵盖本机合成数据与控制台库的计算，未计入桌面绘制、网关探测和登录状态请求。
