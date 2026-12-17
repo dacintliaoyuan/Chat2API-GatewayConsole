@@ -8,6 +8,7 @@ publish = false
 # Standalone crate: deliberately outside the rust/ workspace so the GPUI Kit
 # toolchain does not raise the main workspace's rust-version (issue #123).
 [workspace]
+members = ["compat/mac"]
 
 [[bin]]
 name = "um-desktop"
@@ -52,6 +53,10 @@ windows = { version = "0.62", features = [
 
 [dev-dependencies]
 gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support"] }
+mac = "0.1"
 
 [build-dependencies]
 embed-resource = "3"
+
+[patch.crates-io]
+mac = { path = "compat/mac" }

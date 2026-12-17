@@ -4281,8 +4281,6 @@ dependencies = [
 [[package]]
 name = "mac"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4"
 
 [[package]]
 name = "mac-notification-sys"
@@ -7541,6 +7539,7 @@ dependencies = [
  "embed-resource",
  "getrandom 0.2.17",
  "gpui-kit",
+ "mac",
  "raw-window-handle",
  "serde",
  "serde_json",
