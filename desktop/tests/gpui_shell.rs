@@ -1297,6 +1297,184 @@ fn explicit_sidebar_mode_change_cancels_the_transition(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn appearance_layout_survives_both_rail_widths_at_the_breakpoints(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("appearance-breakpoints");
+    let svc = services_with_sidebar(&dir, um_desktop::config::SidebarMode::IconsOnly);
+    let (mut window, _, handle) = open_window(cx, svc, size(px(1060.), px(880.)));
+    window.update(|view, cx| {
+        view.render_frame(cx);
+        view.click("nav-settings", cx);
+        view.click("settings-nav-appearance", cx);
+    });
+    for width in [
+        800., 810., 850., 900., 960., 1024., 1079., 1080., 1120., 1280.,
+    ] {
+        window
+            .cx
+            .simulate_window_resize(handle, size(px(width), px(880.)));
+        window.update(|view, cx| {
+            view.render_frame(cx);
+            let button = "settings-sidebar-icons-button";
+            let before = view.find(button).bounds();
+            let theme = view.find("settings-theme").bounds();
+            let accent = view.find("settings-accent").bounds();
+            view.click("sidebar-toggle", cx);
+            view.render_frame(cx);
+            let after = view.find(button).bounds();
+            let end_theme = view.find("settings-theme").bounds();
+            let end_accent = view.find("settings-accent").bounds();
+            assert!(end_theme.size.width < theme.size.width, "{width} {theme:?} {end_theme:?}");
+            assert!(after.contains(&before.center()), "{width}: {before:?} -> {after:?}, {theme:?} -> {end_theme:?}, {accent:?} -> {end_accent:?}");
+            view.click("sidebar-toggle", cx);
+            view.render_frame(cx);
+            assert_eq!(view.find(button).bounds().center(), before.center(), "{width}");
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn small_zoom_keeps_fixed_theme_previews_stable_on_a_wide_rail(cx: &mut TestAppContext) {
+    use gpui_kit::{point, MouseButton};
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("small-zoom-rail");
+    let svc = services_with_settings(
+        &dir,
+        Settings {
+            sidebar: um_desktop::config::SidebarMode::Expanded,
+            zoom: um_desktop::config::Zoom::new(90).unwrap(),
+            ..Default::default()
+        },
+    );
+    let (mut window, _, handle) = open_window(cx, svc, size(px(1120.), px(880.)));
+    let grip = window.update(|view, cx| {
+        view.render_frame(cx);
+        view.click("nav-settings", cx);
+        view.click("settings-nav-appearance", cx);
+        view.render_frame(cx);
+        view.find("sidebar-resize").bounds().center()
+    });
+    let end = point(grip.x + px(76.), grip.y);
+    window.simulate_mouse_move(grip, None, Default::default());
+    window.simulate_mouse_down(grip, MouseButton::Left, Default::default());
+    window.simulate_mouse_move(end, Some(MouseButton::Left), Default::default());
+    window.simulate_mouse_up(end, MouseButton::Left, Default::default());
+    for width in [972., 980., 1024., 1079., 1080., 1120.] {
+        window
+            .cx
+            .simulate_window_resize(handle, size(px(width), px(880.)));
+        window.update(|view, cx| {
+            view.render_frame(cx);
+            assert!(view.find("console-sidebar").bounds().size.width > px(220.));
+            let button = "settings-sidebar-icons-button";
+            let expanded = view.find(button).bounds();
+            let theme = view.find("settings-theme").bounds();
+            view.click("sidebar-toggle", cx);
+            view.render_frame(cx);
+            let collapsed = view.find(button).bounds();
+            assert_eq!(
+                view.find("settings-theme").bounds().size.height,
+                theme.size.height,
+                "width={width}"
+            );
+            assert!(
+                collapsed.contains(&expanded.center()),
+                "{width}: {expanded:?} -> {collapsed:?}"
+            );
+            view.click("sidebar-toggle", cx);
+            view.render_frame(cx);
+            assert_eq!(view.find(button).bounds().center(), expanded.center());
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn appearance_buttons_keep_their_hit_area_during_narrow_rail_motion(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let dir = TempDir::new("appearance-motion");
+    let svc = services_with_sidebar(&dir, um_desktop::config::SidebarMode::IconsOnly);
+    let (mut window, app, _) = open_window(cx, svc, size(px(900.), px(850.)));
+    let (point, toggle) = window.update(|view, cx| {
+        view.render_frame(cx);
+        view.click("nav-settings", cx);
+        view.click("settings-nav-appearance", cx);
+        view.render_frame(cx);
+        let button = view.find("settings-sidebar-icons-button");
+        assert!(button.visible());
+        (
+            button.bounds().center(),
+            view.find("sidebar-toggle").bounds().center(),
+        )
+    });
+    window.simulate_click(toggle, gpui_kit::Modifiers::default());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let width = window.update(|view, cx| {
+            view.render_frame(cx);
+            let width = view.find("console-sidebar").bounds().size.width;
+            let button = view.find("settings-sidebar-icons-button").bounds();
+            assert!(
+                button.contains(&point),
+                "原点击位置 {point:?} 在侧栏宽度 {width:?} 时脱离按钮 {button:?}"
+            );
+            width
+        });
+        if width >= px(180.) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "侧栏未展开 {width:?}");
+    }
+    window.update(|_, cx| assert!(!app.read(cx).sidebar_collapsed()));
+    window.simulate_click(point, gpui_kit::Modifiers::default());
+    window.update(|view, cx| {
+        view.render_frame(cx);
+        assert!(app.read(cx).sidebar_collapsed());
+        assert_eq!(view.find("console-sidebar").bounds().size.width, px(56.));
+    });
+}
+
+#[gpui_kit::test]
+fn changing_rail_width_keeps_appearance_actions_under_the_pointer(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("appearance-stable");
+    let svc = services_with_sidebar(&dir, um_desktop::config::SidebarMode::IconsOnly);
+    let (mut window, _, _) = open_window(cx, svc, size(px(1060.), px(720.)));
+    window.update(|view, cx| {
+        view.render_frame(cx);
+        view.click("nav-settings", cx);
+        view.click("settings-nav-appearance", cx);
+        view.render_frame(cx);
+        let before = view.find("settings-sidebar-icons-button").bounds();
+        let color = view.find("settings-accent").bounds();
+        assert!(view.find("settings-sidebar-icons-button").visible());
+        view.click("sidebar-toggle", cx);
+        view.render_frame(cx);
+        let after = view.find("settings-sidebar-icons-button").bounds();
+        let narrower = view.find("settings-accent").bounds();
+        assert!(narrower.size.width < color.size.width);
+        assert_eq!(
+            after.center(),
+            before.center(),
+            "侧栏切换不应移开当前的设置选项"
+        );
+        assert_eq!(color.size.height, narrower.size.height);
+        for id in [
+            "look-swatch-rose",
+            "settings-accent-system-button",
+            "look-custom",
+        ] {
+            let item = view.find(id).bounds();
+            assert!(item.left() >= narrower.left() && item.right() <= narrower.right());
+            assert!(item.top() >= narrower.top() && item.bottom() <= narrower.bottom());
+        }
+    });
+}
+
+#[gpui_kit::test]
 fn sidebar_controls_share_the_rail_and_leave_the_caption_free(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("gpui-rail-top");
