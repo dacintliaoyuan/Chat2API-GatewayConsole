@@ -59,6 +59,7 @@ struct FakePage {
     password_prefilled: AtomicBool,
     empty_fields: AtomicBool,
     autofill_protected: AtomicBool,
+    protected_reads: AtomicUsize,
     password_cleared: AtomicBool,
     reject_submit: AtomicBool,
     credential_error: AtomicBool,
@@ -103,6 +104,7 @@ impl FakePage {
             password_prefilled: AtomicBool::new(false),
             empty_fields: AtomicBool::new(false),
             autofill_protected: AtomicBool::new(false),
+            protected_reads: AtomicUsize::new(0),
             password_cleared: AtomicBool::new(false),
             reject_submit: AtomicBool::new(false),
             credential_error: AtomicBool::new(false),
@@ -307,6 +309,7 @@ impl LoginPage for FakePage {
         } else if self.empty_fields.load(Ordering::SeqCst) {
             CredentialField::Empty
         } else if self.autofill_protected.load(Ordering::SeqCst) {
+            self.protected_reads.fetch_add(1, Ordering::SeqCst);
             CredentialField::ProtectedAutofill
         } else {
             CredentialField::Missing
@@ -1819,10 +1822,20 @@ fn a_desktop_visible_browser_login_keeps_manual_umpass_input_and_correction_open
 
 #[test]
 fn desktop_credentials_fill_ready_fields_before_the_browser_autofill_deadline() {
+    check_desktop_ready_fields(false);
+}
+
+#[test]
+fn desktop_credentials_wait_for_protected_autofill_before_writing() {
+    check_desktop_ready_fields(true);
+}
+
+fn check_desktop_ready_fields(protected: bool) {
     let temp = TempDir::new("um-ready-credentials-");
     let stub = StubUpstream::start();
     let page = FakePage::new("http://127.0.0.1:9", None);
-    page.empty_fields.store(true, Ordering::SeqCst);
+    page.empty_fields.store(!protected, Ordering::SeqCst);
+    page.autofill_protected.store(protected, Ordering::SeqCst);
     page.submit_visible.store(true, Ordering::SeqCst);
     *page.click_steps.lock().unwrap() = vec![
         (trusted_umpass_url().to_string(), None),
@@ -1846,6 +1859,11 @@ fn desktop_credentials_fill_ready_fields_before_the_browser_autofill_deadline() 
             .json_body(&body),
     ).unwrap();
     assert_eq!(started.status, 202);
+    if protected {
+        wait_until(|| page.protected_reads.load(Ordering::SeqCst) >= 4 || page.fill_calls() != 0);
+        assert_eq!(page.fill_calls(), 0, "浏览器仍在预填，不得覆盖");
+        page.empty_fields.store(true, Ordering::SeqCst);
+    }
     let result = wait_for_status(&server, |s| s["state"] != "logging_in");
     assert_eq!(result["state"], "valid", "{}", result["error"]);
     assert_eq!(page.fill_calls(), 2);

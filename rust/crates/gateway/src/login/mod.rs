@@ -45,15 +45,25 @@ pub use self::token::{TokenDocument, TokenStore as TokenStoreSeam};
 
 pub(crate) fn production_browser_factory(config: &GatewayConfig) -> Arc<dyn LoginBrowserFactory> {
     #[cfg(windows)]
-    if !config.candidate && config.role == crate::config::Role::Local {
-        if let Some(python) =
-            std::env::var_os("CHAT2API_LOGIN_PLAYWRIGHT_PYTHON").filter(|python| !python.is_empty())
-        {
-            return Arc::new(playwright::PlaywrightFactory(python.into()));
-        }
+    if let Some(factory) = local_playwright(config, std::env::var_os("CHAT2API_LOGIN_PLAYWRIGHT_PYTHON")) {
+        return factory;
     }
     let _ = config;
     Arc::new(SystemBrowserFactory)
+}
+
+#[cfg(windows)]
+fn local_playwright(
+    config: &GatewayConfig,
+    python: Option<std::ffi::OsString>,
+) -> Option<Arc<dyn LoginBrowserFactory>> {
+    // 只有原生驱动支持在同一最小化窗口完成提交并按需展示 Duo。
+    if !config.desktop_instance && !config.candidate && config.role == crate::config::Role::Local {
+        if let Some(python) = python.filter(|python| !python.is_empty()) {
+            return Some(Arc::new(playwright::PlaywrightFactory(python.into())));
+        }
+    }
+    None
 }
 
 pub const MANUAL_TAKEOVER_REQUIRED_PREFIX: &str = "manual_takeover_required:";
@@ -2974,16 +2984,13 @@ fn drive_login(
                     );
                 }
             } else if fields != [CredentialField::Filled; 2] {
-                // 桌面已有整对凭据、且两个字段都已识别时，不需要等浏览器自动填充。
-                // 页面仍在渲染、识别不唯一或需要浏览器补齐凭据时沿用原等待预算。
+                // 只有一对可编辑的空字段才能立即填入。若 Edge 正在预填，
+                // 继续观察，避免在它写入账号和密码之间覆盖字段。
                 let ready_to_fill = desktop
                     && trusted_umpass_credential_origin(&url)
                     && !um_account.is_empty()
                     && !um_password.is_empty()
-                    && fields.iter().all(|field| matches!(
-                        field,
-                        CredentialField::Empty | CredentialField::Filled | CredentialField::ProtectedAutofill
-                    ));
+                    && fields == [CredentialField::Empty; 2];
                 if !ready_to_fill && seen.elapsed() < inner.config.stage_settle_timeout {
                     // 下一轮重新读取字段，避免在表单就绪前写入或误报缺少凭据。
                 } else {
@@ -3654,6 +3661,23 @@ fn origin_without_query(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_credentials_do_not_inherit_the_visible_playwright_driver() {
+        let mut config = GatewayConfig {
+            role: crate::config::Role::Local,
+            candidate: false,
+            desktop_instance: true,
+            ..GatewayConfig::default()
+        };
+        let choose = |config: &GatewayConfig| local_playwright(config, Some("fixture".into()));
+        assert!(choose(&config).is_none());
+        config.desktop_instance = false;
+        assert_eq!(choose(&config).unwrap().driver_name(), "playwright");
+        config.candidate = true;
+        assert!(choose(&config).is_none());
+    }
 
     #[test]
     fn hosts_match_only_the_exact_host_or_a_subdomain() {
