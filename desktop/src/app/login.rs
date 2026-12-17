@@ -7,7 +7,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     tooltip::Tooltip,
-    v_flex, ActiveTheme as _, IconName,
+    v_flex, ActiveTheme as _, Disableable as _, IconName,
 };
 use gpui_kit::component::{
     checkbox::Checkbox,
@@ -33,6 +33,9 @@ fn login_failure_text(status: &account::AuthStatus) -> String {
             return format!("{short}，请查看登录记录");
         }
     }
+    if status.error.as_deref() == Some("umpass_form_notice") {
+        return "UMPASS 页面有提示，请使用浏览器登录查看并处理".into();
+    }
     status.label.clone()
 }
 
@@ -42,6 +45,8 @@ pub(super) struct Dialog {
     recovering: bool,
     changing: bool,
     progress: Option<String>,
+    step_hint: Option<&'static str>,
+    limit: Option<account::AuthStatus>,
     saving: bool,
     cancel: Arc<AtomicBool>,
     account: Entity<InputState>,
@@ -123,6 +128,8 @@ impl ConsoleApp {
             recovering: false,
             changing: false,
             progress: None,
+            step_hint: None,
+            limit: None,
             saving: false,
             cancel: Arc::new(AtomicBool::new(false)),
             account,
@@ -134,6 +141,11 @@ impl ConsoleApp {
             error: saved_unusable.then(|| "保存的登录信息不可用，请重新输入账号和密码".into()),
             _subscriptions: subscriptions,
         });
+        if let (Some(dialog), Some(auth)) = (&mut self.login, &self.auth_status) {
+            if auth.limit_message().is_some() {
+                dialog.set_limit(auth.clone(), cx);
+            }
+        }
         cx.notify();
     }
 
@@ -180,6 +192,9 @@ impl ConsoleApp {
         let Some(dialog) = self.login.as_mut() else {
             return;
         };
+        if !dialog.changing && dialog.blocked() {
+            return;
+        }
         let mut form = AccountForm::new(None);
         form.set_account(&dialog.account.read(cx).value());
         form.set_password(&dialog.password.read(cx).value());
@@ -297,9 +312,10 @@ impl ConsoleApp {
         let Some(dialog) = self.login.as_mut() else {
             return;
         };
-        if dialog.progress.is_some() {
+        if dialog.progress.is_some() || dialog.blocked() {
             return;
         }
+        dialog.limit = None;
         let Ok(token) = self.services.control_token() else {
             dialog.error = Some("本机网关尚未就绪，请启动网关后重试".into());
             cx.notify();
@@ -309,7 +325,12 @@ impl ConsoleApp {
         let remember = dialog.remember;
         dialog.cancel = Arc::new(AtomicBool::new(false));
         let cancel = dialog.cancel.clone();
-        dialog.progress = Some("正在登录…".into());
+        dialog.progress = Some("正在联系本机网关".into());
+        dialog.step_hint = Some(if pair.is_some() {
+            "正在申请账号登录。"
+        } else {
+            "正在申请打开 Edge 登录窗口。"
+        });
         dialog.error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -370,16 +391,12 @@ impl ConsoleApp {
                             Ok(_) if cancel.load(Ordering::Acquire) => return true,
                             Ok(status) => status,
                         };
+                        d.step_hint = None;
                         match status.state {
                             AuthState::LoggingIn => {
-                                d.progress = Some(
-                                    if status.manual_reason.as_deref() == Some("duo_prompt_waiting")
-                                    {
-                                        "正在完成 Duo 验证，请在手机上确认".into()
-                                    } else {
-                                        status.label
-                                    },
-                                );
+                                let (title, help) = status.login_step(pair.is_none());
+                                d.progress = Some(title.into());
+                                d.step_hint = Some(help);
                                 true
                             }
                             AuthState::Valid => {
@@ -407,11 +424,15 @@ impl ConsoleApp {
                             }
                             _ => {
                                 d.progress = None;
-                                d.error = Some(
-                                    status
-                                        .manual_reason_label()
-                                        .unwrap_or_else(|| login_failure_text(&status)),
-                                );
+                                if status.limit_message().is_some() {
+                                    d.set_limit(status, cx);
+                                } else {
+                                    d.error = Some(
+                                        status
+                                            .manual_reason_label()
+                                            .unwrap_or_else(|| login_failure_text(&status)),
+                                    );
+                                }
                                 false
                             }
                         }
@@ -547,10 +568,12 @@ impl ConsoleApp {
         if self.login.is_some() {
             return None;
         }
+        let limited = auth.limit_message();
         let manual = account::manual_takeover_status(auth);
         let update = auth.needs_credential_update();
         let (message, action) = match auth.state {
             AuthState::Valid => return None,
+            AuthState::NeedsLogin if limited.is_some() => (limited.unwrap_or_default(), None),
             _ if auth.manual_reason.as_deref() == Some("duo_prompt_waiting") => (
                 "请在手机上确认 Duo 推送，确认后将自动继续".to_string(),
                 None,
@@ -567,6 +590,7 @@ impl ConsoleApp {
             AuthState::LoggingIn if super::notify::duo_waiting(auth) => {
                 ("正在完成 Duo 验证".into(), None)
             }
+            AuthState::LoggingIn if auth.phase.is_some() => (auth.login_step(false).0.into(), None),
             AuthState::LoggingIn => ("正在自动恢复 UM 登录…".into(), None),
             AuthState::Unknown => ("暂时无法核验 UM 登录状态".into(), None),
             AuthState::Cancelled => ("已取消登录".into(), Some("重新登录")),
@@ -835,6 +859,30 @@ impl ConsoleApp {
 }
 
 impl Dialog {
+    fn blocked(&self) -> bool {
+        self.limit
+            .as_ref()
+            .and_then(|limit| limit.retry_at)
+            .is_some_and(|at| at > chrono::Local::now())
+    }
+
+    fn set_limit(&mut self, status: account::AuthStatus, cx: &mut Context<ConsoleApp>) {
+        self.error = None;
+        self.limit = Some(status);
+        let Some(deadline) = self.limit.as_ref().and_then(|s| s.retry_at) else {
+            return;
+        };
+        let Ok(wait) = (deadline - chrono::Local::now()).to_std() else {
+            return;
+        };
+        // 后台不会在额度释放的瞬间通知对话框。到时只重绘，不主动提交账号。
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
     pub(super) fn is_idle_intro(&self) -> bool {
         self.first && self.progress.is_none() && !self.saving && !self.changing && !self.recovering
     }
@@ -845,6 +893,11 @@ impl Dialog {
         cx: &mut Context<ConsoleApp>,
     ) -> impl IntoElement {
         let t = super::theme::progress(Some(self.opened), 160, window, cx);
+        let limit = self
+            .limit
+            .as_ref()
+            .and_then(account::AuthStatus::limit_message);
+        let blocked = !self.changing && self.blocked();
         let masked = self.masked;
         let storage = if self.remember {
             "账号和密码将在本机明文保存"
@@ -906,8 +959,19 @@ impl Dialog {
                                 .id("login-progress")
                                 .test_support()
                                 .aria_label(msg.clone())
+                                .font_semibold()
                                 .child(msg),
                         )
+                        .when_some(self.step_hint, |s, hint| {
+                            s.child(
+                                div()
+                                    .id("login-step-hint")
+                                    .test_support()
+                                    .aria_label(hint)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(hint),
+                            )
+                        })
                         .when(!self.saving, |bar| {
                             bar.child(Button::new("login-cancel").label("取消").on_click(
                                 cx.listener(|app, _, window, cx| {
@@ -919,6 +983,7 @@ impl Dialog {
                                         d.password.update(cx, |field, cx| {
                                             field.set_value("", window, cx)
                                         });
+                                        d.step_hint = None;
                                         d.progress = Some("正在取消…".into());
                                         cx.notify();
                                     }
@@ -1033,9 +1098,17 @@ impl Dialog {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(storage),
                         )
-                        .when_some(self.error.clone(), |s, e| s.child(hint("login-error", e)))
+                        .when_some(
+                            if self.changing {
+                                self.error.clone()
+                            } else {
+                                limit.or_else(|| self.error.clone())
+                            },
+                            |s, e| s.child(hint("login-error", e)),
+                        )
                         .child(
                             Button::new("login-submit")
+                                .disabled(blocked)
                                 .primary()
                                 .label(if self.changing {
                                     "验证并更换"
@@ -1052,6 +1125,7 @@ impl Dialog {
                             form.child(div().w_full().h(px(1.)).bg(cx.theme().border))
                                 .child(
                                     Button::new("login-browser")
+                                        .disabled(blocked)
                                         .ghost()
                                         .label("使用浏览器登录")
                                         .on_click(cx.listener(|this, _, window, cx| {

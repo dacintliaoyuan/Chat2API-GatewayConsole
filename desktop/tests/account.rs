@@ -524,6 +524,7 @@ fn first_login_is_requested_only_when_the_gateway_is_not_valid_or_already_loggin
     ] {
         let status = AuthStatus {
             round: None,
+            retry_at: None,
             state,
             label: String::new(),
             error: None,
@@ -665,6 +666,7 @@ fn http_auth_admin_rejects_a_status_without_a_state() {
 fn status(state: AuthState) -> AuthStatus {
     AuthStatus {
         round: None,
+        retry_at: None,
         state,
         label: state.label().to_string(),
         error: None,
@@ -1043,6 +1045,7 @@ impl AuthAdmin for RecordingAuthAdmin {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(AuthStatus {
             round: None,
+            retry_at: None,
             state: AuthState::LoggingIn,
             label: "登录中".to_string(),
             error: None,
@@ -1065,6 +1068,7 @@ fn a_first_login_posts_exactly_one_visible_login() {
         auth,
         AuthRead::Status(AuthStatus {
             round: None,
+            retry_at: None,
             state: AuthState::LoggingIn,
             ..
         })
@@ -1084,6 +1088,7 @@ fn a_running_auto_relogin_is_not_triggered_again() {
         auth,
         AuthRead::Status(AuthStatus {
             round: None,
+            retry_at: None,
             state: AuthState::LoggingIn,
             ..
         })
@@ -1103,6 +1108,7 @@ fn a_valid_login_does_not_open_the_visible_edge() {
         auth,
         AuthRead::Status(AuthStatus {
             round: None,
+            retry_at: None,
             state: AuthState::Valid,
             ..
         })
