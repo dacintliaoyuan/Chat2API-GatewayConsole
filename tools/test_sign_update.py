@@ -182,6 +182,33 @@ class SignUpdateTest(unittest.TestCase):
                 code = self.module.main(argv)
         return code, stdout.getvalue(), stderr.getvalue()
 
+    @unittest.skipUnless(os.name == "nt", "Windows DPAPI")
+    def test_dpapi_signs_for_current_user_without_plaintext_or_overwrite(self) -> None:
+        keys = self.outside / "signer"
+        create = ["init-windows-key", "--key-dir", str(keys)]
+        self.assertEqual(self.run_cli(create)[0], 0)
+        private = keys / "update.dpapi"
+        public = keys / "update.pub"
+        encrypted = private.read_bytes()
+        self.assertGreater(len(encrypted), 32)
+        self.assertEqual(len(public.read_bytes()), 32)
+        self.assertNotEqual(self.run_cli(create)[0], 0)
+        self.assertEqual(private.read_bytes(), encrypted)
+        sign = self.sign_argv(private_key=private, public_key=public) + ["--windows-dpapi"]
+        code, _, error = self.run_cli(sign)
+        self.assertEqual(code, 0, error)
+        self.assertEqual(self.run_cli(self.verify_argv(public_key=public))[0], 0)
+        self.manifest_path.unlink()
+        self.signature_path.unlink()
+        private.write_bytes(encrypted[:-1] + bytes([encrypted[-1] ^ 1]))
+        code, _, error = self.run_cli(sign)
+        self.assertNotEqual(code, 0)
+        self.assertIn("DPAPI", error)
+        self.assertFalse(self.signature_path.exists())
+        self.assertFalse(self.manifest_path.exists())
+        self.assertNotEqual(self.run_cli(["init-windows-key", "--key-dir", str(self.repo / "keys")])[0], 0)
+        self.assertFalse((self.repo / "keys").exists())
+
     def test_sign_stops_before_the_password_can_be_echoed(self) -> None:
         import getpass
         import warnings

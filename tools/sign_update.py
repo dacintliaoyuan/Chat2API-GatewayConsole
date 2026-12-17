@@ -831,6 +831,71 @@ def _format_summary(
     )
 
 
+def _windows_key_blob(data: bytes, *, protect: bool) -> bytes:
+    """Wrap an Ed25519 seed for the current Windows user. Never fall back to plaintext."""
+    if os.name != "nt":
+        raise UpdateToolError("当前平台不支持 Windows DPAPI。")
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("pointer", ctypes.c_void_p)]
+
+    crypt = ctypes.WinDLL("crypt32", use_last_error=True)
+    free = ctypes.WinDLL("kernel32", use_last_error=True).LocalFree
+    free.argtypes = [ctypes.c_void_p]
+    free.restype = ctypes.c_void_p
+    transform = crypt.CryptProtectData if protect else crypt.CryptUnprotectData
+    transform.argtypes = [
+        ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.POINTER(Blob), ctypes.c_void_p,
+        ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(Blob),
+    ]
+    transform.restype = wintypes.BOOL
+    storage = ctypes.create_string_buffer(data)
+    context = ctypes.create_string_buffer(b"UM2API-update-signing-v1")
+    source = Blob(len(data), ctypes.addressof(storage))
+    entropy = Blob(len(context) - 1, ctypes.addressof(context))
+    result = Blob()
+    try:
+        # CRYPTPROTECT_UI_FORBIDDEN. Do not use CRYPTPROTECT_LOCAL_MACHINE.
+        if not transform(source, None, entropy, None, None, 1, result):
+            raise UpdateToolError("Windows DPAPI 操作失败，请检查密钥是否完整且属于当前用户。")
+        return ctypes.string_at(result.pointer, result.size)
+    finally:
+        ctypes.memset(source.pointer, 0, source.size)
+        if result.pointer:
+            ctypes.memset(result.pointer, 0, result.size)
+            free(result.pointer)
+
+
+def _windows_signing_key(blob: bytes) -> Ed25519PrivateKey:
+    seed = _windows_key_blob(blob, protect=False)
+    if len(seed) != 32:
+        raise UpdateToolError("DPAPI 私钥内容无效。")
+    return Ed25519PrivateKey.from_private_bytes(seed)
+
+
+def _init_windows_key(args: argparse.Namespace) -> int:
+    directory = _require_real_directory(
+        _path_from_arg(args.key_dir, "密钥目录"), "密钥目录", must_exist=False,
+    )
+    if _is_within(directory.resolve(strict=False), REPO_ROOT.resolve(strict=False)):
+        raise UpdateToolError("密钥目录必须位于仓库之外。")
+    if directory.exists():
+        raise UpdateToolError("请选择不存在的密钥目录，已有目录不会被替换。")
+    key = Ed25519PrivateKey.generate()
+    seed = key.private_bytes(
+        serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+    )
+    protected = _windows_key_blob(seed, protect=True)
+    public = _public_key_bytes_from_private(key)
+    if not hmac.compare_digest(_public_key_bytes_from_private(_windows_signing_key(protected)), public):
+        raise UpdateToolError("DPAPI 密钥回读校验失败。")
+    _write_new_files(directory, (("update.dpapi", protected), ("update.pub", public)))
+    print("已生成当前 Windows 用户的更新签名密钥。公钥 SHA-256", hashlib.sha256(public).hexdigest())
+    return EXIT_OK
+
+
 def _run_sign(args: argparse.Namespace) -> int:
     version = _validate_version(args.version)
     notes = _read_notes_file(_path_from_arg(args.notes_file, "说明文件"))
@@ -858,9 +923,13 @@ def _run_sign(args: argparse.Namespace) -> int:
         artifacts_dir,
         output_dir,
     )
-    pem_bytes = _read_private_key_pem(private_key_path)
-    password = _prompt_password()
-    private_key = _load_encrypted_ed25519_key(pem_bytes, password)
+    if args.windows_dpapi:
+        blob = _read_regular_file(private_key_path, "DPAPI 私钥", MAX_PRIVATE_KEY_PEM_BYTES)
+        private_key = _windows_signing_key(blob)
+    else:
+        pem_bytes = _read_private_key_pem(private_key_path)
+        password = _prompt_password()
+        private_key = _load_encrypted_ed25519_key(pem_bytes, password)
     derived_public_key = _public_key_bytes_from_private(private_key)
     if not hmac.compare_digest(derived_public_key, public_key_bytes):
         raise UpdateToolError("私钥与预期公钥不匹配。")
@@ -956,6 +1025,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    init_parser = subparsers.add_parser(
+        "init-windows-key", help="首次生成当前用户 DPAPI 保护的 Ed25519 密钥"
+    )
+    init_parser.add_argument("--key-dir", required=True)
+    init_parser.set_defaults(handler=_init_windows_key)
+
     sign_parser = subparsers.add_parser(
         "sign",
         help="生成 UM2API-update.json 与 UM2API-update.json.sig",
@@ -966,6 +1041,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sign_parser.add_argument("--output-dir", required=True)
     sign_parser.add_argument("--private-key", required=True)
     sign_parser.add_argument("--public-key", required=True)
+    sign_parser.add_argument(
+        "--windows-dpapi", action="store_true", help="使用本机当前用户保护的 update.dpapi 私钥"
+    )
     sign_parser.set_defaults(handler=_run_sign)
 
     verify_parser = subparsers.add_parser(
