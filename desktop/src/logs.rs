@@ -620,8 +620,13 @@ fn management_value_end(bytes: &[u8], start: usize, json_container: &[u8]) -> us
             let close = if byte == b'{' { b'}' } else { b']' };
             let end = json_container_end(bytes, cursor, close);
             if end > cursor + 1 && bytes.get(end - 1) == Some(&close) {
-                if cursor == start && is_valid_json_value_terminator(bytes, end, json_container) {
-                    return end;
+                if cursor == start {
+                    if is_valid_json_value_terminator(bytes, end, json_container) {
+                        return end;
+                    }
+                    // A complete object or array followed by a damaged suffix is
+                    // still one private member of its enclosing object.
+                    damaged_object_end = json_container.last() == Some(&b'}');
                 }
                 cursor = end;
                 continue;
@@ -658,8 +663,7 @@ fn management_value_end(bytes: &[u8], start: usize, json_container: &[u8]) -> us
                     && bytes.get(separator + 1) != Some(&b'=')
                 {
                     let value_start = skip_spaces(bytes, separator + 1);
-                    // A suffix after a damaged '}' stays private. Only a comma and
-                    // a quoted object member can resume the outer JSON here.
+                    // Keep the suffix private until a quoted sibling follows a comma.
                     if (damaged_object_end && byte == b',' && bytes[separator] == b':')
                         || is_safe_management_field_value(bytes, name_start, name_end, value_start)
                     {

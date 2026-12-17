@@ -640,6 +640,8 @@ fn nested_trailing_comma_closers_keep_outer_safe_fields() {
 fn recovery_after_a_damaged_closer_resumes_at_a_quoted_object_member() {
     for raw in [
         r#"{"outer":{"x-api-key":"TEST-local"}TEST-TAIL,"detail":"KEEP-ME","input_tokens":123}"#,
+        r#"{"outer":{"x-api-key":{"a":"TEST-local"}TEST-TAIL,"reason":"KEEP-ME","input_tokens":123}}"#,
+        r#"{"outer":{"control_token":[{"n":"TEST-local"}] TEST-TAIL,"reason":"KEEP-ME","input_tokens":123}}"#,
         r#"{"outer":{'x-api-key':'TEST-local'}TEST-TAIL,'detail':'KEEP-ME',"input_tokens":123}"#,
         r#"{"outer":{"x-api-key":TEST-local}TEST-TAIL,"password":"TEST-more","detail":"KEEP-ME","input_tokens":123}"#,
     ] {
