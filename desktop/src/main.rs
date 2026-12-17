@@ -8,7 +8,7 @@
 //! 「退出 App」 stops this instance's gateway before quitting.
 
 #[cfg(windows)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::sync::{Arc, Mutex};
 #[cfg(windows)]
@@ -42,11 +42,11 @@ use um_desktop::retention::RetentionCategory;
 use um_desktop::{tray, window_icon};
 
 #[cfg(windows)]
-fn app_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."))
+fn app_dir(exe: &Path) -> Result<PathBuf, String> {
+    exe.parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "当前程序路径缺少所在目录，无法定位 um-gateway.exe".to_string())
 }
 
 #[cfg(windows)]
@@ -57,46 +57,33 @@ fn gateway_bin_override() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn load_config() -> (DesktopConfig, Option<PathBuf>) {
-    let config_path = config::default_config_path();
-    let (loaded, warnings) = match &config_path {
-        Ok(path) => {
-            let (outcome, warnings) = config::load_from_with_warnings(path);
-            let loaded = match outcome {
-                ConfigLoadOutcome::Missing => {
-                    use um_desktop::launch_at_login::{LoginLaunch, WindowsLoginLaunch};
-                    let mut config = DesktopConfig::default();
-                    if gateway_bin_override().is_none() {
-                        let result =
-                            std::env::current_exe()
-                                .map_err(|e| e.to_string())
-                                .and_then(|exe| {
-                                    WindowsLoginLaunch.set(true, &exe)?;
-                                    config::apply_launch_at_login(Some(path), &mut config, true)
-                                });
-                        if let Err(e) = result {
-                            eprintln!("um-desktop: 注册或保存自启配置失败：{e}");
-                        }
-                    }
-                    config
-                }
-                ConfigLoadOutcome::Loaded(config) => config,
-                ConfigLoadOutcome::Invalid(reason) => {
-                    eprintln!("um-desktop: 配置不可用：{reason}；使用默认端口 7999");
-                    DesktopConfig::default()
-                }
-            };
-            (loaded, warnings)
-        }
-        Err(reason) => {
-            eprintln!("um-desktop: {reason}；使用默认端口 7999");
-            (DesktopConfig::default(), Vec::new())
+fn load_config(path: &Path) -> DesktopConfig {
+    let (outcome, warnings) = config::load_from_with_warnings(path);
+    let loaded = match outcome {
+        ConfigLoadOutcome::Missing => DesktopConfig::default(),
+        ConfigLoadOutcome::Loaded(config) => config,
+        ConfigLoadOutcome::Invalid(reason) => {
+            eprintln!("um-desktop: 配置不可用：{reason}；使用默认端口 7999");
+            DesktopConfig::default()
         }
     };
     for warning in warnings {
         eprintln!("um-desktop: 设置已回默认：{warning}");
     }
-    (loaded, config_path.ok())
+    loaded
+}
+
+#[cfg(windows)]
+fn startup_error(reason: String) -> std::io::Error {
+    // A release build has no console and no window yet.
+    use windows::core::{w, HSTRING};
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let message = HSTRING::from(reason.as_str());
+    // SAFETY: Both strings remain valid during this synchronous call.
+    unsafe {
+        let _ = MessageBoxW(None, &message, w!("UM2API 无法启动"), MB_ICONERROR | MB_OK);
+    }
+    std::io::Error::other(reason)
 }
 
 #[cfg(windows)]
@@ -113,22 +100,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         Err(InstanceError::Unsupported(reason)) => {
-            return Err(Box::new(std::io::Error::other(format!(
-                "um-desktop: 单实例不可用：{reason}"
-            ))));
+            return Err(startup_error(format!("单实例不可用：{reason}")).into());
         }
     };
 
-    let (loaded_config, config_path) = load_config();
-    let app_data_root = config_path
-        .as_ref()
-        .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
-        .unwrap_or_else(app_dir);
+    let exe = std::env::current_exe()
+        .map_err(|error| startup_error(format!("无法定位当前程序：{error}")))?;
+    let app_dir = app_dir(&exe).map_err(startup_error)?;
+    let local_app_data = std::env::var_os("LOCALAPPDATA");
+    let data_location =
+        config::prepare_data_location(&exe, local_app_data.as_deref()).map_err(startup_error)?;
+    let app_data_root = data_location.app_data_root;
+    let config_path = data_location.config_path;
+
+    let loaded_config = load_config(&config_path);
     let paths = InstancePaths::under(&app_data_root);
     let credentials_path = account::credentials_path(&app_data_root);
     let saved_credentials = account::load_from(&credentials_path);
 
-    let app_dir = app_dir();
     let program = resolve_gateway_binary(gateway_bin_override(), &app_dir);
     let mut supervisor = GatewaySupervisor::new(
         loaded_config.model_api_port,
@@ -157,7 +146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let capture_startup = Arc::new(CaptureStartup::new());
     let services = Arc::new(Services::new_with_capture_startup(
         paths.clone(),
-        config_path.clone(),
+        Some(config_path.clone()),
         loaded_config.clone(),
         saved_credentials,
         Arc::clone(&gateway_status),
@@ -172,7 +161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let status = Arc::clone(&services.gateway);
         let paths = paths.clone();
         let capture_startup = Arc::clone(&services.capture_startup);
-        let settings_path = config_path.clone();
+        let settings_path = config_path;
         let hours = loaded_config.retention.content_capture_hours;
         let base_url = paths.base_url(loaded_config.model_api_port);
         std::thread::spawn(move || {
@@ -198,9 +187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     match gateway::load_control_token(&paths.control_token) {
                         Ok(token) => {
                             let client = CaptureClient::new(base_url, token);
-                            let valid = settings_path
-                                .as_deref()
-                                .is_some_and(|path| config::write_blocker(path).is_none());
+                            let valid = config::write_blocker(&settings_path).is_none();
                             client
                                 .reconcile_with_retention(&capture_startup, valid.then_some(hours));
                         }
@@ -231,7 +218,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_assets(um_desktop::app::components::DesktopIcons)
         .run(move |cx| {
             gpui_kit::init(cx);
-            cx.set_app_identity("Chat2API.UmDesktop", "Chat2API 本机控制台");
+            cx.set_app_identity(instance::APP_ID, instance::WINDOW_TITLE);
             let tray = tray::install();
             let silent = tray.is_ok() && std::env::args_os().any(|arg| arg == "--tray");
             let bounds = Bounds::centered(None, size(px(1060.), px(720.)), cx);
@@ -241,7 +228,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(540.), px(420.))),
                 window_background,
-                app_id: Some("Chat2API.UmDesktop".into()),
+                app_id: Some(instance::APP_ID.into()),
                 titlebar: Some(TitlebarOptions {
                     title: Some(instance::WINDOW_TITLE.into()),
                     ..TitleBar::title_bar_options()
