@@ -84,12 +84,12 @@ python -B tools/test_collect_rust_notices.py -v
 - 两处缺失的仓库地址有了版本证据。`gpui-component-macros` 对应 [GPUI Kit 的宏目录](https://github.com/longbridge/gpui-kit/tree/24bbe05a8345e463355792e6d070f2269aec2e7a/crates/component-macros)，`zune-inflate` 对应 [zune-image 的压缩库目录](https://github.com/etemesi254/zune-image/tree/69502ce83fdfecdd0beefd677e2abb3781b29d98/zune-inflate)。元数据中的空值仍如实保留。
 - 两个 `lyon` 包的 `LICENSE-APACHE` 是简短声明，旁边另有 MIT 文本。`zune-inflate` 的 `LICENSE.md` 是声明，仓库另有 Zlib 文本。仓库中的文件名不能单独证明覆盖了发行包内的所有内容。
 
-### 仍缺少原文的两个包
+### 补查时仍缺少原文的两个包
 
 - [mac 0.1.1](https://github.com/reem/rust-mac/tree/66afc663b68a65633ea165c742b5a9c6734581c2) 的发布标签对应 13 条递归树记录。`Cargo.toml` 与 `README.md` 声明 MIT/Apache-2.0，未找到独立许可文本。
 - [seahash 4.1.0](https://gitlab.redox-os.org/redox-os/seahash/-/tree/94b632aeac099031c373599313d5b5f0acbbaec0) 的发布提交对应 17 条递归树记录。`Cargo.toml` 声明 MIT，未找到独立许可文本。
 
-这两项保留为待核实。没有把通用许可模板、其他版本文件或自行推断的版权人补进发行材料。候选打包时还应按实际分发内容核查文件覆盖关系、版权行、附加声明和最终安装包。
+当时这两项保留为待核实。没有把通用许可模板、其他版本文件或自行推断的版权人补进发行材料。候选打包时还应按实际分发内容核查文件覆盖关系、版权行、附加声明和最终安装包。
 
 ## 合入后的五目标复核
 
@@ -111,4 +111,37 @@ python -B tools/test_collect_rust_notices.py -v
 - 回归命令 `python -B tools/test_collect_rust_notices.py -v`，20 项测试通过。新增测试覆盖仅补缺失、已有材料不覆盖、许可与仓库错配、registry 来源与版本及校验和不匹配、`Cargo.lock` checksum、未解决缺口、清单篡改、路径越界、普通文件类型与重解析路径。
 - 最终盘点命令 `python -B tools/collect_rust_notices.py --output tmp/um2api-s7-supplement/rust-notices-inventory75-final --inventory`，退出码 `0`，清单 SHA-256 为 `f53e1d6d562425484836b4b954cf5945b211d6224d2bba302a5768551725a911`。结果含 405 个第三方包、6 个本地包、30 个 proc-macro、403 个有原文包、747 份原文，`supplement_packages=14`、`supplement_license_files=24`、`supplement_repositories=2`，`issues=2`，`complete=false`。
 - 最终严格命令 `python -B tools/collect_rust_notices.py --output tmp/um2api-s7-supplement/rust-notices-strict75-final`，退出码 `1`，未创建输出目录，只报告 `mac 0.1.1` 与 `seahash 4.1.0` 的 `missing_license_file`。
+- 本次只做材料补录和机械核验，不修改已声明的许可证，不推断作者，也不构成法律审核结论。工具未验证外部链接、链接器裁剪、安装包、Windows 运行库或最终发行包覆盖关系。
+
+## mac 0.1.1 与 seahash 4.1.0 版本证据复核
+
+2026-12-17 在当前票枝 `codex/um2api-s7-license`、固定起点 `157b1060b55e95e9cf3b1c785c1cc118d9267b22` 上只读核对官方公开源码、crates.io 精确版本发布包和 Git 版本记录。没有修改上游仓库，也没有向上游提交评论或请求。收集器仍保持完全离线，只读取锁定补录材料。
+
+### seahash 4.1.0
+
+- crates.io 版本记录和本机 Cargo metadata 均给出 `license = "MIT"`、`repository = "https://gitlab.redox-os.org/redox-os/seahash"`；`desktop/Cargo.lock` 的 checksum 为 `1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b`。精确发布包 `seahash-4.1.0.crate` 的 SHA-256 与锁定值一致，包内 16 个文件没有许可样式文件。
+- 官方 GitLab 的 `v4.1.0` 标签指向提交 `94b632aeac099031c373599313d5b5f0acbbaec0`，其递归树共 17 项，也没有许可文件。
+- 官方 `master` 随后合并提交 `74c02182146d1edd7c91a9e6eddefc7390682a70`。其中新增许可的提交为 `3088c5c912b70b586d27bf553fbe964e025a2c89`，标题是 `fix: add missing MIT license text`，父提交正是 `94b632...`，只新增 1 个 `LICENSE` 文件、23 行，没有改动代码或其他文件。官方比较 `94b632...74c021` 也显示差异只有该文件。
+- 该 `LICENSE` 的原文为 23 行、1023 字节、LF 换行，SHA-256 为 `23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3`，Git blob 为 `31aa79387f27e730e33d871925e152e35e428031`。原文没有单独列出版权人姓名或年份，只包含许可正文；本次原样保留，没有补写或猜测版权行。
+- 适用依据是 `4.1.0` 已在 `Cargo.toml` 声明 MIT，而官方后续提交以该发布提交为父提交，明确补齐缺失的 MIT 原文，且只新增许可文件。清单以新增文件的提交 `3088c5...` 记录来源，并按 registry 来源、版本、checksum、许可表达式和仓库链接精确匹配 `4.1.0`。`tools/rust_notices/licenses/3088c5.../LICENSE` 已加入补录目录并暂存，大小、SHA-256 与 Git blob 均与官方原文一致。
+- 补录后盘点中 `seahash 4.1.0` 为 `complete=true`，`supplement.commit` 为 `3088c5...`，`supplement.purposes` 为 `["license_text"]`；严格模式不再报告 `seahash`。
+
+- 再核对锁定的 `seahash-4.1.0.crate` 时，使用 Python `tarfile` 只读遍历普通文件并检查 `copyright`、`©` 和年份前的 `(c)`，未检出单列的版权声明。`Cargo.toml.orig` 的 `package.authors` 列出 ticki 和 Tom Almeida。上游许可原文自身也没有单列版权行。保留原文及摘要不变，随包声明另列作者和来源，不推断权利人或年份。严格检查的 `complete` 只表示清单及文件核对结果。
+
+### mac 0.1.1
+
+- crates.io 版本记录给出 `license = "MIT/Apache-2.0"`、`repository = "https://github.com/reem/rust-mac.git"` 和 checksum `c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4`；精确发布包 `mac-0.1.1.crate` 的 SHA-256 与锁定值一致，12 个文件中没有许可样式文件。
+- 官方 GitHub 的 `0.1.1` 标签、默认分支 `master` 都指向提交 `66afc663b68a65633ea165c742b5a9c6734581c2`；递归树共 13 项，没有许可文件。按 `LICENSE` 路径查询提交历史返回空列表，说明仓库历史中也没有许可文件提交。`Cargo.toml` 声明 `MIT/Apache-2.0`，`README.md` 只写 `MIT/Apache-2.0, like rust itself`，都没有完整许可原文或版权人声明。
+- 官方 [issue #14](https://github.com/reem/rust-mac/issues/14) `Include LICENSE into the repo` 自 2019-03-11 保持开启。2026-09-15 的公开评论请求维护者提供适用于 `0.1.1` 的完整许可与版权通知；截至本次读取没有维护者回复。该评论只是公开请求，不替代版权人授权或完整原文。
+- 因此 `mac 0.1.1` 仍未加入补录清单，没有用通用 MIT/Apache 模板、其他项目文件或自行推断的版权人替代，也没有豁免或降低严格模式。
+- 可核实补齐路径是取得上游维护者或版权人给出、明确适用于 `0.1.1` 的完整许可与版权通知，或取得可核对的上游提交/发行文件；随后记录精确来源、长度、SHA-256 与 Git blob 并入库。若发行前仍无法取得，则应移除或替换该依赖，不能用模板补齐。
+
+### 本次验证
+
+在票枝根目录以 Python `3.14.10` 运行，环境设置 `PYTHONUTF8=1`、`CARGO_TARGET_DIR=D:/git/github/Chat2API-GatewayConsole/tmp/um2api-phase3/bg85/s7-license`、`CARGO_BUILD_JOBS=1`、`CARGO_INCREMENTAL=0`、`CARGO_PROFILE_TEST_DEBUG=0`。
+
+- 新增回归测试先红后绿：补录前 `python -B tools/test_collect_rust_notices.py -v CollectRustNoticesTests.test_checked_in_supplement_resolves_seahash_and_preserves_mac_gap` 因未找到 `seahash` 条目失败；补齐后通过。
+- 全量回归命令 `python -B tools/test_collect_rust_notices.py -v`，21 项测试通过。
+- 严格命令 `python -B tools/collect_rust_notices.py --output tmp/um2api-s7-license-strict85`，退出码 `1`，未创建输出目录，只报告 `mac 0.1.1` 的 `missing_license_file`。
+- 盘点命令 `python -B tools/collect_rust_notices.py --output tmp/um2api-s7-license-inventory85 --inventory`，退出码 `0`，清单 SHA-256 为 `73f87824524d41a69581779b158716ef278c79d15567b39998e5aed3976dc439`。结果含 405 个第三方包、6 个本地包、30 个 proc-macro、404 个有原文包、748 份原文，`supplement_packages=15`、`supplement_license_files=25`、`supplement_repositories=2`，`issues=1`，`complete=false`。
 - 本次只做材料补录和机械核验，不修改已声明的许可证，不推断作者，也不构成法律审核结论。工具未验证外部链接、链接器裁剪、安装包、Windows 运行库或最终发行包覆盖关系。
