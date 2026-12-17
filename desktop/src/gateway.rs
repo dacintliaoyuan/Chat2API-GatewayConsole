@@ -519,21 +519,16 @@ impl Default for HttpGateway {
     }
 }
 
-fn check_health_body(response: ureq::Response, url: &str) -> Result<(), String> {
-    let body: serde_json::Value = response
-        .into_json()
-        .map_err(|error| format!("{url}: {error}"))?;
+fn check_health_body(response: ureq::Response) -> Result<(), String> {
+    let body: serde_json::Value = crate::local_http::read_json(response)
+        .map_err(|error| error.message("健康响应不是有效 JSON"))?;
     if body.get("chat2api_version").is_none() {
-        return Err(format!("{url}: 不是本机网关"));
+        return Err("不是本机网关".to_string());
     }
-    let status = body
-        .get("status")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown");
-    if status == "ok" {
+    if body.get("status").and_then(serde_json::Value::as_str) == Some("ok") {
         Ok(())
     } else {
-        Err(format!("{url}: status={status}"))
+        Err("本机网关状态异常".to_string())
     }
 }
 
@@ -545,14 +540,14 @@ impl GatewayHttp for HttpGateway {
             .get(&url)
             .call()
             .map_err(|error| crate::local_http::request_error(&url, error))?;
-        check_health_body(response, &url)
+        check_health_body(response)
     }
 
     fn instance_health(&self, base_url: &str, token: &ControlToken) -> Result<(), String> {
         let url = format!("{}/health", base_url.trim_end_matches('/'));
         let response = crate::local_http::verified_health(&self.agent, base_url, token.expose())
             .map_err(|error| crate::local_http::request_error(&url, error))?;
-        check_health_body(response, &url)
+        check_health_body(response)
     }
 
     fn shutdown(&self, base_url: &str, token: &ControlToken) -> Result<(), String> {
@@ -590,11 +585,10 @@ impl GatewayHttp for HttpGateway {
             .call()
             .map_err(|error| crate::local_http::request_error(&url, error))?;
         if response.status() != expected_status {
-            return Err(format!("{url}: 意外的 HTTP {}", response.status()));
+            return Err(format!("意外的 HTTP {}", response.status()));
         }
-        let body: serde_json::Value = response
-            .into_json()
-            .map_err(|error| format!("{url}: {error}"))?;
+        let body: serde_json::Value = crate::local_http::read_json(response)
+            .map_err(|error| error.message("端口切换响应不是有效 JSON"))?;
         match action {
             DrainAction::Wait => body
                 .get("in_flight")

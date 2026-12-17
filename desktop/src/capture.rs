@@ -223,19 +223,24 @@ impl CaptureClient {
             .call()
             .map_err(|err| match err {
                 ureq::Error::Status(404, response) => {
-                    if !response
-                        .into_json::<serde_json::Value>()
-                        .ok()
-                        .is_some_and(|json| json["error"]["code"] == "capture_not_found")
-                    {
+                    let (_, code) = crate::local_http::response_failure(404, response);
+                    if code != Some("capture_not_found") {
                         return "读取临时正文失败，当前网关不支持这项操作。".to_string();
                     }
                     "本条请求没有可用的临时正文，可能未开启记录或已过期。".to_string()
                 }
+                ureq::Error::Transport(error)
+                    if crate::local_http::transport_error(&error)
+                        == crate::local_http::TransportError::UnconfirmedInstance =>
+                {
+                    crate::local_http::UnconfirmedInstance.to_string()
+                }
                 other => format!("读取临时正文失败，{}", self.error(other)),
-            })?
-            .into_json()
-            .map_err(|_| "读取临时正文失败，正文格式无效。".to_string())
+            })
+            .and_then(|response| {
+                crate::local_http::read_json(response)
+                    .map_err(|error| error.message("读取临时正文失败，正文格式无效。"))
+            })
     }
 
     pub fn delete_request(&self, id: &str) -> Result<bool, String> {
@@ -244,18 +249,17 @@ impl CaptureClient {
             .request("DELETE", &format!("/admin/desktop/capture/requests/{id}"))
             .call()
             .map_err(|error| self.error(error))?;
-        response
-            .into_json::<DeletedRequest>()
+        crate::local_http::read_json::<DeletedRequest>(response)
             .map(|deleted| deleted.deleted)
-            .map_err(|error| format!("采集删除响应无效：{error}"))
+            .map_err(|error| error.message("采集删除响应无效"))
     }
 
     fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, String> {
-        self.request("GET", path)
+        let response = self
+            .request("GET", path)
             .call()
-            .map_err(|error| self.error(error))?
-            .into_json::<T>()
-            .map_err(|error| format!("采集响应无效：{error}"))
+            .map_err(|error| self.error(error))?;
+        crate::local_http::read_json::<T>(response).map_err(|error| error.message("采集响应无效"))
     }
 
     fn send_json<T: for<'de> Deserialize<'de>>(
@@ -264,11 +268,11 @@ impl CaptureClient {
         path: &str,
         body: serde_json::Value,
     ) -> Result<T, String> {
-        self.request(method, path)
+        let response = self
+            .request(method, path)
             .send_json(body)
-            .map_err(|error| self.error(error))?
-            .into_json::<T>()
-            .map_err(|error| format!("采集响应无效：{error}"))
+            .map_err(|error| self.error(error))?;
+        crate::local_http::read_json::<T>(response).map_err(|error| error.message("采集响应无效"))
     }
 
     fn send_empty<T: for<'de> Deserialize<'de>>(
@@ -276,11 +280,11 @@ impl CaptureClient {
         method: &str,
         path: &str,
     ) -> Result<T, String> {
-        self.request(method, path)
+        let response = self
+            .request(method, path)
             .call()
-            .map_err(|error| self.error(error))?
-            .into_json::<T>()
-            .map_err(|error| format!("采集响应无效：{error}"))
+            .map_err(|error| self.error(error))?;
+        crate::local_http::read_json::<T>(response).map_err(|error| error.message("采集响应无效"))
     }
 
     fn request(&self, method: &str, path: &str) -> ureq::Request {
@@ -300,7 +304,14 @@ impl CaptureClient {
             ureq::Error::Status(status, _) => {
                 format!("网关返回 HTTP {status}，请检查本机网关与存储状态。")
             }
-            ureq::Error::Transport(_) => "无法连接本机网关，请检查服务状态。".into(),
+            ureq::Error::Transport(error) => {
+                let failure = crate::local_http::transport_error(&error);
+                if failure == crate::local_http::TransportError::Other {
+                    "无法连接本机网关，请检查服务状态。".into()
+                } else {
+                    failure.message()
+                }
+            }
         }
     }
 }
@@ -338,4 +349,123 @@ pub fn validate_instance_id(instance_id: &str) -> Result<(), String> {
 
 fn validate_request_id(id: &str) -> Result<(), String> {
     validate_instance_id(id).map_err(|_| "请求 ID 必须是 32 位小写十六进制".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client_with_transport(
+        error: impl Fn() -> ureq::Error + Send + Sync + 'static,
+    ) -> CaptureClient {
+        let agent = ureq::AgentBuilder::new()
+            .middleware(move |_: ureq::Request, _: ureq::MiddlewareNext<'_>| Err(error()))
+            .build();
+        CaptureClient {
+            base_url: "http://127.0.0.1:0".to_string(),
+            token: ControlToken::parse(&"ab".repeat(32)).unwrap(),
+            instance_id: "0123456789abcdef0123456789abcdef".to_string(),
+            agent,
+        }
+    }
+
+    #[test]
+    fn unconfirmed_instance_marker_is_not_reported_as_connection_failure() {
+        let client = client_with_transport(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                crate::local_http::UnconfirmedInstance,
+            )
+            .into()
+        });
+        let marker = crate::local_http::UnconfirmedInstance.to_string();
+        let status_error = client.status().expect_err("unconfirmed status must fail");
+        assert_eq!(status_error, marker);
+        let read_error = client
+            .read_request("0123456789abcdef0123456789abcdef")
+            .expect_err("unconfirmed read must fail");
+        assert_eq!(read_error, marker);
+        for leaked in [
+            "127.0.0.1",
+            "/admin/desktop/capture",
+            "0123456789abcdef0123456789abcdef",
+            "X-Admin-Control",
+            "无法连接",
+            "超时",
+            "PermissionDenied",
+            "Network Error",
+        ] {
+            assert!(
+                !status_error.contains(leaked),
+                "{leaked} leaked in {status_error}"
+            );
+            assert!(
+                !read_error.contains(leaked),
+                "{leaked} leaked in {read_error}"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_errors_keep_timeout_refusal_interruption_and_ordinary_semantics() {
+        for (kind, expected) in [
+            (std::io::ErrorKind::TimedOut, "连接本机网关超时"),
+            (std::io::ErrorKind::WouldBlock, "连接本机网关超时"),
+            (
+                std::io::ErrorKind::ConnectionRefused,
+                "无法连接本机网关（连接被拒绝）",
+            ),
+            (std::io::ErrorKind::ConnectionReset, "本机网关连接中断"),
+            (std::io::ErrorKind::ConnectionAborted, "本机网关连接中断"),
+            (std::io::ErrorKind::UnexpectedEof, "本机网关连接中断"),
+            (
+                std::io::ErrorKind::PermissionDenied,
+                "无法连接本机网关，请检查服务状态。",
+            ),
+        ] {
+            let client = client_with_transport(move || {
+                std::io::Error::new(kind, "fixture-raw-transport-secret").into()
+            });
+            let error = client.status().expect_err("transport failure");
+            assert_eq!(error, expected, "{kind:?}");
+            assert!(!error.contains("未能确认本机网关归属"), "{error}");
+            assert!(!error.contains("fixture-raw-transport-secret"), "{error}");
+        }
+
+        let client = client_with_transport(|| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "fixture-timeout-secret").into()
+        });
+        let error = client
+            .read_request("0123456789abcdef0123456789abcdef")
+            .expect_err("timeout read must fail");
+        assert_eq!(error, "读取临时正文失败，连接本机网关超时");
+        assert!(!error.contains("fixture-timeout-secret"), "{error}");
+    }
+
+    #[test]
+    fn http_errors_keep_their_semantics() {
+        let client = client_with_transport(|| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "fixture").into()
+        });
+        let response = ureq::Response::new(302, "Found", "").unwrap();
+        assert_eq!(
+            client.error(ureq::Error::Status(302, response)),
+            "已拒绝重定向（HTTP 302）"
+        );
+        let response = ureq::Response::new(401, "Unauthorized", "").unwrap();
+        assert_eq!(
+            client.error(ureq::Error::Status(401, response)),
+            "本机网关未能验证当前实例。"
+        );
+        let response = ureq::Response::new(404, "Not Found", "").unwrap();
+        assert_eq!(
+            client.error(ureq::Error::Status(404, response)),
+            "当前网关不支持临时正文，请重启网关后重试。"
+        );
+        let response = ureq::Response::new(503, "Service Unavailable", "").unwrap();
+        assert_eq!(
+            client.error(ureq::Error::Status(503, response)),
+            "网关返回 HTTP 503，请检查本机网关与存储状态。"
+        );
+    }
 }
