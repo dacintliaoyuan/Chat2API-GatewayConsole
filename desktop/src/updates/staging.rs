@@ -483,6 +483,36 @@ pub(crate) fn create_platform_file(path: &Path) -> Result<File, StagingError> {
     platform::create_file(path)
 }
 
+#[cfg(windows)]
+pub(super) fn hold_directories(
+    parent: &Path,
+) -> Result<Vec<std::os::windows::io::OwnedHandle>, StagingError> {
+    platform::open_parent_chain(&platform::parent_chain_paths(parent)?)
+}
+
+#[cfg(windows)]
+pub(super) fn secure_directory(path: &Path) -> io::Result<()> {
+    platform::harden_private_directory(path).map_err(|_| io::ErrorKind::PermissionDenied.into())
+}
+
+#[cfg(windows)]
+pub(super) fn validate_handoff_file(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    let info =
+        platform::handle_info(file.as_raw_handle()).map_err(|_| io::ErrorKind::PermissionDenied)?;
+    if platform::is_reparse(&info) || platform::is_directory(&info) || info.nNumberOfLinks != 1 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn delete_handoff_file(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    validate_handoff_file(file)?;
+    platform::mark_delete(file.as_raw_handle()).map_err(|_| io::ErrorKind::PermissionDenied.into())
+}
+
 fn random_token() -> io::Result<[u8; 16]> {
     let mut token = [0u8; 16];
     getrandom::getrandom(&mut token).map_err(|error| io::Error::other(error.to_string()))?;
@@ -961,22 +991,24 @@ mod platform {
         Ok(unsafe { OwnedHandle::from_raw_handle(handle.0 as RawHandle) })
     }
 
-    fn handle_info(handle: RawHandle) -> Result<BY_HANDLE_FILE_INFORMATION, StagingError> {
+    pub(super) fn handle_info(
+        handle: RawHandle,
+    ) -> Result<BY_HANDLE_FILE_INFORMATION, StagingError> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         unsafe { GetFileInformationByHandle(HANDLE(handle), &mut info) }
             .map_err(|error| StagingError::Io(io_error(error)))?;
         Ok(info)
     }
 
-    fn is_reparse(info: &BY_HANDLE_FILE_INFORMATION) -> bool {
+    pub(super) fn is_reparse(info: &BY_HANDLE_FILE_INFORMATION) -> bool {
         info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
     }
 
-    fn is_directory(info: &BY_HANDLE_FILE_INFORMATION) -> bool {
+    pub(super) fn is_directory(info: &BY_HANDLE_FILE_INFORMATION) -> bool {
         info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
     }
 
-    fn mark_delete(handle: RawHandle) -> Result<(), CleanupError> {
+    pub(super) fn mark_delete(handle: RawHandle) -> Result<(), CleanupError> {
         let flags = FILE_DISPOSITION_INFO_EX_FLAGS(
             FILE_DISPOSITION_FLAG_DELETE.0
                 | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
@@ -999,7 +1031,7 @@ mod platform {
         })
     }
 
-    fn harden_private_directory(path: &Path) -> Result<(), StagingError> {
+    pub(super) fn harden_private_directory(path: &Path) -> Result<(), StagingError> {
         let wide = wide_path(path);
         unsafe {
             let mut token = HANDLE::default();

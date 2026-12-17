@@ -7559,7 +7559,7 @@ dependencies = [
 
 [[package]]
 name = "um-desktop"
-version = "1.0.0-preview.5"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-channel",
  "chrono",
@@ -7575,6 +7575,7 @@ dependencies = [
  "um-console",
  "um-gateway",
  "ureq",
+ "webpki-roots 1.0.12",
  "windows 0.62.2",
  "zeroize",
  "zip",

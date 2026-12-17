@@ -17,8 +17,8 @@ use super::{
     VerifiedAttachment, VerifiedUpdateManifest,
 };
 
-/// 可信内置更新公钥。未配置真实公钥时保持 `None`，检查、下载与安装入口都会被禁用。
-pub const BUILTIN_UPDATE_PUBLIC_KEY: Option<[u8; 32]> = None;
+/// 发行时固定的 Ed25519 公钥，不从用户配置或下载响应读取。
+pub const BUILTIN_UPDATE_PUBLIC_KEY: Option<[u8; 32]> = Some(*include_bytes!("update.pub"));
 
 /// 高层更新检查参数。`trusted_public_key` 只能来自编译期内置公钥。
 #[derive(Clone, Copy)]
@@ -61,6 +61,10 @@ pub struct VerifiedUpdateCandidate {
 }
 
 impl VerifiedUpdateCandidate {
+    pub(crate) fn selected_channel(&self) -> PreferenceChannel {
+        self.channel
+    }
+
     pub fn version(&self) -> UpdateVersion {
         self.manifest.version
     }
