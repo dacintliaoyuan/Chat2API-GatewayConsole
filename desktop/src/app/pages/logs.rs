@@ -36,6 +36,7 @@ use crate::log_history::{
 use crate::login_rounds::{
     self, HttpLoginRounds, LoginRoundRow, LoginRoundsApi, LoginRoundsQuery, LoginRoundsView,
 };
+use crate::logs::LogSourceKey;
 use crate::logstream::{self, plan_log_page, LevelFilter, LogReadError, LogStream, StreamLine};
 use crate::overview::Tone;
 
@@ -116,7 +117,7 @@ struct LiveState {
     selected: std::collections::HashSet<logstream::LineId>,
     hidden: std::collections::HashSet<logstream::LineId>,
     level: usize,
-    source: Option<String>,
+    source: Option<LogSourceKey>,
     copy: Option<Entity<crate::app::components::copy_button::CopyButton>>,
     filters_open: bool,
     stream: Option<LogStream>,
@@ -138,25 +139,16 @@ const LEVELS: [(&str, &str); 6] = [
     ("debug", "调试"),
     ("raw", "原始"),
 ];
-fn live_source(line: &StreamLine) -> String {
-    serde_json::from_str::<serde_json::Value>(&line.detail)
-        .ok()
-        .and_then(|v| {
-            v.get("source")
-                .or_else(|| v.get("category"))
-                .or_else(|| v.get("event"))
-                .and_then(|s| s.as_str())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "本机".into())
-}
 impl LiveState {
     fn matches(&self, line: &StreamLine) -> bool {
         let level = LEVELS[self.level].0;
         (level.is_empty()
             || line.entry.level.eq_ignore_ascii_case(level)
             || (level == "warn" && line.entry.level.eq_ignore_ascii_case("warning")))
-            && self.source.as_ref().is_none_or(|s| live_source(line) == *s)
+            && self
+                .source
+                .as_ref()
+                .is_none_or(|source| line.source_key() == source)
             && (self.keyword.is_empty()
                 || line.detail.to_lowercase().contains(&self.keyword)
                 || line.entry.text.to_lowercase().contains(&self.keyword))

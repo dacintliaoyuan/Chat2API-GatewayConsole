@@ -116,12 +116,16 @@ impl LogsPage {
             controls = controls.child(search_input("logs-live-keyword", "筛选实时日志", input, cx));
         }
         if self.live.filters_open {
-            let mut sources: std::collections::BTreeSet<_> =
-                self.live.rows.iter().map(live_source).collect();
+            let mut sources: std::collections::BTreeSet<_> = self
+                .live
+                .rows
+                .iter()
+                .map(|line| line.source_key().clone())
+                .collect();
             sources.extend(self.live.source.clone());
             let choices = std::iter::once((None, "全部来源".into(), "all".into())).chain(
                 sources.into_iter().enumerate().map(|(i, value)| {
-                    let label = crate::logs::sanitize_text(&value);
+                    let label = value.label();
                     (Some(value), label, i.to_string())
                 }),
             );
@@ -150,7 +154,7 @@ impl LogsPage {
                         "来源",
                         self.live.source.clone(),
                         choices,
-                        cx.listener(|page, value: &Option<String>, _, cx| {
+                        cx.listener(|page, value: &Option<LogSourceKey>, _, cx| {
                             page.live.source = value.clone();
                             page.filter_changed(cx);
                         }),
@@ -172,10 +176,10 @@ impl LogsPage {
                             cx,
                         ))
                     })
-                    .when_some(self.live.source.clone(), |bar, v| {
+                    .when_some(self.live.source.clone(), |bar, value| {
                         bar.child(filter_chip(
                             "logs-live-remove-source",
-                            v,
+                            value.label(),
                             cx.listener(|page, _, _, cx| {
                                 page.live.source = None;
                                 page.filter_changed(cx);
@@ -360,7 +364,7 @@ impl LogsPage {
             if !source.is_empty() {
                 active = active.child(filter_chip(
                     "logs-history-remove-source",
-                    source.clone(),
+                    crate::logs::sanitize_text(source),
                     cx.listener(|page, _, _, cx| page.set_history_source(String::new(), cx)),
                     cx,
                 ));
@@ -402,7 +406,6 @@ fn filter_chip(
     remove: impl Fn(&ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
     cx: &gpui_kit::App,
 ) -> impl IntoElement {
-    let text = crate::logs::sanitize_text(&text);
     h_flex()
         .rounded_md()
         .bg(cx.theme().accent)

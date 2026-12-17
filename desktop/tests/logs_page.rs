@@ -1262,3 +1262,162 @@ fn history_source_picker_sanitizes_display_and_preserves_raw_source_queries(
         );
     });
 }
+
+#[gpui_kit::test]
+fn live_source_filter_keeps_raw_keys_after_trim_and_refresh(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("logs-live-source-trim-refresh");
+    let svc = services(&dir);
+    let log = svc.paths.service_log.clone();
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let first = r#"{"source":"api_key\u003dfixture-trim-one","text":"first"}"#.to_string() + "\n";
+    let second = r#"{"source":"api_key\u003dfixture-trim-two","text":"second"}"#.to_string() + "\n";
+    let normal = r#"{"source":"chat2api","text":"third"}"#.to_string() + "\n";
+    let mut seed = format!("{first}{second}{normal}");
+    for index in 0..397 {
+        seed.push_str(&format!(
+            "{{\"source\":\"filler\",\"text\":\"f-{index}\"}}\n"
+        ));
+    }
+    fs::write(&log, &seed).unwrap();
+    let (mut window, page) = open_logs_window(
+        cx,
+        svc,
+        sources(
+            Arc::new(FakeHistory::new(Vec::new())),
+            Arc::new(FakeRounds::new(Vec::new())),
+        ),
+    );
+    page.update(cx, |page, cx| page.refresh_now(cx));
+
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("logs-filter", cx);
+        window.render_frame(cx);
+        window.click("logs-live-source-menu", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("logs-live-source-0").label(),
+            Some("api_key=[redacted]")
+        );
+        assert_eq!(
+            window.find("logs-live-source-1").label(),
+            Some("api_key=[redacted]")
+        );
+        window.click("logs-live-source-1", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("logs-live-source-menu").label(),
+            Some("来源，api_key=[redacted]")
+        );
+    });
+    assert_eq!(
+        with_page(cx, &page, |page| page.live_status()),
+        "匹配 1 / 400 条 · 跟随中"
+    );
+
+    let mut trimmings = String::new();
+    for index in 0..400 {
+        trimmings.push_str(&format!(
+            "{{\"source\":\"filler-new\",\"text\":\"n-{index}\"}}\n"
+        ));
+    }
+    append(&log, &trimmings);
+    page.update(cx, |page, cx| page.refresh_now(cx));
+    assert_eq!(
+        with_page(cx, &page, |page| page.live_status()),
+        "匹配 0 / 400 条 · 跟随中"
+    );
+
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("logs-live-source-menu", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("logs-live-source-0").label(),
+            Some("api_key=[redacted]")
+        );
+        assert_eq!(
+            window.find("logs-live-source-1").label(),
+            Some("filler-new")
+        );
+        window.click("logs-live-source-0", cx);
+        window.render_frame(cx);
+    });
+
+    let refreshed_first =
+        r#"{"source":"api_key\u003dfixture-trim-one","text":"first-refreshed"}"#.to_string() + "\n";
+    let refreshed_second = r#"{"source":"api_key\u003dfixture-trim-two","text":"second-refreshed"}"#
+        .to_string() + "\n";
+    let refreshed_new = r#"{"source":"new-source","text":"new"}"#.to_string() + "\n";
+    let first_refreshed_offset = seed.len() + trimmings.len();
+    let second_refreshed_offset = first_refreshed_offset + refreshed_first.len();
+    let new_source_offset = second_refreshed_offset + refreshed_second.len();
+    append(
+        &log,
+        &format!("{refreshed_first}{refreshed_second}{refreshed_new}"),
+    );
+    page.update(cx, |page, cx| page.refresh_now(cx));
+    assert_eq!(
+        with_page(cx, &page, |page| page.live_status()),
+        "匹配 1 / 400 条 · 跟随中"
+    );
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window
+            .try_find(format!("logs-live-row-{second_refreshed_offset}"))
+            .is_some());
+        assert!(window
+            .try_find(format!("logs-live-row-{first_refreshed_offset}"))
+            .is_none());
+        window.click("logs-live-source-menu", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("logs-live-source-0").label(),
+            Some("api_key=[redacted]")
+        );
+        assert_eq!(
+            window.find("logs-live-source-1").label(),
+            Some("api_key=[redacted]")
+        );
+        assert_eq!(
+            window.find("logs-live-source-2").label(),
+            Some("filler-new")
+        );
+        assert_eq!(
+            window.find("logs-live-source-3").label(),
+            Some("new-source")
+        );
+        window.click("logs-live-source-0", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("logs-live-source-menu").label(),
+            Some("来源，api_key=[redacted]")
+        );
+        assert!(window
+            .try_find(format!("logs-live-row-{first_refreshed_offset}"))
+            .is_some());
+        assert!(window
+            .try_find(format!("logs-live-row-{second_refreshed_offset}"))
+            .is_none());
+        window.click("logs-live-source-menu", cx);
+        window.render_frame(cx);
+        window.click("logs-live-source-3", cx);
+        window.render_frame(cx);
+        assert!(window
+            .try_find(format!("logs-live-row-{new_source_offset}"))
+            .is_some());
+    });
+    assert_eq!(
+        with_page(cx, &page, |page| page.live_status()),
+        "匹配 1 / 400 条 · 跟随中"
+    );
+    let debug = with_page(cx, &page, |page| format!("{:?}", page.live_rows()));
+    for marker in ["fixture-trim-one", "fixture-trim-two", "fixture-trim"] {
+        assert!(!debug.contains(marker), "Debug 泄漏 {marker}: {debug}");
+    }
+    assert_accessible_ui_does_not_contain(
+        &mut window,
+        &["fixture-trim-one", "fixture-trim-two", "fixture-trim"],
+    );
+}
