@@ -3,6 +3,7 @@
 
 pub mod components;
 mod evidence;
+mod gateway_poll;
 mod login;
 pub mod notify;
 pub mod pages;
@@ -22,11 +23,11 @@ use gpui_kit::{
     Subscription, Window,
 };
 
-use crate::account::{AuthAdmin as _, AuthStatus, HttpAuthAdmin};
+use crate::account::AuthStatus;
 use crate::config::{self, RequestResult, SidebarMode, TimeRange};
 use crate::shell::{ShellAction, ShellEvent, ShellState};
 use pages::{HelpPage, LogsPage, ModelsPage, OverviewPage, Page, RequestsPage, SettingsPage};
-use services::Services;
+use services::{GatewayInstanceIdentity, Services};
 use shell::{RailMotion, Sidebar};
 
 /// A request-page preset used by the overview failure signal.
@@ -59,6 +60,7 @@ pub struct ConsoleApp {
     login_result: Option<String>,
     signed_in: bool,
     pub(super) auth_status: Option<AuthStatus>,
+    auth_instance: Option<GatewayInstanceIdentity>,
     login_generation: u64,
     account_menu: bool,
     page_changed: Option<std::time::Instant>,
@@ -119,6 +121,7 @@ impl ConsoleApp {
             login_result: None,
             signed_in: false,
             auth_status: None,
+            auth_instance: None,
             login_generation: 0,
             account_menu: false,
             services,
@@ -169,6 +172,7 @@ impl ConsoleApp {
                     this.dismissed_login_round = None;
                     this.login_generation = this.login_generation.wrapping_add(1);
                     this.auth_status = None;
+                    this.auth_instance = None;
                     this.signed_in = true;
                     this.login_result = Some("已切换到核验通过的新账号".into());
                     this.settings.update(cx, |page, cx| page.refresh_now(cx));
@@ -179,6 +183,7 @@ impl ConsoleApp {
                     this.dismissed_login_round = None;
                     this.login_generation = this.login_generation.wrapping_add(1);
                     this.auth_status = None;
+                    this.auth_instance = None;
                     this.signed_in = false;
                     this.login_result = Some("已退出本实例的 UM 登录".into());
                     this.settings.update(cx, |page, cx| page.refresh_now(cx));
@@ -578,6 +583,24 @@ impl ConsoleApp {
         paused: bool,
         cx: &mut Context<Self>,
     ) -> Option<notify::Notification> {
+        self.handle_auth_notification_for_instance(auth, None, paused, cx)
+    }
+
+    fn handle_auth_notification_for_instance(
+        &mut self,
+        auth: &AuthStatus,
+        instance: Option<&GatewayInstanceIdentity>,
+        paused: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<notify::Notification> {
+        if let Some(instance) = instance {
+            if self.services.gateway_instance_identity().as_ref() != Some(instance) {
+                self.auth_status = None;
+                self.auth_instance = None;
+                cx.notify();
+                return None;
+            }
+        }
         let recovered = self
             .auth_status
             .as_ref()
@@ -587,9 +610,19 @@ impl ConsoleApp {
             self.post_notice("auth_restored", "UM 已自动恢复", "登录核验通过", cx);
         }
         self.auth_status = Some(auth.clone());
-        self.signed_in = auth.state == crate::account::AuthState::Valid;
-        self.settings
-            .update(cx, |page, cx| page.accept_status(auth, cx));
+        let current_instance = instance
+            .cloned()
+            .or_else(|| self.services.gateway_instance_identity());
+        self.auth_instance = current_instance.clone();
+        match auth.state {
+            crate::account::AuthState::Valid => self.signed_in = true,
+            crate::account::AuthState::Unknown => {}
+            _ => self.signed_in = false,
+        }
+        if let Some(instance) = current_instance.as_ref() {
+            self.settings
+                .update(cx, |page, cx| page.accept_status(auth, instance, cx));
+        }
         cx.notify();
         let notification = self.notifications.update(auth, paused)?;
         let kind = match notification.tag {
@@ -661,8 +694,7 @@ impl ConsoleApp {
                     if let Some(status) = guard.as_mut().and_then(|sup| sup.monitor_exit(enabled)) {
                         let restored =
                             matches!(status.state, crate::gateway::GatewayState::Running { .. });
-                        *owned.gateway.lock().unwrap_or_else(|e| e.into_inner()) = status;
-                        owned.bump_refresh();
+                        owned.publish_gateway_status(status);
                         return restored;
                     }
                     false
@@ -674,59 +706,42 @@ impl ConsoleApp {
                 });
             }
             let generation = entity.update(cx, |app, _| app.login_generation);
-            let token = match services.control_token() {
-                Ok(token) => token,
-                Err(_) => {
-                    #[cfg(windows)]
-                    entity.update(cx, |app, cx| app.update_tray_status(None, None, cx));
-                    continue;
-                }
-            };
-            let base = services.base_url();
-            let base_at_read = base.clone();
-            let auth = HttpAuthAdmin::new();
             let check_failures = services
                 .config_snapshot()
                 .settings
                 .notifications
                 .allows("request_failed");
-            let ledger = services.paths.usage_log.clone();
-            let (read, health, failure) = cx
-                .background_spawn(async move {
-                    use crate::overview::Probe as _;
-                    let auth = auth.read_status(&base, &token);
-                    let health = crate::overview::HttpProbe::new()
-                        .get_json(&format!("{base}/health"))
-                        .ok();
-                    let failure = if check_failures {
-                        crate::tail::read_tail(&ledger, 65536)
-                            .ok()
-                            .and_then(|lines| lines.lines().rev().find_map(notify::failed_request))
-                    } else {
-                        None
-                    };
-                    (auth, health, failure)
-                })
+            let read_services = Arc::clone(&services);
+            let read = cx
+                .background_spawn(async move { gateway_poll::read(&read_services, check_failures) })
                 .await;
             let _ = entity.update(cx, |app, cx| {
-                if app.login_generation != generation || services.base_url() != base_at_read {
+                if app.login_generation != generation {
                     return;
                 }
+                let target = gateway_poll::current_target(&services, &read).cloned();
+                let auth = target.as_ref().and_then(|_| read.auth.as_ref());
+                let health = target.as_ref().and_then(|_| read.health.as_ref());
                 // A foreground login owns its own form and messages. The tray
                 // still needs current status when that form is hidden.
                 #[cfg(windows)]
-                app.update_tray_status(read.as_ref().ok(), health.as_ref(), cx);
+                app.update_tray_status(auth.and_then(|read| read.as_ref().ok()), health, cx);
                 if app.login.is_some() {
                     return;
                 }
-                app.observe_service(health.as_ref(), failure, cx);
-                match read {
-                    Ok(status) => {
-                        app.handle_auth_notification(&status, services.paused(), cx);
+                app.observe_service(health, read.failure, cx);
+                match (target.as_ref(), auth) {
+                    (Some(target), Some(Ok(status))) => {
+                        app.handle_auth_notification_for_instance(
+                            status,
+                            Some(target.identity()),
+                            services.paused(),
+                            cx,
+                        );
                     }
-                    Err(_) => {
+                    (None, _) | (_, Some(Err(_))) | (_, None) => {
                         app.auth_status = None;
-                        app.signed_in = false;
+                        app.auth_instance = None;
                         cx.notify();
                     }
                 }

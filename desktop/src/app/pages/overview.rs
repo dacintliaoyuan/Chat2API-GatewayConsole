@@ -993,7 +993,6 @@ impl OverviewPage {
                         Action::Stop | Action::Restart => Err("请使用在途请求保护操作".into()),
                         Action::Start => {
                             let supervisor = Arc::clone(&services.supervisor);
-                            let gateway = Arc::clone(&services.gateway);
                             let mut guard = supervisor
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1001,11 +1000,7 @@ impl OverviewPage {
                                 return Err("网关监督不可用".to_string());
                             };
                             let status = supervisor.start_or_attach();
-                            *gateway
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
-                            crate::gateway::bump_status_revision(&status.base_url);
-                            services.bump_refresh();
+                            services.publish_gateway_status(status.clone());
                             let succeeded = matches!(status.state, GatewayState::Running { .. });
                             if succeeded {
                                 Ok(status.state.value().to_string())

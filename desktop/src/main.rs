@@ -169,12 +169,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let services = Arc::clone(&services);
         let supervisor = Arc::clone(&services.supervisor);
-        let status = Arc::clone(&services.gateway);
         let paths = paths.clone();
         let capture_startup = Arc::clone(&services.capture_startup);
         let settings_path = config_path.clone();
         let hours = loaded_config.retention.content_capture_hours;
-        let base_url = paths.base_url(loaded_config.model_api_port);
         std::thread::spawn(move || {
             // Keep the startup check ordered with later port or retention changes.
             let mut guard = supervisor.lock().unwrap_or_else(|p| p.into_inner());
@@ -189,15 +187,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 );
                 let next_base_url = next.base_url.clone();
-                *status
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
-                gateway::bump_status_revision(&next_base_url);
-                services.bump_refresh();
+                services.publish_gateway_status(next);
                 if attached {
                     match gateway::load_control_token(&paths.control_token) {
                         Ok(token) => {
-                            let client = CaptureClient::new(base_url, token);
+                            let client = CaptureClient::new(next_base_url, token);
                             let valid = settings_path
                                 .as_deref()
                                 .is_some_and(|path| config::write_blocker(path).is_none());
