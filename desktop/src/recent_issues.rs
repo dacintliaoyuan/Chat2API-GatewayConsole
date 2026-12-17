@@ -61,7 +61,7 @@ pub struct RecentIssues {
     /// Sources intentionally not read in this state. They are neither failures nor empty.
     pub unread: Vec<String>,
     /// Today's failed request count, independent of the other issue classes.
-    /// `None` means the ledger could not be read; a legal empty ledger is `Some(0)`
+    /// `None` means the ledger cannot establish a count; a legal empty ledger is `Some(0)`
     /// so the overview can hide the failure signal without claiming zero.
     pub failure_count: Option<i64>,
 }
@@ -174,6 +174,7 @@ pub(crate) struct IssueSources {
     rows: Vec<IssueRow>,
     failures: Vec<String>,
     unread: Vec<String>,
+    request_note: Option<String>,
     failure_count: Option<i64>,
 }
 
@@ -209,8 +210,7 @@ pub(crate) fn issue_sources_from_today(
     service: Option<&ServiceView>,
 ) -> IssueSources {
     let mut issues = IssueSources::default();
-    issues.failure_count =
-        request_issues_from_today(status, note, counts, &mut issues.rows, &mut issues.failures);
+    issues.failure_count = request_issues_from_today(status, note, counts, &mut issues);
     issues.with_local_status(login, service)
 }
 
@@ -251,6 +251,7 @@ impl IssueSources {
             mut rows,
             mut failures,
             unread,
+            request_note,
             failure_count,
         } = self.clone();
         rows.extend_from_slice(&models.rows);
@@ -272,6 +273,8 @@ impl IssueSources {
             }
         } else if rows.is_empty() && !unread.is_empty() {
             format!("近期问题未完整读取：{}", unread.join("；"))
+        } else if rows.is_empty() && request_note.is_some() {
+            "近期问题".to_string()
         } else if rows.is_empty() {
             "近期无问题".to_string()
         } else if !unread.is_empty() {
@@ -279,11 +282,16 @@ impl IssueSources {
         } else {
             format!("近期问题 {total} 项")
         };
+        let status = match &request_note {
+            Some(note) => format!("{status} · {note}"),
+            None => status,
+        };
         let tone = if rows.iter().any(|row| row.tone == Tone::Bad)
             || rows.is_empty() && !failures.is_empty()
         {
             Tone::Bad
         } else if rows.iter().any(|row| row.tone == Tone::Warn)
+            || request_note.is_some()
             || rows.is_empty() && !unread.is_empty()
         {
             Tone::Warn
@@ -346,9 +354,9 @@ fn request_issues_from_today(
     status: &str,
     note: &str,
     counts: &Value,
-    rows: &mut Vec<IssueRow>,
-    failures: &mut Vec<String>,
+    issues: &mut IssueSources,
 ) -> Option<i64> {
+    let rows = &mut issues.rows;
     if status == "missing" {
         // No ledger file is the legal empty state: no requests were recorded.
         return Some(0);
@@ -359,7 +367,7 @@ fn request_issues_from_today(
         } else {
             note
         };
-        request_issue_failure(note, rows, failures);
+        request_issue_failure(note, rows, &mut issues.failures);
         return None;
     }
     let counts = counts.as_object();
@@ -379,8 +387,19 @@ fn request_issues_from_today(
         String::new()
     };
     let failed = count("failed");
+    let unknown = count("unknown");
+    // With no failure row to hold the warning, keep incomplete evidence
+    // visible in the status without counting it as a failed request.
+    if failed == 0 {
+        let uncertain = format!("{unknown} 条结果未确认");
+        issues.request_note = match (status == "partial", unknown > 0) {
+            (true, true) => Some(format!("账本部分不可读，{uncertain}")),
+            (true, false) => Some("账本部分不可读".to_string()),
+            (false, true) => Some(uncertain),
+            (false, false) => None,
+        };
+    }
     if failed > 0 {
-        let unknown = count("unknown");
         let mut detail =
             format!("今天账本记录了 {failed} 次失败（含上游错误）；重试不重复计请求{partial}");
         if unknown > 0 {
@@ -416,7 +435,7 @@ fn request_issues_from_today(
             RequestResult::ClientDisconnected,
         ));
     }
-    Some(failed)
+    issues.request_note.is_none().then_some(failed)
 }
 
 fn request_issue_failure(reason: &str, rows: &mut Vec<IssueRow>, failures: &mut Vec<String>) {
@@ -811,6 +830,35 @@ mod tests {
         assert!(login.detail.contains("失败 1 轮"), "{:?}", login.detail);
         assert!(login.detail.contains("人工接管 1 轮"), "{:?}", login.detail);
         assert_eq!(sources.rows[4].count, "1 项");
+    }
+
+    #[test]
+    fn incomplete_or_unconfirmed_requests_never_report_a_clean_day() {
+        let service = running_service();
+        let models = ModelIssues {
+            rows: Vec::new(),
+            failures: Vec::new(),
+        };
+        for (coverage, unknown) in [("ok", 2), ("partial", 0), ("partial", 2)] {
+            let counts = json!({"failed":0, "unknown":unknown, "success":1});
+            let issues =
+                issue_sources_from_today(coverage, "有坏行", &counts, &login_ok(), Some(&service))
+                    .summarize(&models);
+            assert!(
+                !issues.status.contains("近期无问题"),
+                "{coverage}/{unknown}: {}",
+                issues.status
+            );
+            assert_eq!(issues.status.contains("2 条结果未确认"), unknown > 0);
+            assert_eq!(
+                issues.status.contains("账本部分不可读"),
+                coverage == "partial"
+            );
+            assert_eq!(issues.tone, Tone::Warn);
+            assert_eq!(issues.failure_count, None);
+            assert_eq!(issues.total, 0);
+            assert!(issues.rows.is_empty());
+        }
     }
 
     #[test]
