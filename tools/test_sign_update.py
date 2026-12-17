@@ -8,6 +8,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import unittest
@@ -72,6 +73,29 @@ def make_ec_encrypted_pem(password: str) -> bytes:
     )
 
 
+def is_link_like_path(path: Path) -> bool:
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attributes = getattr(info, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if reparse_flag and attributes & reparse_flag:
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    return bool(isjunction(path)) if isjunction is not None else False
+
+
+def remove_directory_link(path: Path) -> None:
+    if not os.path.lexists(path):
+        return
+    if not is_link_like_path(path):
+        raise AssertionError("清理夹具拒绝删除非链接路径")
+    if os.name == "nt":
+        os.rmdir(path)
+    else:
+        path.unlink()
+
+
 def load_tool_module(path: Path) -> Any:
     module_name = f"sign_update_under_test_{uuid.uuid4().hex}"
     spec = importlib.util.spec_from_file_location(module_name, path)
@@ -129,6 +153,16 @@ class SignUpdateTest(unittest.TestCase):
         self.portable_path.write_bytes(PORTABLE_BYTES)
         self.manifest_path = self.output / MANIFEST_NAME
         self.signature_path = self.output / SIGNATURE_NAME
+
+    def create_directory_link(self, link_path: Path, target_path: Path) -> None:
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(target_path), str(link_path))
+        else:
+            os.symlink(target_path, link_path, target_is_directory=True)
+        self.addCleanup(remove_directory_link, link_path)
 
     def run_cli(
         self,
@@ -397,6 +431,37 @@ class SignUpdateTest(unittest.TestCase):
                 self.assertFalse((output_dir / SIGNATURE_NAME).exists())
                 code, _, stderr = self.run_cli(self.verify_argv(version=version))
                 self.assertEqual(code, 1, stderr)
+
+    def test_oversized_version_digits_rejected_without_traceback(self) -> None:
+        oversized = "1" * 4301
+        cases = (
+            ("major", f"{oversized}.0.0"),
+            ("minor", f"1.{oversized}.0"),
+            ("patch", f"1.0.{oversized}"),
+            ("revision", f"1.0.0-rc.{oversized}"),
+        )
+        for index, (group_name, version) in enumerate(cases):
+            with self.subTest(group_name=group_name):
+                output_dir = self.outside / f"oversized-version-output-{index}"
+                output_dir.mkdir()
+                fake = FakeGetpass(SYNTHETIC_PASSWORD)
+                code, stdout, stderr = self.run_cli(
+                    self.sign_argv(version=version, output_dir=output_dir),
+                    password_fake=fake,
+                )
+                self.assertEqual(code, 1, stderr)
+                self.assertEqual(stdout, "")
+                self.assertIn("超出", stderr)
+                self.assertNotIn("Traceback", stderr)
+                self.assertEqual(fake.calls, [])
+                self.assertFalse((output_dir / MANIFEST_NAME).exists())
+                self.assertFalse((output_dir / SIGNATURE_NAME).exists())
+
+                code, stdout, stderr = self.run_cli(self.verify_argv(version=version))
+                self.assertEqual(code, 1, stderr)
+                self.assertEqual(stdout, "")
+                self.assertIn("超出", stderr)
+                self.assertNotIn("Traceback", stderr)
 
     def test_sign_rejects_wrong_public_key_and_writes_nothing(self) -> None:
         _, _, other_public = make_synthetic_keypair()
@@ -842,6 +907,163 @@ class SignUpdateTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("符号链接", stderr)
         self.assertEqual(fake.calls, [])
+
+    def test_rejects_dotdot_components_in_sign_and_verify_paths(self) -> None:
+        detour = self.outside / "dotdot-detour"
+        detour.mkdir()
+        dotted_notes = detour / ".." / "notes.txt"
+        dotted_artifacts = detour / ".." / "artifacts"
+        dotted_public_key = detour / ".." / "public.raw"
+        dotted_private_key = detour / ".." / "private.pem"
+        sign_cases = (
+            ("notes", {"notes_file": dotted_notes}),
+            ("artifacts", {"artifacts_dir": dotted_artifacts}),
+            ("public-key", {"public_key": dotted_public_key}),
+            ("private-key", {"private_key": dotted_private_key}),
+        )
+        for index, (label, overrides) in enumerate(sign_cases):
+            with self.subTest(command="sign", case=label):
+                output_dir = self.outside / f"dotdot-sign-output-{index}"
+                kwargs = {"output_dir": output_dir}
+                kwargs.update(overrides)
+                fake = FakeGetpass(SYNTHETIC_PASSWORD)
+                code, stdout, stderr = self.run_cli(
+                    self.sign_argv(**kwargs),
+                    password_fake=fake,
+                )
+                self.assertEqual(code, 1, stderr)
+                self.assertEqual(stdout, "")
+                self.assertNotIn("Traceback", stderr)
+                self.assertEqual(fake.calls, [])
+                self.assertFalse(output_dir.exists())
+
+        dotted_output_dir = self.outside / "dotdot-output-dir"
+        fake = FakeGetpass(SYNTHETIC_PASSWORD)
+        code, stdout, stderr = self.run_cli(
+            self.sign_argv(
+                output_dir=detour / ".." / dotted_output_dir.name,
+            ),
+            password_fake=fake,
+        )
+        self.assertEqual(code, 1, stderr)
+        self.assertEqual(stdout, "")
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual(fake.calls, [])
+        self.assertFalse(dotted_output_dir.exists())
+
+        self.sign_ok()
+        verify_cases = (
+            ("manifest", {"manifest": detour / ".." / "output" / MANIFEST_NAME}),
+            ("signature", {"signature": detour / ".." / "output" / SIGNATURE_NAME}),
+            ("artifacts", {"artifacts_dir": dotted_artifacts}),
+            ("public-key", {"public_key": dotted_public_key}),
+        )
+        for label, overrides in verify_cases:
+            with self.subTest(command="verify", case=label):
+                code, stdout, stderr = self.run_cli(self.verify_argv(**overrides))
+                self.assertEqual(code, 1, stderr)
+                self.assertEqual(stdout, "")
+                self.assertNotIn("Traceback", stderr)
+
+    def test_rejects_reparse_ancestors_for_reads_and_writes(self) -> None:
+        linked_root = self.tmp / "linked-root"
+        self.create_directory_link(linked_root, self.outside)
+        (self.outside / "nested").mkdir()
+
+        sign_cases = (
+            ("notes", {"notes_file": linked_root / "notes.txt"}),
+            ("artifacts", {"artifacts_dir": linked_root / "artifacts"}),
+            ("public-key", {"public_key": linked_root / "public.raw"}),
+            ("private-key", {"private_key": linked_root / "private.pem"}),
+        )
+        for index, (label, overrides) in enumerate(sign_cases):
+            with self.subTest(command="sign", case=label):
+                output_dir = self.outside / f"linked-sign-output-{index}"
+                kwargs = {"output_dir": output_dir}
+                kwargs.update(overrides)
+                fake = FakeGetpass(SYNTHETIC_PASSWORD)
+                code, stdout, stderr = self.run_cli(
+                    self.sign_argv(**kwargs),
+                    password_fake=fake,
+                )
+                self.assertEqual(code, 1, stderr)
+                self.assertEqual(stdout, "")
+                self.assertNotIn("Traceback", stderr)
+                self.assertEqual(fake.calls, [])
+                self.assertFalse(output_dir.exists())
+
+        linked_output_dir = self.outside / "nested" / "linked-output"
+        fake = FakeGetpass(SYNTHETIC_PASSWORD)
+        code, stdout, stderr = self.run_cli(
+            self.sign_argv(output_dir=linked_root / "nested" / linked_output_dir.name),
+            password_fake=fake,
+        )
+        self.assertEqual(code, 1, stderr)
+        self.assertEqual(stdout, "")
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual(fake.calls, [])
+        self.assertFalse(linked_output_dir.exists())
+
+        self.sign_ok()
+        verify_cases = (
+            (
+                "manifest",
+                {"manifest": linked_root / "output" / MANIFEST_NAME},
+            ),
+            (
+                "signature",
+                {"signature": linked_root / "output" / SIGNATURE_NAME},
+            ),
+            ("artifacts", {"artifacts_dir": linked_root / "artifacts"}),
+            ("public-key", {"public_key": linked_root / "public.raw"}),
+        )
+        for label, overrides in verify_cases:
+            with self.subTest(command="verify", case=label):
+                code, stdout, stderr = self.run_cli(self.verify_argv(**overrides))
+                self.assertEqual(code, 1, stderr)
+                self.assertEqual(stdout, "")
+                self.assertNotIn("Traceback", stderr)
+
+    def test_output_junction_to_outside_is_rejected_and_target_preserved(self) -> None:
+        output_dir = self.outside / "junction-output"
+        output_dir.mkdir()
+        outside_target = self.outside / "junction-target"
+        outside_target.mkdir()
+        self.create_directory_link(output_dir / MANIFEST_NAME, outside_target)
+
+        fake = FakeGetpass(SYNTHETIC_PASSWORD)
+        code, stdout, stderr = self.run_cli(
+            self.sign_argv(output_dir=output_dir),
+            password_fake=fake,
+        )
+        self.assertEqual(code, 1, stderr)
+        self.assertEqual(stdout, "")
+        self.assertEqual(fake.calls, [])
+        self.assertTrue(is_link_like_path(output_dir / MANIFEST_NAME))
+        self.assertEqual(list(outside_target.iterdir()), [])
+        self.assertFalse((output_dir / SIGNATURE_NAME).exists())
+
+    def test_private_key_actual_location_is_rejected_through_directory_link(
+        self,
+    ) -> None:
+        linked_output = self.tmp / "linked-output"
+        self.create_directory_link(linked_output, self.output)
+        linked_private_key = self.output / "linked-private.pem"
+        linked_private_key.write_bytes(self.private_pem)
+
+        fake = FakeGetpass(SYNTHETIC_PASSWORD)
+        code, stdout, stderr = self.run_cli(
+            self.sign_argv(
+                private_key=linked_output / linked_private_key.name,
+            ),
+            password_fake=fake,
+        )
+        self.assertEqual(code, 1, stderr)
+        self.assertEqual(stdout, "")
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual(fake.calls, [])
+        self.assertFalse(self.manifest_path.exists())
+        self.assertFalse(self.signature_path.exists())
 
     def test_sign_rejects_invalid_artifacts(self) -> None:
         self.installer_path.write_bytes(b"")

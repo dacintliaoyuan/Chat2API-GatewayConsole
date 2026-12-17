@@ -116,12 +116,14 @@ def _parse_version(version: Any) -> re.Match[str]:
             "version 格式无效：必须是无 v 前缀、无构建元数据的 MAJOR.MINOR.PATCH，"
             "可附加 -preview.N 或 -rc.N。"
         )
+    max_version_text = str(MAX_VERSION_NUMBER)
     for group_name in ("major", "minor", "patch", "revision"):
         raw_value = match.group(group_name)
-        if raw_value is not None and int(raw_value) > MAX_VERSION_NUMBER:
-            raise UpdateToolError(
-                f"version 的数字部分 {group_name} 超出 0..{MAX_VERSION_NUMBER}。"
-            )
+        if raw_value is not None and (
+            len(raw_value) > len(max_version_text)
+            or (len(raw_value) == len(max_version_text) and raw_value > max_version_text)
+        ):
+            raise UpdateToolError(f"version 的数字部分 {group_name} 超出 0..{MAX_VERSION_NUMBER}。")
     return match
 
 
@@ -168,6 +170,8 @@ def _reject_non_local_path(path: Path, label: str) -> None:
         raise UpdateToolError(f"{label}路径不能为空。")
     if "\x00" in text:
         raise UpdateToolError(f"{label}路径包含非法字符。")
+    if ".." in path.parts:
+        raise UpdateToolError(f"{label}路径不能包含 ..。")
     lowered = text.lower()
     if lowered.startswith(("file:", "http:", "https:")):
         raise UpdateToolError(f"{label}只接受本地路径。")
@@ -199,14 +203,6 @@ def _is_link_stat(info: os.stat_result, path: Path) -> bool:
     return False
 
 
-def _is_link_like(path: Path) -> bool:
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        return False
-    return _is_link_stat(info, path)
-
-
 def _is_within(path: Path, directory: Path) -> bool:
     path_text = os.path.normcase(os.path.realpath(os.fspath(path)))
     directory_text = os.path.normcase(os.path.realpath(os.fspath(directory)))
@@ -216,46 +212,91 @@ def _is_within(path: Path, directory: Path) -> bool:
         return False
 
 
-def _require_regular_file(path: Path, label: str) -> os.stat_result:
-    _reject_non_local_path(path, label)
+def _is_lexically_within(path: Path, directory: Path) -> bool:
+    path_text = os.path.normcase(os.path.abspath(os.fspath(path)))
+    directory_text = os.path.normcase(os.path.abspath(os.fspath(directory)))
     try:
-        info = os.lstat(path)
-    except FileNotFoundError as exc:
-        raise UpdateToolError(f"{label}不存在。") from exc
-    if _is_link_stat(info, path):
-        raise UpdateToolError(f"{label}不能是符号链接或重解析点。")
-    if not stat.S_ISREG(info.st_mode):
+        return os.path.commonpath([path_text, directory_text]) == directory_text
+    except ValueError:
+        return False
+
+
+def _absolute_path(path: Path, label: str) -> Path:
+    _reject_non_local_path(path, label)
+    return Path(os.path.abspath(os.fspath(path)))
+
+
+def _validate_existing_path(
+    path: Path,
+    label: str,
+    *,
+    allow_missing_leaf: bool,
+) -> tuple[Path, os.stat_result | None]:
+    absolute = _absolute_path(path, label)
+    current = Path(absolute.anchor)
+    chain = [current]
+    for part in absolute.parts[1:]:
+        current = current / part
+        chain.append(current)
+    leaf_info: os.stat_result | None = None
+    for index, component in enumerate(chain):
+        is_leaf = index == len(chain) - 1
+        try:
+            info = os.lstat(component)
+        except FileNotFoundError as exc:
+            if is_leaf and allow_missing_leaf:
+                return absolute, None
+            raise UpdateToolError(f"{label}不存在。") from exc
+        if _is_link_stat(info, component):
+            raise UpdateToolError(f"{label}不能是符号链接或重解析点。")
+        if not is_leaf and not stat.S_ISDIR(info.st_mode):
+            raise UpdateToolError(f"{label}的上级路径不是目录。")
+        if is_leaf:
+            leaf_info = info
+    return absolute, leaf_info
+
+
+def _require_regular_file_details(
+    path: Path,
+    label: str,
+) -> tuple[Path, os.stat_result]:
+    absolute, info = _validate_existing_path(
+        path,
+        label,
+        allow_missing_leaf=False,
+    )
+    if info is None or not stat.S_ISREG(info.st_mode):
         raise UpdateToolError(f"{label}必须是普通文件。")
+    return absolute, info
+
+
+def _require_regular_file(path: Path, label: str) -> os.stat_result:
+    _, info = _require_regular_file_details(path, label)
     return info
 
 
 def _require_existing_directory(path: Path, label: str) -> Path:
-    _reject_non_local_path(path, label)
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError as exc:
-        raise UpdateToolError(f"{label}不存在。") from exc
-    if _is_link_stat(info, path):
-        raise UpdateToolError(f"{label}不能是符号链接或重解析点。")
-    if not stat.S_ISDIR(info.st_mode):
+    absolute, info = _validate_existing_path(
+        path,
+        label,
+        allow_missing_leaf=False,
+    )
+    if info is None or not stat.S_ISDIR(info.st_mode):
         raise UpdateToolError(f"{label}必须是目录。")
-    return path.resolve(strict=True)
+    return absolute
 
 
 def _require_real_directory(path: Path, label: str, *, must_exist: bool) -> Path:
     if must_exist:
         return _require_existing_directory(path, label)
-    _reject_non_local_path(path, label)
-    if _is_link_like(path):
-        raise UpdateToolError(f"{label}不能是符号链接或重解析点。")
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        _require_existing_directory(path.parent, f"{label}的父目录")
-        return path.resolve(strict=False)
-    if not stat.S_ISDIR(info.st_mode):
+    absolute, info = _validate_existing_path(
+        path,
+        label,
+        allow_missing_leaf=True,
+    )
+    if info is not None and not stat.S_ISDIR(info.st_mode):
         raise UpdateToolError(f"{label}必须是目录。")
-    return path.resolve(strict=True)
+    return absolute
 
 
 def _safe_child_path(directory: Path, name: str, label: str) -> Path:
@@ -268,9 +309,9 @@ def _safe_child_path(directory: Path, name: str, label: str) -> Path:
         or Path(name).name != name
     ):
         raise UpdateToolError(f"{label}名称不合法。")
-    directory_resolved = directory.resolve(strict=False)
-    candidate = directory_resolved / name
-    if not _is_within(candidate, directory_resolved):
+    directory_absolute = _absolute_path(directory, label)
+    candidate = directory_absolute / name
+    if not _is_lexically_within(candidate, directory_absolute):
         raise UpdateToolError(f"{label}路径越出指定目录。")
     return candidate
 
@@ -372,8 +413,7 @@ def _validate_private_key_location(
     artifacts_dir: Path,
     output_dir: Path,
 ) -> Path:
-    _require_regular_file(path, "私钥")
-    resolved_key = path.resolve(strict=True)
+    resolved_key, _ = _require_regular_file_details(path, "私钥")
     protected_directories = (
         ("代码仓库", REPO_ROOT.resolve(strict=False)),
         ("产物目录", artifacts_dir.resolve(strict=True)),
@@ -388,9 +428,7 @@ def _validate_private_key_location(
 def _read_private_key_pem(path: Path) -> bytes:
     pem_bytes = _read_regular_file(path, "私钥", MAX_PRIVATE_KEY_PEM_BYTES)
     if not pem_bytes.lstrip().startswith(ENCRYPTED_PKCS8_HEADER):
-        raise UpdateToolError(
-            "私钥必须是加密的 PKCS#8 PEM（ENCRYPTED PRIVATE KEY）。"
-        )
+        raise UpdateToolError("私钥必须是加密的 PKCS#8 PEM（ENCRYPTED PRIVATE KEY）。")
     return pem_bytes
 
 
@@ -646,10 +684,29 @@ def _build_manifest_bytes(
 
 
 def _ensure_output_targets_free(output_dir: Path) -> None:
+    output_dir = _require_real_directory(
+        output_dir,
+        "输出目录",
+        must_exist=False,
+    )
     for name in (MANIFEST_NAME, SIGNATURE_NAME):
-        target = _safe_child_path(output_dir, name, "输出文件")
-        if os.path.lexists(target):
-            raise UpdateToolError(f"输出文件已存在，拒绝覆盖：{name}。")
+        _ensure_output_target_free(output_dir, name)
+
+
+def _ensure_output_target_free(output_dir: Path, name: str) -> Path:
+    output_dir = _require_real_directory(
+        output_dir,
+        "输出目录",
+        must_exist=False,
+    )
+    target = _safe_child_path(output_dir, name, "输出文件")
+    try:
+        info = os.lstat(target)
+    except FileNotFoundError:
+        return target
+    if _is_link_stat(info, target):
+        raise UpdateToolError(f"输出文件不能是符号链接或重解析点：{name}。")
+    raise UpdateToolError(f"输出文件已存在，拒绝覆盖：{name}。")
 
 
 def _cleanup_created_files(
@@ -657,9 +714,23 @@ def _cleanup_created_files(
     created_dir: bool,
     created_files: list[Path],
 ) -> list[str]:
+    if not created_files and not created_dir:
+        return []
     cleanup_errors: list[str] = []
+    try:
+        output_dir = _require_real_directory(
+            output_dir,
+            "输出目录",
+            must_exist=True,
+        )
+    except UpdateToolError:
+        return [output_dir.name]
     for path in reversed(created_files):
         try:
+            info = os.lstat(path)
+            if not _is_link_stat(info, path) and not stat.S_ISREG(info.st_mode):
+                cleanup_errors.append(path.name)
+                continue
             path.unlink()
         except FileNotFoundError:
             continue
@@ -679,6 +750,11 @@ def _write_new_files(
     output_dir: Path,
     files: Sequence[tuple[str, bytes]],
 ) -> None:
+    output_dir = _require_real_directory(
+        output_dir,
+        "输出目录",
+        must_exist=False,
+    )
     _ensure_output_targets_free(output_dir)
     created_dir = False
     created_files: list[Path] = []
@@ -686,9 +762,20 @@ def _write_new_files(
         if not output_dir.exists():
             output_dir.mkdir()
             created_dir = True
+            output_dir = _require_real_directory(
+                output_dir,
+                "输出目录",
+                must_exist=True,
+            )
         for name, payload in files:
-            target = _safe_child_path(output_dir, name, "输出文件")
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            target = _ensure_output_target_free(output_dir, name)
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
             try:
                 descriptor = os.open(target, flags, 0o644)
             except FileExistsError as exc:
