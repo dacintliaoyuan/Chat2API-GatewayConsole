@@ -338,7 +338,12 @@ pub fn check_for_update(
             .map_err(|_| FlowError::PreferencesSave)?;
     }
 
-    let releases = source::fetch_releases(transport, cancel).map_err(FlowError::Source)?;
+    let releases = match source::fetch_releases(transport, cancel) {
+        Ok(releases) => releases,
+        // 仓库没有公开版本时，GitHub 会返回有效的空数组。
+        Err(source::UpdateError::EmptyReleases) => Vec::new(),
+        Err(error) => return Err(FlowError::Source(error)),
+    };
     let github_releases: Vec<GithubRelease> = releases.iter().map(github_release).collect();
     let channel = release_channel(effective_channel);
     let Some(preferred) =

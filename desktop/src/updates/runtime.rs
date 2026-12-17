@@ -263,6 +263,35 @@ mod tests {
     }
 
     #[test]
+    fn a_valid_empty_release_list_means_no_update_but_a_broken_response_does_not() {
+        struct Reply(&'static [u8]);
+        impl Transport for Reply {
+            fn get(&self, _: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
+                Ok(HttpResponse::new(200, std::io::Cursor::new(self.0)))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = fixture(dir.path(), true);
+        let cancel = CancellationToken::new();
+        let check = |body: &'static [u8], trigger| {
+            client.check_with(&Reply(body), trigger, 1_800_000_000, &cancel)
+        };
+        for trigger in [CheckTrigger::Manual, CheckTrigger::Automatic] {
+            assert!(matches!(
+                check(b"[]", trigger),
+                Ok(CheckOutcome::NoUpdate { current_version })
+                    if current_version == installed_version().unwrap()
+            ));
+        }
+        for malformed in [b"".as_slice(), b"{}", b"[{}]"] {
+            assert!(check(malformed, CheckTrigger::Manual).is_err());
+        }
+        cancel.cancel();
+        assert!(check(b"[]", CheckTrigger::Manual).is_err());
+    }
+
+    #[test]
     fn automatic_and_manual_checks_respect_the_saved_choice_and_budget() {
         let dir = tempfile::tempdir().unwrap();
         let client = fixture(dir.path(), true);
