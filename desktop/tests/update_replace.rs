@@ -85,6 +85,81 @@ fn replaces_payload_commits_and_preserves_user_files() {
 }
 
 #[test]
+fn rejects_second_transaction_until_first_releases_lock() {
+    let (_temp, portable, staged) = fixture("replace-lock");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+
+    let mut first = replace::begin(&portable, &staged, || false).unwrap();
+    assert_eq!(backup_dirs(&portable).len(), 1);
+    assert_payload(&portable, b"new:");
+    write_package(&staged, b"second:");
+
+    let second = replace::begin(&portable, &staged, || false);
+    assert!(matches!(second, Err(replace::BeginError::Invalid(_))));
+    assert_eq!(backup_dirs(&portable).len(), 1);
+    assert_payload(&portable, b"new:");
+
+    assert_eq!(first.commit(), replace::CommitOutcome::Success);
+    assert_payload(&portable, b"new:");
+    assert_payload(&staged, b"second:");
+    assert!(backup_dirs(&portable).is_empty());
+
+    let mut reused = replace::begin(&portable, &staged, || false).unwrap();
+    assert_eq!(reused.rollback(), replace::RollbackOutcome::Success);
+    assert_payload(&portable, b"new:");
+    assert_payload(&staged, b"second:");
+    assert!(backup_dirs(&portable).is_empty());
+
+    {
+        let _dropped = replace::begin(&portable, &staged, || false).unwrap();
+    }
+    assert_payload(&portable, b"new:");
+    assert_payload(&staged, b"second:");
+    assert!(backup_dirs(&portable).is_empty());
+
+    let mut committed = replace::begin(&portable, &staged, || false).unwrap();
+    assert_eq!(committed.commit(), replace::CommitOutcome::Success);
+    assert_payload(&portable, b"second:");
+    assert!(backup_dirs(&portable).is_empty());
+}
+
+#[test]
+fn concurrent_begin_from_another_thread_is_rejected_until_release() {
+    let (_temp, portable, staged) = fixture("replace-lock-thread");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+
+    let mut first = replace::begin(&portable, &staged, || false).unwrap();
+    write_package(&staged, b"second:");
+    let portable_for_thread = portable.clone();
+    let staged_for_thread = staged.clone();
+    let second = std::thread::spawn(move || {
+        replace::begin(&portable_for_thread, &staged_for_thread, || false)
+    })
+    .join()
+    .unwrap();
+    assert!(matches!(second, Err(replace::BeginError::Invalid(_))));
+    assert_eq!(backup_dirs(&portable).len(), 1);
+    assert_payload(&portable, b"new:");
+
+    assert_eq!(first.commit(), replace::CommitOutcome::Success);
+    assert!(backup_dirs(&portable).is_empty());
+
+    let portable_for_thread = portable.clone();
+    let staged_for_thread = staged.clone();
+    let mut second = std::thread::spawn(move || {
+        replace::begin(&portable_for_thread, &staged_for_thread, || false).unwrap()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(second.rollback(), replace::RollbackOutcome::Success);
+    assert_payload(&portable, b"new:");
+    assert_payload(&staged, b"second:");
+    assert!(backup_dirs(&portable).is_empty());
+}
+
+#[test]
 fn cancellation_before_mutation_and_after_first_move_restores_immediately() {
     let (_temp, portable, staged) = fixture("replace-cancel-before");
     write_package(&portable, b"old:");
@@ -211,6 +286,182 @@ fn backup_is_reverified_before_any_new_file_is_written() {
     assert_eq!(
         fs::read(backups[0].join("UM2API.exe")).unwrap(),
         b"tampered-backup"
+    );
+}
+
+#[test]
+fn rejects_equal_length_tampering_of_backup_before_new_file_write() {
+    let (_temp, portable, staged) = fixture("replace-backup-equal-length");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    let portable_for_callback = portable.clone();
+    let mut calls = 0;
+    let result = replace::begin(&portable, &staged, || {
+        calls += 1;
+        if calls == 4 {
+            let backup = backup_dirs(&portable_for_callback)
+                .into_iter()
+                .next()
+                .unwrap();
+            fs::write(backup.join("UM2API.exe"), b"BAD:old-desktop").unwrap();
+        }
+        false
+    });
+    assert!(matches!(
+        result.err().unwrap(),
+        replace::BeginError::InstallFailed {
+            rollback: replace::RollbackOutcome::RestoreFailed(_),
+            ..
+        }
+    ));
+    assert!(!portable.join("UM2API.exe").exists());
+    assert_payload(&staged, b"new:");
+    let backups = backup_dirs(&portable);
+    assert_eq!(backups.len(), 1);
+    assert_eq!(
+        fs::read(backups[0].join("UM2API.exe")).unwrap(),
+        b"BAD:old-desktop"
+    );
+}
+
+#[test]
+fn rejects_equal_length_tampering_of_staged_file_before_move() {
+    let (_temp, portable, staged) = fixture("replace-staged-equal-length");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    let staged_for_callback = staged.clone();
+    let mut calls = 0;
+    let result = replace::begin(&portable, &staged, || {
+        calls += 1;
+        if calls == 4 {
+            fs::write(staged_for_callback.join("UM2API.exe"), b"BAD:new-desktop").unwrap();
+        }
+        false
+    });
+    assert!(matches!(
+        result.err().unwrap(),
+        replace::BeginError::InstallFailed {
+            rollback: replace::RollbackOutcome::Success,
+            ..
+        }
+    ));
+    assert_payload(&portable, b"old:");
+    assert_eq!(
+        fs::read(staged.join("UM2API.exe")).unwrap(),
+        b"BAD:new-desktop"
+    );
+    assert!(backup_dirs(&portable).is_empty());
+}
+
+#[test]
+fn rejects_equal_length_tampering_of_installed_file_before_rollback() {
+    let (_temp, portable, staged) = fixture("replace-installed-equal-length");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    add_user_files(&portable);
+    let mut transaction = replace::begin(&portable, &staged, || false).unwrap();
+    fs::write(portable.join("UM2API.exe"), b"BAD:new-desktop").unwrap();
+    assert!(matches!(
+        transaction.rollback(),
+        replace::RollbackOutcome::RestoreFailed(_)
+    ));
+    assert_eq!(
+        fs::read(portable.join("UM2API.exe")).unwrap(),
+        b"BAD:new-desktop"
+    );
+    assert!(!staged.join("UM2API.exe").exists());
+    let backups = backup_dirs(&portable);
+    assert_eq!(backups.len(), 1);
+    assert_eq!(
+        fs::read(backups[0].join("UM2API.exe")).unwrap(),
+        b"old:old-desktop"
+    );
+    assert_user_files(&portable);
+}
+
+#[test]
+fn rejects_replaced_installed_file_identity_with_same_contents_before_rollback() {
+    let (_temp, portable, staged) = fixture("replace-installed-identity");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    add_user_files(&portable);
+    let mut transaction = replace::begin(&portable, &staged, || false).unwrap();
+    let expected = fs::read(portable.join("UM2API.exe")).unwrap();
+    fs::remove_file(portable.join("UM2API.exe")).unwrap();
+    fs::write(portable.join("UM2API.exe"), expected).unwrap();
+    assert!(matches!(
+        transaction.rollback(),
+        replace::RollbackOutcome::RestoreFailed(_)
+    ));
+    assert_eq!(
+        fs::read(portable.join("UM2API.exe")).unwrap(),
+        b"new:old-desktop"
+    );
+    assert!(!staged.join("UM2API.exe").exists());
+    let backups = backup_dirs(&portable);
+    assert_eq!(backups.len(), 1);
+    assert_eq!(
+        fs::read(backups[0].join("UM2API.exe")).unwrap(),
+        b"old:old-desktop"
+    );
+    assert_user_files(&portable);
+}
+
+#[test]
+fn rejects_replaced_backup_file_identity_with_same_contents() {
+    let (_temp, portable, staged) = fixture("replace-backup-identity");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    let mut transaction = replace::begin(&portable, &staged, || false).unwrap();
+    let backup = backup_dirs(&portable).into_iter().next().unwrap();
+    let backup_file = backup.join("UM2API.exe");
+    let expected = fs::read(&backup_file).unwrap();
+    fs::remove_file(&backup_file).unwrap();
+    fs::write(&backup_file, expected).unwrap();
+    assert!(matches!(
+        transaction.rollback(),
+        replace::RollbackOutcome::RestoreFailed(_)
+    ));
+    assert!(!portable.join("UM2API.exe").exists());
+    assert_eq!(
+        fs::read(staged.join("UM2API.exe")).unwrap(),
+        b"new:old-desktop"
+    );
+    assert_eq!(backup_dirs(&portable).len(), 1);
+    assert_eq!(
+        fs::read(backup.join("UM2API.exe")).unwrap(),
+        b"old:old-desktop"
+    );
+}
+
+#[test]
+fn rejects_backup_directory_identity_swap_with_identical_contents() {
+    let (_temp, portable, staged) = fixture("replace-backup-dir-identity");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    let mut transaction = replace::begin(&portable, &staged, || false).unwrap();
+    let backup = backup_dirs(&portable).into_iter().next().unwrap();
+    let original_backup = portable.join(".um2api-update-backup-original");
+    fs::rename(&backup, &original_backup).unwrap();
+    fs::create_dir(&backup).unwrap();
+    for (name, bytes) in PAYLOAD {
+        fs::write(backup.join(name), [b"old:", bytes].concat()).unwrap();
+    }
+    assert!(matches!(
+        transaction.commit(),
+        replace::CommitOutcome::StateChanged(_)
+    ));
+    assert!(matches!(
+        transaction.rollback(),
+        replace::RollbackOutcome::RestoreFailed(_)
+    ));
+    assert_eq!(
+        fs::read(original_backup.join("UM2API.exe")).unwrap(),
+        b"old:old-desktop"
+    );
+    assert_eq!(
+        fs::read(backup.join("UM2API.exe")).unwrap(),
+        b"old:old-desktop"
     );
 }
 
@@ -623,4 +874,61 @@ fn root_ancestor_replacement_is_rejected_before_mutation() {
         b"user-data"
     );
     fs::remove_dir(&container).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn prevents_portable_root_swap_after_backup_verification_before_new_file_move() {
+    let temp = tempfile::Builder::new()
+        .prefix("replace-root-swap-window")
+        .tempdir()
+        .unwrap();
+    let portable = temp.path().join("portable");
+    let staged = temp.path().join("staged");
+    let moved = temp.path().join("moved-portable");
+    let stranger = temp.path().join("stranger-portable");
+    fs::create_dir(&portable).unwrap();
+    fs::create_dir(&staged).unwrap();
+    fs::create_dir(&stranger).unwrap();
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    add_user_files(&portable);
+    fs::write(stranger.join("custom.txt"), b"stranger-data").unwrap();
+    let portable_for_callback = portable.clone();
+    let moved_for_callback = moved.clone();
+    let stranger_for_callback = stranger.clone();
+    let backup_name = ".um2api-update-backup-window";
+    let mut calls = 0;
+    let mut moved_root = false;
+    let result = replace::begin_with_backup_name(&portable, &staged, backup_name, || {
+        calls += 1;
+        if calls == 4 {
+            if fs::rename(&portable_for_callback, &moved_for_callback).is_ok() {
+                moved_root = true;
+                if fs::rename(&stranger_for_callback, &portable_for_callback).is_ok() {
+                    let _ = fs::rename(
+                        moved_for_callback.join(backup_name),
+                        portable_for_callback.join(backup_name),
+                    );
+                }
+            }
+        }
+        false
+    });
+    assert!(!moved_root, "持有目录句柄期间不应允许替换便携根");
+    assert_eq!(
+        fs::read(stranger.join("custom.txt")).unwrap(),
+        b"stranger-data"
+    );
+    assert!(!stranger.join("UM2API.exe").exists());
+    assert!(!stranger.join(backup_name).exists());
+    let mut transaction = result.unwrap();
+    assert_eq!(transaction.commit(), replace::CommitOutcome::Success);
+    assert_payload(&portable, b"new:");
+    assert_eq!(
+        fs::read(stranger.join("custom.txt")).unwrap(),
+        b"stranger-data"
+    );
+    assert!(!stranger.join("UM2API.exe").exists());
+    assert!(backup_dirs(&portable).is_empty());
 }
