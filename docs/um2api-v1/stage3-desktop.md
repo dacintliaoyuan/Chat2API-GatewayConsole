@@ -68,3 +68,10 @@ cargo test --locked --offline -j 2 --manifest-path rust/Cargo.toml -p um-gateway
 - 额外在合并副本中用 `--test history_redirect_probe` 复测历史日志读取。8 个状态码分别带和不带 Location，总计 16 种情况通过。这里仅验证本机请求拒绝跳转。网关归属另测。
 
 日志位于主工作树 `tmp/um2api-phase3/resume1214/` 下的 `rdHint60All.log`、`rdJoin60check.log`、`rdExtra61check.log`。合并材料按任务名和提交号单独保存。
+
+## 隐藏管理字段时保留诊断线索
+
+2026-12-17，票枝 `s3-mask` 交付 `e52a7cb`，合入本地 `b203f99`。管理字段的值可能是嵌套对象、数组或带引号的文本。对于可识别的字段分隔，隐藏这些值及损坏尾段，同时保留独立的错误原因与计量。无法区分出字段边界的异常输入仍应谨慎处理。
+
+- 在该工作树根目录运行 `python scripts/check_desktop_clipboard.py` 和 `CARGO_INCREMENTAL=0 cargo test --locked --offline -j 2 --manifest-path desktop/Cargo.toml --lib --tests -- --test-threads=1`。42 组通过 608 项、忽略 4 项。运行时为 `828f8f2` 加提交前的日志实现和两组补充断言，日志见主工作树 `tmp/um2api-phase3/resume1214/maskLand64All.log`。
+- 额外从对应的 `desktop/src/logs.rs` 构建离线探针，输入合成的嵌套值、分隔符、转义、非法尾段和正常故障字段，同时查验应隐藏与应保留的标记。第一组原有 128 个用例吞掉后续字段。修复后 4 组分别通过 1,092、836、205 和 2,214 个样本。记录为同一目录的 `sweep64red.log`、`sweep64g0.log` 至 `sweep64g3.log`，四组使用的源码 SHA-256 均为 `89f7fcfd147ac90d71470d8fcf08a5c5e4dd209e2c4e44014018570ed325e341`，与交付版一致。没有读取个人日志。

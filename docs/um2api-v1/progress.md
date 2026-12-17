@@ -145,6 +145,8 @@ Python 的既有 `HTTPError 404` 资源清理警告仍在。最终两轮日志�
 | 总览账本计算 | `a5ad7a6` | `86ae32c` | [一次读取对照](stage4-ledger.md)的 5,184 项结果一致。此提交提供计算接口，桌面接入单独验收。 |
 | 三协议断连与缓存计量 | `4473f99` | `fd25f6f` | [断连和结算复核](stage3-streams.md)覆盖末帧与对端半关闭。两种系统的定向测试通过，候选进程 113 个合成场景通过。 |
 | Rust 许可收集工具 | `5e8062b` | `5de9979` | [合入后盘点](rust-notices.md)两份清单一致。15 项缺少原文，2 项缺少仓库信息，严格模式按预期拒绝输出。 |
+| 入口进程停止转发 | `c1bc6ef` | `1680edd` | [独立入口和工作进程](stage3-streams.md)用 90 个场景对照，旧版 45 次转发了应拦截的末帧，新版 0 次。 |
+| 日志脱敏 | `e52a7cb` | `b203f99` | [桌面日志复核](stage3-desktop.md)对照管理字段旁的故障原因、计量及复制文本。 |
 
 - 在 `s3-fin` 票枝根目录运行 `cargo test --locked --offline -j 2 --manifest-path rust/Cargo.toml -p um-gateway --lib` 并在同一命令中逐项附加 `--test <目标>`，末尾加 `-- --test-threads=1`。目标为 `chat_aliases`、`chat_budgets`、`chat_commit_gate`、`chat_completion`、`chat_disconnect`、`chat_forwarding`、`chat_ledger`、`chat_reasoning_commit`、`chat_retry`、`chat_stream_errors`、`client_errors`、`retry_cancel_matrix`、`stream_silent_disconnect`、`upstream_recovery_wait`、`messages_stream`、`responses_stream`。17 组通过 223 项，忽略 1 项。原有 `readonly.rs` 未使用导入警告仍在。命令和输出保留在 `tmp/um2api-phase3/resume1214/finReg56.log`。未用真实 UM，未重跑原生停机全过程。
 - 图标票在该票枝根目录按上面的桌面全套命令通过 653 项，忽略 4 项，记录为 `icon55bAll.log`。本次仅记录票枝结果，尚未在最终集成程序上验收。
