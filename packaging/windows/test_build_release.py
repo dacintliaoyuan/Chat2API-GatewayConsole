@@ -119,7 +119,7 @@ class PackageTests(unittest.TestCase):
 
     def build(self, compiler=None):
         def fake_compiler(payload, setup, number):
-            self.assertEqual(number, 4)
+            self.assertEqual(number, 5)
             self.assertEqual({p.name for p in payload.iterdir()}, set(verify.PAYLOAD))
             self.assertEqual((payload / "UM2API.exe").read_bytes(), self.desktop.read_bytes())
             self.assertEqual((payload / "um-gateway.exe").read_bytes(), self.gateway.read_bytes())
@@ -127,7 +127,7 @@ class PackageTests(unittest.TestCase):
             setup.write_bytes(pe())
 
         build.build_preview(self.desktop, self.gateway, self.inventory, self.output,
-                            4, compiler or fake_compiler)
+                            5, compiler or fake_compiler)
 
     def build_version(self, compiler=None, version="1.0.0-rc.1"):
         parsed = versions.parse_release_version(version)
@@ -218,10 +218,11 @@ class PackageTests(unittest.TestCase):
                 verify.license_path(self.record)
 
     def test_rejects_another_preview_number_before_compiling(self):
-        with self.assertRaises(ValueError):
-            build.build_preview(self.desktop, self.gateway, self.inventory, self.output, 6,
-                                lambda *_: self.fail("不应调用编译器"))
-        self.assertFalse(self.output.exists())
+        for number in (4, 6):
+            with self.subTest(number=number), self.assertRaises(ValueError):
+                build.build_preview(self.desktop, self.gateway, self.inventory, self.output, number,
+                                    lambda *_: self.fail("不应调用编译器"))
+            self.assertFalse(self.output.exists())
 
     def test_legacy_preview_five_builds_and_verifies_with_preview_five_version(self):
         def fake_compiler(payload, setup, number):
@@ -262,7 +263,7 @@ class PackageTests(unittest.TestCase):
             files = {path: archive.read(path) for path in archive.namelist()}
         key = "UM2API/Readme.txt"
         original = files[key].decode("utf-8-sig")
-        for old, new in (("预览 4", "预览 6"), ("1 项待核对", "@ISSUES@ 项待核对"),
+        for old, new in (("预览 5", "预览 4"), ("1 项待核对", "@ISSUES@ 项待核对"),
                          ("1 项待核对", "0 项待核对"), ("没有 Windows 代码签名", "已签名")):
             self.assertIn(old, original)
             with zipfile.ZipFile(source, "w") as archive:
@@ -624,7 +625,7 @@ class PackageTests(unittest.TestCase):
         ]
         with mock.patch.object(sys, "argv", argv), mock.patch.object(
             build.subprocess, "run"
-        ) as run, self.assertRaisesRegex(ValueError, "预览 4"):
+        ) as run, self.assertRaisesRegex(ValueError, "仅支持预览 5"):
             build.main()
         run.assert_not_called()
         self.assertFalse(rejected_output.exists())

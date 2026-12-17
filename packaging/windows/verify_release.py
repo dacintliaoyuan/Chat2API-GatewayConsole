@@ -131,7 +131,7 @@ def verify_readme(
         if complete:
             raise ValueError("旧预览校验不能要求严格许可清单")
         match = re.fullmatch(
-            r"UM2API 本地预览 (4|5)　·　Windows x64",
+            rf"UM2API 本地预览 ({PREVIEW_BUILD})　·　Windows x64",
             first_line,
         )
         if match is None:
@@ -475,7 +475,7 @@ def main(argv=None):
     parser.add_argument("directory", type=Path)
     parser.add_argument(
         "--version",
-        help="候选版本；省略时按本地预览 4 或 5 的旧规则核对",
+        help="候选版本；省略时按本地预览 5 的旧规则核对",
     )
     parser.add_argument(
         "--update-manifest",

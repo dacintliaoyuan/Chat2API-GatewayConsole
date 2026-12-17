@@ -150,8 +150,8 @@ def _ensure_disjoint_output(output: Path, inventory: Path):
 
 
 def build_preview(desktop: Path, gateway: Path, inventory: Path, output: Path, number: int, compiler):
-    if type(number) is not int or number not in verify.LEGACY_PREVIEW_BUILDS:
-        raise ValueError("本次仅支持预览 4 或 5")
+    if type(number) is not int or number != verify.PREVIEW_BUILD:
+        raise ValueError(f"旧打包入口仅支持预览 {verify.PREVIEW_BUILD}")
     _check_output_absent(output)
     _ensure_disjoint_output(output, inventory)
     output = _prepare_output(output)
