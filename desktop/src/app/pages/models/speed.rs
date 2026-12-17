@@ -46,10 +46,7 @@ impl Sample {
             output: None,
             result: String::new(),
         };
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout(Duration::from_secs(90))
-            .build();
+        let agent = crate::local_http::agent(Duration::from_secs(90));
         let request = agent
             .post(&format!("{base}/v1/chat/completions"))
             .set("X-Admin-Control", token.expose())
@@ -62,18 +59,7 @@ impl Sample {
         let start = Instant::now();
         sample.result = match request.send_json(body) {
             Ok(response) | Err(ureq::Error::Status(_, response)) => sample.consume(response, start),
-            Err(ureq::Error::Transport(error)) => {
-                use std::error::Error;
-                if error
-                    .source()
-                    .and_then(|e| e.downcast_ref::<io::Error>())
-                    .is_some_and(is_timeout)
-                {
-                    "超时".into()
-                } else {
-                    "失败 · 连接异常".into()
-                }
-            }
+            Err(ureq::Error::Transport(error)) => transport_result(&error),
         };
         sample.total_ms = start.elapsed().as_secs_f64() * 1000.;
         sample
@@ -208,8 +194,7 @@ impl Sample {
 
     fn save(&self, path: &Path) -> io::Result<()> {
         let _retention =
-            um_gateway::retention_lock::RetentionLock::acquire(path)
-                .map_err(io::Error::other)?;
+            um_gateway::retention_lock::RetentionLock::acquire(path).map_err(io::Error::other)?;
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         let mut data = serde_json::to_vec(self)?;
         data.push(b'\n');
@@ -227,6 +212,22 @@ fn is_timeout(e: &io::Error) -> bool {
         e.kind(),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
     )
+}
+
+fn transport_result(error: &ureq::Transport) -> String {
+    use std::error::Error;
+    if crate::local_http::unconfirmed_transport(error) {
+        return crate::local_http::UnconfirmedInstance.to_string();
+    }
+    if error
+        .source()
+        .and_then(|e| e.downcast_ref::<io::Error>())
+        .is_some_and(is_timeout)
+    {
+        "超时".into()
+    } else {
+        "失败 · 连接异常".into()
+    }
 }
 
 #[derive(Default)]
@@ -341,5 +342,44 @@ impl ModelsPage {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn transport_error(
+        kind: io::ErrorKind,
+        inner: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> ureq::Transport {
+        match ureq::Error::from(io::Error::new(kind, inner)) {
+            ureq::Error::Transport(error) => error,
+            other => panic!("expected transport error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unconfirmed_instance_marker_is_not_reported_as_timeout_or_connection_failure() {
+        let error = transport_error(
+            io::ErrorKind::PermissionDenied,
+            crate::local_http::UnconfirmedInstance,
+        );
+        let result = transport_result(&error);
+        assert_eq!(result, crate::local_http::UnconfirmedInstance.to_string());
+        for leaked in ["超时", "失败", "连接", "PermissionDenied", "Network Error"] {
+            assert!(!result.contains(leaked), "{leaked} leaked in {result}");
+        }
+    }
+
+    #[test]
+    fn ordinary_transport_errors_keep_timeout_and_connection_abnormal_labels() {
+        let timeout = transport_error(io::ErrorKind::TimedOut, "fixture-timeout-secret");
+        assert_eq!(transport_result(&timeout), "超时");
+        let permission =
+            transport_error(io::ErrorKind::PermissionDenied, "fixture-permission-secret");
+        assert_eq!(transport_result(&permission), "失败 · 连接异常");
+        let refused = transport_error(io::ErrorKind::ConnectionRefused, "fixture-refused-secret");
+        assert_eq!(transport_result(&refused), "失败 · 连接异常");
     }
 }

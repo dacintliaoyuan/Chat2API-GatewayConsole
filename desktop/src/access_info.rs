@@ -271,11 +271,65 @@ fn connection_error(url: &str, error: ureq::Error) -> String {
                 None => format!("{url}: 本机网关返回 HTTP {code}"),
             }
         }
+        ureq::Error::Transport(error) if crate::local_http::unconfirmed_transport(&error) => {
+            crate::local_http::UnconfirmedInstance.to_string()
+        }
         ureq::Error::Transport(error) => match error.kind() {
             ureq::ErrorKind::ConnectionFailed => {
                 format!("{url}: 无法连接本机网关（连接被拒绝）")
             }
             _ => format!("{url}: 无法连接本机网关"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unconfirmed_instance_marker_is_not_reported_as_connection_failure() {
+        let url = "http://127.0.0.1:0/admin/connection?proof=fixture-proof-secret";
+        let error: ureq::Error = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            crate::local_http::UnconfirmedInstance,
+        )
+        .into();
+        let reason = connection_error(url, error);
+        assert_eq!(reason, crate::local_http::UnconfirmedInstance.to_string());
+        for leaked in [
+            "127.0.0.1",
+            "/admin/connection",
+            "proof",
+            "fixture-proof-secret",
+            "无法连接",
+            "连接被拒绝",
+            "超时",
+            "PermissionDenied",
+            "Network Error",
+        ] {
+            assert!(!reason.contains(leaked), "{leaked} leaked in {reason}");
+        }
+    }
+
+    #[test]
+    fn ordinary_transport_and_http_errors_keep_their_semantics() {
+        let url = "http://127.0.0.1:0/admin/connection";
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::TimedOut,
+        ] {
+            let error: ureq::Error =
+                std::io::Error::new(kind, "fixture-raw-transport-secret").into();
+            let reason = connection_error(url, error);
+            assert_eq!(reason, format!("{url}: 无法连接本机网关"));
+            assert!(!reason.contains("未能确认本机网关归属"));
+            assert!(!reason.contains("fixture-raw-transport-secret"));
+        }
+
+        let response = ureq::Response::new(302, "Found", "").unwrap();
+        let reason = connection_error(url, ureq::Error::Status(302, response));
+        assert_eq!(reason, "已拒绝重定向（HTTP 302）");
+        assert!(!reason.contains("未能确认本机网关归属"));
     }
 }

@@ -1313,6 +1313,9 @@ fn credential_admin_error(url: &str, error: ureq::Error) -> LoginCredentialSyncE
                 None => format!("{url}: 本机网关返回 HTTP {code}"),
             })
         }
+        ureq::Error::Transport(error) if crate::local_http::unconfirmed_transport(&error) => {
+            LoginCredentialSyncError::Gateway(crate::local_http::UnconfirmedInstance.to_string())
+        }
         ureq::Error::Transport(error) => match error.kind() {
             ureq::ErrorKind::ConnectionFailed => {
                 LoginCredentialSyncError::Gateway(format!("{url}: 无法连接本机网关（连接被拒绝）"))
@@ -1352,6 +1355,9 @@ fn admin_error(url: &str, error: ureq::Error) -> String {
         }
         // The transport error repeats the URL and the OS text; keep one short
         // Chinese reason so the card stays readable.
+        ureq::Error::Transport(error) if crate::local_http::unconfirmed_transport(&error) => {
+            crate::local_http::UnconfirmedInstance.to_string()
+        }
         ureq::Error::Transport(error) => match error.kind() {
             ureq::ErrorKind::ConnectionFailed => {
                 format!("{url}: 无法连接本机网关（连接被拒绝）")
@@ -1703,5 +1709,105 @@ mod tests {
         let debug = format!("{lease:?}");
         assert!(debug.contains("<redacted>"), "{debug}");
         assert!(!debug.contains("fixture-private-sync-token"), "{debug}");
+    }
+
+    #[test]
+    fn unconfirmed_instance_marker_is_not_reported_as_connection_failure() {
+        let url = "http://127.0.0.1:0/admin/auth/status?proof=fixture-proof-secret";
+        let marker = crate::local_http::UnconfirmedInstance.to_string();
+        let error: ureq::Error = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            crate::local_http::UnconfirmedInstance,
+        )
+        .into();
+        let reason = admin_error(url, error);
+        assert_eq!(reason, marker);
+        for leaked in [
+            "127.0.0.1",
+            "/admin/auth/status",
+            "proof",
+            "fixture-proof-secret",
+            "无法连接",
+            "连接被拒绝",
+            "超时",
+            "PermissionDenied",
+            "Network Error",
+        ] {
+            assert!(!reason.contains(leaked), "{leaked} leaked in {reason}");
+        }
+
+        let error: ureq::Error = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            crate::local_http::UnconfirmedInstance,
+        )
+        .into();
+        let sync_error = credential_admin_error(url, error);
+        assert_eq!(
+            sync_error,
+            LoginCredentialSyncError::Gateway(marker.clone())
+        );
+        let text = sync_error.to_string();
+        for leaked in [
+            "127.0.0.1",
+            "/admin/auth/status",
+            "proof",
+            "fixture-proof-secret",
+            "无法连接",
+            "连接被拒绝",
+            "超时",
+            "PermissionDenied",
+            "Network Error",
+        ] {
+            assert!(!text.contains(leaked), "{leaked} leaked in {text}");
+        }
+
+        let agent = ureq::AgentBuilder::new()
+            .middleware(|_: ureq::Request, _: ureq::MiddlewareNext<'_>| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    crate::local_http::UnconfirmedInstance,
+                )
+                .into())
+            })
+            .build();
+        let admin = HttpAuthAdmin { agent };
+        let token = ControlToken::parse(&"ab".repeat(32)).unwrap();
+        let error = admin
+            .prepare_login_credentials("http://127.0.0.1:0", &token, 7, true)
+            .expect_err("unconfirmed login credential prepare must fail");
+        assert_eq!(error, LoginCredentialSyncError::Gateway(marker.clone()));
+        let lease = LoginCredentialLease {
+            round: 7,
+            remember: true,
+            sync_token: "fixture-sync-token".to_string(),
+        };
+        let error = admin
+            .commit_login_credentials("http://127.0.0.1:0", &token, &lease, None)
+            .expect_err("unconfirmed login credential commit must fail");
+        assert_eq!(error, LoginCredentialSyncError::Gateway(marker));
+    }
+
+    #[test]
+    fn ordinary_permission_denied_keeps_connection_failure_semantics() {
+        let url = "http://127.0.0.1:0/admin/auth/status";
+        let error: ureq::Error = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "fixture-permission-secret",
+        )
+        .into();
+        let reason = admin_error(url, error);
+        assert_eq!(reason, format!("{url}: 无法连接本机网关"));
+        assert!(!reason.contains("未能确认本机网关归属"));
+        assert!(!reason.contains("fixture-permission-secret"));
+
+        let error: ureq::Error =
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "fixture-timeout-secret").into();
+        let sync_error = credential_admin_error(url, error);
+        assert_eq!(
+            sync_error,
+            LoginCredentialSyncError::Gateway(format!("{url}: 无法连接本机网关"))
+        );
+        assert!(!sync_error.to_string().contains("未能确认本机网关归属"));
+        assert!(!sync_error.to_string().contains("fixture-timeout-secret"));
     }
 }

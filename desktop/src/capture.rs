@@ -232,6 +232,11 @@ impl CaptureClient {
                     }
                     "本条请求没有可用的临时正文，可能未开启记录或已过期。".to_string()
                 }
+                ureq::Error::Transport(error)
+                    if crate::local_http::unconfirmed_transport(&error) =>
+                {
+                    crate::local_http::UnconfirmedInstance.to_string()
+                }
                 other => format!("读取临时正文失败，{}", self.error(other)),
             })?
             .into_json()
@@ -300,6 +305,9 @@ impl CaptureClient {
             ureq::Error::Status(status, _) => {
                 format!("网关返回 HTTP {status}，请检查本机网关与存储状态。")
             }
+            ureq::Error::Transport(error) if crate::local_http::unconfirmed_transport(&error) => {
+                crate::local_http::UnconfirmedInstance.to_string()
+            }
             ureq::Error::Transport(_) => "无法连接本机网关，请检查服务状态。".into(),
         }
     }
@@ -338,4 +346,86 @@ pub fn validate_instance_id(instance_id: &str) -> Result<(), String> {
 
 fn validate_request_id(id: &str) -> Result<(), String> {
     validate_instance_id(id).map_err(|_| "请求 ID 必须是 32 位小写十六进制".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client_with_transport(
+        error: impl Fn() -> ureq::Error + Send + Sync + 'static,
+    ) -> CaptureClient {
+        let agent = ureq::AgentBuilder::new()
+            .middleware(move |_: ureq::Request, _: ureq::MiddlewareNext<'_>| Err(error()))
+            .build();
+        CaptureClient {
+            base_url: "http://127.0.0.1:0".to_string(),
+            token: ControlToken::parse(&"ab".repeat(32)).unwrap(),
+            instance_id: "0123456789abcdef0123456789abcdef".to_string(),
+            agent,
+        }
+    }
+
+    #[test]
+    fn unconfirmed_instance_marker_is_not_reported_as_connection_failure() {
+        let client = client_with_transport(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                crate::local_http::UnconfirmedInstance,
+            )
+            .into()
+        });
+        let marker = crate::local_http::UnconfirmedInstance.to_string();
+        let status_error = client.status().expect_err("unconfirmed status must fail");
+        assert_eq!(status_error, marker);
+        let read_error = client
+            .read_request("0123456789abcdef0123456789abcdef")
+            .expect_err("unconfirmed read must fail");
+        assert_eq!(read_error, marker);
+        for leaked in [
+            "127.0.0.1",
+            "/admin/desktop/capture",
+            "0123456789abcdef0123456789abcdef",
+            "X-Admin-Control",
+            "无法连接",
+            "超时",
+            "PermissionDenied",
+            "Network Error",
+        ] {
+            assert!(
+                !status_error.contains(leaked),
+                "{leaked} leaked in {status_error}"
+            );
+            assert!(
+                !read_error.contains(leaked),
+                "{leaked} leaked in {read_error}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_transport_and_http_errors_keep_their_semantics() {
+        let client = client_with_transport(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "fixture-permission-secret",
+            )
+            .into()
+        });
+        let error = client.status().expect_err("ordinary transport failure");
+        assert_eq!(error, "无法连接本机网关，请检查服务状态。");
+        assert!(!error.contains("未能确认本机网关归属"));
+        assert!(!error.contains("fixture-permission-secret"));
+
+        let response = ureq::Response::new(302, "Found", "").unwrap();
+        assert_eq!(
+            client.error(ureq::Error::Status(302, response)),
+            "已拒绝重定向（HTTP 302）"
+        );
+        let response = ureq::Response::new(503, "Service Unavailable", "").unwrap();
+        assert_eq!(
+            client.error(ureq::Error::Status(503, response)),
+            "网关返回 HTTP 503，请检查本机网关与存储状态。"
+        );
+    }
 }
