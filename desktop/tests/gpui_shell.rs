@@ -1329,6 +1329,20 @@ fn explicit_sidebar_mode_change_cancels_the_transition(cx: &mut TestAppContext) 
     let toggle = window.update(|view, _| view.find("sidebar-toggle").bounds().center());
     window.simulate_click(toggle, gpui_kit::Modifiers::default());
     window.update(|view, cx| {
+        assert!(!app.read(cx).sidebar_collapsed());
+        assert_eq!(
+            app.read(cx).services().config_snapshot().settings.sidebar,
+            um_desktop::config::SidebarMode::Expanded
+        );
+        let um_desktop::config::LoadOutcome::Loaded(saved) =
+            um_desktop::config::load_from(&dir.path().join("desktop.json"))
+        else {
+            panic!("切换侧栏后应能从磁盘重新读取设置");
+        };
+        assert_eq!(
+            saved.settings.sidebar,
+            um_desktop::config::SidebarMode::Expanded
+        );
         view.click("settings-sidebar-icons-button", cx);
     });
     window.update(|view, cx| {
@@ -1339,6 +1353,25 @@ fn explicit_sidebar_mode_change_cancels_the_transition(cx: &mut TestAppContext) 
             "显式改模式应取消过渡并立即反映有效状态"
         );
         assert!(app.read(cx).sidebar_collapsed());
+        assert_eq!(
+            app.read(cx).services().config_snapshot().settings.sidebar,
+            um_desktop::config::SidebarMode::IconsOnly
+        );
+        let um_desktop::config::LoadOutcome::Loaded(saved) =
+            um_desktop::config::load_from(&dir.path().join("desktop.json"))
+        else {
+            panic!("切换侧栏后应能从磁盘重新读取设置");
+        };
+        assert_eq!(
+            saved.settings.sidebar,
+            um_desktop::config::SidebarMode::IconsOnly
+        );
+        view.render_frame(cx);
+        assert_eq!(
+            view.find("console-sidebar").bounds().size.width,
+            px(56.),
+            "取消后的下一帧不能续播旧过渡"
+        );
     });
 }
 
