@@ -45,7 +45,8 @@ impl UpdateChannel {
         }
     }
 
-    /// 稳定版首次默认 `Stable`；包含 `-preview.N` 或 `-rc.N` 的版本默认 `Preview`。
+    /// 稳定版首次默认 `Stable`；忽略构建元数据后，预发行段以 `preview.N` 或
+    /// `rc.N` 开头的版本默认 `Preview`。
     pub fn default_for_version(version: &str) -> Self {
         if has_numbered_prerelease(version) {
             Self::Preview
@@ -547,20 +548,26 @@ fn validate_version(version: &str) -> Result<(), String> {
 }
 
 fn has_numbered_prerelease(version: &str) -> bool {
-    ["-preview.", "-rc."].iter().any(|marker| {
-        version.match_indices(marker).any(|(index, _)| {
-            let rest = &version[index + marker.len()..];
-            let digits = rest
-                .bytes()
-                .take_while(|byte| byte.is_ascii_digit())
-                .count();
-            if digits == 0 {
-                return false;
-            }
-            matches!(
-                rest.as_bytes().get(digits).copied(),
-                None | Some(b'.' | b'+' | b'-')
-            )
-        })
+    let version = version
+        .split_once('+')
+        .map_or(version, |(version, _)| version);
+    let Some((_, prerelease)) = version.split_once('-') else {
+        return false;
+    };
+    ["preview.", "rc."].iter().any(|marker| {
+        let Some(rest) = prerelease.strip_prefix(marker) else {
+            return false;
+        };
+        let digits = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits == 0 {
+            return false;
+        }
+        matches!(
+            rest.as_bytes().get(digits).copied(),
+            None | Some(b'.' | b'-')
+        )
     })
 }

@@ -109,6 +109,10 @@ fn numbered_preview_and_rc_versions_default_to_preview() {
         ("1.4.0-rc.12", UpdateChannel::Preview),
         ("1.4.0-preview.1+build.7", UpdateChannel::Preview),
         ("1.4.0-rc.0.extra", UpdateChannel::Preview),
+        ("1.4.0+build-rc.1", UpdateChannel::Stable),
+        ("1.4.0+build-preview.4", UpdateChannel::Stable),
+        ("1.0.0-preview.4+tag", UpdateChannel::Preview),
+        ("1.0.0-rc.1+tag", UpdateChannel::Preview),
     ];
 
     for (version, expected) in cases {
