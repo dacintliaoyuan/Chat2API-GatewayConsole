@@ -209,7 +209,11 @@ where
     if is_cancelled() {
         return Err(PortableArchiveError::Cancelled);
     }
+    let destination_guards = DirectoryGuards::acquire(&destination_snapshot)?;
     verify_directories(&destination_snapshot).map_err(PortableArchiveError::InvalidDestination)?;
+    destination_guards
+        .verify(&destination_snapshot)
+        .map_err(PortableArchiveError::InvalidDestination)?;
     check_new_root(&root)?;
     match fs::create_dir(&root) {
         Ok(()) => {}
@@ -220,8 +224,13 @@ where
         }
         Err(error) => return Err(PortableArchiveError::Io(error)),
     }
-    let root_snapshot = capture_real_directory(&root, PORTABLE_DIRECTORY)
-        .map_err(|reason| PortableArchiveError::InvalidDestination(reason))?;
+    let (root_guard, root_snapshot) = DirectoryGuard::open_new(&root)?;
+    verify_directory(&root_snapshot).map_err(PortableArchiveError::InvalidDestination)?;
+    root_guard
+        .verify(&root_snapshot)
+        .map_err(PortableArchiveError::InvalidDestination)?;
+    drop(root_guard);
+    drop(destination_guards);
     let mut created_files = Vec::new();
     let result = extract_entries(
         &mut archive,
@@ -233,9 +242,12 @@ where
         &mut is_cancelled,
     )
     .and_then(|()| {
-        verify_directories(&destination_snapshot)
-            .map_err(PortableArchiveError::InvalidDestination)?;
-        verify_directory(&root_snapshot).map_err(PortableArchiveError::InvalidDestination)
+        verify_extracted_files(
+            &mut archive,
+            &created_files,
+            &root_snapshot,
+            &destination_snapshot,
+        )
     });
     match result {
         Ok(()) => Ok(root),
@@ -266,11 +278,19 @@ where
         if is_cancelled() {
             return Err(PortableArchiveError::Cancelled);
         }
+        let destination_guards = DirectoryGuards::acquire(destination_snapshot)?;
+        let root_guard = DirectoryGuard::open(root_snapshot)?;
         verify_directories(destination_snapshot)
+            .map_err(PortableArchiveError::InvalidDestination)?;
+        destination_guards
+            .verify(destination_snapshot)
             .map_err(PortableArchiveError::InvalidDestination)?;
         if let Err(reason) = verify_directory(root_snapshot) {
             return Err(PortableArchiveError::InvalidDestination(reason));
         }
+        root_guard
+            .verify(root_snapshot)
+            .map_err(PortableArchiveError::InvalidDestination)?;
         let mut entry = archive
             .by_index_with_options(
                 plan.index,
@@ -279,7 +299,7 @@ where
             .map_err(|error| PortableArchiveError::InvalidArchive(error.to_string()))?;
         let name = &plan.name[PORTABLE_DIRECTORY.len() + 1..];
         let path = root.join(name);
-        let mut target = match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let mut target = match open_new_output_file(&path) {
             Ok(target) => target,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(PortableArchiveError::ExistingTarget(name.to_owned()));
@@ -291,6 +311,8 @@ where
             name: plan.name,
             path: path.clone(),
             identity: None,
+            index: plan.index,
+            size: plan.size,
         });
         let identity = handle_identity(&target)
             .ok_or_else(|| PortableArchiveError::Io(io::Error::other("无法确认已创建文件身份")))?;
@@ -325,6 +347,8 @@ where
         }
         target.flush()?;
         drop(target);
+        drop(root_guard);
+        drop(destination_guards);
         if is_cancelled() {
             return Err(PortableArchiveError::Cancelled);
         }
@@ -335,6 +359,19 @@ where
             return Err(PortableArchiveError::InvalidProgram(plan.name.to_owned()));
         }
         if plan.name == PORTABLE_THIRD_PARTY {
+            let destination_guards = DirectoryGuards::acquire(destination_snapshot)?;
+            let root_guard = DirectoryGuard::open(root_snapshot)?;
+            verify_directories(destination_snapshot)
+                .map_err(PortableArchiveError::InvalidDestination)?;
+            destination_guards
+                .verify(destination_snapshot)
+                .map_err(PortableArchiveError::InvalidDestination)?;
+            if let Err(reason) = verify_directory(root_snapshot) {
+                return Err(PortableArchiveError::InvalidDestination(reason));
+            }
+            root_guard
+                .verify(root_snapshot)
+                .map_err(PortableArchiveError::InvalidDestination)?;
             let nested = File::open(&path).map_err(PortableArchiveError::Io)?;
             let nested = ZipArchive::new(nested).map_err(|_| {
                 PortableArchiveError::InvalidArchive(format!("{name} 不是有效 ZIP 归档"))
@@ -345,6 +382,283 @@ where
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+fn open_new_output_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        options.share_mode(FILE_SHARE_READ.0);
+    }
+    options.open(path)
+}
+
+fn verify_extracted_files<R>(
+    archive: &mut ZipArchive<R>,
+    created_files: &[CreatedFile],
+    root_snapshot: &DirectorySnapshot,
+    destination_snapshot: &[DirectorySnapshot],
+) -> Result<(), PortableArchiveError>
+where
+    R: Read + Seek,
+{
+    let destination_guards = DirectoryGuards::acquire(destination_snapshot)?;
+    let root_guard = DirectoryGuard::open(root_snapshot)?;
+    verify_directories(destination_snapshot).map_err(PortableArchiveError::InvalidDestination)?;
+    destination_guards
+        .verify(destination_snapshot)
+        .map_err(PortableArchiveError::InvalidDestination)?;
+    verify_directory(root_snapshot).map_err(PortableArchiveError::InvalidDestination)?;
+    root_guard
+        .verify(root_snapshot)
+        .map_err(PortableArchiveError::InvalidDestination)?;
+
+    for created in created_files {
+        verify_created_file(archive, created)?;
+    }
+
+    verify_directories(destination_snapshot).map_err(PortableArchiveError::InvalidDestination)?;
+    destination_guards
+        .verify(destination_snapshot)
+        .map_err(PortableArchiveError::InvalidDestination)?;
+    verify_directory(root_snapshot).map_err(PortableArchiveError::InvalidDestination)?;
+    root_guard
+        .verify(root_snapshot)
+        .map_err(PortableArchiveError::InvalidDestination)?;
+    Ok(())
+}
+
+fn verify_created_file<R>(
+    archive: &mut ZipArchive<R>,
+    created: &CreatedFile,
+) -> Result<(), PortableArchiveError>
+where
+    R: Read + Seek,
+{
+    let expected_identity = created.identity.ok_or_else(|| {
+        PortableArchiveError::Io(io::Error::other(format!(
+            "无法确认已写出文件身份：{}",
+            created.name
+        )))
+    })?;
+    verify_path_file(&created.path, created.name, expected_identity)?;
+    let mut file = open_existing_file_for_verification(&created.path)?;
+    verify_open_file(&file, created.name, expected_identity, created.size)?;
+    let mut entry = archive
+        .by_index_with_options(
+            created.index,
+            ZipReadOptions::new().enforce_header_consistency(true),
+        )
+        .map_err(|error| PortableArchiveError::InvalidArchive(error.to_string()))?;
+    compare_file_with_entry(&mut file, &mut entry, created)?;
+    verify_path_file(&created.path, created.name, expected_identity)?;
+    verify_open_file(&file, created.name, expected_identity, created.size)?;
+    Ok(())
+}
+
+fn verify_path_file(
+    path: &Path,
+    name: &str,
+    expected_identity: FileIdentity,
+) -> Result<(), PortableArchiveError> {
+    let raw = fs::symlink_metadata(path)?;
+    if raw.file_type().is_symlink() || is_reparse_point(&raw) {
+        return Err(PortableArchiveError::ReparsePoint(name.to_owned()));
+    }
+    if !raw.is_file() {
+        return Err(PortableArchiveError::Io(io::Error::other(format!(
+            "已写出文件类型已变化：{name}"
+        ))));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if raw.nlink() != 1 {
+            return Err(PortableArchiveError::Io(io::Error::other(format!(
+                "已写出文件链接数异常：{name}（{}）",
+                raw.nlink()
+            ))));
+        }
+    }
+    if path_identity(path) != Some(expected_identity) {
+        return Err(PortableArchiveError::Io(io::Error::other(format!(
+            "已写出文件身份已变化：{name}"
+        ))));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_existing_file_for_verification(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+}
+
+#[cfg(target_os = "linux")]
+fn open_existing_file_for_verification(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(0o400000)
+        .open(path)
+}
+
+#[cfg(target_os = "macos")]
+fn open_existing_file_for_verification(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(0x0100)
+        .open(path)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn open_existing_file_for_verification(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).open(path)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn open_existing_file_for_verification(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).open(path)
+}
+
+#[cfg(windows)]
+fn verify_open_file(
+    file: &File,
+    name: &str,
+    expected_identity: FileIdentity,
+    expected_size: u64,
+) -> Result<(), PortableArchiveError> {
+    let information = handle_information(file).ok_or_else(|| {
+        PortableArchiveError::Io(io::Error::other(format!("无法确认已写出文件身份：{name}")))
+    })?;
+    if information.is_directory || information.is_reparse_point {
+        return Err(PortableArchiveError::ReparsePoint(name.to_owned()));
+    }
+    if information.identity != expected_identity {
+        return Err(PortableArchiveError::Io(io::Error::other(format!(
+            "已写出文件身份已变化：{name}"
+        ))));
+    }
+    if information.link_count != 1 {
+        return Err(PortableArchiveError::Io(io::Error::other(format!(
+            "已写出文件链接数异常：{name}（{}）",
+            information.link_count
+        ))));
+    }
+    if information.size != expected_size {
+        return Err(PortableArchiveError::ChecksumMismatch(name.to_owned()));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_open_file(
+    file: &File,
+    name: &str,
+    expected_identity: FileIdentity,
+    expected_size: u64,
+) -> Result<(), PortableArchiveError> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(PortableArchiveError::Io(io::Error::other(format!(
+            "已写出文件类型已变化：{name}"
+        ))));
+    }
+    let identity = FileIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    };
+    if identity != expected_identity {
+        return Err(PortableArchiveError::Io(io::Error::other(format!(
+            "已写出文件身份已变化：{name}"
+        ))));
+    }
+    if metadata.nlink() != 1 {
+        return Err(PortableArchiveError::Io(io::Error::other(format!(
+            "已写出文件链接数异常：{name}（{}）",
+            metadata.nlink()
+        ))));
+    }
+    if metadata.len() != expected_size {
+        return Err(PortableArchiveError::ChecksumMismatch(name.to_owned()));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
+fn verify_open_file(
+    _file: &File,
+    _name: &str,
+    _expected_identity: FileIdentity,
+    _expected_size: u64,
+) -> Result<(), PortableArchiveError> {
+    Ok(())
+}
+
+fn read_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
+fn compare_file_with_entry(
+    file: &mut File,
+    entry: &mut impl Read,
+    created: &CreatedFile,
+) -> Result<(), PortableArchiveError> {
+    let mut file_buffer = [0u8; COPY_BUFFER_BYTES];
+    let mut entry_buffer = [0u8; COPY_BUFFER_BYTES];
+    let mut total = 0u64;
+    loop {
+        let file_read = read_chunk(file, &mut file_buffer)?;
+        let entry_read = read_chunk(entry, &mut entry_buffer)
+            .map_err(|error| map_read_error(created.name, error))?;
+        if file_read != entry_read {
+            return Err(PortableArchiveError::ChecksumMismatch(
+                created.name.to_owned(),
+            ));
+        }
+        if file_read == 0 {
+            break;
+        }
+        total += file_read as u64;
+        if total > created.size {
+            return Err(PortableArchiveError::EntryTooLarge {
+                name: created.name.to_owned(),
+                size: total,
+                max: created.size,
+            });
+        }
+        if file_buffer[..file_read] != entry_buffer[..entry_read] {
+            return Err(PortableArchiveError::ChecksumMismatch(
+                created.name.to_owned(),
+            ));
+        }
+    }
+    if total != created.size {
+        return Err(PortableArchiveError::TruncatedEntry(
+            created.name.to_owned(),
+        ));
     }
     Ok(())
 }
@@ -368,6 +682,154 @@ struct CreatedFile {
     name: &'static str,
     path: PathBuf,
     identity: Option<FileIdentity>,
+    index: usize,
+    size: u64,
+}
+
+#[cfg(windows)]
+struct HandleInformation {
+    identity: FileIdentity,
+    is_directory: bool,
+    is_reparse_point: bool,
+    link_count: u32,
+    size: u64,
+}
+
+#[cfg(windows)]
+struct DirectoryGuard {
+    file: File,
+}
+
+#[cfg(windows)]
+impl DirectoryGuard {
+    fn open(snapshot: &DirectorySnapshot) -> Result<Self, PortableArchiveError> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+
+        let mut flags = FILE_FLAG_BACKUP_SEMANTICS.0;
+        if !snapshot.raw_is_reparse {
+            flags |= FILE_FLAG_OPEN_REPARSE_POINT.0;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .custom_flags(flags)
+            .open(&snapshot.path)
+            .map_err(|error| {
+                PortableArchiveError::InvalidDestination(format!(
+                    "无法锁定目录句柄 {}：{error}",
+                    snapshot.path.display()
+                ))
+            })?;
+        let guard = Self { file };
+        guard
+            .verify(snapshot)
+            .map_err(PortableArchiveError::InvalidDestination)?;
+        Ok(guard)
+    }
+
+    fn open_new(root: &Path) -> Result<(Self, DirectorySnapshot), PortableArchiveError> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(root)
+            .map_err(PortableArchiveError::Io)?;
+        let information = handle_information(&file)
+            .ok_or_else(|| PortableArchiveError::Io(io::Error::other("无法确认新建根目录身份")))?;
+        if !information.is_directory || information.is_reparse_point {
+            return Err(PortableArchiveError::InvalidDestination(format!(
+                "新建根目录不是普通目录：{}",
+                root.display()
+            )));
+        }
+        let snapshot = DirectorySnapshot {
+            path: root.to_path_buf(),
+            identity: information.identity,
+            raw_is_dir: true,
+            raw_is_symlink: false,
+            raw_is_reparse: false,
+        };
+        Ok((Self { file }, snapshot))
+    }
+
+    fn verify(&self, snapshot: &DirectorySnapshot) -> Result<(), String> {
+        let information = handle_information(&self.file)
+            .ok_or_else(|| format!("无法确认目录句柄身份：{}", snapshot.path.display()))?;
+        if !information.is_directory || information.is_reparse_point {
+            return Err(format!("目录句柄不是普通目录：{}", snapshot.path.display()));
+        }
+        if information.identity != snapshot.identity {
+            return Err(format!("目录句柄身份已变化：{}", snapshot.path.display()));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+struct DirectoryGuard;
+
+#[cfg(not(windows))]
+impl DirectoryGuard {
+    fn open(_snapshot: &DirectorySnapshot) -> Result<Self, PortableArchiveError> {
+        Ok(Self)
+    }
+
+    fn open_new(root: &Path) -> Result<(Self, DirectorySnapshot), PortableArchiveError> {
+        let snapshot = capture_real_directory(root, PORTABLE_DIRECTORY)
+            .map_err(PortableArchiveError::InvalidDestination)?;
+        Ok((Self, snapshot))
+    }
+
+    fn verify(&self, _snapshot: &DirectorySnapshot) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+struct DirectoryGuards {
+    guards: Vec<DirectoryGuard>,
+}
+
+#[cfg(windows)]
+impl DirectoryGuards {
+    fn acquire(snapshots: &[DirectorySnapshot]) -> Result<Self, PortableArchiveError> {
+        let mut guards = Vec::with_capacity(snapshots.len());
+        for snapshot in snapshots {
+            guards.push(DirectoryGuard::open(snapshot)?);
+        }
+        Ok(Self { guards })
+    }
+
+    fn verify(&self, snapshots: &[DirectorySnapshot]) -> Result<(), String> {
+        for (guard, snapshot) in self.guards.iter().zip(snapshots) {
+            guard.verify(snapshot)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+struct DirectoryGuards;
+
+#[cfg(not(windows))]
+impl DirectoryGuards {
+    fn acquire(_snapshots: &[DirectorySnapshot]) -> Result<Self, PortableArchiveError> {
+        Ok(Self)
+    }
+
+    fn verify(&self, _snapshots: &[DirectorySnapshot]) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 fn validate_destination(
@@ -533,19 +995,33 @@ fn is_reparse_point(_metadata: &fs::Metadata) -> bool {
 }
 
 #[cfg(windows)]
-fn handle_identity(file: &File) -> Option<FileIdentity> {
+fn handle_information(file: &File) -> Option<HandleInformation> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT,
     };
 
     let mut information = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut information) }.ok()?;
-    Some(FileIdentity {
-        device: u64::from(information.dwVolumeSerialNumber),
-        inode: (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow),
+    let attributes = information.dwFileAttributes;
+    Some(HandleInformation {
+        identity: FileIdentity {
+            device: u64::from(information.dwVolumeSerialNumber),
+            inode: (u64::from(information.nFileIndexHigh) << 32)
+                | u64::from(information.nFileIndexLow),
+        },
+        is_directory: attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+        is_reparse_point: attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0,
+        link_count: information.nNumberOfLinks,
+        size: (u64::from(information.nFileSizeHigh) << 32) | u64::from(information.nFileSizeLow),
     })
+}
+
+#[cfg(windows)]
+fn handle_identity(file: &File) -> Option<FileIdentity> {
+    handle_information(file).map(|information| information.identity)
 }
 
 #[cfg(windows)]

@@ -1075,3 +1075,222 @@ fn reader_entry_rejects_oversized_length_without_buffering() {
     ));
     assert!(!destination.join("UM2API").exists());
 }
+
+#[test]
+fn rejects_replaced_file_before_normal_return() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let root = destination.join("UM2API");
+    let first = root.join("UM2API.exe");
+    let backup = root.join("UM2API.exe.created");
+    let archive_bytes = archive_with_stored_first_entry();
+    let mut calls = 0;
+
+    let error = archive::extract_portable_archive(&archive_bytes, &destination, || {
+        calls += 1;
+        if calls == 7 {
+            assert!(
+                !root.join("um-gateway.exe").exists(),
+                "second entry must not have started"
+            );
+            fs::rename(&first, &backup).expect("move completed file");
+            fs::write(&first, program_header(2)).expect("write replacement file");
+        }
+        false
+    })
+    .expect_err("reject replaced written file before returning");
+
+    assert!(
+        matches!(
+            error,
+            PortableArchiveError::CleanupFailed { ref cause, .. }
+                if matches!(cause.as_ref(), PortableArchiveError::Io(_))
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(fs::read(&first).unwrap(), program_header(2));
+    assert_eq!(fs::read(&backup).unwrap(), program_header(2));
+}
+
+#[test]
+fn rejects_modified_file_content_before_normal_return() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let root = destination.join("UM2API");
+    let first = root.join("UM2API.exe");
+    let archive_bytes = archive_with_stored_first_entry();
+    let mut calls = 0;
+    let mut modified = false;
+
+    let error = archive::extract_portable_archive(&archive_bytes, &destination, || {
+        calls += 1;
+        if calls == 7 {
+            assert!(
+                !root.join("um-gateway.exe").exists(),
+                "second entry must not have started"
+            );
+            let mut bytes = fs::read(&first).expect("read written file");
+            let last = bytes.len() - 1;
+            bytes[last] ^= 0xFF;
+            fs::write(&first, &bytes).expect("modify written file in place");
+            modified = true;
+        }
+        false
+    })
+    .expect_err("reject modified written file before returning");
+
+    assert!(modified);
+    assert!(
+        matches!(
+            error,
+            PortableArchiveError::ChecksumMismatch(ref name) if name == "UM2API/UM2API.exe"
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert!(!root.exists(), "created directory must be cleaned up");
+}
+
+#[test]
+fn rejects_hard_linked_file_before_normal_return() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let root = destination.join("UM2API");
+    let first = root.join("UM2API.exe");
+    let outside = temp.path().join("user-hardlink.bin");
+    let archive_bytes = archive_with_stored_first_entry();
+    let mut calls = 0;
+    let mut linked = false;
+
+    let error = archive::extract_portable_archive(&archive_bytes, &destination, || {
+        calls += 1;
+        if calls == 7 {
+            fs::hard_link(&first, &outside).expect("create hard link to written file");
+            linked = true;
+        }
+        false
+    })
+    .expect_err("reject hard linked written file before returning");
+
+    assert!(linked);
+    assert!(
+        matches!(error, PortableArchiveError::Io(ref error) if error.to_string().contains("链接数")),
+        "unexpected error: {error:?}"
+    );
+    assert!(!root.exists(), "created directory must be cleaned up");
+    assert_eq!(fs::read(&outside).unwrap(), program_header(2));
+}
+
+#[test]
+fn rejects_reparse_point_file_before_normal_return() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let root = destination.join("UM2API");
+    let first = root.join("UM2API.exe");
+    let backup = root.join("UM2API.exe.created");
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).expect("create outside");
+    fs::write(outside.join("UM2API.exe"), program_header(2)).expect("write outside file");
+    let archive_bytes = archive_with_stored_first_entry();
+    let mut calls = 0;
+
+    let error = archive::extract_portable_archive(&archive_bytes, &destination, || {
+        calls += 1;
+        if calls == 7 {
+            fs::rename(&first, &backup).expect("move completed file");
+            create_reparse_point(&first, &outside);
+        }
+        false
+    })
+    .expect_err("reject reparse point written file before returning");
+
+    assert!(
+        matches!(
+            error,
+            PortableArchiveError::CleanupFailed { ref cause, .. }
+                if matches!(cause.as_ref(), PortableArchiveError::ReparsePoint(name) if name == "UM2API/UM2API.exe")
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(fs::read(&backup).unwrap(), program_header(2));
+    assert_eq!(
+        fs::read(outside.join("UM2API.exe")).unwrap(),
+        program_header(2)
+    );
+    assert!(fs::symlink_metadata(&first).is_ok());
+}
+
+#[cfg(windows)]
+fn can_open_directory_for_delete(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    fs::OpenOptions::new()
+        .access_mode(DELETE.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .is_ok()
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_directory_guard_blocks_replacement_during_write() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let base = temp.path().join("base");
+    let destination = base.join("fresh");
+    fs::create_dir_all(&destination).expect("create destination");
+    let root = destination.join("UM2API");
+    let moved_root = destination.join("UM2API.moved");
+    let moved_destination = base.join("fresh.moved");
+    let moved_base = temp.path().join("base.moved");
+    let archive_bytes = archive_with_stored_first_entry();
+    let mut calls = 0;
+    let mut checked = false;
+
+    let root_path = archive::extract_portable_archive(&archive_bytes, &destination, || {
+        calls += 1;
+        if calls == 4 {
+            assert!(root.exists(), "root must exist during first entry write");
+            assert!(
+                !can_open_directory_for_delete(&root),
+                "root must deny DELETE sharing during write"
+            );
+            assert!(
+                !can_open_directory_for_delete(&destination),
+                "destination must deny DELETE sharing during write"
+            );
+            assert!(
+                !can_open_directory_for_delete(&base),
+                "parent directory must deny DELETE sharing during write"
+            );
+            assert!(
+                fs::rename(&root, &moved_root).is_err(),
+                "root must be pinned during write"
+            );
+            assert!(
+                fs::rename(&destination, &moved_destination).is_err(),
+                "destination must be pinned during write"
+            );
+            assert!(
+                fs::rename(&base, &moved_base).is_err(),
+                "parent directory must be pinned during write"
+            );
+            checked = true;
+        }
+        false
+    })
+    .expect("extract while directory guard blocks replacement");
+
+    assert!(checked, "fault injection callback must run");
+    assert_eq!(root_path, root);
+    assert_eq!(
+        fs::read(root.join("UM2API.exe")).unwrap(),
+        program_header(2)
+    );
+}
