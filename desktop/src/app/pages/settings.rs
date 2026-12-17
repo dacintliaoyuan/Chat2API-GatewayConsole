@@ -1648,10 +1648,10 @@ impl SettingsPage {
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(window, cx);
-        // Budget for the widest rail, category navigation, label and three
-        // previews. The available card width itself changes on every frame.
-        self.appearance.stack_colors =
-            window.viewport_size().width < theme::metric(cx, 1080., 1080.);
+        // The label and three previews have fixed minimum widths. Keep their
+        // budget at small zoom and use the viewport, which stays put during a drag.
+        let side_by_side = theme::metric(cx, 1080., 1080.).max(px(1080.));
+        self.appearance.stack_colors = window.viewport_size().width < side_by_side;
         let access_modal = self.access_modal_open.then(|| {
             div()
                 .id("settings-access-modal-overlay")

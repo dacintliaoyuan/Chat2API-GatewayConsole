@@ -1335,6 +1335,62 @@ fn appearance_layout_survives_both_rail_widths_at_the_breakpoints(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn small_zoom_keeps_fixed_theme_previews_stable_on_a_wide_rail(cx: &mut TestAppContext) {
+    use gpui_kit::{point, MouseButton};
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("small-zoom-rail");
+    let svc = services_with_settings(
+        &dir,
+        Settings {
+            sidebar: um_desktop::config::SidebarMode::Expanded,
+            zoom: um_desktop::config::Zoom::new(90).unwrap(),
+            ..Default::default()
+        },
+    );
+    let (mut window, _, handle) = open_window(cx, svc, size(px(1120.), px(880.)));
+    let grip = window.update(|view, cx| {
+        view.render_frame(cx);
+        view.click("nav-settings", cx);
+        view.click("settings-nav-appearance", cx);
+        view.render_frame(cx);
+        view.find("sidebar-resize").bounds().center()
+    });
+    let end = point(grip.x + px(76.), grip.y);
+    window.simulate_mouse_move(grip, None, Default::default());
+    window.simulate_mouse_down(grip, MouseButton::Left, Default::default());
+    window.simulate_mouse_move(end, Some(MouseButton::Left), Default::default());
+    window.simulate_mouse_up(end, MouseButton::Left, Default::default());
+    for width in [972., 980., 1024., 1079., 1080., 1120.] {
+        window
+            .cx
+            .simulate_window_resize(handle, size(px(width), px(880.)));
+        window.update(|view, cx| {
+            view.render_frame(cx);
+            assert!(view.find("console-sidebar").bounds().size.width > px(220.));
+            let button = "settings-sidebar-icons-button";
+            let expanded = view.find(button).bounds();
+            let theme = view.find("settings-theme").bounds();
+            view.click("sidebar-toggle", cx);
+            view.render_frame(cx);
+            let collapsed = view.find(button).bounds();
+            assert_eq!(
+                view.find("settings-theme").bounds().size.height,
+                theme.size.height,
+                "width={width}"
+            );
+            assert!(
+                collapsed.contains(&expanded.center()),
+                "{width}: {expanded:?} -> {collapsed:?}"
+            );
+            view.click("sidebar-toggle", cx);
+            view.render_frame(cx);
+            assert_eq!(view.find(button).bounds().center(), expanded.center());
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn appearance_buttons_keep_their_hit_area_during_narrow_rail_motion(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(false));
