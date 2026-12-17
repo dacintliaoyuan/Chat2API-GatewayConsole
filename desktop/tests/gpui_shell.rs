@@ -483,11 +483,21 @@ fn account_dialog_keyboard_validation_and_privacy(cx: &mut TestAppContext) {
     window.update(|w, cx| {
         w.render_frame(cx);
         w.click("sidebar-account", cx);
-        assert!(w
-            .find("login-storage")
-            .label()
-            .unwrap()
-            .contains("本机明文"));
+        #[cfg(windows)]
+        {
+            let storage = w.find("login-storage").label().unwrap().to_string();
+            assert_eq!(
+                storage,
+                "验证成功后，账号和密码由 Windows 当前用户 DPAPI 保护"
+            );
+            assert!(!storage.contains("明文"));
+        }
+        #[cfg(not(windows))]
+        {
+            let storage = w.find("login-storage").label().unwrap().to_string();
+            assert_eq!(storage, "验证成功后，账号和密码将保存在本机");
+            assert!(!storage.contains("DPAPI"));
+        }
         w.click("login-submit", cx);
         assert_eq!(
             w.find("login-account-error").label(),
@@ -511,14 +521,37 @@ fn account_dialog_keyboard_validation_and_privacy(cx: &mut TestAppContext) {
         w.click("login-toggle", cx);
         assert_eq!(w.find("login-password").label(), Some("UM 密码，已隐藏"));
         w.click("login-remember", cx);
-        assert!(w
-            .find("login-storage")
-            .label()
-            .unwrap()
-            .contains("不保存密码"));
+        assert_eq!(
+            w.find("login-storage").label(),
+            Some("不保存密码，仍可复用有效登录态")
+        );
         w.click("login-submit", cx);
         assert!(w.find("login-error").label().unwrap().contains("网关"));
         assert!(!um_desktop::account::credentials_path(dir.path()).exists());
+    });
+}
+
+#[gpui_kit::test]
+fn settings_about_shows_um2api_brand_and_package_version(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("settings-about");
+    let (mut window, _, _) = open_window(
+        cx,
+        services(&dir, LoadOutcome::Missing),
+        size(px(1060.), px(720.)),
+    );
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("nav-settings", cx);
+        window.click("settings-nav-about", cx);
+        window.render_frame(cx);
+        assert!(window.find("settings-about-row").visible());
+        assert_eq!(window.find("settings-about-brand").label(), Some("UM2API"));
+        assert!(window.find("settings-version").visible());
+        assert_eq!(
+            window.find("settings-version").label(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
     });
 }
 

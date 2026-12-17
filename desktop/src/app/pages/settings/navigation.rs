@@ -175,20 +175,25 @@ impl SettingsPage {
             }
             Data => self.data_card(cx).into_any_element(),
             Advanced => self.paths_card(cx).into_any_element(),
-            About => setting_row_card(
-                "settings-about-row",
-                IconName::Info,
-                "AI 网关控制台",
-                "桌面版版本",
-                div()
-                    .id("settings-version")
-                    .test_support()
-                    .aria_label(env!("CARGO_PKG_VERSION"))
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .child(env!("CARGO_PKG_VERSION")),
-                cx,
-            )
-            .into_any_element(),
+            About => div()
+                .id("settings-about-brand")
+                .test_support()
+                .aria_label("UM2API")
+                .w_full()
+                .child(setting_row_card(
+                    "settings-about-row",
+                    IconName::Info,
+                    "UM2API",
+                    "桌面版版本",
+                    div()
+                        .id("settings-version")
+                        .test_support()
+                        .aria_label(env!("CARGO_PKG_VERSION"))
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .child(env!("CARGO_PKG_VERSION")),
+                    cx,
+                ))
+                .into_any_element(),
         };
         v_flex()
             .relative()
