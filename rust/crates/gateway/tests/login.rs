@@ -1864,13 +1864,24 @@ fn a_desktop_supplied_login_treats_a_generic_alert_as_a_form_notice() {
 
 #[test]
 fn a_desktop_supplied_login_notices_a_delayed_generic_alert() {
+    delayed_notice(false);
+}
+
+#[test]
+fn a_desktop_supplied_login_notices_an_alert_after_a_swallowed_click() {
+    delayed_notice(true);
+}
+
+fn delayed_notice(after_swallow: bool) {
     let temp = TempDir::new("um-rust-desktop-delayed-form-notice-");
     let stub = StubUpstream::start();
     let page = FakePage::new("http://127.0.0.1:9", None);
     page.account_prefilled.store(true, Ordering::SeqCst);
     page.password_prefilled.store(true, Ordering::SeqCst);
     page.submit_visible.store(true, Ordering::SeqCst);
-    page.generic_alert_after_submit.store(1, Ordering::SeqCst);
+    if !after_swallow {
+        page.generic_alert_after_submit.store(1, Ordering::SeqCst);
+    }
     page.generic_alert_delay_polls.store(5, Ordering::SeqCst);
     *page.click_steps.lock().unwrap() =
         vec![(trusted_umpass_url().to_string(), None)];
@@ -1907,6 +1918,12 @@ fn a_desktop_supplied_login_notices_a_delayed_generic_alert() {
         ),
     )
     .expect("start delayed desktop supplied login");
+    if after_swallow {
+        wait_for_status(&server, |s| {
+            s["login"]["manual_reason"] == json!("umpass_click_swallowed")
+        });
+        page.generic_alert.store(true, Ordering::SeqCst);
+    }
     let status = wait_for_status(&server, |status| {
         status["state"] != json!("logging_in")
     });

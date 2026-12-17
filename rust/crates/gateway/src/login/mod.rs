@@ -2659,6 +2659,20 @@ fn drive_login(
         } else if stage == "unknown" && verifying.is_none() {
             stage_seen.entry(stage.clone()).or_insert_with(Instant::now);
             return stop_for_manual(inner, round, page, "unrecognized_page");
+        } else if inner.config.desktop_instance
+            && stage == "umpass"
+            && verifying.is_none()
+            && manual_reason.as_deref() == Some("umpass_click_swallowed")
+        {
+            // 提交后页面可能延迟出现提示。只观察，不再填写或点击。
+            if !page.duo_requires_confirmation() && page.any_visible(&UMPASS_MFA_SELECTORS) {
+                return stop_for_manual(inner, round, page, "umpass_mfa_required");
+            }
+            if let Some(outcome) =
+                desktop_umpass_notice_outcome(inner, round, page, &url, auto_submissions)
+            {
+                return outcome;
+            }
         } else if manual_reason.is_some() || verifying.is_some() {
             // The automatic flow already stopped (an inconclusive probe, a
             // human-only page, a changed site): never act on a page again,
