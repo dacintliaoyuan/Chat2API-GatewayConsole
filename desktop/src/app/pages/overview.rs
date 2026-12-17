@@ -2412,6 +2412,7 @@ impl OverviewPage {
                                     )
                                 }),
                         )
+                        .child(self.scope_panel(narrow, cx))
                         .child(
                             SectionCard::new("overview-usage-card", "用量趋势")
                                 .header_right(chart_controls)
@@ -2495,7 +2496,6 @@ impl OverviewPage {
                                     )
                                 }),
                         )
-                        .child(self.scope_panel(narrow, cx))
                         .child(
                             SectionCard::new("overview-issues-card", "近期问题")
                                 .when(loading, |this| {
