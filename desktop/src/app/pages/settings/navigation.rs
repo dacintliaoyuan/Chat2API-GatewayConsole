@@ -1,5 +1,6 @@
 use super::*;
-use gpui_kit::component::Selectable as _;
+use crate::app::shell::indicator::Indicator;
+use gpui_kit::component::button::ButtonCustomVariant;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Category {
@@ -48,7 +49,14 @@ const CATEGORIES: [(Category, &str, &str); 8] = [
 ];
 
 impl SettingsPage {
-    fn categories(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn categories(
+        &self,
+        narrow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let marker = Indicator::default();
+        let active = self.navigation.active.unwrap_or(General);
         let mut list = v_flex()
             .id("settings-categories")
             .test_support()
@@ -70,6 +78,14 @@ impl SettingsPage {
                 About => IconName::Info,
             };
             let muted = cx.theme().muted_foreground;
+            let selected = !narrow && active == category;
+            let (hover, pressed) = theme::nav_interaction_surfaces(cx.theme(), selected);
+            let foreground = cx.theme().foreground;
+            let variant = ButtonCustomVariant::new(cx)
+                .foreground(if selected { foreground } else { muted })
+                .hover_foreground(foreground)
+                .hover(hover)
+                .active(pressed);
             let content =
                 crate::app::components::inline_action(format!("{id}-glyph"), icon, move |glyph| {
                     h_flex()
@@ -80,7 +96,14 @@ impl SettingsPage {
                         .items_center()
                         .gap_2()
                         .child(glyph.size(px(16.)).flex_shrink_0())
-                        .child(div().flex_1().min_w_0().truncate().child(title))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .when(selected, |label| label.font_semibold())
+                                .child(title),
+                        )
                         .when(narrow, |row| {
                             row.child(
                                 Icon::from(IconName::ChevronRight)
@@ -89,40 +112,80 @@ impl SettingsPage {
                             )
                         })
                 });
+            let row = Button::new(id)
+                .compact()
+                .track_focus(&self.navigation.buttons[category as usize])
+                .w_full()
+                .when(!narrow, |btn| {
+                    btn.custom(variant)
+                        .toggled(selected)
+                        .rounded(px(4.))
+                        .px(px(8.))
+                        .h(theme::metric(cx, 34., 30.))
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(9.))
+                        .items_center()
+                        .when(!narrow, |line| {
+                            line.child(div().w(px(3.)).h(px(16.)).flex_shrink_0().when(
+                                selected,
+                                |slot| {
+                                    slot.child(
+                                        div()
+                                            .id("settings-nav-indicator")
+                                            .test_support()
+                                            .size_full()
+                                            .child(
+                                                marker.slot(theme::nav_indicator_color(cx.theme())),
+                                            ),
+                                    )
+                                },
+                            ))
+                        })
+                        .child(content),
+                )
+                .accessibility_label(title)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.navigation.active.unwrap_or(General) != category {
+                        this.navigation.scroll.set_offset(Default::default());
+                    }
+                    this.navigation.active = Some(category);
+                    if category == Data {
+                        this.refresh_inventory(cx);
+                    } else {
+                        this.cancel_purge();
+                    }
+                    if narrow {
+                        this.navigation.back.focus(window, cx);
+                    }
+                    cx.notify();
+                }));
             list = list.child(
-                Button::new(id)
-                    .when(!narrow, |btn| btn.ghost())
-                    .compact()
-                    .track_focus(&self.navigation.buttons[category as usize])
-                    .selected(!narrow && self.navigation.active.unwrap_or(General) == category)
+                div()
                     .w_full()
-                    .child(content)
-                    .accessibility_label(title)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.navigation.active.unwrap_or(General) != category {
-                            this.navigation.scroll.set_offset(Default::default());
-                        }
-                        this.navigation.active = Some(category);
-                        if category == Data {
-                            this.refresh_inventory(cx);
-                        } else {
-                            this.cancel_purge();
-                        }
-                        if narrow {
-                            this.navigation.back.focus(window, cx);
-                        }
-                        cx.notify();
-                    })),
+                    .flex_shrink_0()
+                    .rounded(px(4.))
+                    .when(selected, |row| {
+                        row.bg(theme::nav_selected_surface(cx.theme()))
+                    })
+                    .child(row),
             );
         }
         v_flex()
             .relative()
+            .overflow_hidden()
             .when(narrow, |rail| rail.flex_1().w_full())
             .when(!narrow, |rail| {
                 rail.w(theme::metric(cx, 158., 158.)).flex_shrink_0()
             })
             .min_h_0()
             .child(list)
+            .when(!narrow, |rail| {
+                rail.child(marker.overlay("settings-category-marker", active, window, cx))
+            })
             .child(crate::app::components::scroll_rail(
                 "settings-categories-rail",
                 &self.navigation.categories_scroll,
@@ -222,7 +285,7 @@ impl SettingsPage {
 
     pub(super) fn settings_body(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let narrow = window.viewport_size().width
@@ -243,11 +306,11 @@ impl SettingsPage {
             .pt_2();
         if !narrow {
             return body
-                .child(self.categories(false, cx))
+                .child(self.categories(false, window, cx))
                 .child(self.category_rows(cx));
         }
         let Some(active) = self.navigation.active else {
-            return body.child(self.categories(true, cx));
+            return body.child(self.categories(true, window, cx));
         };
         body = body.flex_col().gap_2().on_key_down(cx.listener(
             |this, event: &gpui_kit::KeyDownEvent, window, cx| {
