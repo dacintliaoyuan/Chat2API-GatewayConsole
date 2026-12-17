@@ -1,8 +1,28 @@
 #[path = "../src/updates/replace.rs"]
 mod replace;
 
+use std::cell::Cell;
 use std::fs;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
+use std::sync::{mpsc, Arc};
+#[cfg(windows)]
+use windows::core::PCWSTR;
+#[cfg(windows)]
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+#[cfg(windows)]
+use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+#[cfg(windows)]
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenMutexW, ReleaseMutex, WaitForSingleObject, MUTEX_ALL_ACCESS,
+};
 
 const PAYLOAD: [(&str, &[u8]); 4] = [
     ("UM2API.exe", b"old-desktop"),
@@ -60,6 +80,72 @@ fn assert_user_files(root: &Path) {
         b"user-data"
     );
     assert_eq!(fs::read(root.join("custom.txt")).unwrap(), b"keep-me");
+}
+
+fn is_backup_destination(portable: &Path, path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "UM2API.exe")
+        && path.parent().and_then(Path::parent) == Some(portable)
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name.to_string_lossy().starts_with(".um2api-update-backup-"))
+}
+
+#[cfg(windows)]
+fn open_named_mutex(name: &str) -> OwnedHandle {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = unsafe { OpenMutexW(MUTEX_ALL_ACCESS, false, PCWSTR(wide.as_ptr())) }
+        .expect("打开命名互斥体");
+    unsafe { OwnedHandle::from_raw_handle(handle.0) }
+}
+
+#[cfg(windows)]
+fn create_abandoned_named_mutex(name: &str) -> OwnedHandle {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let keeper =
+        unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }.expect("创建命名互斥体");
+    let keeper = unsafe { OwnedHandle::from_raw_handle(keeper.0) };
+    std::thread::spawn(move || {
+        let handle = unsafe { OpenMutexW(MUTEX_ALL_ACCESS, false, PCWSTR(wide.as_ptr())) }
+            .expect("线程打开命名互斥体");
+        let wait = unsafe { WaitForSingleObject(handle, 0) };
+        assert_eq!(wait, WAIT_OBJECT_0);
+        let _owned = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+    })
+    .join()
+    .unwrap();
+    keeper
+}
+
+#[cfg(windows)]
+fn assert_named_mutex_released_by(portable: &Path, release: impl FnOnce()) {
+    let name = replace::windows_lock_name(portable).unwrap();
+    let second = open_named_mutex(&name);
+    let (result_tx, result_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let raw = HANDLE(second.as_raw_handle());
+        let before = unsafe { WaitForSingleObject(raw, 0) };
+        result_tx.send(before == WAIT_OBJECT_0).unwrap();
+        release_rx.recv().unwrap();
+        let after = unsafe { WaitForSingleObject(raw, 2000) };
+        let released = unsafe { ReleaseMutex(raw) }.is_ok();
+        result_tx.send(after == WAIT_OBJECT_0 && released).unwrap();
+        drop(second);
+    });
+    let acquired_while_held = result_rx.recv().unwrap();
+    release();
+    release_tx.send(()).unwrap();
+    let acquired_after_release = result_rx.recv().unwrap();
+    waiter.join().unwrap();
+    assert!(
+        !acquired_while_held,
+        "原事务未释放时其他线程不应获得命名互斥体"
+    );
+    assert!(
+        acquired_after_release,
+        "释放事务后其他线程应能获得命名互斥体"
+    );
 }
 
 #[test]
@@ -134,12 +220,15 @@ fn concurrent_begin_from_another_thread_is_rejected_until_release() {
     write_package(&staged, b"second:");
     let portable_for_thread = portable.clone();
     let staged_for_thread = staged.clone();
-    let second = std::thread::spawn(move || {
-        replace::begin(&portable_for_thread, &staged_for_thread, || false)
+    let rejected = std::thread::spawn(move || {
+        matches!(
+            replace::begin(&portable_for_thread, &staged_for_thread, || false),
+            Err(replace::BeginError::Invalid(_))
+        )
     })
     .join()
     .unwrap();
-    assert!(matches!(second, Err(replace::BeginError::Invalid(_))));
+    assert!(rejected);
     assert_eq!(backup_dirs(&portable).len(), 1);
     assert_payload(&portable, b"new:");
 
@@ -148,15 +237,118 @@ fn concurrent_begin_from_another_thread_is_rejected_until_release() {
 
     let portable_for_thread = portable.clone();
     let staged_for_thread = staged.clone();
-    let mut second = std::thread::spawn(move || {
-        replace::begin(&portable_for_thread, &staged_for_thread, || false).unwrap()
+    let outcome = std::thread::spawn(move || {
+        let mut second =
+            replace::begin(&portable_for_thread, &staged_for_thread, || false).unwrap();
+        second.rollback()
     })
     .join()
     .unwrap();
-    assert_eq!(second.rollback(), replace::RollbackOutcome::Success);
+    assert_eq!(outcome, replace::RollbackOutcome::Success);
     assert_payload(&portable, b"new:");
     assert_payload(&staged, b"second:");
     assert!(backup_dirs(&portable).is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_transaction_lock_releases_named_mutex_on_owner_thread() {
+    let (_temp, portable, staged) = fixture("replace-lock-windows");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+
+    let mut transaction = replace::begin(&portable, &staged, || false).unwrap();
+    assert_named_mutex_released_by(&portable, || {
+        assert_eq!(transaction.commit(), replace::CommitOutcome::Success);
+    });
+    assert_payload(&portable, b"new:");
+    assert!(backup_dirs(&portable).is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_transaction_lock_releases_abandoned_mutex_on_owner_thread() {
+    let (_temp, portable, staged) = fixture("replace-lock-abandoned");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    let name = replace::windows_lock_name(&portable).unwrap();
+    let _keeper = create_abandoned_named_mutex(&name);
+
+    let mut transaction = replace::begin(&portable, &staged, || false).unwrap();
+    assert_named_mutex_released_by(&portable, || {
+        assert_eq!(transaction.rollback(), replace::RollbackOutcome::Success);
+    });
+    assert_payload(&portable, b"old:");
+    assert_payload(&staged, b"new:");
+    assert!(backup_dirs(&portable).is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_move_denies_shared_write_while_verifying() {
+    let (_temp, portable, staged) = fixture("replace-windows-move-share");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    let write_checked = Arc::new(AtomicBool::new(false));
+    let write_allowed = Arc::new(AtomicBool::new(false));
+    let portable_for_hook = portable.clone();
+    let staged_for_hook = staged.clone();
+    let checked_for_hook = Arc::clone(&write_checked);
+    let allowed_for_hook = Arc::clone(&write_allowed);
+    let _hook = replace::set_after_move_hooks(
+        move |from, to| {
+            if from == staged_for_hook.join("UM2API.exe")
+                && to == portable_for_hook.join("UM2API.exe")
+            {
+                let allowed = fs::OpenOptions::new()
+                    .write(true)
+                    .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+                    .open(to)
+                    .is_ok();
+                checked_for_hook.store(true, Ordering::SeqCst);
+                allowed_for_hook.store(allowed, Ordering::SeqCst);
+            }
+            false
+        },
+        |_| {},
+    );
+    let mut transaction = replace::begin(&portable, &staged, || false).unwrap();
+    assert!(write_checked.load(Ordering::SeqCst));
+    assert!(
+        !write_allowed.load(Ordering::SeqCst),
+        "移动持有期间应拒绝共享写"
+    );
+    assert_eq!(transaction.commit(), replace::CommitOutcome::Success);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_delete_denies_shared_write_while_verifying() {
+    let (_temp, portable, staged) = fixture("replace-windows-delete-share");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    let write_checked = Arc::new(AtomicBool::new(false));
+    let write_allowed = Arc::new(AtomicBool::new(false));
+    let checked_for_hook = Arc::clone(&write_checked);
+    let allowed_for_hook = Arc::clone(&write_allowed);
+    let _hook = replace::set_before_delete_hook(move |path| {
+        if path.file_name().is_some_and(|name| name == "UM2API.exe") {
+            let allowed = fs::OpenOptions::new()
+                .write(true)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+                .open(path)
+                .is_ok();
+            checked_for_hook.store(true, Ordering::SeqCst);
+            allowed_for_hook.store(allowed, Ordering::SeqCst);
+        }
+    });
+    let mut transaction = replace::begin(&portable, &staged, || false).unwrap();
+    assert_eq!(transaction.commit(), replace::CommitOutcome::Success);
+    assert!(write_checked.load(Ordering::SeqCst));
+    assert!(
+        !write_allowed.load(Ordering::SeqCst),
+        "删除持有期间应拒绝共享写"
+    );
 }
 
 #[test]
@@ -377,6 +569,235 @@ fn rejects_equal_length_tampering_of_installed_file_before_rollback() {
         b"old:old-desktop"
     );
     assert_user_files(&portable);
+}
+
+#[test]
+fn post_move_verify_failure_after_old_backup_move_rolls_back_with_marker() {
+    let (_temp, portable, staged) = fixture("replace-post-verify-old");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    add_user_files(&portable);
+    let portable_for_hook = portable.clone();
+    let fired = Rc::new(Cell::new(false));
+    let fired_for_hook = Rc::clone(&fired);
+    let _hook = replace::set_after_move_hooks(
+        move |_from, to| {
+            if !fired_for_hook.get() && is_backup_destination(&portable_for_hook, to) {
+                fired_for_hook.set(true);
+                true
+            } else {
+                false
+            }
+        },
+        |_| {},
+    );
+    let result = replace::begin(&portable, &staged, || false);
+    assert!(fired.get());
+    assert!(matches!(
+        result.err().unwrap(),
+        replace::BeginError::InstallFailed {
+            rollback: replace::RollbackOutcome::Success,
+            ..
+        }
+    ));
+    assert_payload(&portable, b"old:");
+    assert_payload(&staged, b"new:");
+    assert_user_files(&portable);
+    assert!(backup_dirs(&portable).is_empty());
+}
+
+#[test]
+fn post_move_verify_failure_after_new_install_move_rolls_back_with_marker() {
+    let (_temp, portable, staged) = fixture("replace-post-verify-new");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    add_user_files(&portable);
+    let portable_for_hook = portable.clone();
+    let staged_for_hook = staged.clone();
+    let fired = Rc::new(Cell::new(false));
+    let fired_for_hook = Rc::clone(&fired);
+    let _hook = replace::set_after_move_hooks(
+        move |from, to| {
+            if !fired_for_hook.get()
+                && from == staged_for_hook.join("UM2API.exe")
+                && to == portable_for_hook.join("UM2API.exe")
+            {
+                fired_for_hook.set(true);
+                true
+            } else {
+                false
+            }
+        },
+        |_| {},
+    );
+    let result = replace::begin(&portable, &staged, || false);
+    assert!(fired.get());
+    assert!(matches!(
+        result.err().unwrap(),
+        replace::BeginError::InstallFailed {
+            rollback: replace::RollbackOutcome::Success,
+            ..
+        }
+    ));
+    assert_payload(&portable, b"old:");
+    assert_payload(&staged, b"new:");
+    assert_user_files(&portable);
+    assert!(backup_dirs(&portable).is_empty());
+}
+
+#[test]
+fn tampered_backup_after_post_move_failure_is_never_restored_or_misreported() {
+    let (_temp, portable, staged) = fixture("replace-post-verify-tamper");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    add_user_files(&portable);
+    let portable_for_hook = portable.clone();
+    let tampered = b"BAD:old-desktop".to_vec();
+    let tampered_for_move = tampered.clone();
+    let tampered_for_failure = tampered.clone();
+    let fired = Rc::new(Cell::new(false));
+    let fired_for_hook = Rc::clone(&fired);
+    let _hook = replace::set_after_move_hooks(
+        move |_from, to| {
+            if !fired_for_hook.get() && is_backup_destination(&portable_for_hook, to) {
+                fired_for_hook.set(true);
+                fs::write(to, &tampered_for_move).is_err()
+            } else {
+                false
+            }
+        },
+        move |path| {
+            fs::write(path, &tampered_for_failure).unwrap();
+        },
+    );
+    let result = replace::begin(&portable, &staged, || false);
+    assert!(fired.get());
+    assert!(matches!(
+        result.err().unwrap(),
+        replace::BeginError::InstallFailed {
+            rollback: replace::RollbackOutcome::RestoreFailed(_),
+            ..
+        }
+    ));
+    assert!(!portable.join("UM2API.exe").exists());
+    let backups = backup_dirs(&portable);
+    assert_eq!(backups.len(), 1);
+    assert_eq!(fs::read(backups[0].join("UM2API.exe")).unwrap(), tampered);
+    assert_payload(&staged, b"new:");
+    assert_eq!(
+        fs::read(portable.join("um-gateway.exe")).unwrap(),
+        b"old:old-gateway"
+    );
+    assert_user_files(&portable);
+}
+
+#[test]
+fn rollback_post_move_failure_with_tampered_new_never_reports_success() {
+    let (_temp, portable, staged) = fixture("replace-rollback-tampered-new");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    add_user_files(&portable);
+    let mut transaction = replace::begin(&portable, &staged, || false).unwrap();
+    let portable_for_hook = portable.clone();
+    let staged_for_hook = staged.clone();
+    let tampered = b"BAD:new-desktop".to_vec();
+    let tampered_for_move = tampered.clone();
+    let tampered_for_failure = tampered.clone();
+    let fired = Rc::new(Cell::new(false));
+    let fired_for_hook = Rc::clone(&fired);
+    let _hook = replace::set_after_move_hooks(
+        move |from, to| {
+            if !fired_for_hook.get()
+                && from == portable_for_hook.join("UM2API.exe")
+                && to == staged_for_hook.join("UM2API.exe")
+            {
+                fired_for_hook.set(true);
+                fs::write(to, &tampered_for_move).is_err()
+            } else {
+                false
+            }
+        },
+        move |path| {
+            fs::write(path, &tampered_for_failure).unwrap();
+        },
+    );
+    assert!(matches!(
+        transaction.rollback(),
+        replace::RollbackOutcome::RestoreFailed(_)
+    ));
+    assert!(fired.get());
+    assert!(!portable.join("UM2API.exe").exists());
+    assert_eq!(fs::read(staged.join("UM2API.exe")).unwrap(), tampered);
+    let backups = backup_dirs(&portable);
+    assert_eq!(backups.len(), 1);
+    assert_eq!(
+        fs::read(backups[0].join("UM2API.exe")).unwrap(),
+        b"old:old-desktop"
+    );
+
+    assert!(matches!(
+        transaction.rollback(),
+        replace::RollbackOutcome::RestoreFailed(_)
+    ));
+    assert!(!portable.join("UM2API.exe").exists());
+    assert_eq!(fs::read(staged.join("UM2API.exe")).unwrap(), tampered);
+    let backups = backup_dirs(&portable);
+    assert_eq!(backups.len(), 1);
+    assert_eq!(
+        fs::read(backups[0].join("UM2API.exe")).unwrap(),
+        b"old:old-desktop"
+    );
+}
+
+#[test]
+fn rollback_post_move_failure_with_tampered_old_never_reports_success() {
+    let (_temp, portable, staged) = fixture("replace-rollback-tampered-old");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    add_user_files(&portable);
+    let mut transaction = replace::begin(&portable, &staged, || false).unwrap();
+    let portable_for_hook = portable.clone();
+    let tampered = b"BAD:old-desktop".to_vec();
+    let tampered_for_move = tampered.clone();
+    let tampered_for_failure = tampered.clone();
+    let fired = Rc::new(Cell::new(false));
+    let fired_for_hook = Rc::clone(&fired);
+    let _hook = replace::set_after_move_hooks(
+        move |from, to| {
+            if !fired_for_hook.get()
+                && to == portable_for_hook.join("UM2API.exe")
+                && from.file_name().is_some_and(|name| name == "UM2API.exe")
+                && from.parent().and_then(Path::parent) == Some(portable_for_hook.as_path())
+                && from.parent().and_then(Path::file_name).is_some_and(|name| {
+                    name.to_string_lossy().starts_with(".um2api-update-backup-")
+                })
+            {
+                fired_for_hook.set(true);
+                fs::write(to, &tampered_for_move).is_err()
+            } else {
+                false
+            }
+        },
+        move |path| {
+            fs::write(path, &tampered_for_failure).unwrap();
+        },
+    );
+    assert!(matches!(
+        transaction.rollback(),
+        replace::RollbackOutcome::RestoreFailed(_)
+    ));
+    assert!(fired.get());
+    assert_eq!(fs::read(portable.join("UM2API.exe")).unwrap(), tampered);
+    assert_payload(&staged, b"new:");
+    assert_eq!(backup_dirs(&portable).len(), 1);
+
+    assert!(matches!(
+        transaction.rollback(),
+        replace::RollbackOutcome::RestoreFailed(_)
+    ));
+    assert_eq!(fs::read(portable.join("UM2API.exe")).unwrap(), tampered);
+    assert_payload(&staged, b"new:");
+    assert_eq!(backup_dirs(&portable).len(), 1);
 }
 
 #[test]

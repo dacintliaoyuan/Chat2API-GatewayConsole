@@ -1,5 +1,7 @@
 //! 便携版更新文件替换内核。
 
+#[cfg(test)]
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
@@ -100,6 +102,8 @@ struct Entry {
     new: FileProof,
     old_in_backup: bool,
     new_in_root: bool,
+    old_unverified: bool,
+    new_unverified: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,9 +132,11 @@ pub struct Replacement {
 struct TransactionLock {
     key: (u64, u64),
     #[cfg(windows)]
-    _handle: Option<std::os::windows::io::OwnedHandle>,
+    handle: Option<std::os::windows::io::OwnedHandle>,
     #[cfg(unix)]
     file: File,
+    #[cfg(windows)]
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl TransactionLock {
@@ -154,10 +160,7 @@ impl TransactionLock {
             use windows::Win32::Foundation::{HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
             use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 
-            let name = format!(
-                "Local\\um2api-update-{:08x}-{:016x}",
-                identity.volume, identity.index
-            );
+            let name = mutex_name(identity);
             let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
             let handle = match unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) } {
                 Ok(handle) => handle,
@@ -174,7 +177,8 @@ impl TransactionLock {
             if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
                 Ok(Self {
                     key,
-                    _handle: Some(handle),
+                    handle: Some(handle),
+                    _not_send: std::marker::PhantomData,
                 })
             } else if wait == WAIT_TIMEOUT {
                 release_active_root(key);
@@ -222,6 +226,15 @@ impl TransactionLock {
 
 impl Drop for TransactionLock {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(handle) = self.handle.take() {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::System::Threading::ReleaseMutex;
+
+            let _ = unsafe { ReleaseMutex(HANDLE(handle.as_raw_handle())) };
+            drop(handle);
+        }
         release_active_root(self.key);
     }
 }
@@ -236,6 +249,113 @@ fn release_active_root(key: (u64, u64)) {
         active.remove(&key);
     }
 }
+
+#[cfg(windows)]
+fn mutex_name(identity: FileIdentity) -> String {
+    format!(
+        "Local\\um2api-update-{:08x}-{:016x}",
+        identity.volume, identity.index
+    )
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn windows_lock_name(portable_root: &Path) -> Result<String, BeginError> {
+    let identity = validate_root(portable_root)?;
+    Ok(mutex_name(identity))
+}
+
+#[cfg(test)]
+type AfterMoveHook = Box<dyn FnMut(&Path, &Path) -> bool>;
+#[cfg(test)]
+type AfterMoveFailureHook = Box<dyn FnMut(&Path)>;
+#[cfg(test)]
+type BeforeDeleteHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_MOVE_HOOK: RefCell<Option<AfterMoveHook>> = RefCell::new(None);
+    static AFTER_MOVE_FAILURE_HOOK: RefCell<Option<AfterMoveFailureHook>> = RefCell::new(None);
+    static BEFORE_DELETE_HOOK: RefCell<Option<BeforeDeleteHook>> = RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) struct TestHookGuard;
+
+#[cfg(test)]
+impl Drop for TestHookGuard {
+    fn drop(&mut self) {
+        AFTER_MOVE_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        AFTER_MOVE_FAILURE_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        BEFORE_DELETE_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_after_move_hooks(
+    moved: impl FnMut(&Path, &Path) -> bool + 'static,
+    after_failure: impl FnMut(&Path) + 'static,
+) -> TestHookGuard {
+    AFTER_MOVE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(moved));
+    });
+    AFTER_MOVE_FAILURE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(after_failure));
+    });
+    TestHookGuard
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_delete_hook(hook: impl FnMut(&Path) + 'static) -> TestHookGuard {
+    BEFORE_DELETE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    TestHookGuard
+}
+
+#[cfg(test)]
+fn run_after_move_hook(from: &Path, to: &Path) -> bool {
+    AFTER_MOVE_HOOK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        slot.as_mut().is_some_and(|hook| hook(from, to))
+    })
+}
+
+#[cfg(not(test))]
+fn run_after_move_hook(_from: &Path, _to: &Path) -> bool {
+    false
+}
+
+#[cfg(test)]
+fn run_after_move_failure_hook(path: &Path) {
+    AFTER_MOVE_FAILURE_HOOK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(hook) = slot.as_mut() {
+            hook(path);
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn run_after_move_failure_hook(_path: &Path) {}
+
+#[cfg(test)]
+fn run_before_delete_hook(path: &Path) {
+    BEFORE_DELETE_HOOK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(hook) = slot.as_mut() {
+            hook(path);
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn run_before_delete_hook(_path: &Path) {}
 
 #[derive(Clone, Copy)]
 struct DirectoryPin<'a> {
@@ -478,6 +598,8 @@ where
             new,
             old_in_backup: false,
             new_in_root: false,
+            old_unverified: false,
+            new_unverified: false,
         })
         .collect();
     let mut transaction = Replacement {
@@ -567,40 +689,55 @@ impl Replacement {
                     continue;
                 }
             }
+            if let Err(reason) = self.verify_unverified(index) {
+                failure.get_or_insert(reason);
+                continue;
+            }
+            let name = self.entries[index].name;
+            let root_path = self.portable_root.join(name);
+            let staged_path = self.staged_root.join(name);
+            let backup_path = self.backup_dir.as_ref().map(|dir| dir.join(name));
             let entry = &mut self.entries[index];
-            let root_path = self.portable_root.join(entry.name);
-            let staged_path = self.staged_root.join(entry.name);
             if entry.new_in_root {
                 match fs::symlink_metadata(&root_path) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
                         entry.new_in_root = false;
+                        entry.new_unverified = false;
                     }
                     Err(error) => {
                         failure.get_or_insert(io_reason("检查新文件", error));
                         continue;
                     }
                     Ok(_) => {
-                        if let Err(reason) =
-                            move_verified_no_replace(&root_path, &staged_path, entry.new)
-                        {
+                        let expected = entry.new;
+                        let result =
+                            move_verified_no_replace(&root_path, &staged_path, expected, || {
+                                entry.new_in_root = false;
+                                entry.new_unverified = true;
+                            });
+                        if let Err(reason) = result {
                             failure.get_or_insert(reason);
                             continue;
                         }
-                        entry.new_in_root = false;
+                        entry.new_unverified = false;
                     }
                 }
             }
             if entry.old_in_backup {
-                let Some(backup_dir) = self.backup_dir.as_ref() else {
+                let Some(backup_path) = backup_path.as_deref() else {
                     failure.get_or_insert("备份目录记录缺失，未覆盖".into());
                     continue;
                 };
-                let backup_path = backup_dir.join(entry.name);
-                if let Err(reason) = move_verified_no_replace(&backup_path, &root_path, entry.old) {
+                let expected = entry.old;
+                let result = move_verified_no_replace(backup_path, &root_path, expected, || {
+                    entry.old_in_backup = false;
+                    entry.old_unverified = true;
+                });
+                if let Err(reason) = result {
                     failure.get_or_insert(reason);
                     continue;
                 }
-                entry.old_in_backup = false;
+                entry.old_unverified = false;
             }
         }
         drop(guard);
@@ -643,9 +780,16 @@ impl Replacement {
                     return Err(InstallError::Failed(io_reason("检查备份路径", error)));
                 }
             }
-            move_verified_no_replace(&root_path, &backup_path, self.entries[index].old)
-                .map_err(InstallError::Failed)?;
-            self.entries[index].old_in_backup = true;
+            let expected = self.entries[index].old;
+            let result = move_verified_no_replace(&root_path, &backup_path, expected, || {
+                let entry = &mut self.entries[index];
+                entry.old_in_backup = true;
+                entry.old_unverified = true;
+            });
+            match result {
+                Ok(()) => self.entries[index].old_unverified = false,
+                Err(reason) => return Err(InstallError::Failed(reason)),
+            }
             self.verify_backup_dir().map_err(InstallError::Failed)?;
             verify_proof(&backup_path, self.entries[index].old).map_err(InstallError::Failed)?;
 
@@ -655,9 +799,16 @@ impl Replacement {
             self.verify_backup_dir().map_err(InstallError::Failed)?;
             verify_proof(&backup_path, self.entries[index].old).map_err(InstallError::Failed)?;
             verify_proof(&staged_path, self.entries[index].new).map_err(InstallError::Failed)?;
-            move_verified_no_replace(&staged_path, &root_path, self.entries[index].new)
-                .map_err(InstallError::Failed)?;
-            self.entries[index].new_in_root = true;
+            let expected = self.entries[index].new;
+            let result = move_verified_no_replace(&staged_path, &root_path, expected, || {
+                let entry = &mut self.entries[index];
+                entry.new_in_root = true;
+                entry.new_unverified = true;
+            });
+            match result {
+                Ok(()) => self.entries[index].new_unverified = false,
+                Err(reason) => return Err(InstallError::Failed(reason)),
+            }
             verify_proof(&root_path, self.entries[index].new).map_err(InstallError::Failed)?;
             if cancelled() {
                 return Err(InstallError::Cancelled);
@@ -676,6 +827,33 @@ impl Replacement {
         }
         if checked_root_identity(&self.staged_root)? != self.staged_root_id {
             return Err("新目录身份发生变化".into());
+        }
+        Ok(())
+    }
+
+    fn verify_unverified(&mut self, index: usize) -> Result<(), String> {
+        let name = self.entries[index].name;
+        let root_path = self.portable_root.join(name);
+        let staged_path = self.staged_root.join(name);
+        let backup_path = self.backup_dir.as_ref().map(|dir| dir.join(name));
+        let entry = &mut self.entries[index];
+        if entry.new_unverified {
+            let path = if entry.new_in_root {
+                &root_path
+            } else {
+                &staged_path
+            };
+            verify_proof(path, entry.new)?;
+            entry.new_unverified = false;
+        }
+        if entry.old_unverified {
+            let path = if entry.old_in_backup {
+                backup_path.as_deref().ok_or("备份目录记录缺失")?
+            } else {
+                &root_path
+            };
+            verify_proof(path, entry.old)?;
+            entry.old_unverified = false;
         }
         Ok(())
     }
@@ -846,6 +1024,7 @@ impl Replacement {
             let name = self.entries[index].name;
             remove_verified_file(&backup_dir.join(name), self.entries[index].old)?;
             self.entries[index].old_in_backup = false;
+            self.entries[index].old_unverified = false;
         }
         finish_backup_cleanup(guard, &backup_dir)?;
         self.backup_dir = None;
@@ -1423,7 +1602,15 @@ fn validate_local_absolute(path: &Path) -> Result<(), BeginError> {
 }
 
 #[cfg(windows)]
-fn move_verified_no_replace(from: &Path, to: &Path, expected: FileProof) -> Result<(), String> {
+fn move_verified_no_replace<F>(
+    from: &Path,
+    to: &Path,
+    expected: FileProof,
+    on_moved: F,
+) -> Result<(), String>
+where
+    F: FnOnce(),
+{
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -1432,7 +1619,7 @@ fn move_verified_no_replace(from: &Path, to: &Path, expected: FileProof) -> Resu
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FileRenameInfo, SetFileInformationByHandle, DELETE,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_RENAME_INFO,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        FILE_SHARE_READ, OPEN_EXISTING,
     };
 
     let from_wide: Vec<u16> = from
@@ -1444,7 +1631,7 @@ fn move_verified_no_replace(from: &Path, to: &Path, expected: FileProof) -> Resu
         CreateFileW(
             PCWSTR(from_wide.as_ptr()),
             FILE_READ_DATA.0 | FILE_READ_ATTRIBUTES.0 | DELETE.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_SHARE_READ,
             None,
             OPEN_EXISTING,
             FILE_FLAG_OPEN_REPARSE_POINT,
@@ -1462,8 +1649,14 @@ fn move_verified_no_replace(from: &Path, to: &Path, expected: FileProof) -> Resu
         .collect();
     let header_size = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let buffer_size = header_size + to_wide.len() * 2;
-    let mut buffer = vec![0u8; buffer_size];
-    let info = buffer.as_mut_ptr() as *mut FILE_RENAME_INFO;
+    let word_size = std::mem::size_of::<u64>();
+    let mut storage = vec![0u64; buffer_size.div_ceil(word_size)];
+    let buffer = storage.as_mut_ptr().cast::<u8>();
+    debug_assert_eq!(
+        buffer as usize % std::mem::align_of::<FILE_RENAME_INFO>(),
+        0
+    );
+    let info = buffer.cast::<FILE_RENAME_INFO>();
     unsafe {
         (*info).Anonymous.ReplaceIfExists = false;
         (*info).RootDirectory = HANDLE(std::ptr::null_mut());
@@ -1478,22 +1671,48 @@ fn move_verified_no_replace(from: &Path, to: &Path, expected: FileProof) -> Resu
         SetFileInformationByHandle(
             HANDLE(file.as_raw_handle()),
             FileRenameInfo,
-            buffer.as_ptr() as *const c_void,
+            buffer.cast::<c_void>(),
             buffer_size as u32,
         )
     }
     .map_err(|error| windows_io_reason("移动文件", error))?;
-    verify_open_file(&mut file, expected)?;
+    on_moved();
+    let forced_failure = run_after_move_hook(from, to);
+    let verification = if forced_failure {
+        Err("文件校验不一致".into())
+    } else {
+        verify_open_file(&mut file, expected)
+    };
     drop(file);
-    Ok(())
+    if verification.is_err() {
+        run_after_move_failure_hook(to);
+    }
+    verification
 }
 
 #[cfg(not(windows))]
-fn move_verified_no_replace(from: &Path, to: &Path, expected: FileProof) -> Result<(), String> {
+fn move_verified_no_replace<F>(
+    from: &Path,
+    to: &Path,
+    expected: FileProof,
+    on_moved: F,
+) -> Result<(), String>
+where
+    F: FnOnce(),
+{
     verify_proof(from, expected)?;
     move_no_replace(from, to).map_err(|error| io_reason("移动文件", error))?;
-    verify_proof(to, expected)?;
-    Ok(())
+    on_moved();
+    let forced_failure = run_after_move_hook(from, to);
+    let verification = if forced_failure {
+        Err("文件校验不一致".into())
+    } else {
+        verify_proof(to, expected)
+    };
+    if verification.is_err() {
+        run_after_move_failure_hook(to);
+    }
+    verification
 }
 
 #[cfg(windows)]
@@ -1506,7 +1725,7 @@ fn remove_verified_file(path: &Path, expected: FileProof) -> Result<(), String> 
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FileDispositionInfoEx, SetFileInformationByHandle, DELETE,
         FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_INFO_EX, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, OPEN_EXISTING,
     };
 
     let wide: Vec<u16> = path
@@ -1518,7 +1737,7 @@ fn remove_verified_file(path: &Path, expected: FileProof) -> Result<(), String> 
         CreateFileW(
             PCWSTR(wide.as_ptr()),
             FILE_READ_DATA.0 | FILE_READ_ATTRIBUTES.0 | DELETE.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_SHARE_READ,
             None,
             OPEN_EXISTING,
             FILE_FLAG_OPEN_REPARSE_POINT,
@@ -1528,6 +1747,7 @@ fn remove_verified_file(path: &Path, expected: FileProof) -> Result<(), String> 
     .map_err(|error| windows_io_reason("打开旧备份文件", error))?;
     let mut file = unsafe { File::from_raw_handle(handle.0) };
     verify_open_file(&mut file, expected)?;
+    run_before_delete_hook(path);
     let mut disposition = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE,
     };
@@ -1547,6 +1767,7 @@ fn remove_verified_file(path: &Path, expected: FileProof) -> Result<(), String> 
 #[cfg(not(windows))]
 fn remove_verified_file(path: &Path, expected: FileProof) -> Result<(), String> {
     verify_proof(path, expected)?;
+    run_before_delete_hook(path);
     fs::remove_file(path).map_err(|error| io_reason("清理旧文件", error))
 }
 
