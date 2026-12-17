@@ -296,11 +296,247 @@ fn an_existing_target_is_never_overwritten_or_deleted() {
     )
     .err()
     .expect("已存在目标必须失败");
-    assert!(matches!(error, StagingError::ExistingTarget));
+    assert!(matches!(
+        error,
+        StagingError::CleanupFailed { ref reason, ref cleanup }
+            if matches!(reason.as_ref(), StagingError::ExistingTarget)
+                && matches!(cleanup, CleanupError::Io(_))
+    ));
     assert_eq!(
         fs::read(stage.join("UM2API-Setup-x64.exe")).unwrap(),
         b"foreign"
     );
+    assert!(stage.exists());
+}
+
+#[test]
+fn create_file_failure_removes_the_empty_private_stage_and_keeps_the_original_error() {
+    let test_dir = TestDir::new("create-failure-cleanup");
+    let base = test_dir.path.join("base");
+    fs::create_dir(&base).expect("创建合成基础目录");
+    let token = [3u8; 16];
+    let stage = base.join(format!("um2api-update-{}", hex(&token)));
+
+    let error = StagedDownload::create_with_test_operation_hooks(
+        &base,
+        ArtifactKind::Installer,
+        16,
+        || Ok(token),
+        |_| {},
+        |_| {
+            Err(StagingError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "模拟创建失败",
+            )))
+        },
+        || Ok(()),
+    )
+    .err()
+    .expect("创建文件失败必须返回错误");
+
+    assert!(matches!(
+        error,
+        StagingError::Io(ref error) if error.kind() == io::ErrorKind::PermissionDenied
+    ));
+    assert!(!stage.exists());
+    assert!(fs::read_dir(&base).unwrap().next().is_none());
+}
+
+#[test]
+fn prepare_file_failure_removes_the_created_file_and_empty_private_stage() {
+    let test_dir = TestDir::new("prepare-failure-cleanup");
+    let base = test_dir.path.join("base");
+    fs::create_dir(&base).expect("创建合成基础目录");
+    let token = [4u8; 16];
+    let stage = base.join(format!("um2api-update-{}", hex(&token)));
+
+    let error = StagedDownload::create_with_test_operation_hooks(
+        &base,
+        ArtifactKind::Installer,
+        16,
+        || Ok(token),
+        |_| {},
+        staging::create_platform_file,
+        || Err(StagingError::Io(io::Error::other("模拟准备失败"))),
+    )
+    .err()
+    .expect("准备文件失败必须返回错误");
+
+    assert!(matches!(
+        error,
+        StagingError::Io(ref error) if error.kind() == io::ErrorKind::Other
+    ));
+    assert!(!stage.exists());
+    assert!(fs::read_dir(&base).unwrap().next().is_none());
+}
+
+#[test]
+fn create_file_failure_reports_unfinished_cleanup_without_deleting_foreign_content() {
+    let test_dir = TestDir::new("create-cleanup-failure");
+    let base = test_dir.path.join("base");
+    fs::create_dir(&base).expect("创建合成基础目录");
+    let token = [5u8; 16];
+    let stage = base.join(format!("um2api-update-{}", hex(&token)));
+
+    let error = StagedDownload::create_with_test_operation_hooks(
+        &base,
+        ArtifactKind::Installer,
+        16,
+        || Ok(token),
+        |directory| {
+            fs::write(directory.join("foreign.bin"), b"foreign").expect("写入外部文件");
+        },
+        |_| {
+            Err(StagingError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "模拟创建失败",
+            )))
+        },
+        || Ok(()),
+    )
+    .err()
+    .expect("创建文件失败必须返回错误");
+
+    let message = error.to_string();
+    assert!(message.contains("模拟创建失败"));
+    assert!(message.contains("清理也失败"));
+    match error {
+        StagingError::CleanupFailed { reason, cleanup } => {
+            assert!(matches!(
+                *reason,
+                StagingError::Io(ref error) if error.kind() == io::ErrorKind::PermissionDenied
+            ));
+            assert!(matches!(cleanup, CleanupError::Io(_)));
+        }
+        other => panic!("应同时保留原错误和清理失败，实际为：{other}"),
+    }
+    assert_eq!(fs::read(stage.join("foreign.bin")).unwrap(), b"foreign");
+    assert!(stage.exists());
+}
+
+#[test]
+fn prepare_file_failure_keeps_foreign_content_and_removes_only_the_created_file() {
+    let test_dir = TestDir::new("prepare-cleanup-boundary");
+    let base = test_dir.path.join("base");
+    fs::create_dir(&base).expect("创建合成基础目录");
+    let token = [6u8; 16];
+    let stage = base.join(format!("um2api-update-{}", hex(&token)));
+    let created = stage.join("UM2API-Setup-x64.exe");
+    let foreign = stage.join("foreign.bin");
+
+    let error = StagedDownload::create_with_test_operation_hooks(
+        &base,
+        ArtifactKind::Installer,
+        16,
+        || Ok(token),
+        |directory| {
+            fs::write(directory.join("foreign.bin"), b"foreign").expect("写入外部文件");
+        },
+        staging::create_platform_file,
+        || Err(StagingError::Io(io::Error::other("模拟准备失败"))),
+    )
+    .err()
+    .expect("准备文件失败必须返回错误");
+
+    match error {
+        StagingError::CleanupFailed { reason, cleanup } => {
+            assert!(matches!(
+                *reason,
+                StagingError::Io(ref error) if error.kind() == io::ErrorKind::Other
+            ));
+            assert!(matches!(cleanup, CleanupError::Io(_)));
+        }
+        other => panic!("应同时保留原错误和清理失败，实际为：{other}"),
+    }
+    assert!(!created.exists());
+    assert_eq!(fs::read(&foreign).unwrap(), b"foreign");
+    assert!(stage.exists());
+}
+
+#[test]
+fn prepare_file_failure_never_removes_a_hard_linked_file_or_its_stage() {
+    let test_dir = TestDir::new("prepare-hard-link");
+    let base = test_dir.path.join("base");
+    fs::create_dir(&base).expect("创建合成基础目录");
+    let token = [7u8; 16];
+    let stage = base.join(format!("um2api-update-{}", hex(&token)));
+    let created = stage.join("UM2API-Setup-x64.exe");
+    let linked = base.join("linked-copy.exe");
+
+    let error = StagedDownload::create_with_test_operation_hooks(
+        &base,
+        ArtifactKind::Installer,
+        16,
+        || Ok(token),
+        |_| {},
+        |path| {
+            let file = staging::create_platform_file(path)?;
+            fs::hard_link(path, &linked).expect("创建合成硬链接");
+            Ok(file)
+        },
+        || Ok(()),
+    )
+    .err()
+    .expect("硬链接必须被拒绝");
+
+    match error {
+        StagingError::CleanupFailed { reason, cleanup } => {
+            assert!(matches!(*reason, StagingError::HardLink));
+            assert!(matches!(cleanup, CleanupError::HardLink));
+        }
+        other => panic!("应同时保留硬链接错误和清理失败，实际为：{other}"),
+    }
+    assert!(created.exists());
+    assert!(linked.exists());
+    assert!(stage.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn prepare_file_failure_never_follows_or_removes_a_replacement_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let test_dir = TestDir::new("prepare-symlink");
+    let base = test_dir.path.join("base");
+    fs::create_dir(&base).expect("创建合成基础目录");
+    let token = [8u8; 16];
+    let stage = base.join(format!("um2api-update-{}", hex(&token)));
+    let created = stage.join("UM2API-Setup-x64.exe");
+    let foreign = base.join("foreign.bin");
+    fs::write(&foreign, b"foreign").expect("写入外部文件");
+
+    let error = StagedDownload::create_with_test_operation_hooks(
+        &base,
+        ArtifactKind::Installer,
+        16,
+        || Ok(token),
+        |_| {},
+        staging::create_platform_file,
+        || {
+            fs::remove_file(&created).expect("移除本轮创建的普通文件");
+            symlink(&foreign, &created).expect("创建替换符号链接");
+            Err(StagingError::Io(io::Error::other("模拟准备失败")))
+        },
+    )
+    .err()
+    .expect("准备文件失败必须返回错误");
+
+    match error {
+        StagingError::CleanupFailed { reason, cleanup } => {
+            assert!(matches!(
+                *reason,
+                StagingError::Io(ref error) if error.kind() == io::ErrorKind::Other
+            ));
+            assert!(matches!(cleanup, CleanupError::IdentityChanged));
+        }
+        other => panic!("应同时保留原错误和清理失败，实际为：{other}"),
+    }
+    assert!(fs::symlink_metadata(&created)
+        .expect("替换符号链接必须保留")
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read(&foreign).unwrap(), b"foreign");
+    assert!(stage.exists());
 }
 
 #[test]
