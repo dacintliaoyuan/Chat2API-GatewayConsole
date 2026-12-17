@@ -48,8 +48,8 @@ def compile_setup(compiler: Path, payload: Path, output: Path, number: int):
 
 
 def build_preview(desktop: Path, gateway: Path, inventory: Path, output: Path, number: int, compiler):
-    if not 1 <= number <= 65535:
-        raise ValueError("构建编号超出范围")
+    if number != verify.PREVIEW_BUILD:
+        raise ValueError(f"本次仅支持预览 {verify.PREVIEW_BUILD}")
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
     output.parent.mkdir(exist_ok=True, parents=True)

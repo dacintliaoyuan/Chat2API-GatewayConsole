@@ -4,11 +4,13 @@ import argparse
 from hashlib import sha256
 import io
 import json
-from pathlib import Path
+import ntpath
+from pathlib import Path, PureWindowsPath
 import re
 import struct
 from zipfile import ZipFile
 
+PREVIEW_BUILD = 4
 SETUP = "UM2API-Setup-x64.exe"
 ARCHIVE = "UM2API-Windows-x64.zip"
 CHECKSUMS = "SHA256SUMS.txt"
@@ -39,6 +41,44 @@ def check_program(header: bytes, *, desktop: bool):
         raise ValueError("请检查桌面发行版与网关程序是否选对")
 
 
+def reserved_name(part: str) -> bool:
+    if hasattr(ntpath, "isreserved"):
+        return ntpath.isreserved(part)
+    return PureWindowsPath(part).is_reserved()
+
+
+def license_path(entry) -> str:
+    # 收集器的 name 可以是 Cargo license-file 指向的包内相对路径。
+    path = entry["path"]
+    parts = path.split("/")
+    if (len(parts) < 3 or parts[0] != "licenses" or "/".join(parts[2:]) != entry["name"]
+            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", parts[1])):
+        raise ValueError("许可文件路径与原清单不一致")
+    for part in parts[1:]:
+        if (not part or part.startswith((".", " ")) or part.endswith((".", " "))
+                or re.search(r'[\x00-\x1f<>:"\\|?*]', part) or reserved_name(part)):
+            raise ValueError("许可文件路径不安全")
+    # 只读清单指定的文档，不因增加子目录支持而纳入配置、密钥或可执行文件。
+    suffix = PureWindowsPath(parts[-1]).suffix.lower()
+    if (suffix in (".exe", ".dll", ".cmd", ".bat", ".ps1", ".json", ".key", ".pem", ".log")
+            or re.search(r"(?:^|[._ /-])(?:token|credentials?|password|secret|logs?|config)(?:$|[._ /-])",
+                         entry["name"], re.IGNORECASE | re.ASCII)
+            or (suffix not in (".txt", ".md", ".rst", ".html")
+                and not re.fullmatch(r"(?:LICEN[CS]E|UNLICENSE|COPYING|COPYRIGHT|NOTICE)(?:[._-].*)?",
+                                     parts[-1], re.IGNORECASE | re.ASCII))):
+        raise ValueError("许可清单含非文档文件")
+    return path
+
+
+def verify_readme(data: bytes, issue_count: int):
+    text = data.decode("utf-8-sig")
+    if (not text.startswith(f"UM2API 本地预览 {PREVIEW_BUILD}　·　Windows x64")
+            or f"清单保留了 {issue_count} 项待核对记录" not in text
+            or "没有 Windows 代码签名" not in text or "请勿分发" not in text
+            or "@ISSUES@" in text or "@BUILD@" in text):
+        raise ValueError("随包预览说明、版本或许可核查数量不符")
+
+
 def inventory_files(manifest):
     if manifest["schema_version"] != 1 or manifest["mode"] not in ("strict", "inventory"):
         raise ValueError("未知的第三方清单版本")
@@ -53,11 +93,8 @@ def inventory_files(manifest):
         raise ValueError("第三方清单与实际文件数量不一致")
     seen = set()
     for entry in records:
-        name = entry["path"]
-        if (not re.fullmatch(r"licenses/[A-Za-z0-9_][A-Za-z0-9_.+-]*/"
-                             r"(?:LICENSE|UNLICENSE|COPYING|COPYRIGHT|NOTICE)[A-Za-z0-9_.+-]*",
-                             name, re.IGNORECASE | re.ASCII)
-                or Path(name).name != entry["name"] or name.casefold() in seen):
+        name = license_path(entry)
+        if name.casefold() in seen:
             raise ValueError("许可文件路径无效或存在重复")
         seen.add(name.casefold())
     return records
@@ -76,12 +113,14 @@ def verify_portable(path: Path):
         with ZipFile(io.BytesIO(archive.read("UM2API/ThirdParty.zip"))) as licenses:
             manifest = json.loads(licenses.read("manifest.json"))
             records = inventory_files(manifest)
+            verify_readme(archive.read("UM2API/Readme.txt"), len(manifest["issues"]))
             expected = ["manifest.json", "JetBrainsMono/OFL.txt", "THIRD_PARTY_NOTICES.md"]
             expected.extend(entry["path"] for entry in records)
             if sorted(licenses.namelist()) != sorted(expected):
                 raise ValueError("第三方压缩包与清单不一致")
             for entry in records:
-                if sha256(licenses.read(entry["path"])).hexdigest() != entry["sha256"]:
+                content = licenses.read(entry["path"])
+                if not content or sha256(content).hexdigest() != entry["sha256"]:
                     raise ValueError("第三方文件摘要不匹配")
             for name in ("JetBrainsMono/OFL.txt", "THIRD_PARTY_NOTICES.md"):
                 if not licenses.read(name):

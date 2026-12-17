@@ -89,6 +89,62 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(notices.read(self.record["path"]), b"sample license")
                 self.assertIn("JetBrainsMono/OFL.txt", notices.namelist())
 
+    def test_keeps_licence_and_cargo_license_file_paths(self):
+        records = self.manifest["packages"][0]["files"]
+        for name in ("LICENCE", "legal/TERMS.txt", "docs/custom rights.md"):
+            source = self.lic.parent / name
+            source.parent.mkdir(exist_ok=True)
+            source.write_bytes(b"sample license")
+            records.append(dict(self.record, name=name, path=source.relative_to(self.inventory).as_posix()))
+        self.manifest["summary"]["copied_license_files"] = len(records)
+        self.save()
+        self.build()
+        with zipfile.ZipFile(self.output / verify.ARCHIVE) as container:
+            with zipfile.ZipFile(io.BytesIO(container.read("UM2API/ThirdParty.zip"))) as notices:
+                for record in records:
+                    self.assertEqual(notices.read(record["path"]), b"sample license")
+
+    def test_rejects_unsafe_matching_names_and_aliases(self):
+        for name in ("desktop.json", "credentials.json", "logs/secret.key", "legal/../LICENSE",
+                     "token", "legal/control-token.txt", "logs/log.txt", "LICENSE.exe",
+                     "legal//LICENSE", "legal/../data", "legal/CON.txt", "legal/LICENSE.",
+                     "a:/COPYING", r"legal\COPYING", "legal/LICENCE:stream", "legal/ /LICENSE"):
+            self.record.update(name=name, path="licenses/demo/" + name)
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                verify.inventory_files(self.manifest)
+        self.record.update(name="legal/TERMS.txt", path="licenses/demo/other/TERMS.txt")
+        with self.assertRaises(ValueError):
+            verify.inventory_files(self.manifest)
+        self.record.update(name="LICENSE", path="licenses/demo/LICENSE")
+        self.manifest["packages"][0]["files"].append(
+            dict(self.record, name="license", path="licenses/DEMO/license"))
+        self.manifest["summary"]["copied_license_files"] = 2
+        with self.assertRaises(ValueError):
+            verify.inventory_files(self.manifest)
+
+    def test_rejects_another_preview_number_before_compiling(self):
+        with self.assertRaises(ValueError):
+            build.build_preview(self.desktop, self.gateway, self.inventory, self.output, 5,
+                                lambda *_: self.fail("不应调用编译器"))
+        self.assertFalse(self.output.exists())
+
+    def test_verifier_rejects_outdated_or_unexpanded_readme(self):
+        self.build()
+        source = self.output / verify.ARCHIVE
+        with zipfile.ZipFile(source) as archive:
+            files = {path: archive.read(path) for path in archive.namelist()}
+        key = "UM2API/Readme.txt"
+        original = files[key].decode("utf-8-sig")
+        for old, new in (("预览 4", "预览 5"), ("1 项待核对", "@ISSUES@ 项待核对"),
+                         ("1 项待核对", "0 项待核对"), ("没有 Windows 代码签名", "已签名")):
+            self.assertIn(old, original)
+            with zipfile.ZipFile(source, "w") as archive:
+                for name, data in files.items():
+                    archive.writestr(name, original.replace(old, new).encode("utf-8-sig")
+                                     if name == key else data)
+            with self.subTest(field=old), self.assertRaises(ValueError):
+                verify.verify_portable(source)
+
     def test_rejects_wrong_builds_and_truncated_headers(self):
         for data in (b"", b"MZ", pe(3), pe(machine=0x14C), pe()[:192]):
             with self.subTest(length=len(data)):
