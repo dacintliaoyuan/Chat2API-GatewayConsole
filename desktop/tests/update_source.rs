@@ -65,6 +65,23 @@ fn release_with_asset(name: &str, id: u64, size: u64) -> Release {
     }
 }
 
+#[test]
+fn draft_package_is_rejected_before_the_first_request() {
+    let mut release = release_with_asset("UM2API-Windows-x64.zip", 42, 12);
+    release.draft = true;
+    let transport = MockTransport::new(vec![]);
+    assert!(matches!(
+        fetch_asset_reader(
+            &transport,
+            &release,
+            "UM2API-Windows-x64.zip",
+            &CancellationToken::new()
+        ),
+        Err(UpdateError::ReleaseMismatch(_))
+    ));
+    assert!(transport.requests().is_empty());
+}
+
 fn valid_manifest_bytes() -> Vec<u8> {
     r#"{"schema":1,"repository":"dacintliaoyuan/UM2API","target":"windows-x86_64","version":"1.0.0-rc.1","notes":"本版本更新说明","installer":{"name":"UM2API-Setup-x64.exe","size":123,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"portable":{"name":"UM2API-Windows-x64.zip","size":456,"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#
         .as_bytes()

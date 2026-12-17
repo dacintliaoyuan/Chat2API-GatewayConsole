@@ -638,9 +638,6 @@ pub fn fetch_small_asset(
     kind: SmallAssetKind,
     cancel: &CancellationToken,
 ) -> Result<SmallAsset, UpdateError> {
-    if release.draft {
-        return Err(UpdateError::ReleaseMismatch("草稿发布不能用于更新"));
-    }
     match kind {
         SmallAssetKind::Manifest => {
             let asset = select_asset(release, MANIFEST_ASSET_NAME)?;
@@ -696,6 +693,9 @@ fn select_asset<'a>(
     release: &'a Release,
     asset_name: &str,
 ) -> Result<&'a ReleaseAsset, UpdateError> {
+    if release.draft {
+        return Err(UpdateError::ReleaseMismatch("草稿发布不能用于更新"));
+    }
     let mut matches = release
         .assets
         .iter()
