@@ -290,9 +290,18 @@ fn real_edge_hides_login_form_until_confirmation() {
         initial_url: "about:blank".into(),
     }).unwrap();
     let page = browser.page();
-    let html = r#"<button id="entry" style="position:fixed;left:48%;top:52%" onclick="if (event.detail===0 &amp;&amp; document.hidden) this.hidden=true">Continue with UMPASS</button><input id="user"><input type="password" id="pass"><div id="prompt" hidden>Confirm</div>
+    let html = r#"<button id="entry" style="position:fixed;left:48%;top:52%" onclick="if (event.detail===0 &amp;&amp; document.hidden) this.hidden=true">Continue with UMPASS</button>
+        <input id="user"><input type="password" id="pass">
+        <span id="submitButton" tabindex="4" role="button">Sign in</span>
+        <div id="prompt" hidden>Confirm</div>
         <script>
         let early = !document.hidden;
+        let submitted = 0;
+        document.querySelector('#submitButton').onclick = event => {
+            submitted++;
+            if (event.detail === 0 && document.hidden && window.ready && submitted === 1)
+                document.body.id = 'submitted';
+        };
         document.onvisibilitychange = () => {
             if (!document.hidden && !window.ready) early = true;
             if (!document.hidden && window.ready && !early) document.querySelector('#prompt').hidden = false;
@@ -312,6 +321,10 @@ fn real_edge_hides_login_form_until_confirmation() {
     page.fill(&["#user"], "fixture").unwrap();
     page.fill(&["#pass"], "fixture").unwrap();
     assert!(page.any_visible(&["body#quiet"]), "form surfaced before confirmation");
+    let submit = page.one_visible(&["span#submitButton[role=\"button\"]"]).unwrap();
+    assert!(page.submit_background_form(&submit, "about:blank").is_err());
+    page.submit_background_form(&submit, &page.url()).unwrap();
+    assert!(page.any_visible(&["body#submitted"]), "minimized custom submit was lost");
     page.reveal_for_confirmation().unwrap();
     for _ in 0..40 {
         if page.any_visible(&["#prompt"]) { break; }

@@ -3083,7 +3083,11 @@ fn drive_login(
             } else if let Some(target) = page.one_visible(&UMPASS_SUBMIT_SELECTORS) {
                 auto_submissions += 1;
                 note_submission(inner, round, Some(&url), auto_submissions);
-                let _ = page.click(&target);
+                if request.start_minimized && !visible {
+                    let _ = page.submit_background_form(&target, &url);
+                } else {
+                    let _ = page.click(&target);
+                }
                 last_click_swallowed = match observe_click(inner, session, page, &target, &url) {
                     ClickOutcome::Cancelled => {
                         return LoginOutcome::Cancelled {
