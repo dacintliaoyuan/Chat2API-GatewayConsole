@@ -61,6 +61,7 @@ pub struct ConsoleApp {
     pub(super) auth_status: Option<AuthStatus>,
     login_generation: u64,
     account_menu: bool,
+    account_focus: gpui_kit::FocusHandle,
     page_changed: Option<std::time::Instant>,
     rail: RailMotion,
     rail_width: f32,
@@ -121,6 +122,7 @@ impl ConsoleApp {
             auth_status: None,
             login_generation: 0,
             account_menu: false,
+            account_focus: cx.focus_handle(),
             services,
             page: Page::Overview,
             page_changed: None,
@@ -1102,7 +1104,25 @@ impl Render for ConsoleApp {
                         )
                     })
                     .when(self.account_menu, |root| {
-                        root.child(self.render_account_menu(cx))
+                        // Keep the scrim behind the panel and above the whole
+                        // content area through mouse-up. The title bar stays usable.
+                        root.child(
+                            div()
+                                .id("account-dismiss")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.account_menu = false;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }))
+                                .on_mouse_down_out(cx.listener(|app, _, _, cx| {
+                                    app.account_menu = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(self.render_account_menu(cx))
                     })
                     .when_some(self.login.as_ref(), |root, dialog| {
                         root.child(dialog.render(window, cx))
