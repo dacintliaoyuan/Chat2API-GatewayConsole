@@ -1,0 +1,539 @@
+//! 便携 ZIP 附件的校验与有界解压。
+
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+
+use zip::{CompressionMethod, ZipArchive, ZipReadOptions};
+
+pub const PORTABLE_DIRECTORY: &str = "UM2API";
+pub const PORTABLE_DESKTOP_PROGRAM: &str = "UM2API/UM2API.exe";
+pub const PORTABLE_GATEWAY_PROGRAM: &str = "UM2API/um-gateway.exe";
+pub const PORTABLE_THIRD_PARTY: &str = "UM2API/ThirdParty.zip";
+pub const PORTABLE_README: &str = "UM2API/Readme.txt";
+pub const PORTABLE_MARKER: &str = "UM2API/portable.flag";
+pub const PORTABLE_ENTRY_NAMES: [&str; 5] = [
+    PORTABLE_DESKTOP_PROGRAM,
+    PORTABLE_GATEWAY_PROGRAM,
+    PORTABLE_THIRD_PARTY,
+    PORTABLE_README,
+    PORTABLE_MARKER,
+];
+pub const MAX_PORTABLE_ARCHIVE_BYTES: u64 = 536_870_912;
+pub const MAX_PORTABLE_EXTRACTED_BYTES: u64 = 536_870_912;
+
+const COPY_BUFFER_BYTES: usize = 8 * 1024;
+const PROGRAM_HEADER_BYTES: usize = 65_536;
+
+#[derive(Debug)]
+pub enum PortableArchiveError {
+    ArchiveTooLarge { actual: u64, max: u64 },
+    InvalidArchive(String),
+    DuplicateEntry,
+    CaseAlias(String),
+    CaseVariant(String),
+    UnexpectedEntry(String),
+    UnsafeName(String),
+    MissingEntry(String),
+    EntryTypeRejected(String),
+    EncryptedEntry(String),
+    UnsupportedCompression { name: String, method: String },
+    EntryTooLarge { name: String, size: u64, max: u64 },
+    ExtractedTooLarge { actual: u64, max: u64 },
+    EmptyEntry(String),
+    NonEmptyMarker(String),
+    InvalidProgram(String),
+    ChecksumMismatch(String),
+    TruncatedEntry(String),
+    ExistingTarget(String),
+    ReparsePoint(String),
+    InvalidDestination(String),
+    Cancelled,
+    Io(io::Error),
+}
+
+impl fmt::Display for PortableArchiveError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ArchiveTooLarge { actual, max } => {
+                write!(formatter, "便携包过大：{actual} 字节，上限 {max} 字节")
+            }
+            Self::InvalidArchive(reason) => write!(formatter, "便携包无效：{reason}"),
+            Self::DuplicateEntry => formatter.write_str("便携包存在重复条目"),
+            Self::CaseAlias(name) => write!(formatter, "便携包存在大小写别名：{name}"),
+            Self::CaseVariant(name) => write!(formatter, "便携包条目大小写不符：{name}"),
+            Self::UnexpectedEntry(name) => write!(formatter, "便携包包含多余条目：{name}"),
+            Self::UnsafeName(name) => write!(formatter, "便携包条目名不安全：{name}"),
+            Self::MissingEntry(name) => write!(formatter, "便携包缺少条目：{name}"),
+            Self::EntryTypeRejected(name) => write!(formatter, "便携包条目类型不符：{name}"),
+            Self::EncryptedEntry(name) => write!(formatter, "便携包条目已加密：{name}"),
+            Self::UnsupportedCompression { name, method } => {
+                write!(formatter, "便携包条目压缩方法不受支持：{name}（{method}）")
+            }
+            Self::EntryTooLarge { name, size, max } => {
+                write!(
+                    formatter,
+                    "便携包条目过大：{name} {size} 字节，上限 {max} 字节"
+                )
+            }
+            Self::ExtractedTooLarge { actual, max } => {
+                write!(
+                    formatter,
+                    "便携包解压总量过大：{actual} 字节，上限 {max} 字节"
+                )
+            }
+            Self::EmptyEntry(name) => write!(formatter, "便携包关键文件为空：{name}"),
+            Self::NonEmptyMarker(name) => write!(formatter, "便携包标记文件必须为空：{name}"),
+            Self::InvalidProgram(name) => write!(formatter, "便携包程序文件类型不符：{name}"),
+            Self::ChecksumMismatch(name) => write!(formatter, "便携包条目 CRC 校验失败：{name}"),
+            Self::TruncatedEntry(name) => write!(formatter, "便携包条目被截断：{name}"),
+            Self::ExistingTarget(name) => write!(formatter, "便携包目标已存在：{name}"),
+            Self::ReparsePoint(name) => write!(formatter, "便携包目标为重解析点：{name}"),
+            Self::InvalidDestination(reason) => {
+                write!(formatter, "便携包目标目录无效：{reason}")
+            }
+            Self::Cancelled => formatter.write_str("便携包解压已取消"),
+            Self::Io(error) => write!(formatter, "便携包读写失败：{error}"),
+        }
+    }
+}
+
+impl std::error::Error for PortableArchiveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for PortableArchiveError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+pub fn extract_portable_archive<C>(
+    source: &[u8],
+    destination: &Path,
+    mut is_cancelled: C,
+) -> Result<PathBuf, PortableArchiveError>
+where
+    C: FnMut() -> bool,
+{
+    if source.len() as u64 > MAX_PORTABLE_ARCHIVE_BYTES {
+        return Err(PortableArchiveError::ArchiveTooLarge {
+            actual: source.len() as u64,
+            max: MAX_PORTABLE_ARCHIVE_BYTES,
+        });
+    }
+    if is_cancelled() {
+        return Err(PortableArchiveError::Cancelled);
+    }
+    validate_destination(destination)?;
+    let mut archive = ZipArchive::new(Cursor::new(source))
+        .map_err(|error| PortableArchiveError::InvalidArchive(error.to_string()))?;
+    let names = validate_names(&archive)?;
+    archive
+        .validate_header_consistency()
+        .map_err(|error| PortableArchiveError::InvalidArchive(error.to_string()))?;
+    let plans = validate_entries(&archive, &names)?;
+    let root = destination.join(PORTABLE_DIRECTORY);
+    check_new_root(&root)?;
+    if is_cancelled() {
+        return Err(PortableArchiveError::Cancelled);
+    }
+    match fs::create_dir(&root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(PortableArchiveError::ExistingTarget(
+                PORTABLE_DIRECTORY.to_owned(),
+            ));
+        }
+        Err(error) => return Err(PortableArchiveError::Io(error)),
+    }
+    let mut created_files = Vec::new();
+    let result = extract_entries(
+        &mut archive,
+        &plans,
+        &root,
+        &mut created_files,
+        &mut is_cancelled,
+    );
+    match result {
+        Ok(()) => Ok(root),
+        Err(error) => {
+            cleanup(&created_files, &root);
+            Err(error)
+        }
+    }
+}
+
+fn extract_entries<C>(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    plans: &[EntryPlan],
+    root: &Path,
+    created_files: &mut Vec<PathBuf>,
+    is_cancelled: &mut C,
+) -> Result<(), PortableArchiveError>
+where
+    C: FnMut() -> bool,
+{
+    let mut buffer = [0u8; COPY_BUFFER_BYTES];
+    for plan in plans {
+        if is_cancelled() {
+            return Err(PortableArchiveError::Cancelled);
+        }
+        if !is_real_directory(root) {
+            return Err(PortableArchiveError::ReparsePoint(
+                PORTABLE_DIRECTORY.to_owned(),
+            ));
+        }
+        let mut entry = archive
+            .by_index_with_options(
+                plan.index,
+                ZipReadOptions::new().enforce_header_consistency(true),
+            )
+            .map_err(|error| PortableArchiveError::InvalidArchive(error.to_string()))?;
+        let name = &plan.name[PORTABLE_DIRECTORY.len() + 1..];
+        let path = root.join(name);
+        let mut target = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(target) => target,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(PortableArchiveError::ExistingTarget(name.to_owned()));
+            }
+            Err(error) => return Err(PortableArchiveError::Io(error)),
+        };
+        created_files.push(path.clone());
+        let mut written = 0u64;
+        let mut header = Vec::new();
+        loop {
+            if is_cancelled() {
+                return Err(PortableArchiveError::Cancelled);
+            }
+            let read = match entry.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(error) => return Err(map_read_error(plan.name, error)),
+            };
+            written += read as u64;
+            if written > plan.size {
+                return Err(PortableArchiveError::EntryTooLarge {
+                    name: plan.name.to_owned(),
+                    size: written,
+                    max: plan.size,
+                });
+            }
+            if header.len() < PROGRAM_HEADER_BYTES && is_program(plan.name) {
+                let take = (PROGRAM_HEADER_BYTES - header.len()).min(read);
+                header.extend_from_slice(&buffer[..take]);
+            }
+            target.write_all(&buffer[..read])?;
+        }
+        if is_cancelled() {
+            return Err(PortableArchiveError::Cancelled);
+        }
+        if written != plan.size {
+            return Err(PortableArchiveError::TruncatedEntry(plan.name.to_owned()));
+        }
+        target.flush()?;
+        drop(target);
+        if plan.name == PORTABLE_MARKER && written != 0 {
+            return Err(PortableArchiveError::NonEmptyMarker(plan.name.to_owned()));
+        }
+        if is_program(plan.name) && !check_program(&header, plan.name == PORTABLE_DESKTOP_PROGRAM) {
+            return Err(PortableArchiveError::InvalidProgram(plan.name.to_owned()));
+        }
+        if plan.name == PORTABLE_THIRD_PARTY {
+            let nested = File::open(&path).map_err(PortableArchiveError::Io)?;
+            let nested = ZipArchive::new(nested).map_err(|_| {
+                PortableArchiveError::InvalidArchive(format!("{name} 不是有效 ZIP 归档"))
+            })?;
+            if nested.index_for_name("manifest.json").is_none() {
+                return Err(PortableArchiveError::InvalidArchive(format!(
+                    "{name} 缺少 manifest.json"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_destination(destination: &Path) -> Result<(), PortableArchiveError> {
+    let metadata = match fs::symlink_metadata(destination) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(PortableArchiveError::InvalidDestination(
+                "目标目录不存在".to_owned(),
+            ));
+        }
+        Err(error) => return Err(PortableArchiveError::Io(error)),
+    };
+    if !metadata.is_dir() || metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
+        return Err(PortableArchiveError::InvalidDestination(
+            "目标不是普通目录".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_new_root(root: &Path) -> Result<(), PortableArchiveError> {
+    match fs::symlink_metadata(root) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
+                return Err(PortableArchiveError::ReparsePoint(
+                    PORTABLE_DIRECTORY.to_owned(),
+                ));
+            }
+            Err(PortableArchiveError::ExistingTarget(
+                PORTABLE_DIRECTORY.to_owned(),
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(PortableArchiveError::Io(error)),
+    }
+}
+
+fn cleanup(created_files: &[PathBuf], root: &Path) {
+    if !is_real_directory(root) {
+        return;
+    }
+    for path in created_files.iter().rev() {
+        if let Ok(metadata) = fs::symlink_metadata(path) {
+            if metadata.is_file()
+                && !metadata.file_type().is_symlink()
+                && !is_reparse_point(&metadata)
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    let _ = fs::remove_dir(root);
+}
+
+fn is_real_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        metadata.is_dir() && !metadata.file_type().is_symlink() && !is_reparse_point(&metadata)
+    })
+}
+
+#[cfg(windows)]
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    metadata.file_attributes() & 0x400 != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
+struct EntryPlan {
+    name: &'static str,
+    index: usize,
+    size: u64,
+}
+
+fn validate_entries(
+    archive: &ZipArchive<Cursor<&[u8]>>,
+    names: &[&'static str],
+) -> Result<Vec<EntryPlan>, PortableArchiveError> {
+    let mut plans = Vec::with_capacity(names.len());
+    let mut total = 0u64;
+    for name in names {
+        let index = archive
+            .index_for_name_raw(name.as_bytes())
+            .ok_or_else(|| PortableArchiveError::MissingEntry((*name).to_owned()))?;
+        let entry = archive
+            .by_index_data(index)
+            .map_err(|error| PortableArchiveError::InvalidArchive(error.to_string()))?;
+        if entry.encrypted() {
+            return Err(PortableArchiveError::EncryptedEntry((*name).to_owned()));
+        }
+        match entry.compression() {
+            CompressionMethod::Stored | CompressionMethod::Deflated => {}
+            other => {
+                return Err(PortableArchiveError::UnsupportedCompression {
+                    name: (*name).to_owned(),
+                    method: format!("{other:?}"),
+                });
+            }
+        }
+        let dos_attributes = entry.external_attributes() & 0xFFFF;
+        let unix_type = entry.unix_mode().map_or(0, |mode| mode & 0o170000);
+        if entry.is_dir()
+            || entry.is_symlink()
+            || (unix_type != 0 && unix_type != 0o100000)
+            || dos_attributes & (0x10 | 0x400) != 0
+        {
+            return Err(PortableArchiveError::EntryTypeRejected((*name).to_owned()));
+        }
+        let size = entry.size();
+        if size > MAX_PORTABLE_ARCHIVE_BYTES {
+            return Err(PortableArchiveError::EntryTooLarge {
+                name: (*name).to_owned(),
+                size,
+                max: MAX_PORTABLE_ARCHIVE_BYTES,
+            });
+        }
+        total = total
+            .checked_add(size)
+            .ok_or(PortableArchiveError::ExtractedTooLarge {
+                actual: u64::MAX,
+                max: MAX_PORTABLE_EXTRACTED_BYTES,
+            })?;
+        if total > MAX_PORTABLE_EXTRACTED_BYTES {
+            return Err(PortableArchiveError::ExtractedTooLarge {
+                actual: total,
+                max: MAX_PORTABLE_EXTRACTED_BYTES,
+            });
+        }
+        if *name == PORTABLE_MARKER {
+            if size != 0 {
+                return Err(PortableArchiveError::NonEmptyMarker((*name).to_owned()));
+            }
+        } else if size == 0 {
+            return Err(PortableArchiveError::EmptyEntry((*name).to_owned()));
+        }
+        plans.push(EntryPlan { name, index, size });
+    }
+    Ok(plans)
+}
+
+fn is_program(name: &str) -> bool {
+    name == PORTABLE_DESKTOP_PROGRAM || name == PORTABLE_GATEWAY_PROGRAM
+}
+
+fn check_program(header: &[u8], desktop: bool) -> bool {
+    if header.len() < 64 || !header.starts_with(b"MZ") {
+        return false;
+    }
+    let start = u32::from_le_bytes([header[60], header[61], header[62], header[63]]) as usize;
+    if start < 64 || start + 24 + 112 > header.len() {
+        return false;
+    }
+    let signature = &header[start..start + 4];
+    let machine = u16::from_le_bytes([header[start + 4], header[start + 5]]);
+    let size = u16::from_le_bytes([header[start + 20], header[start + 21]]);
+    let flags = u16::from_le_bytes([header[start + 22], header[start + 23]]);
+    let magic = u16::from_le_bytes([header[start + 24], header[start + 25]]);
+    if signature != b"PE\0\0"
+        || machine != 0x8664
+        || magic != 0x20B
+        || size < 112
+        || flags & 2 == 0
+        || flags & 0x2000 != 0
+        || start + 24 + usize::from(size) > header.len()
+    {
+        return false;
+    }
+    let subsystem = u16::from_le_bytes([header[start + 24 + 68], header[start + 24 + 69]]);
+    subsystem == if desktop { 2 } else { 3 }
+}
+
+fn map_read_error(name: &str, error: io::Error) -> PortableArchiveError {
+    if error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("checksum") {
+        return PortableArchiveError::ChecksumMismatch(name.to_owned());
+    }
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        return PortableArchiveError::TruncatedEntry(name.to_owned());
+    }
+    PortableArchiveError::InvalidArchive(format!("{name}: {error}"))
+}
+
+fn validate_names(
+    archive: &ZipArchive<Cursor<&[u8]>>,
+) -> Result<Vec<&'static str>, PortableArchiveError> {
+    if archive.has_duplicate_names() {
+        return Err(PortableArchiveError::DuplicateEntry);
+    }
+    let mut seen_lower = std::collections::BTreeSet::new();
+    let mut present = std::collections::BTreeSet::new();
+    for raw in archive.file_names_raw() {
+        let name = std::str::from_utf8(raw).map_err(|_| {
+            PortableArchiveError::UnsafeName(String::from_utf8_lossy(raw).into_owned())
+        })?;
+        if name.ends_with('/') {
+            return Err(PortableArchiveError::EntryTypeRejected(name.to_owned()));
+        }
+        validate_entry_name(name)?;
+        let lower = name.to_ascii_lowercase();
+        if !seen_lower.insert(lower.clone()) {
+            return Err(PortableArchiveError::CaseAlias(name.to_owned()));
+        }
+        match PORTABLE_ENTRY_NAMES
+            .iter()
+            .find(|expected| **expected == name)
+        {
+            Some(expected) => {
+                present.insert(*expected);
+            }
+            None => {
+                if PORTABLE_ENTRY_NAMES
+                    .iter()
+                    .any(|expected| expected.to_ascii_lowercase() == lower)
+                {
+                    return Err(PortableArchiveError::CaseVariant(name.to_owned()));
+                }
+                return Err(PortableArchiveError::UnexpectedEntry(name.to_owned()));
+            }
+        }
+    }
+    for expected in PORTABLE_ENTRY_NAMES {
+        if !present.contains(expected) {
+            return Err(PortableArchiveError::MissingEntry(expected.to_owned()));
+        }
+    }
+    Ok(PORTABLE_ENTRY_NAMES.to_vec())
+}
+
+fn validate_entry_name(name: &str) -> Result<(), PortableArchiveError> {
+    let unsafe_name = || PortableArchiveError::UnsafeName(name.to_owned());
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err(unsafe_name());
+    }
+    if name.contains('\\') || name.contains(':') || name.starts_with('/') {
+        return Err(unsafe_name());
+    }
+    for part in name.split('/') {
+        if part.is_empty() || part == "." || part == ".." || is_device_name(part) {
+            return Err(unsafe_name());
+        }
+    }
+    Ok(())
+}
+
+fn is_device_name(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or(part)
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}

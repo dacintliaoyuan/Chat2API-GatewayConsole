@@ -1,0 +1,752 @@
+#[path = "../src/updates/archive.rs"]
+mod archive;
+
+use std::fs;
+use std::io::{Cursor, Write};
+use std::path::Path;
+
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, System, ZipWriter};
+
+use archive::PortableArchiveError;
+
+const README_BYTES: &[u8] = b"UM2API local preview\r\n";
+
+fn program_header(subsystem: u16) -> Vec<u8> {
+    let mut header = vec![0u8; 1024];
+    header[0] = b'M';
+    header[1] = b'Z';
+    header[60..64].copy_from_slice(&64u32.to_le_bytes());
+    let start = 64usize;
+    header[start..start + 4].copy_from_slice(b"PE\0\0");
+    header[start + 4..start + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+    header[start + 20..start + 22].copy_from_slice(&112u16.to_le_bytes());
+    header[start + 22..start + 24].copy_from_slice(&2u16.to_le_bytes());
+    header[start + 24..start + 26].copy_from_slice(&0x20Bu16.to_le_bytes());
+    header[start + 24 + 68..start + 24 + 70].copy_from_slice(&subsystem.to_le_bytes());
+    header
+}
+
+fn third_party_zip() -> Vec<u8> {
+    let mut buffer = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut buffer);
+        writer
+            .start_file(
+                "manifest.json",
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .expect("start nested manifest");
+        writer
+            .write_all(br#"{"schema_version":1}"#)
+            .expect("write nested manifest");
+        writer.finish().expect("finish nested archive");
+    }
+    buffer.into_inner()
+}
+
+fn valid_entries() -> Vec<(&'static str, Vec<u8>, CompressionMethod)> {
+    vec![
+        (
+            "UM2API/UM2API.exe",
+            program_header(2),
+            CompressionMethod::Deflated,
+        ),
+        (
+            "UM2API/um-gateway.exe",
+            program_header(3),
+            CompressionMethod::Deflated,
+        ),
+        (
+            "UM2API/ThirdParty.zip",
+            third_party_zip(),
+            CompressionMethod::Deflated,
+        ),
+        (
+            "UM2API/Readme.txt",
+            README_BYTES.to_vec(),
+            CompressionMethod::Deflated,
+        ),
+        (
+            "UM2API/portable.flag",
+            Vec::new(),
+            CompressionMethod::Deflated,
+        ),
+    ]
+}
+
+fn build_zip(entries: &[(&str, Vec<u8>, CompressionMethod)]) -> Vec<u8> {
+    let mut buffer = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut buffer);
+        for (name, data, method) in entries {
+            writer
+                .start_file(
+                    *name,
+                    SimpleFileOptions::default().compression_method(*method),
+                )
+                .expect("start entry");
+            writer.write_all(data).expect("write entry");
+        }
+        writer.finish().expect("finish archive");
+    }
+    buffer.into_inner()
+}
+
+fn replace_name(mut archive: Vec<u8>, from: &str, to: &str) -> Vec<u8> {
+    assert_eq!(from.len(), to.len(), "replacement must keep zip offsets");
+    let from = from.as_bytes();
+    let to = to.as_bytes();
+    let mut index = 0;
+    while index + from.len() <= archive.len() {
+        if &archive[index..index + from.len()] == from {
+            archive[index..index + from.len()].copy_from_slice(to);
+        }
+        index += 1;
+    }
+    archive
+}
+
+fn record_offset(
+    archive: &[u8],
+    signature: &[u8; 4],
+    name_len_offset: usize,
+    name_offset: usize,
+    name: &str,
+) -> usize {
+    let needle = name.as_bytes();
+    let mut index = 0;
+    while index + name_offset + needle.len() <= archive.len() {
+        if &archive[index..index + 4] == signature {
+            let name_len = u16::from_le_bytes([
+                archive[index + name_len_offset],
+                archive[index + name_len_offset + 1],
+            ]) as usize;
+            if index + name_offset + name_len <= archive.len()
+                && &archive[index + name_offset..index + name_offset + name_len] == needle
+            {
+                return index;
+            }
+        }
+        index += 1;
+    }
+    panic!("record not found: {name}");
+}
+
+fn local_offset(archive: &[u8], name: &str) -> usize {
+    record_offset(archive, b"PK\x03\x04", 26, 30, name)
+}
+
+fn central_offset(archive: &[u8], name: &str) -> usize {
+    record_offset(archive, b"PK\x01\x02", 28, 46, name)
+}
+
+fn patch_u16(archive: &mut [u8], offset: usize, value: u16) {
+    archive[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn patch_u32(archive: &mut [u8], offset: usize, value: u32) {
+    archive[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn patch_entry_u16(archive: &mut [u8], name: &str, local: usize, central: usize, value: u16) {
+    let local = local_offset(archive, name) + local;
+    let central = central_offset(archive, name) + central;
+    patch_u16(archive, local, value);
+    patch_u16(archive, central, value);
+}
+
+fn patch_entry_u32(archive: &mut [u8], name: &str, local: usize, central: usize, value: u32) {
+    let local = local_offset(archive, name) + local;
+    let central = central_offset(archive, name) + central;
+    patch_u32(archive, local, value);
+    patch_u32(archive, central, value);
+}
+
+#[test]
+fn extracts_valid_portable_archive_and_keeps_unrelated_content() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    fs::create_dir(destination.join("data")).expect("create data dir");
+    fs::create_dir(destination.join("userdata")).expect("create userdata dir");
+    fs::write(destination.join("data/ledger.bin"), b"ledger").expect("write ledger");
+    fs::write(destination.join("userdata/session.json"), b"session").expect("write session");
+    fs::write(destination.join("unrelated.txt"), b"keep").expect("write unrelated");
+    let archive = build_zip(&valid_entries());
+
+    let root = archive::extract_portable_archive(&archive, &destination, || false)
+        .expect("extract valid archive");
+
+    assert_eq!(root, destination.join("UM2API"));
+    assert_eq!(
+        fs::read(root.join("UM2API.exe")).unwrap(),
+        program_header(2)
+    );
+    assert_eq!(
+        fs::read(root.join("um-gateway.exe")).unwrap(),
+        program_header(3)
+    );
+    assert_eq!(
+        fs::read(root.join("ThirdParty.zip")).unwrap(),
+        third_party_zip()
+    );
+    assert_eq!(fs::read(root.join("Readme.txt")).unwrap(), README_BYTES);
+    assert_eq!(
+        fs::read(root.join("portable.flag")).unwrap(),
+        Vec::<u8>::new()
+    );
+    let mut names: Vec<String> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "Readme.txt",
+            "ThirdParty.zip",
+            "UM2API.exe",
+            "portable.flag",
+            "um-gateway.exe"
+        ]
+    );
+    assert_eq!(
+        fs::read(destination.join("data/ledger.bin")).unwrap(),
+        b"ledger"
+    );
+    assert_eq!(
+        fs::read(destination.join("userdata/session.json")).unwrap(),
+        b"session"
+    );
+    assert_eq!(
+        fs::read(destination.join("unrelated.txt")).unwrap(),
+        b"keep"
+    );
+}
+
+fn assert_rejected<F>(entries: &[(&str, Vec<u8>, CompressionMethod)], expected: F)
+where
+    F: FnOnce(&PortableArchiveError) -> bool,
+{
+    assert_rejected_archive(&build_zip(entries), expected);
+}
+
+fn assert_rejected_archive<F>(archive_bytes: &[u8], expected: F)
+where
+    F: FnOnce(&PortableArchiveError) -> bool,
+{
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    fs::create_dir(destination.join("data")).expect("create data dir");
+    fs::create_dir(destination.join("userdata")).expect("create userdata dir");
+    fs::write(destination.join("data/ledger.bin"), b"ledger").expect("write ledger");
+    fs::write(destination.join("userdata/session.json"), b"session").expect("write session");
+    fs::write(destination.join("unrelated.txt"), b"keep").expect("write unrelated");
+
+    let error = archive::extract_portable_archive(archive_bytes, &destination, || false)
+        .expect_err("reject invalid archive");
+
+    assert!(expected(&error), "unexpected error: {error:?}");
+    assert!(!destination.join("UM2API").exists(), "leftover directory");
+    assert_eq!(
+        fs::read(destination.join("data/ledger.bin")).unwrap(),
+        b"ledger"
+    );
+    assert_eq!(
+        fs::read(destination.join("userdata/session.json")).unwrap(),
+        b"session"
+    );
+    assert_eq!(
+        fs::read(destination.join("unrelated.txt")).unwrap(),
+        b"keep"
+    );
+}
+
+#[test]
+fn rejects_extra_entry() {
+    let mut entries = valid_entries();
+    entries.push((
+        "UM2API/extra.txt",
+        b"extra".to_vec(),
+        CompressionMethod::Stored,
+    ));
+    assert_rejected(
+        &entries,
+        |error| matches!(error, PortableArchiveError::UnexpectedEntry(name) if name == "UM2API/extra.txt"),
+    );
+}
+
+#[test]
+fn rejects_missing_entry() {
+    let mut entries = valid_entries();
+    entries.retain(|(name, _, _)| *name != "UM2API/portable.flag");
+    assert_rejected(
+        &entries,
+        |error| matches!(error, PortableArchiveError::MissingEntry(name) if name == "UM2API/portable.flag"),
+    );
+}
+
+#[test]
+fn rejects_duplicate_entry() {
+    let mut entries = valid_entries();
+    entries.push((
+        "UM2API/placeholder12",
+        Vec::new(),
+        CompressionMethod::Stored,
+    ));
+    let archive = replace_name(
+        build_zip(&entries),
+        "UM2API/placeholder12",
+        "UM2API/portable.flag",
+    );
+    assert_rejected_archive(&archive, |error| {
+        matches!(error, PortableArchiveError::DuplicateEntry)
+    });
+}
+
+#[test]
+fn rejects_case_alias() {
+    let mut entries = valid_entries();
+    entries.push((
+        "UM2API/PORTABLE.FLAG",
+        Vec::new(),
+        CompressionMethod::Stored,
+    ));
+    assert_rejected(
+        &entries,
+        |error| matches!(error, PortableArchiveError::CaseAlias(name) if name == "UM2API/PORTABLE.FLAG"),
+    );
+}
+
+#[test]
+fn rejects_case_variant() {
+    let mut entries = valid_entries();
+    entries[0].0 = "um2api/UM2API.exe";
+    assert_rejected(
+        &entries,
+        |error| matches!(error, PortableArchiveError::CaseVariant(name) if name == "um2api/UM2API.exe"),
+    );
+}
+
+#[test]
+fn rejects_alternate_data_stream() {
+    let mut entries = valid_entries();
+    entries[4].0 = "UM2API/portable.flag:stream";
+    assert_rejected(
+        &entries,
+        |error| matches!(error, PortableArchiveError::UnsafeName(name) if name == "UM2API/portable.flag:stream"),
+    );
+}
+
+#[test]
+fn rejects_device_names() {
+    for name in ["UM2API/CON", "UM2API/portable.flag/NUL", "UM2API/COM1.txt"] {
+        let mut entries = valid_entries();
+        entries[4].0 = name;
+        assert_rejected(
+            &entries,
+            |error| matches!(error, PortableArchiveError::UnsafeName(rejected) if rejected == name),
+        );
+    }
+}
+
+#[test]
+fn rejects_backslash() {
+    let mut entries = valid_entries();
+    entries[0].0 = "UM2API\\UM2API.exe";
+    assert_rejected(
+        &entries,
+        |error| matches!(error, PortableArchiveError::UnsafeName(name) if name == "UM2API\\UM2API.exe"),
+    );
+}
+
+#[test]
+fn rejects_absolute_and_traversal_names() {
+    for name in [
+        "/UM2API/UM2API.exe",
+        "../UM2API/UM2API.exe",
+        "UM2API/../UM2API/UM2API.exe",
+        "C:/UM2API/UM2API.exe",
+        "UM2API/./UM2API.exe",
+    ] {
+        let mut entries = valid_entries();
+        entries[0].0 = name;
+        assert_rejected(
+            &entries,
+            |error| matches!(error, PortableArchiveError::UnsafeName(rejected) if rejected == name),
+        );
+    }
+}
+
+#[test]
+fn rejects_encrypted_entry() {
+    let mut archive_bytes = build_zip(&valid_entries());
+    let local = local_offset(&archive_bytes, "UM2API/portable.flag") + 6;
+    let flags = u16::from_le_bytes([archive_bytes[local], archive_bytes[local + 1]]);
+    patch_entry_u16(
+        &mut archive_bytes,
+        "UM2API/portable.flag",
+        6,
+        8,
+        flags | 0x0001,
+    );
+    assert_rejected_archive(
+        &archive_bytes,
+        |error| matches!(error, PortableArchiveError::EncryptedEntry(name) if name == "UM2API/portable.flag"),
+    );
+}
+
+#[test]
+fn rejects_unsupported_compression_method() {
+    let mut archive_bytes = build_zip(&valid_entries());
+    patch_entry_u16(&mut archive_bytes, "UM2API/portable.flag", 8, 10, 12);
+    assert_rejected_archive(
+        &archive_bytes,
+        |error| matches!(error, PortableArchiveError::UnsupportedCompression { name, .. } if name == "UM2API/portable.flag"),
+    );
+}
+
+#[test]
+fn rejects_directory_disguised_as_file() {
+    let mut entries = valid_entries();
+    entries[4].0 = "UM2API/portable.flag/";
+    assert_rejected(
+        &entries,
+        |error| matches!(error, PortableArchiveError::EntryTypeRejected(name) if name == "UM2API/portable.flag/"),
+    );
+}
+
+#[test]
+fn rejects_symlink_entry() {
+    let mut buffer = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut buffer);
+        for (name, data, method) in valid_entries() {
+            if name == "UM2API/portable.flag" {
+                writer
+                    .start_file(
+                        "UM2API/placeholder12",
+                        SimpleFileOptions::default()
+                            .compression_method(CompressionMethod::Stored)
+                            .external_attributes(0o120777 << 16)
+                            .system(System::Unix),
+                    )
+                    .expect("start symlink entry");
+                writer
+                    .write_all(b"UM2API.exe")
+                    .expect("write symlink target");
+            } else {
+                writer
+                    .start_file(
+                        name,
+                        SimpleFileOptions::default().compression_method(method),
+                    )
+                    .expect("start entry");
+                writer.write_all(&data).expect("write entry");
+            }
+        }
+        writer.finish().expect("finish archive");
+    }
+    let archive_bytes = replace_name(
+        buffer.into_inner(),
+        "UM2API/placeholder12",
+        "UM2API/portable.flag",
+    );
+    assert_rejected_archive(
+        &archive_bytes,
+        |error| matches!(error, PortableArchiveError::EntryTypeRejected(name) if name == "UM2API/portable.flag"),
+    );
+}
+
+#[test]
+fn rejects_non_pe_program() {
+    let mut entries = valid_entries();
+    entries[0].1 = b"not a windows program".to_vec();
+    assert_rejected(
+        &entries,
+        |error| matches!(error, PortableArchiveError::InvalidProgram(name) if name == "UM2API/UM2API.exe"),
+    );
+}
+
+#[test]
+fn rejects_program_with_wrong_subsystem() {
+    let mut entries = valid_entries();
+    entries[1].1 = program_header(2);
+    assert_rejected(
+        &entries,
+        |error| matches!(error, PortableArchiveError::InvalidProgram(name) if name == "UM2API/um-gateway.exe"),
+    );
+}
+
+#[test]
+fn rejects_invalid_third_party_archive() {
+    let mut entries = valid_entries();
+    entries[2].1 = b"not a zip archive".to_vec();
+    assert_rejected(
+        &entries,
+        |error| matches!(error, PortableArchiveError::InvalidArchive(reason) if reason.contains("ThirdParty.zip")),
+    );
+}
+
+#[test]
+fn rejects_empty_critical_files() {
+    for index in 0..4 {
+        let mut entries = valid_entries();
+        entries[index].1 = Vec::new();
+        assert_rejected(
+            &entries,
+            |error| matches!(error, PortableArchiveError::EmptyEntry(name) if name.ends_with(entries[index].0)),
+        );
+    }
+}
+
+#[test]
+fn rejects_non_empty_marker() {
+    let mut entries = valid_entries();
+    entries[4].1 = b"x".to_vec();
+    assert_rejected(
+        &entries,
+        |error| matches!(error, PortableArchiveError::NonEmptyMarker(name) if name == "UM2API/portable.flag"),
+    );
+}
+
+#[test]
+fn rejects_checksum_mismatch() {
+    let mut archive_bytes = build_zip(&valid_entries());
+    patch_entry_u32(&mut archive_bytes, "UM2API/Readme.txt", 14, 16, 0xDEAD_BEEF);
+    assert_rejected_archive(
+        &archive_bytes,
+        |error| matches!(error, PortableArchiveError::ChecksumMismatch(name) if name == "UM2API/Readme.txt"),
+    );
+}
+
+#[test]
+fn rejects_truncated_archive() {
+    let archive_bytes = build_zip(&valid_entries());
+    let truncated = &archive_bytes[..archive_bytes.len() / 2];
+    assert_rejected_archive(truncated, |error| {
+        matches!(error, PortableArchiveError::InvalidArchive(_))
+    });
+}
+
+#[test]
+fn rejects_truncated_entry_stream() {
+    let mut archive_bytes = build_zip(&valid_entries());
+    let local = local_offset(&archive_bytes, "UM2API/Readme.txt");
+    let compressed = u32::from_le_bytes([
+        archive_bytes[local + 18],
+        archive_bytes[local + 19],
+        archive_bytes[local + 20],
+        archive_bytes[local + 21],
+    ]);
+    assert!(compressed > 1, "readme must be deflated");
+    patch_entry_u32(
+        &mut archive_bytes,
+        "UM2API/Readme.txt",
+        18,
+        20,
+        compressed - 1,
+    );
+    assert_rejected_archive(
+        &archive_bytes,
+        |error| matches!(error, PortableArchiveError::TruncatedEntry(name) if name == "UM2API/Readme.txt"),
+    );
+}
+
+#[test]
+fn rejects_entry_larger_than_limit() {
+    let mut archive_bytes = build_zip(&valid_entries());
+    patch_entry_u32(
+        &mut archive_bytes,
+        "UM2API/Readme.txt",
+        22,
+        24,
+        archive::MAX_PORTABLE_ARCHIVE_BYTES as u32 + 1,
+    );
+    assert_rejected_archive(
+        &archive_bytes,
+        |error| matches!(error, PortableArchiveError::EntryTooLarge { name, .. } if name == "UM2API/Readme.txt"),
+    );
+}
+
+#[test]
+fn rejects_total_extracted_size_larger_than_limit() {
+    let mut archive_bytes = build_zip(&valid_entries());
+    for name in ["UM2API/UM2API.exe", "UM2API/um-gateway.exe"] {
+        patch_entry_u32(&mut archive_bytes, name, 22, 24, 300_000_000);
+    }
+    assert_rejected_archive(&archive_bytes, |error| {
+        matches!(error, PortableArchiveError::ExtractedTooLarge { .. })
+    });
+}
+
+fn create_reparse_point(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return;
+        }
+        let output = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                &format!("mklink /J \"{}\" \"{}\"", link.display(), target.display()),
+            ])
+            .output()
+            .expect("run mklink");
+        assert!(output.status.success(), "create junction: {output:?}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).expect("create symlink");
+    }
+}
+
+#[test]
+fn rejects_missing_destination() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("missing");
+    let archive_bytes = build_zip(&valid_entries());
+    let error = archive::extract_portable_archive(&archive_bytes, &destination, || false)
+        .expect_err("reject missing destination");
+    assert!(matches!(error, PortableArchiveError::InvalidDestination(_)));
+    assert!(!destination.exists());
+}
+
+#[test]
+fn rejects_non_directory_destination() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("file");
+    fs::write(&destination, b"not a directory").expect("write file");
+    let archive_bytes = build_zip(&valid_entries());
+    let error = archive::extract_portable_archive(&archive_bytes, &destination, || false)
+        .expect_err("reject file destination");
+    assert!(matches!(error, PortableArchiveError::InvalidDestination(_)));
+    assert_eq!(fs::read(&destination).unwrap(), b"not a directory");
+}
+
+#[test]
+fn rejects_existing_target_directory() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    fs::create_dir(destination.join("UM2API")).expect("create existing target");
+    fs::write(destination.join("UM2API/keep.txt"), b"keep").expect("write existing content");
+    let archive_bytes = build_zip(&valid_entries());
+
+    let error = archive::extract_portable_archive(&archive_bytes, &destination, || false)
+        .expect_err("reject existing target");
+
+    assert!(matches!(error, PortableArchiveError::ExistingTarget(name) if name == "UM2API"));
+    assert_eq!(
+        fs::read(destination.join("UM2API/keep.txt")).unwrap(),
+        b"keep"
+    );
+}
+
+#[test]
+fn rejects_reparse_point_target() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).expect("create outside");
+    fs::write(outside.join("keep.txt"), b"keep").expect("write outside");
+    create_reparse_point(&destination.join("UM2API"), &outside);
+    let archive_bytes = build_zip(&valid_entries());
+
+    let error = archive::extract_portable_archive(&archive_bytes, &destination, || false)
+        .expect_err("reject reparse point");
+
+    assert!(matches!(error, PortableArchiveError::ReparsePoint(name) if name == "UM2API"));
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+    let mut names: Vec<_> = fs::read_dir(&outside)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["keep.txt"]);
+}
+
+#[test]
+fn removes_created_files_on_failure_and_keeps_user_data() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    fs::create_dir(destination.join("data")).expect("create data dir");
+    fs::create_dir(destination.join("userdata")).expect("create userdata dir");
+    fs::write(destination.join("data/ledger.bin"), b"ledger").expect("write ledger");
+    fs::write(destination.join("userdata/session.json"), b"session").expect("write session");
+    fs::write(destination.join("unrelated.txt"), b"keep").expect("write unrelated");
+    let mut archive_bytes = build_zip(&valid_entries());
+    patch_entry_u32(&mut archive_bytes, "UM2API/Readme.txt", 14, 16, 0xDEAD_BEEF);
+
+    let error = archive::extract_portable_archive(&archive_bytes, &destination, || false)
+        .expect_err("reject checksum mismatch");
+
+    assert!(matches!(error, PortableArchiveError::ChecksumMismatch(_)));
+    assert!(!destination.join("UM2API").exists());
+    assert_eq!(
+        fs::read(destination.join("data/ledger.bin")).unwrap(),
+        b"ledger"
+    );
+    assert_eq!(
+        fs::read(destination.join("userdata/session.json")).unwrap(),
+        b"session"
+    );
+    assert_eq!(
+        fs::read(destination.join("unrelated.txt")).unwrap(),
+        b"keep"
+    );
+}
+
+#[test]
+fn removes_partial_files_when_cancelled() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    fs::create_dir(destination.join("userdata")).expect("create userdata dir");
+    fs::write(destination.join("userdata/session.json"), b"session").expect("write session");
+    fs::write(destination.join("unrelated.txt"), b"keep").expect("write unrelated");
+    let mut entries = valid_entries();
+    entries[3].1 = vec![b'a'; 128 * 1024];
+    let archive_bytes = build_zip(&entries);
+    let mut calls = 0;
+
+    let error = archive::extract_portable_archive(&archive_bytes, &destination, || {
+        calls += 1;
+        calls > 4
+    })
+    .expect_err("cancel extraction");
+
+    assert!(matches!(error, PortableArchiveError::Cancelled));
+    assert!(!destination.join("UM2API").exists());
+    assert_eq!(
+        fs::read(destination.join("userdata/session.json")).unwrap(),
+        b"session"
+    );
+    assert_eq!(
+        fs::read(destination.join("unrelated.txt")).unwrap(),
+        b"keep"
+    );
+}
+
+#[test]
+fn cancels_before_writing_anything() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    fs::write(destination.join("unrelated.txt"), b"keep").expect("write unrelated");
+    let archive_bytes = build_zip(&valid_entries());
+
+    let error = archive::extract_portable_archive(&archive_bytes, &destination, || true)
+        .expect_err("cancel before start");
+
+    assert!(matches!(error, PortableArchiveError::Cancelled));
+    assert!(!destination.join("UM2API").exists());
+    assert_eq!(
+        fs::read(destination.join("unrelated.txt")).unwrap(),
+        b"keep"
+    );
+}
