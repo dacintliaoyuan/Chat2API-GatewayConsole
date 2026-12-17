@@ -59,7 +59,7 @@ impl HttpConnectivityProbe {
 
     pub fn with_timeout(timeout: Duration) -> Self {
         Self {
-            agent: ureq::AgentBuilder::new().timeout(timeout).build(),
+            agent: crate::local_http::agent(timeout),
             timeout,
         }
     }
@@ -100,6 +100,13 @@ pub fn report_for_status(status: u16, elapsed_ms: u128) -> ProbeReport {
             status: Some(status),
             elapsed_ms,
             detail: format!("连接成功（HTTP {status}）"),
+        }
+    } else if (300..400).contains(&status) {
+        ProbeReport {
+            ok: false,
+            status: Some(status),
+            elapsed_ms,
+            detail: crate::local_http::redirect_error(status),
         }
     } else if status == 401 || status == 403 {
         ProbeReport {

@@ -85,7 +85,7 @@ impl HttpProbe {
 
     pub fn with_timeout(timeout: Duration) -> Self {
         Self {
-            agent: ureq::AgentBuilder::new().timeout(timeout).build(),
+            agent: crate::local_http::agent(timeout),
         }
     }
 }
@@ -101,7 +101,7 @@ impl Probe for HttpProbe {
         self.agent
             .get(url)
             .call()
-            .map_err(|error| format!("{url}: {error}"))?
+            .map_err(|error| crate::local_http::request_error(url, error))?
             .into_json::<Value>()
             .map_err(|error| format!("{url}: {error}"))
     }

@@ -177,7 +177,7 @@ impl HttpHistoryClient {
 
     pub fn with_timeout(timeout: std::time::Duration) -> Self {
         Self {
-            agent: ureq::AgentBuilder::new().timeout(timeout).build(),
+            agent: crate::local_http::agent(timeout),
         }
     }
 }
@@ -225,6 +225,7 @@ fn history_error(error: ureq::Error) -> String {
     use std::error::Error;
     use std::io::ErrorKind;
     let reason = match error {
+        ureq::Error::Status(code @ 300..=399, _) => crate::local_http::redirect_error(code),
         ureq::Error::Status(code, _) => format!("本机网关返回 HTTP {code}"),
         // ureq groups multiple causes under ConnectionFailed, including
         // timeouts. Only label a refusal when the OS actually reported one.

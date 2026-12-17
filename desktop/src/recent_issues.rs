@@ -95,7 +95,7 @@ impl HttpLoginRoundsReader {
 
     pub fn with_timeout(timeout: Duration) -> Self {
         Self {
-            agent: ureq::AgentBuilder::new().timeout(timeout).build(),
+            agent: crate::local_http::agent(timeout),
         }
     }
 }
@@ -117,7 +117,7 @@ impl LoginRoundsReader for HttpLoginRoundsReader {
             .get(&url)
             .set("X-Admin-Control", token)
             .call()
-            .map_err(|error| format!("{url}: {error}"))?;
+            .map_err(|error| crate::local_http::request_error(&url, error))?;
         response
             .into_json::<Value>()
             .map_err(|error| format!("{url}: 登录轮次不是有效 JSON：{error}"))

@@ -506,7 +506,7 @@ impl HttpGateway {
 
     pub fn with_timeout(timeout: Duration) -> Self {
         Self {
-            agent: ureq::AgentBuilder::new().timeout(timeout).build(),
+            agent: crate::local_http::agent(timeout),
         }
     }
 }
@@ -524,7 +524,7 @@ impl GatewayHttp for HttpGateway {
             .agent
             .get(&url)
             .call()
-            .map_err(|error| format!("{url}: {error}"))?;
+            .map_err(|error| crate::local_http::request_error(&url, error))?;
         let body: serde_json::Value = response
             .into_json()
             .map_err(|error| format!("{url}: {error}"))?;
@@ -549,7 +549,7 @@ impl GatewayHttp for HttpGateway {
             .set("X-Admin-Control", token.expose())
             .call()
             .map(|_| ())
-            .map_err(|error| format!("{url}: {error}"))
+            .map_err(|error| crate::local_http::request_error(&url, error))
     }
 
     fn port_switch_drain(
@@ -575,7 +575,7 @@ impl GatewayHttp for HttpGateway {
             .set("X-Desktop-Port-Switch", lease)
             .set("X-Desktop-Port-Switch-Action", verb)
             .call()
-            .map_err(|error| format!("{url}: {error}"))?;
+            .map_err(|error| crate::local_http::request_error(&url, error))?;
         if response.status() != expected_status {
             return Err(format!("{url}: 意外的 HTTP {}", response.status()));
         }

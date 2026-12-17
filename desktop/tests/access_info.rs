@@ -146,3 +146,30 @@ fn the_reader_reports_a_gateway_error_without_relaying_credentials() {
     assert!(!error.contains("password"), "{error}");
     server.join().unwrap();
 }
+
+#[path = "common/redirect.rs"]
+mod redirect;
+
+#[test]
+fn redirects_are_rejected_without_contacting_the_location_target() {
+    use std::time::Duration;
+    use um_desktop::access_info::HttpAccessInfoReader;
+    let body = r#"{"base_url":"http://127.0.0.1:1/v1","error":{"code":"redirect-body-marker","message":"redirect-body-marker"}}"#;
+    redirect::assert_rejected("/admin/connection", true, body, |base| {
+        HttpAccessInfoReader::with_timeout(Duration::from_secs(1))
+            .read_connection(base, &token())
+            .expect_err("a redirect must never be a connection snapshot")
+    });
+}
+
+#[test]
+fn a_redirect_without_location_is_rejected_even_with_a_valid_body() {
+    use std::time::Duration;
+    use um_desktop::access_info::HttpAccessInfoReader;
+    let body = r#"{"port":12345,"base_url":"http://127.0.0.1:12345/v1","protocol":"openai-compatible","protocol_path":"/v1","hints":["redirect-body-marker"]}"#;
+    redirect::assert_rejected("/admin/connection", false, body, |base| {
+        HttpAccessInfoReader::with_timeout(Duration::from_secs(1))
+            .read_connection(base, &token())
+            .expect_err("a redirect without a destination must be rejected")
+    });
+}

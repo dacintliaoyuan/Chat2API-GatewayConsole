@@ -123,10 +123,7 @@ impl CaptureClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token: control_token,
             instance_id: current_instance_id().to_string(),
-            agent: ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout(std::time::Duration::from_secs(5))
-                .build(),
+            agent: crate::local_http::agent(std::time::Duration::from_secs(5)),
         }
     }
 
@@ -141,10 +138,7 @@ impl CaptureClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token: control_token,
             instance_id,
-            agent: ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout(std::time::Duration::from_secs(5))
-                .build(),
+            agent: crate::local_http::agent(std::time::Duration::from_secs(5)),
         })
     }
 
@@ -298,6 +292,9 @@ impl CaptureClient {
 
     fn error(&self, error: ureq::Error) -> String {
         match error {
+            ureq::Error::Status(status, _) if (300..400).contains(&status) => {
+                crate::local_http::redirect_error(status)
+            }
             ureq::Error::Status(401 | 403, _) => "本机网关未能验证当前实例。".into(),
             ureq::Error::Status(404, _) => "当前网关不支持临时正文，请重启网关后重试。".into(),
             ureq::Error::Status(status, _) => {
