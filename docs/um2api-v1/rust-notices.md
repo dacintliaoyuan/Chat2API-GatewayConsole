@@ -17,6 +17,8 @@
 - 闭包来自 `cargo tree --locked --offline -e normal --manifest-path <manifest> --target <target> -p <package> --prefix none --format '{p}|{l}|{r}'`，只包含当前启用的 normal 依赖，含 proc-macro，不按全量锁文件猜测，也不纳入 dev、build 或未启用包。
 - 包目录、许可表达式、来源、仓库链接与 `license-file` 来自带 `--locked --offline --filter-platform <target>` 的 `cargo metadata`。本地项目包计入闭包统计，但不进入第三方清单。
 - 第三方包按包名、版本与来源去重，合并各自适用目标。清单记录仓库链接、许可表达式、原文相对文件名与 SHA-256；原文按包与版本写入输出目录的 `licenses/` 下。
+- 当 `tools/rust_notices/manifest.json` 存在时自动加载锁定补录，只补 metadata 缺失的许可证原文或仓库链接，不覆盖已声明的许可证文件、许可表达式或仓库链接。补录条目按 registry 来源、版本、许可表达式、仓库链接与 `Cargo.lock` 的 crate checksum 精确匹配，记录来源仓库、提交与用途。
+- 补录原文按锁定路径读取，只接受普通文件，拒绝绝对路径、越界路径、符号链接、junction 或其他重解析路径，并逐文件核对大小、SHA-256 与 Git blob。清单目录中的未引用文件、未引用目录、重复或冲突条目会使自检失败，严格模式不写出，显式盘点也返回非零。
 - 元数据声明了 `license-file` 时只使用该文件。否则检查包根目录中 `LICENSE`、`LICENCE`、`COPYING`、`NOTICE`、`UNLICENSE`、`COPYRIGHT` 及其扩展名或后缀变体。
 - 缺失、歧义、空文件、越界路径、符号链接或缓存不完整都会写入 `issues`，并将 `complete` 置为 `false`。默认严格模式遇到任何问题都返回非零且不创建输出目录。显式 `--inventory` 可写出盘点清单与可读取原文，但 `complete=false` 不代表校验通过；Cargo 命令失败或输出不可解析时仍返回非零。
 - `complete=true` 只表示按上述机械规则找到了非空许可样式文件并记录了元数据，不证明许可表达式中的每项义务都已满足，也不替代人工复核。
@@ -94,3 +96,19 @@ python -B tools/test_collect_rust_notices.py -v
 2026-12-17 在本地集成枝根目录 `5de9979` 复核收集工具 `5e8062b`。执行 `python -B tools/test_collect_rust_notices.py` 通过 15 项。按上文使用方式执行严格模式，退出码为 1，没有创建输出目录。加 `--inventory` 分别输出到 `tmp/rust-notices-green64` 和 `tmp/rust-notices-recheck64`，两次退出码为 0，均为 `complete=false`。清单 SHA-256 同为 `158a3abbed617d7fc5eaee47fced8ac0bd65a5f229b34bdc7a0aa7cce8e2c17f`。
 
 两份集成清单各含 405 个第三方包，另有 6 个本地包。390 个第三方包收集到共 723 份原文。首次要求票枝与集成枝清单完全相同时检查失败。核对后发现集成枝已引入网关实例验证，`hmac 0.12.1` 的适用目标从 1 个变成 5 个。逐项复核确认只有这一处目标列表变化，723 份原文逐字节相同。仍缺 15 份包级原文与 2 个仓库地址。日志在主工作树 `tmp/um2api-phase3/resume1214/ntVerify64.log` 和 `ntRecheck64.log`。此工具尚未接入发行打包流程，盘点结果不能用作发行许可审核结论。
+
+## 锁定许可材料补录
+
+2026-12-17 在当前票枝 `codex/um2api-s7-supplement`、固定起点 `c2cee46b6102c6a2b39941f9131f67d7d79a4916` 上完成。主控从对应官方提交核对了两份源码、原文 SHA-256 与 Git blob，证据仅放在本工作树 `tmp/um2api-s7-supplement/evidence75/`。收集器保持完全离线，不访问上游或下载材料。
+
+- 锁定清单位于 `tools/rust_notices/manifest.json`，记录 14 个可解决包的 registry 来源、版本、crate checksum、许可表达式、仓库、提交、用途和原文摘要。15 份原文放在 `tools/rust_notices/licenses/<提交>/`，复制后逐文件核对大小、SHA-256 与 Git blob。
+- 13 个包获得缺失的许可原文，`gpui-component-macros 0.13.0` 只补缺失的仓库地址，`zune-inflate 0.2.54` 同时补两项。`gpui-kit-assets 0.13.0` 原本已有本地原文，未加入补录清单。
+- `mac 0.1.1` 与 `seahash 4.1.0` 未找到对应版本的独立许可原文，未加入清单，也未使用通用模板补写。严格模式继续因这两项失败，`complete=false`。
+- 收集器从对应 manifest 同目录的 `Cargo.lock` 读取 registry 包 checksum，避免依赖 Cargo metadata 未携带的字段。补录失败时不会修改已声明的许可表达式、`license-file` 或仓库链接。
+
+在票枝根目录以 Python `3.14.10` 运行，环境设置 `PYTHONUTF8=1`、`CARGO_INCREMENTAL=0`、`CARGO_BUILD_JOBS=2`。
+
+- 回归命令 `python -B tools/test_collect_rust_notices.py -v`，20 项测试通过。新增测试覆盖仅补缺失、已有材料不覆盖、许可与仓库错配、registry 来源与版本及校验和不匹配、`Cargo.lock` checksum、未解决缺口、清单篡改、路径越界、普通文件类型与重解析路径。
+- 最终盘点命令 `python -B tools/collect_rust_notices.py --output tmp/um2api-s7-supplement/rust-notices-inventory75-final --inventory`，退出码 `0`，清单 SHA-256 为 `f53e1d6d562425484836b4b954cf5945b211d6224d2bba302a5768551725a911`。结果含 405 个第三方包、6 个本地包、30 个 proc-macro、403 个有原文包、747 份原文，`supplement_packages=14`、`supplement_license_files=24`、`supplement_repositories=2`，`issues=2`，`complete=false`。
+- 最终严格命令 `python -B tools/collect_rust_notices.py --output tmp/um2api-s7-supplement/rust-notices-strict75-final`，退出码 `1`，未创建输出目录，只报告 `mac 0.1.1` 与 `seahash 4.1.0` 的 `missing_license_file`。
+- 本次只做材料补录和机械核验，不修改已声明的许可证，不推断作者，也不构成法律审核结论。工具未验证外部链接、链接器裁剪、安装包、Windows 运行库或最终发行包覆盖关系。
