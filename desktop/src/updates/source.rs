@@ -2,7 +2,7 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 use std::fmt;
 use std::io::{self, Read};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use ureq::OrAnyStatus;
@@ -24,9 +24,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
+#[path = "source/connection.rs"]
+mod connection;
+
 #[derive(Clone, Default)]
 pub struct CancellationToken {
     cancelled: Arc<AtomicBool>,
+    received: Arc<AtomicU64>,
+    sockets: Arc<connection::Sockets>,
 }
 
 impl CancellationToken {
@@ -36,6 +41,12 @@ impl CancellationToken {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.sockets.interrupt();
+    }
+
+    /// 本次操作收到的包体字节数，完成验签和摘要检查之前不能视为安装就绪。
+    pub fn asset_bytes_received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -241,11 +252,31 @@ pub trait Transport: Send + Sync {
 
 pub struct UreqTransport {
     agent: ureq::Agent,
+    connector: Option<Arc<connection::Connector>>,
 }
 
 impl UreqTransport {
+    pub fn cancellable(cancel: &CancellationToken, tls: Arc<ureq::rustls::ClientConfig>) -> Self {
+        let connector = Arc::new(connection::Connector {
+            cancel: cancel.clone(),
+            tls,
+            expired: AtomicBool::new(false),
+        });
+        Self {
+            agent: Self::builder().tls_connector(connector.clone()).build(),
+            connector: Some(connector),
+        }
+    }
+
     pub fn new() -> Self {
-        let agent = ureq::AgentBuilder::new()
+        Self {
+            agent: Self::builder().build(),
+            connector: None,
+        }
+    }
+
+    fn builder() -> ureq::AgentBuilder {
+        ureq::AgentBuilder::new()
             .redirects(0)
             .redirect_auth_headers(ureq::RedirectAuthHeaders::Never)
             .try_proxy_from_env(false)
@@ -257,8 +288,6 @@ impl UreqTransport {
             .timeout_read(IO_TIMEOUT)
             .timeout_write(IO_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
-            .build();
-        Self { agent }
     }
 }
 
@@ -270,32 +299,45 @@ impl Default for UreqTransport {
 
 impl Transport for UreqTransport {
     fn get(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
-        let outgoing = self
-            .agent
-            .get(&request.url)
-            .set("User-Agent", USER_AGENT)
-            .set("Accept", request.accept);
-        let response = outgoing
-            .call()
-            .or_any_status()
-            .map_err(classify_ureq_transport)?;
-        let status = response.status();
-        let locations = response
-            .all("location")
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let content_length = response
-            .header("content-length")
-            .and_then(|value| value.trim().parse::<u64>().ok());
-        let reader = response.into_reader();
-        Ok(HttpResponse {
-            status,
-            locations,
-            content_length,
-            reader,
-        })
+        let agent = self.agent.clone();
+        let request = request.clone();
+        let get = move || get_response(&agent, &request);
+        if let Some(connector) = &self.connector {
+            connection::before_headers(connector, get)
+        } else {
+            get()
+        }
     }
+}
+
+fn get_response(
+    agent: &ureq::Agent,
+    request: &HttpRequest,
+) -> Result<HttpResponse, TransportFailure> {
+    let outgoing = agent
+        .get(&request.url)
+        .set("User-Agent", USER_AGENT)
+        .set("Accept", request.accept);
+    let response = outgoing
+        .call()
+        .or_any_status()
+        .map_err(classify_ureq_transport)?;
+    let status = response.status();
+    let locations = response
+        .all("location")
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let content_length = response
+        .header("content-length")
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    let reader = response.into_reader();
+    Ok(HttpResponse {
+        status,
+        locations,
+        content_length,
+        reader,
+    })
 }
 
 fn classify_ureq_transport(error: ureq::Transport) -> TransportFailure {
@@ -407,6 +449,9 @@ impl BoundedReader {
             return Err(UpdateError::AssetSizeMismatch);
         }
         self.read = next;
+        if self.limit == ResponseLimit::Asset {
+            self.cancel.received.store(next, Ordering::Relaxed);
+        }
 
         if count == 0 {
             if self.expected.is_some_and(|expected| self.read != expected) {
@@ -518,7 +563,9 @@ pub fn fetch_releases(
         url: RELEASES_URL.to_string(),
         accept: JSON_ACCEPT,
     };
-    let response = transport.get(&request).map_err(map_transport_failure)?;
+    let response = transport
+        .get(&request)
+        .map_err(|error| map_transport_failure(error, cancel))?;
     if cancel.is_cancelled() {
         return Err(UpdateError::Cancelled);
     }
@@ -577,7 +624,7 @@ fn fetch_asset_reader_with_limit(
     };
     let response = transport
         .get(&initial_request)
-        .map_err(map_transport_failure)?;
+        .map_err(|error| map_transport_failure(error, cancel))?;
     if cancel.is_cancelled() {
         return Err(UpdateError::Cancelled);
     }
@@ -611,7 +658,7 @@ fn fetch_asset_reader_with_limit(
             };
             let redirected = transport
                 .get(&redirect_request)
-                .map_err(map_transport_failure)?;
+                .map_err(|error| map_transport_failure(error, cancel))?;
             if cancel.is_cancelled() {
                 return Err(UpdateError::Cancelled);
             }
@@ -920,7 +967,10 @@ fn validate_manifest_release(
     Ok(())
 }
 
-fn map_transport_failure(failure: TransportFailure) -> UpdateError {
+fn map_transport_failure(failure: TransportFailure, cancel: &CancellationToken) -> UpdateError {
+    if cancel.is_cancelled() {
+        return UpdateError::Cancelled;
+    }
     match failure {
         TransportFailure::Timeout => UpdateError::Timeout,
         TransportFailure::Network => UpdateError::Network,
@@ -1086,5 +1136,81 @@ impl<'de> Visitor<'de> for StrictJsonVisitor {
             values.insert(key, value);
         }
         Ok(StrictJson(Value::Object(values)))
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    #[test]
+    fn cancellation_unblocks_a_silent_tls_handshake() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let tls = ureq::rustls::ClientConfig::builder_with_provider(
+            ureq::rustls::crypto::ring::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(ureq::rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        let transport = UreqTransport::cancellable(&token, Arc::new(tls));
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let request = HttpRequest {
+                target: RequestTarget::Releases,
+                url: format!("https://{addr}/"),
+                accept: JSON_ACCEPT,
+            };
+            let result = transport.get(&request);
+            let _ = send.send(result.is_err());
+        });
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.read_exact(&mut [0u8; 1]).unwrap();
+        cancel.cancel();
+        let result = receive.recv_timeout(Duration::from_secs(2));
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut remaining = Vec::new();
+        match peer.read_to_end(&mut remaining) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+            Err(err) => panic!("取消后远端仍在等待连接关闭：{err}"),
+        }
+        drop(peer);
+        worker.join().unwrap();
+        assert_eq!(result, Ok(true), "取消应中断正在等待 TLS 握手的套接字");
+    }
+
+    #[test]
+    fn a_late_connection_cannot_begin_tls_after_cancellation() {
+        use std::net::TcpStream;
+        use ureq::TlsConnector;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let token = CancellationToken::new();
+        let tls = ureq::rustls::ClientConfig::builder_with_provider(
+            ureq::rustls::crypto::ring::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(ureq::rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        let transport = UreqTransport::cancellable(&token, Arc::new(tls));
+        token.cancel();
+        let connector = transport.connector.unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert!(connector.connect("localhost", Box::new(stream)).is_err());
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
     }
 }

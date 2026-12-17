@@ -463,6 +463,7 @@ fn asset_reader_checks_cancel_and_progress_around_every_chunk() {
     let mut output = [0u8; 4];
     assert_eq!(reader.read_chunk(&mut output), Err(UpdateError::Cancelled));
     assert_eq!(reader.bytes_read(), 0);
+    assert_eq!(token.asset_bytes_received(), 0);
 }
 
 #[test]
@@ -493,13 +494,9 @@ fn asset_reader_requires_the_full_exact_size_and_reads_to_eof() {
     let lying_length = MockTransport::new(vec![Ok(
         HttpResponse::new(200, Cursor::new(b"data!")).with_content_length(1)
     )]);
-    let mut reader = fetch_asset_reader(
-        &lying_length,
-        &release,
-        "UM2API-Windows-x64.zip",
-        &CancellationToken::new(),
-    )
-    .unwrap();
+    let progress = CancellationToken::new();
+    let mut reader =
+        fetch_asset_reader(&lying_length, &release, "UM2API-Windows-x64.zip", &progress).unwrap();
     let mut output = Vec::new();
     let mut chunk = [0u8; 2];
     loop {
@@ -511,6 +508,7 @@ fn asset_reader_requires_the_full_exact_size_and_reads_to_eof() {
     }
     assert_eq!(output, b"data!");
     assert_eq!(reader.bytes_read(), 5);
+    assert_eq!(progress.asset_bytes_received(), 5);
 }
 
 #[test]
@@ -960,5 +958,21 @@ fn list_read_cancels_after_a_chunk_and_never_treats_zero_length_as_success() {
     assert_eq!(
         fetch_releases(&transport, &token),
         Err(UpdateError::Cancelled)
+    );
+}
+
+#[test]
+fn cancellation_during_response_headers_wins_over_a_network_error() {
+    struct CancelHeaders(CancellationToken);
+    impl Transport for CancelHeaders {
+        fn get(&self, _: &source::HttpRequest) -> Result<HttpResponse, TransportFailure> {
+            self.0.cancel();
+            Err(TransportFailure::Network)
+        }
+    }
+    let cancel = CancellationToken::new();
+    assert_eq!(
+        fetch_releases(&CancelHeaders(cancel.clone()), &cancel),
+        Err(UpdateError::Cancelled),
     );
 }
