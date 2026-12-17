@@ -1,12 +1,25 @@
 # 第三方组件与归属说明
 
+## 最新复核（2026-12-17）
+
+以下结论基于当前票枝起点 `7a6a289a` 与工作树中的 Windows 打包/文档修改；核对范围仍限于仓库文件、锁文件、离线 Cargo 元数据和本机缓存，未联网、未生成或发行最终安装包。
+
+- 根目录 `LICENSE` 已提交（提交 `09987582`，合入 `7a6a289a`），为 1076 字节的标准 MIT 原文，SHA-256 `fe8710db21a5a94bdb8a67ce782aaa1a10ce6f723cc4aad9130456cae1adcf11`，版权行为 `Copyright (c) 2026 UM2API contributors`。它仅覆盖项目自有且有权按 MIT 许可的部分，不覆盖也不改变历史 `chat2api`、`web/LICENSE` 或第三方材料。
+- Windows 构建器 `packaging/windows/build_release.py` 读取构建根 `LICENSE` 并原样写入 `ThirdParty.zip` 的 `LICENSE`；`packaging/windows/verify_release.py` 按字节与构建根 `LICENSE` 精确比对。`ThirdParty.zip` 同时包含 `manifest.json`、清单中的许可原文、`THIRD_PARTY_NOTICES.md` 和 `JetBrainsMono/OFL.txt`。本票未生成、签名或发行最终安装包/便携包。
+- `desktop/compat/mac` 是桌面端私有的 MIT 宏兼容包 `mac 0.1.1`，通过 `desktop/Cargo.toml` 的 `[patch.crates-io]` 替换 registry `mac 0.1.1`。其 `LICENSE` 与根 `LICENSE` 字节一致（Git blob `e9ca7fabca98b81a5d4ce4464271fb5ed4fcb56d`），仅适用于该兼容包自身，不是上游 registry `mac 0.1.1` 的许可证原文，也不代表豁免上游缺口。registry `mac 0.1.1` 的历史缺口保留在下方初次核对记录中，已不在最新第三方闭包中。
+- 2026-12-17 在当前票枝工作树根运行 `python -B tools/collect_rust_notices.py --output tmp/notices104`，退出码 `0`，生成 `tmp/notices104/manifest.json`，`complete=true`。汇总为 416 个闭包包（409 个第三方 crate、7 个本地项目包），409 个第三方 crate 中有 31 个 proc-macro，409 个第三方包有许可原文，0 个缺失，共复制 757 份原文；锁定补录 15 个包、25 份原文、2 个仓库地址，`issues=0`。该结果只表示离线机械核对通过，不证明最终二进制覆盖或法律义务已全部满足。
+- `seahash 4.1.0` 的锁定补录来源为 `https://gitlab.redox-os.org/redox-os/seahash` 的提交 `3088c5c912b70b586d27bf553fbe964e025a2c89`，补录 `LICENSE` 为 1023 字节，SHA-256 `23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3`。署名为锁定原包 `seahash-4.1.0.crate` 的 `Cargo.toml.orig` 中 `package.authors` 记录的 `ticki` 与 `Tom Almeida`。来源与署名分列，原文没有版权行，不推断或杜撰版权人和年份。
+- 初次核对中的 15 个许可原文缺口在当前闭包中已由 14 个锁定补录包和 `desktop/compat/mac` 本地替换覆盖；`gpui-component-macros` 与 `zune-inflate` 的仓库地址缺口也由锁定补录的 `repository_evidence` 补足。`gpui-kit-assets 0.13.0` 仍只有缓存中的 `LICENSE-LUCIDE`，其 Apache-2.0 原文、12 个保留图标、MiSans CSS 快照、JetBrains Mono 哈希差异、云端 Python/Chromium/apt 原文、Windows 运行库及最终发行包覆盖仍需发布前核对。
+
+## 初次核对原始记录（2026-12-17，快照 `d2abf1df12c2785dbca8cc7a2b3fec6e4e765673`）
+
 核对基线为 `243f454a895fa471b17e006d27542d8f1b500a65`，事实核对快照 `d2abf1df12c2785dbca8cc7a2b3fec6e4e765673`（相对基线仅新增这两份文档），核对日期为 2026-12-17。依据只限仓库源码、锁文件、随仓第三方许可证文件、本机只读依赖缓存和已注册 Python 3.14 的安装元数据；Cargo 依赖闭包与许可证元数据使用本机缓存 registry 和带 `--locked --offline` 的离线命令核对，未联网。本文件记录可查证的版本、归属和上游入口，不构成法律意见，也不替代发行包必须附带的许可证原文。本记录仅反映上述事实核对快照，不代表相关安装包已生成或发行，新增镜像直接依赖由独立票处理，合入时由主控更新。
 
-根目录当前没有 `LICENSE`。现有 `web/LICENSE`、`web/public/fonts/`、`web/public/licenses/rolling-number.txt` 等文件保持原样。项目自有部分的 MIT 计划、核查方法和发行前条件见 [许可核查记录](docs/um2api-v1/licensing.md)。
+初次核对快照中，根目录没有 `LICENSE`。现有 `web/LICENSE`、`web/public/fonts/`、`web/public/licenses/rolling-number.txt` 等文件保持原样。项目自有部分的 MIT 计划、核查方法和发行前条件见 [许可核查记录](docs/um2api-v1/licensing.md)。
 
 ## 分发范围
 
-| 范围 | 当前可核实内容 | 发布前仍需确认 |
+| 范围 | 初次核对可核实内容（历史快照） | 发布前仍需确认 |
 |---|---|---|
 | Windows 桌面 | `desktop/Cargo.toml` 构建 `um-desktop`，依赖 `um-gateway`、`um-console` 与 `gpui-kit 0.13.0`。`desktop/build.rs` 通过 `embed-resource` 嵌入 `assets/UM云端控制台.ico`。 | 安装包和便携包尚未产出，最终文件名、同目录 `um-gateway.exe`、运行库和随包许可原文仍待打包票完成。 |
 | 本机 Rust 二进制 | `um-gateway-candidate.exe` 与 `um-console-candidate.exe` 由 `scripts/deploy-local-gateway.ps1` 构建，`um-console` 托管 `web/dist`。 | 最终安装器尚未生成。`um-gateway` 内嵌项目自有脚本 `playwright_worker.py`，外部 Python `playwright` 只在显式配置时使用，未随仓交付。 |
@@ -129,7 +142,7 @@
 
 ## 云端 Python 与目标机环境
 
-`share/secret_protection.py` 在 AES-GCM 路径惰性导入 `cryptography`。`um-cloud-deploy/backup_restore/package.py` 与 `recovery.py` 也惰性导入 `cryptography`。`um-cloud-deploy/cloudflared/check-ingress.py` 导入 `PyYAML`。`um-cloud-deploy/dependencies.lock.json` 记录直接 Python 包 `cryptography 50.0.2`、`PyYAML 6.0.3`、`requests 2.34.2`、`playwright 1.64.1`，以及 9 个传递包。`um-cloud-deploy/install.sh` 在目标机使用 `/opt/um-share/venv`（不存在时创建），从 `requirements.lock` 安装这些 Python 包，并运行 `playwright install chromium` 下载浏览器。`um-cloud-deploy/bootstrap-wsl.sh` 是任务专用 Ubuntu 24.04 WSL2 环境的引导与 `--verify` 脚本，其验证块导入 `requests`、`playwright`、`yaml` 与 `cryptography`，不属于云端发布闭包。当前提交树没有 `requirements.lock` 与 wheelhouse，`package-release.sh` 仅在显式传入 `--wheelhouse` 时复制该目录。按本机 `py -3.14` 注册的 `C:\Users\dacint\AppData\Local\Programs\Python\Python314\python.exe`（3.14.10）只读核对解释器级 `Lib\site-packages`（不含用户级 `AppData\Roaming\Python\Python314\site-packages`），直接包仅 `playwright 1.64.0` 与锁文件 `1.64.1` 不同，传递包 `certifi 2026.10.19` 与锁文件一致。默认 `sys.path` 还会检索用户级目录，其中 `certifi` 为 `2026.10.23`（用户级目录的差异为前次记录，本轮未复核，留待主控复核），因此必须区分路径类别。这些本机安装元数据只能作为线索，不能作为发布包证据。
+`share/secret_protection.py` 在 AES-GCM 路径惰性导入 `cryptography`。`um-cloud-deploy/backup_restore/package.py` 与 `recovery.py` 也惰性导入 `cryptography`。`um-cloud-deploy/cloudflared/check-ingress.py` 导入 `PyYAML`。`um-cloud-deploy/dependencies.lock.json` 记录直接 Python 包 `cryptography 50.0.2`、`PyYAML 6.0.3`、`requests 2.34.2`、`playwright 1.64.1`，以及 9 个传递包。`um-cloud-deploy/install.sh` 在目标机使用 `/opt/um-share/venv`（不存在时创建），从 `requirements.lock` 安装这些 Python 包，并运行 `playwright install chromium` 下载浏览器。`um-cloud-deploy/bootstrap-wsl.sh` 是任务专用 Ubuntu 24.04 WSL2 环境的引导与 `--verify` 脚本，其验证块导入 `requests`、`playwright`、`yaml` 与 `cryptography`，不属于云端发布闭包。当前提交树没有 `requirements.lock` 与 wheelhouse，`package-release.sh` 仅在显式传入 `--wheelhouse` 时复制该目录。按本机 `py -3.14` 注册的 `%LOCALAPPDATA%\Programs\Python\Python314\python.exe`（3.14.10）只读核对解释器级 `Lib\site-packages`（不含用户级 `%APPDATA%\Python\Python314\site-packages`），直接包仅 `playwright 1.64.0` 与锁文件 `1.64.1` 不同，传递包 `certifi 2026.10.19` 与锁文件一致。默认 `sys.path` 还会检索用户级目录，其中 `certifi` 为 `2026.10.23`（用户级目录的差异为前次记录，本轮未复核，留待主控复核），因此必须区分路径类别。这些本机安装元数据只能作为线索，不能作为发布包证据。
 
 [playwright_worker.py](rust/crates/gateway/src/login/playwright_worker.py) 是项目自有脚本，由 `um-gateway` 通过 `include_str!` 内嵌。它在 Windows 本机生产角色显式设置 `CHAT2API_LOGIN_PLAYWRIGHT_PYTHON` 时才启动并调用外部 Python `playwright`。桌面默认登录使用 Edge。云端 `install.sh` 下载 Playwright Chromium 到 `/opt/um-share/pw-browsers`，并把 `CHAT2API_BROWSER_PATH` 写入 `console.env`，`um-share-gateway.service` 读取该文件，Rust `SystemBrowserFactory` 优先使用这个覆盖值，因此正常安装后的云端默认登录浏览器是 Playwright Chromium。Rust 发布闭包本身不含 Playwright Python 包，云端目标机安装的 Python 包与 Chromium 仍需纳入许可收集。
 
@@ -144,12 +157,12 @@
 - `tools/build-cloud-icons.py` 使用 Pillow，`docs/um2api-v1/measure.py` 使用 Pygments，`web/scripts/build-icons.mjs` 与浏览器门禁使用 Playwright 和本机 Chrome。这些属于开发或构建工具，未随产品分发。
 - `um-cloud-deploy/bootstrap-wsl.sh` 仅用于任务专用 Ubuntu 24.04 WSL2 环境的引导和 `--verify`，其 `/srv/um-share/pw-browsers` 中的 Playwright Chromium 与 ffmpeg 不属于云端发布闭包。云端目标机 `/opt/um-share/pw-browsers` 中的 Chromium 是 `install.sh` 安装的运行时依赖，见上一节。真实浏览器资料、账号、凭据和运行日志不属于分发内容。
 
-## 缺失证据与打包入口
+## 初次核对缺失证据与打包入口（历史快照）
 
-- 根目录没有 `LICENSE`，`THIRD_PARTY_NOTICES.md` 尚未被任何当前打包脚本复制进 Windows 安装包或云端发布包。Windows 安装与便携打包脚本也尚未存在。
-- `gpui-kit 0.13.0` 与 `gpui-kit-assets 0.13.0` 的 Apache-2.0 原文不在本机 crate 缓存中。15 个 Rust 第三方 crate 的根目录许可证样式文件缺失。12 个保留的 GPUI Kit 图标缺少名称清单和单独许可。
+- 初次核对时，根目录没有 `LICENSE`，`THIRD_PARTY_NOTICES.md` 尚未被任何当前打包脚本复制进 Windows 安装包或云端发布包。Windows 安装与便携打包脚本也尚未存在。
+- 初次核对时，`gpui-kit 0.13.0` 与 `gpui-kit-assets 0.13.0` 的 Apache-2.0 原文不在本机 crate 缓存中。15 个 Rust 第三方 crate 的根目录许可证样式文件缺失。12 个保留的 GPUI Kit 图标缺少名称清单和单独许可。
 - `misans-webfont 4.3.1` 的上游 CSS 快照随包分发，但当前目录没有其 Apache-2.0 原文。`JetBrains Mono` 的 `OFL.txt` 与 `source.json` 哈希记录不一致。
 - `um-cloud-deploy/requirements.lock` 与 wheelhouse 缺失，云端目标机 Python 包（含 `requests`、`playwright`）、Playwright Chromium 与 apt 包的许可证原文未随仓保存。本机 Python 安装元数据按解释器级路径类别只能作为线索。
 - 最终 Windows 运行库交付方式尚未决定，`runtime-study.md` 记录的直接导入包括 `VCRUNTIME140.dll`、UCRT 及 Windows 图形组件，随包许可原文仍需在打包票收集。
-- 当前上游入口仅为仓库 URL，未按锁定版本或 commit 固定 `LICENSE` 原文链接，联网或打包核对时需逐项补齐并核验。
+- 初次核对时，上游入口仅为仓库 URL，未按锁定版本或 commit 固定 `LICENSE` 原文链接，联网或打包核对时需逐项补齐并核验。
 - 完整版本、核查命令、已知边界和项目自有 MIT 计划的前置条件见 [许可核查记录](docs/um2api-v1/licensing.md)。

@@ -13,6 +13,8 @@ from zipfile import ZipFile
 from release_version import ReleaseVersion, parse_release_version
 
 
+HERE = Path(__file__).resolve().parent
+PROJECT = HERE.parents[1]
 PREVIEW_BUILD = 5
 LEGACY_PREVIEW_BUILDS = (4, 5)
 SETUP = "UM2API-Setup-x64.exe"
@@ -434,14 +436,26 @@ def verify_portable(
                     complete=True,
                     record_count=len(records),
                 )
-            expected = ["manifest.json", "JetBrainsMono/OFL.txt", "THIRD_PARTY_NOTICES.md"]
+            expected = [
+                "LICENSE",
+                "manifest.json",
+                "JetBrainsMono/OFL.txt",
+                "THIRD_PARTY_NOTICES.md",
+            ]
             expected.extend(entry["path"] for entry in records)
+            if "LICENSE" not in licenses.namelist():
+                raise ValueError("第三方压缩包缺少项目 LICENSE")
             if sorted(licenses.namelist()) != sorted(expected):
                 raise ValueError("第三方压缩包与清单不一致")
             for entry in records:
                 content = licenses.read(entry["path"])
                 if not content or sha256(content).hexdigest() != entry["sha256"]:
                     raise ValueError("第三方文件摘要不匹配")
+            project_license = PROJECT / "LICENSE"
+            if not project_license.is_file():
+                raise ValueError("构建根目录缺少项目 LICENSE")
+            if licenses.read("LICENSE") != project_license.read_bytes():
+                raise ValueError("项目 LICENSE 与构建根目录不一致")
             for name in ("JetBrainsMono/OFL.txt", "THIRD_PARTY_NOTICES.md"):
                 if not licenses.read(name):
                     raise ValueError("随包说明缺失")

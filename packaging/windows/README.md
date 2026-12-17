@@ -37,7 +37,7 @@ python -B packaging/windows/verify_release.py output/UM2API-Windows-1.0.0-rc.1 `
 if ($LASTEXITCODE) { throw '成品校验失败' }
 ```
 
-旧本机预览 4 或 5 仍可把 `tools/collect_rust_notices.py --inventory` 的输出交给 `build_release.py --build 4` 或 `--build 5`，并用不带 `--version` 的 `verify_release.py` 核对。显式 `--version` 不会走这条盘点边界，即使版本是 `1.0.0-preview.4` 或 `1.0.0-preview.5` 也要求完整严格清单，并给安装器传入显式预览描述标记。
+旧本机预览 5 仍可把 `tools/collect_rust_notices.py --inventory` 的输出交给 `build_release.py --build 5`，并用不带 `--version` 的 `verify_release.py` 核对。显式 `--version` 不会走这条盘点边界，即使版本是 `1.0.0-preview.4` 或 `1.0.0-preview.5` 也要求完整严格清单，并给安装器传入显式预览描述标记。
 
 构建器使用临时目录，仅在两种成品均通过校验后才移到目标目录。已有的输出目录会被拒绝；输出目录与许可清单目录重叠或相互嵌套时也会在编译前拒绝。最终仍只放入以下三个文件。
 
@@ -49,12 +49,12 @@ if ($LASTEXITCODE) { throw '成品校验失败' }
 
 ## 校验边界
 
-`verify_release.py` 只读检查文件清单、摘要、程序架构与子系统、便携标记、压缩包完整性和第三方清单。它不能验证发布者身份，也不会执行安装器。带 `--version` 时会核实随包说明的显式版本、严格许可清单和原文数量；不带 `--version` 时按旧预览 5 规则核对。第三方文件只能来自清单指定的许可文档，支持 `LICENCE` 及 `legal/TERMS.txt` 这类子目录路径。
+`verify_release.py` 只读检查文件清单、摘要、程序架构与子系统、便携标记、压缩包完整性和第三方清单。它不能验证发布者身份，也不会执行安装器。带 `--version` 时会核实随包说明的显式版本、严格许可清单和原文数量；不带 `--version` 时按旧预览 5 规则核对。`ThirdParty.zip` 固定包含构建根 `LICENSE` 原文（验包时按字节与构建根 `LICENSE` 精确比对）、`THIRD_PARTY_NOTICES.md`、`JetBrainsMono/OFL.txt` 与清单指定的许可文档；清单内第三方文件支持 `LICENCE` 及 `legal/TERMS.txt` 这类子目录路径。
 
 传入 `--update-manifest` 时，`verify_release.py` 还会只读核对 `UM2API-update.json` 的固定字段、版本、两个附件名称、大小和 SHA-256，确认清单载荷与成品一致。该检查不验证 Ed25519 签名、公钥、私钥或 GitHub Release；签名生成与独立验签仍由 `tools/sign_update.py` 完成。
 
 Inno Setup 的显示版本和安装器数字版本分别来自已校验的 `--version`。例如 `1.2.3-rc.7` 的显示版本是 `1.2.3-rc.7`，数字资源是 `1.2.3.7`；正式版 `1.2.3` 的数字资源是 `1.2.3.0`。这些元数据只代表构建输入，不代表已读取或证明编译进桌面程序的版本资源。当前 `desktop/assets/app.rc` 只嵌入图标，没有版本信息资源；验包工具仍只检查真实 PE 的 x64 与子系统头、安装器和便携包中的文件及文本，不把文件名、标签或随包说明当作编译后版本证明。
 
-当前离线打包流程没有实际构建安装器、执行 EXE、使用真实 ISCC 编译、读取真实预览 4/5 或 RC 成品、联网、签名或发布。测试只用合成 PE、JSON、ZIP 和假编译器调用边界。正式分发前还要独立执行[严格许可核查](../../docs/um2api-v1/rust-notices.md)，确认真实 ISCC 隔离编译、签名、更新、安装与卸载行为；候选版本仍需在候选提交锁定 `desktop/Cargo.toml` 版本，并在完成发布授权后再发布。
+当前离线打包流程没有实际构建安装器、执行 EXE、使用真实 ISCC 编译、读取真实预览或 RC 成品、联网、签名或发布。测试只用合成 PE、JSON、ZIP 和假编译器调用边界。正式分发前还要独立执行[严格许可核查](../../docs/um2api-v1/rust-notices.md)，确认真实 ISCC 隔离编译、签名、更新、安装与卸载行为；候选版本仍需在候选提交锁定 `desktop/Cargo.toml` 版本，并在完成发布授权后再发布。
 
 实机检查应使用隔离的用户环境、合成数据和独立回环端口。逐个打开安装版和便携版，分别确认实际数据根、托盘退出、网关进程终止、端口可重新绑定，核对启动项和计划任务。确认升级不覆盖数据，卸载只清理安装内容。安装脚本的 `IsolatedVerification` 分支跳过卸载项注册、快捷方式及自启清理，仅用于测试文件布局，不能代替干净 Windows 用户下对普通安装程序的完整验收。
