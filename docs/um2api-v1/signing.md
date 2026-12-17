@@ -67,7 +67,22 @@ GitHub Release 的 tag 必须恰好是 `v` 加 `version`。正式版对应 `prer
 
 ## 密钥与密码
 
-签名使用已安装 Python `cryptography` 提供的 Ed25519。工具不会生成密钥，也不会把密钥写入仓库、产物目录、输出目录或测试日志。
+签名使用已安装 Python `cryptography` 提供的 Ed25519。私钥和签名材料分开存放。两种签名方式共用清单格式、校验步骤和独立公钥。
+
+### Windows 当前用户
+
+仅在首次建立更新信任时执行下面的命令。路径应位于本机的独立维护目录，远离代码仓库、应用数据、打包与发布目录。
+
+```powershell
+$keys = Join-Path $env:LOCALAPPDATA 'UM2API-Signing'
+python tools/sign_update.py init-windows-key --key-dir $keys
+```
+
+工具拒绝覆盖已有目录。生成的 `update.dpapi` 由 [Windows DPAPI](https://learn.microsoft.com/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 保护，密钥只在内存解密。仅 `update.pub` 可公开。首次发布前核对其 SHA-256 与客户端内置公钥指纹。禁止把私钥文件放进仓库、安装包、日志或 Release。
+
+执行下方 `sign` 命令时加 `--windows-dpapi`，`--private-key` 传入 `$keys/update.dpapi`，`--public-key` 使用已固定的原始公钥。验签不依赖 Windows。任何能以当前用户身份运行的进程都可能使用该私钥，请保护维护账户。更换电脑、重装或丢失 Windows 配置前需规划密钥接续。仅复制 DPAPI 文件到其他电脑通常不能恢复签名能力。若旧密钥丢失，不能用一把新密钥让既有客户端自动接受更新。
+
+### 交互式 PKCS#8
 
 维护者需要自己准备两样东西。
 
@@ -117,7 +132,7 @@ python tools/sign_update.py verify `
 
 两个附件分别流式计算长度和摘要，不会因为名字写错或对象互换而混用。输出写入失败时，只回滚本次创建的文件和目录，不会修改已有文件或链接目标。
 
-工具不联网、不上传、不安装、不发布，也不生成持久密钥。它不会自动创建 GitHub Release，也不会代替 Windows 代码签名。
+工具不联网、不上传、不安装、不发布，只有显式调用 `init-windows-key` 才生成密钥。它不会自动创建 GitHub Release，也不会代替 Windows 代码签名。
 
 退出码含义如下。
 
