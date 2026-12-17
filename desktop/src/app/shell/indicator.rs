@@ -5,13 +5,13 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 use gpui_kit::prelude::*;
 use gpui_kit::{canvas, fill, px, App, Bounds, Hsla, IntoElement, Pixels, Window};
 
-use crate::app::{pages::Page, theme};
+use crate::app::theme;
 
 #[derive(Clone, Default)]
-pub(super) struct Indicator(Rc<Cell<Option<(Bounds<Pixels>, Hsla)>>>);
+pub(in crate::app) struct Indicator(Rc<Cell<Option<(Bounds<Pixels>, Hsla)>>>);
 
 impl Indicator {
-    pub(super) fn slot(&self, color: Hsla) -> impl IntoElement {
+    pub(in crate::app) fn slot(&self, color: Hsla) -> impl IntoElement {
         let measured = self.0.clone();
         canvas(
             move |bounds, _, _| measured.set(Some((bounds, color))),
@@ -20,8 +20,14 @@ impl Indicator {
         .size_full()
     }
 
-    pub(super) fn overlay(self, page: Page, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let glide = window.use_keyed_state("sidebar-marker", cx, |_, _| None::<Glide>);
+    pub(in crate::app) fn overlay<T: Copy + Eq + 'static>(
+        self,
+        key: &'static str,
+        page: T,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> impl IntoElement {
+        let glide = window.use_keyed_state(key, cx, |_, _| None::<Glide<T>>);
         canvas(
             |_, _, _| (),
             move |sidebar, _, window, cx| {
@@ -49,16 +55,16 @@ impl Indicator {
     }
 }
 
-struct Glide {
-    page: Page,
+struct Glide<T> {
+    page: T,
     from: Pixels,
     shown: Pixels,
     target: Pixels,
     started: Option<Instant>,
 }
 
-impl Glide {
-    fn rest(page: Page, y: Pixels) -> Self {
+impl<T: Copy + Eq> Glide<T> {
+    fn rest(page: T, y: Pixels) -> Self {
         Self {
             page,
             from: y,
@@ -68,7 +74,7 @@ impl Glide {
         }
     }
 
-    fn frame(&mut self, page: Page, y: Pixels, motion: bool, now: Instant) -> Pixels {
+    fn frame(&mut self, page: T, y: Pixels, motion: bool, now: Instant) -> Pixels {
         // A resize, banner or density change repositions the row immediately.
         if !motion || (page == self.page && self.target != y) {
             *self = Self::rest(page, y);
@@ -112,6 +118,7 @@ fn ease(t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::pages::Page;
     use std::time::Duration;
 
     #[test]

@@ -1,7 +1,7 @@
 //! Custom title bar, Argus-inspired left-aligned two-group sidebar, and the
 //! 28px bottom global status bar.
 
-mod indicator;
+pub(super) mod indicator;
 pub(super) mod resize;
 
 use std::rc::Rc;
@@ -500,7 +500,7 @@ impl RenderOnce for Sidebar {
                     .bg(cx.theme().sidebar_border),
             )
             .children(self.account)
-            .child(marker.overlay(self.page, window, cx))
+            .child(marker.overlay("sidebar-marker", self.page, window, cx))
     }
 }
 

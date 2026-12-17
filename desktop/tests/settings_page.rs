@@ -1890,6 +1890,23 @@ fn settings_wide_categories_show_only_selected_rows_and_version(cx: &mut TestApp
     assert!(visible(&mut window, "settings-launch-at-login"));
     assert!(visible(&mut window, "settings-tray-guide"));
     assert!(window.update(|window, _| window.try_find("settings-port-input").is_none()));
+    let indicator = |window: &mut VisualTestContext, selected: &'static str| {
+        window.update(|w, _| {
+            let slot = w.find("settings-nav-indicator").bounds();
+            let row = w.find(selected).bounds();
+            assert_eq!(slot.size, gpui_kit::size(px(3.), px(16.)));
+            assert_eq!(slot.center().y, row.center().y);
+            assert!(slot.origin.x > row.origin.x);
+            let content = w.find(format!("{selected}-content")).bounds();
+            assert!(slot.right() <= content.origin.x);
+            slot
+        })
+    };
+    let start = indicator(&mut window, "settings-nav-general");
+    let about = window.update(|w, _| w.find("settings-nav-about").bounds().center());
+    window.simulate_mouse_move(about, None, Default::default());
+    render(&mut window);
+    assert_eq!(indicator(&mut window, "settings-nav-general"), start);
     for (category, title, row) in [
         ("settings-nav-general", "常规", "settings-auto-refresh"),
         ("settings-nav-appearance", "外观", "settings-theme"),
@@ -1912,6 +1929,7 @@ fn settings_wide_categories_show_only_selected_rows_and_version(cx: &mut TestApp
         click(&mut window, category);
         render(&mut window);
         assert!(visible(&mut window, row), "{title}");
+        indicator(&mut window, category);
         if category == "settings-nav-login" {
             assert_eq!(
                 label(&mut window, "settings-account-saved-value").as_deref(),
@@ -1955,6 +1973,7 @@ fn narrow_settings_show_category_destinations_and_wrap_the_full_config_path(
     );
     render(&mut window);
     window.update(|w, _| {
+        assert!(w.try_find("settings-nav-indicator").is_none());
         let nav = w.find("settings-nav-advanced").bounds();
         let row = w.find("settings-nav-advanced-content").bounds();
         assert!(row.size.width > nav.size.width * 0.8);
