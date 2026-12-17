@@ -6,14 +6,75 @@
 //!
 //! 读取结果区分缺失、损坏和不可读。损坏或不可读时，调用方不得发起自动检查，
 //! 也不得用默认值覆盖原文件；用户显式触发的手动检查始终允许。只有明确保存时才
-//! 创建目录，文件大小有上限，并通过同目录临时文件原子替换。Windows 上符号链接
-//! 和重解析点会被拒绝。
+//! 创建目录，文件大小有上限，并通过同目录临时文件原子替换。文件与父路径使用
+//! 无跟随句柄和身份复核，拒绝符号链接、重解析点及并发替换。
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use serde_json::{json, Map, Value};
+
+static PREFERENCES_IO_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_preferences_io() -> MutexGuard<'static, ()> {
+    PREFERENCES_IO_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TestStage {
+    AfterParentBeforeFileOpen,
+    BeforeTemp,
+    BeforePersist,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HOOK: std::cell::RefCell<Option<(TestStage, Box<dyn FnOnce()>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct TestHookGuard;
+
+#[cfg(test)]
+impl Drop for TestHookGuard {
+    fn drop(&mut self) {
+        TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn install_test_hook(stage: TestStage, hook: impl FnOnce() + 'static) -> TestHookGuard {
+    TEST_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some((stage, Box::new(hook)));
+    });
+    TestHookGuard
+}
+
+#[cfg(test)]
+fn run_test_hook(stage: TestStage) {
+    let hook = TEST_HOOK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.take() {
+            Some((expected, hook)) if expected == stage => Some(hook),
+            Some(other) => {
+                *slot = Some(other);
+                None
+            }
+            None => None,
+        }
+    });
+    if let Some(hook) = hook {
+        hook();
+    }
+}
 
 pub const UPDATE_PREFERENCES_FILE: &str = "updates.json";
 pub const UPDATE_PREFERENCES_VERSION: i64 = 1;
@@ -199,12 +260,29 @@ pub fn load_for_config(
     desktop_config_path: &Path,
     installed_version: &str,
 ) -> UpdatePreferencesLoad {
+    let _lock = lock_preferences_io();
     let path = match preferences_path(desktop_config_path) {
         Ok(path) => path,
         Err(reason) => return UpdatePreferencesLoad::Unreadable(reason),
     };
-    match read_preferences_file(&path) {
-        Ok(Some(preferences)) => UpdatePreferencesLoad::Loaded(preferences),
+    let path = match absolute_path(&path) {
+        Ok(path) => path,
+        Err(reason) => return UpdatePreferencesLoad::Unreadable(reason),
+    };
+    let Some(parent) = path.parent() else {
+        return UpdatePreferencesLoad::Unreadable("更新偏好路径没有父目录".to_string());
+    };
+    let parent_snapshot = match prepare_parent(parent, false) {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => {
+            return UpdatePreferencesLoad::Missing(UpdatePreferences::initial_for_version(
+                installed_version,
+            ));
+        }
+        Err(reason) => return UpdatePreferencesLoad::Unreadable(reason),
+    };
+    match read_preferences_file(&path, &parent_snapshot) {
+        Ok(Some(existing)) => UpdatePreferencesLoad::Loaded(existing.preferences),
         Ok(None) => UpdatePreferencesLoad::Missing(UpdatePreferences::initial_for_version(
             installed_version,
         )),
@@ -217,41 +295,38 @@ pub fn load_for_config(
 ///
 /// 这是唯一会创建缺失父目录的入口。已有文件损坏或不可读时拒绝覆盖；已有有效文件
 /// 通过同目录临时文件原子替换。序列化后大小受 [`MAX_PREFERENCES_BYTES`] 限制。
-/// Windows 上父路径或目标文件为符号链接、重解析点时拒绝写入。
+/// 父路径或目标文件为符号链接、重解析点或被并发替换时拒绝写入。
 pub fn save_for_config(
     desktop_config_path: &Path,
     preferences: &UpdatePreferences,
 ) -> Result<(), String> {
+    let _lock = lock_preferences_io();
     let path = preferences_path(desktop_config_path)?;
     let text = serialize_preferences(preferences)?;
+    let path = absolute_path(&path)?;
     let parent = path
         .parent()
         .ok_or_else(|| "更新偏好路径没有父目录".to_string())?;
+    let parent_snapshot = prepare_parent(parent, true)?
+        .ok_or_else(|| "创建更新偏好目录失败：路径不存在".to_string())?;
 
-    match read_preferences_file(&path) {
-        Ok(_) => {}
+    let original = match read_preferences_file(&path, &parent_snapshot) {
+        Ok(Some(existing)) => OriginalPreferences::Existing(existing.identity),
+        Ok(None) => OriginalPreferences::Missing,
         Err(ReadFailure::Corrupt(reason)) => {
             return Err(format!("更新偏好文件损坏，未覆盖原文件：{reason}"));
         }
         Err(ReadFailure::Unreadable(reason)) => {
             return Err(format!("更新偏好文件不可读，未覆盖原文件：{reason}"));
         }
-    }
+    };
 
-    fs::create_dir_all(parent).map_err(|error| format!("创建更新偏好目录失败：{error}"))?;
-    ensure_safe_parent(parent)
-        .map_err(|reason| format!("更新偏好路径不可用，未覆盖原文件：{reason}"))?;
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if is_link_or_reparse(&metadata) => {
-            return Err("更新偏好路径是符号链接或重解析点，未覆盖原文件".to_string());
-        }
-        Ok(metadata) if !metadata.is_file() => {
-            return Err("更新偏好路径不是普通文件，未覆盖原文件".to_string());
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("检查更新偏好文件失败：{error}")),
-    }
+    #[cfg(test)]
+    run_test_hook(TestStage::BeforeTemp);
+
+    let _before_temp_parent_handles = verify_parent(&parent_snapshot)
+        .map_err(|reason| format!("更新偏好目录发生变化，未覆盖原文件：{reason}"))?;
+    verify_original(&path, &parent_snapshot, original)?;
 
     let mut temp = tempfile::Builder::new()
         .prefix(".updates-")
@@ -260,9 +335,39 @@ pub fn save_for_config(
     writeln!(temp, "{text}")
         .and_then(|_| temp.as_file().sync_all())
         .map_err(|error| format!("写入更新偏好临时文件失败：{error}"))?;
-    temp.persist(&path)
+    let temp_identity = platform::file_identity(temp.as_file()).map_err(|failure| {
+        format!(
+            "检查更新偏好临时文件失败：{}",
+            describe_open_failure(failure)
+        )
+    })?;
+    #[cfg(test)]
+    run_test_hook(TestStage::BeforePersist);
+
+    verify_temp_file(&temp, temp_identity)?;
+    let _persist_parent_handles = verify_parent(&parent_snapshot)
+        .map_err(|reason| format!("更新偏好目录发生变化，未覆盖原文件：{reason}"))?;
+    verify_original(&path, &parent_snapshot, original)?;
+    let _final_parent_handles = verify_parent(&parent_snapshot)
+        .map_err(|reason| format!("更新偏好目录发生变化，未覆盖原文件：{reason}"))?;
+    let persisted = temp
+        .persist(&path)
         .map_err(|error| format!("替换更新偏好文件失败：{}", error.error))?;
-    Ok(())
+    let persisted_identity = platform::file_identity(&persisted)
+        .map_err(|failure| format!("校验更新偏好文件失败：{}", describe_open_failure(failure)))?;
+    if persisted_identity != temp_identity {
+        return Err("更新偏好文件保存后身份不一致，拒绝继续".to_string());
+    }
+    drop(persisted);
+    verify_parent(&parent_snapshot).map_err(|reason| format!("更新偏好目录发生变化：{reason}"))?;
+    match open_regular_no_follow(&path, false) {
+        Ok(opened) if opened.identity == temp_identity => Ok(()),
+        Ok(_) => Err("更新偏好文件保存后身份不一致，拒绝继续".to_string()),
+        Err(failure) => Err(format!(
+            "更新偏好文件保存后校验失败：{}",
+            describe_open_failure(failure)
+        )),
+    }
 }
 
 /// 按触发方式决定是否允许联网检查。
@@ -328,50 +433,175 @@ enum ReadFailure {
     Unreadable(String),
 }
 
-fn read_preferences_file(path: &Path) -> Result<Option<UpdatePreferences>, ReadFailure> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| ReadFailure::Unreadable("更新偏好路径没有父目录".to_string()))?;
-    ensure_safe_parent(parent).map_err(ReadFailure::Unreadable)?;
+struct ExistingPreferences {
+    preferences: UpdatePreferences,
+    identity: FileIdentity,
+}
 
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(ReadFailure::Unreadable(format!(
-                "检查更新偏好文件失败：{error}"
-            )));
-        }
+#[derive(Clone, Copy)]
+enum OriginalPreferences {
+    Missing,
+    Existing(FileIdentity),
+}
+
+struct OpenedHandle {
+    file: File,
+    identity: FileIdentity,
+    len: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(windows)]
+    volume_serial: u32,
+    #[cfg(windows)]
+    file_index: u64,
+}
+
+struct ParentEntry {
+    path: PathBuf,
+    identity: FileIdentity,
+}
+
+struct ParentSnapshot {
+    entries: Vec<ParentEntry>,
+    _handles: Vec<File>,
+}
+
+enum HandleOpenError {
+    NotFound,
+    LinkOrReparse,
+    NotRegularFile,
+    NotDirectory,
+    Io(io::Error),
+}
+
+fn absolute_path(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        std::env::current_dir()
+            .map(|current| current.join(path))
+            .map_err(|error| format!("解析更新偏好路径失败：{error}"))
+    }
+}
+
+fn ancestor_paths(path: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = path
+        .ancestors()
+        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .collect();
+    paths.reverse();
+    paths
+}
+
+fn prepare_parent(parent: &Path, create: bool) -> Result<Option<ParentSnapshot>, String> {
+    let mut entries = Vec::new();
+    let mut handles = Vec::new();
+    for path in ancestor_paths(parent) {
+        let opened = match open_directory_no_follow(&path) {
+            Ok(opened) => opened,
+            Err(HandleOpenError::NotFound) if !create => return Ok(None),
+            Err(HandleOpenError::NotFound) => {
+                create_directory(&path).map_err(|failure| {
+                    format!("创建更新偏好目录失败：{}", describe_open_failure(failure))
+                })?;
+                open_directory_no_follow(&path).map_err(|failure| {
+                    format!("检查更新偏好目录失败：{}", describe_open_failure(failure))
+                })?
+            }
+            Err(failure) => {
+                return Err(format!(
+                    "检查更新偏好目录失败：{}",
+                    describe_open_failure(failure)
+                ));
+            }
+        };
+        entries.push(ParentEntry {
+            path,
+            identity: opened.identity,
+        });
+        handles.push(opened.file);
+    }
+    let snapshot = ParentSnapshot {
+        entries,
+        _handles: handles,
     };
-    if is_link_or_reparse(&metadata) {
-        return Err(ReadFailure::Unreadable(
-            "更新偏好路径是符号链接或重解析点，拒绝访问".to_string(),
-        ));
-    }
-    if !metadata.is_file() {
-        return Err(ReadFailure::Unreadable(
-            "更新偏好路径不是普通文件，拒绝访问".to_string(),
-        ));
-    }
-    if metadata.len() > MAX_PREFERENCES_BYTES {
-        return Err(ReadFailure::Corrupt(format!(
-            "更新偏好文件超过 {MAX_PREFERENCES_BYTES} 字节上限"
-        )));
-    }
+    verify_parent(&snapshot)?;
+    Ok(Some(snapshot))
+}
 
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
+fn verify_parent(snapshot: &ParentSnapshot) -> Result<Vec<File>, String> {
+    let mut handles = Vec::with_capacity(snapshot.entries.len());
+    for entry in &snapshot.entries {
+        let opened = open_directory_no_follow(&entry.path).map_err(|failure| match failure {
+            HandleOpenError::NotFound => "更新偏好目录已不存在".to_string(),
+            HandleOpenError::LinkOrReparse => "更新偏好目录包含符号链接或重解析点".to_string(),
+            HandleOpenError::NotDirectory | HandleOpenError::NotRegularFile => {
+                "更新偏好目录的上级不是目录".to_string()
+            }
+            HandleOpenError::Io(error) => format!("检查更新偏好目录失败：{error}"),
+        })?;
+        if opened.identity != entry.identity {
+            return Err("更新偏好目录身份已变化".to_string());
+        }
+        handles.push(opened.file);
+    }
+    Ok(handles)
+}
+
+fn read_preferences_file(
+    path: &Path,
+    parent_snapshot: &ParentSnapshot,
+) -> Result<Option<ExistingPreferences>, ReadFailure> {
+    #[cfg(test)]
+    run_test_hook(TestStage::AfterParentBeforeFileOpen);
+
+    let opened = match open_regular_no_follow(path, false) {
+        Ok(opened) => opened,
+        Err(HandleOpenError::NotFound) => {
+            verify_parent(parent_snapshot).map_err(ReadFailure::Unreadable)?;
+            return Ok(None);
+        }
+        Err(HandleOpenError::LinkOrReparse) => {
+            return Err(ReadFailure::Unreadable(
+                "更新偏好路径是符号链接或重解析点，拒绝访问".to_string(),
+            ));
+        }
+        Err(HandleOpenError::NotRegularFile | HandleOpenError::NotDirectory) => {
+            return Err(ReadFailure::Unreadable(
+                "更新偏好路径不是普通文件，拒绝访问".to_string(),
+            ));
+        }
+        Err(HandleOpenError::Io(error)) => {
             return Err(ReadFailure::Unreadable(format!(
                 "读取更新偏好失败：{error}"
             )));
         }
     };
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    verify_parent(parent_snapshot).map_err(ReadFailure::Unreadable)?;
+    if opened.len > MAX_PREFERENCES_BYTES {
+        return Err(ReadFailure::Corrupt(format!(
+            "更新偏好文件超过 {MAX_PREFERENCES_BYTES} 字节上限"
+        )));
+    }
+
+    let OpenedHandle {
+        file,
+        identity,
+        len,
+    } = opened;
+    let mut bytes = Vec::with_capacity(len as usize);
     file.take(MAX_PREFERENCES_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| ReadFailure::Unreadable(format!("读取更新偏好失败：{error}")))?;
+    verify_file_path_identity(path, identity)?;
+    verify_parent(parent_snapshot).map_err(ReadFailure::Unreadable)?;
     if bytes.len() as u64 > MAX_PREFERENCES_BYTES {
         return Err(ReadFailure::Corrupt(format!(
             "更新偏好文件超过 {MAX_PREFERENCES_BYTES} 字节上限"
@@ -379,49 +609,385 @@ fn read_preferences_file(path: &Path) -> Result<Option<UpdatePreferences>, ReadF
     }
     let text = String::from_utf8(bytes)
         .map_err(|_| ReadFailure::Corrupt("更新偏好文件不是有效 UTF-8".to_string()))?;
-    parse_preferences(&text)
-        .map(Some)
-        .map_err(ReadFailure::Corrupt)
+    let preferences = parse_preferences(&text).map_err(ReadFailure::Corrupt)?;
+    Ok(Some(ExistingPreferences {
+        preferences,
+        identity,
+    }))
 }
 
-fn ensure_safe_parent(parent: &Path) -> Result<(), String> {
-    let mut current = Some(parent);
-    while let Some(path) = current {
-        if path.as_os_str().is_empty() {
-            break;
-        }
-        match fs::symlink_metadata(path) {
-            Ok(metadata) => {
-                if is_link_or_reparse(&metadata) {
-                    return Err("更新偏好路径包含符号链接或重解析点，拒绝访问".to_string());
-                }
-                if !metadata.is_dir() {
-                    return Err("更新偏好路径的上级不是目录，拒绝访问".to_string());
-                }
+fn verify_file_path_identity(path: &Path, expected: FileIdentity) -> Result<(), ReadFailure> {
+    match open_regular_no_follow(path, false) {
+        Ok(opened) if opened.identity == expected => Ok(()),
+        Ok(_) => Err(ReadFailure::Unreadable(
+            "更新偏好文件在读取期间被替换".to_string(),
+        )),
+        Err(HandleOpenError::NotFound) => Err(ReadFailure::Unreadable(
+            "更新偏好文件在读取期间被移除".to_string(),
+        )),
+        Err(HandleOpenError::LinkOrReparse) => Err(ReadFailure::Unreadable(
+            "更新偏好路径是符号链接或重解析点，拒绝访问".to_string(),
+        )),
+        Err(HandleOpenError::NotRegularFile | HandleOpenError::NotDirectory) => Err(
+            ReadFailure::Unreadable("更新偏好路径不是普通文件，拒绝访问".to_string()),
+        ),
+        Err(HandleOpenError::Io(error)) => Err(ReadFailure::Unreadable(format!(
+            "读取更新偏好失败：{error}"
+        ))),
+    }
+}
+
+fn verify_original(
+    path: &Path,
+    parent_snapshot: &ParentSnapshot,
+    original: OriginalPreferences,
+) -> Result<(), String> {
+    match read_preferences_file(path, parent_snapshot) {
+        Ok(None) => match original {
+            OriginalPreferences::Missing => Ok(()),
+            OriginalPreferences::Existing(_) => {
+                Err("更新偏好文件发生冲突：原文件已被移除，未覆盖陌生文件".to_string())
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!("检查更新偏好目录失败：{error}"));
+        },
+        Ok(Some(existing)) => match original {
+            OriginalPreferences::Missing => {
+                Err("更新偏好文件发生冲突：路径上出现陌生文件，未覆盖陌生文件".to_string())
             }
+            OriginalPreferences::Existing(identity) if identity == existing.identity => Ok(()),
+            OriginalPreferences::Existing(_) => {
+                Err("更新偏好文件发生冲突：原文件已被替换，未覆盖陌生文件".to_string())
+            }
+        },
+        Err(ReadFailure::Corrupt(reason)) => {
+            Err(format!("更新偏好文件损坏，未覆盖原文件：{reason}"))
         }
-        current = path.parent();
+        Err(ReadFailure::Unreadable(reason)) => {
+            Err(format!("更新偏好文件不可读，未覆盖原文件：{reason}"))
+        }
+    }
+}
+
+fn verify_temp_file(temp: &tempfile::NamedTempFile, expected: FileIdentity) -> Result<(), String> {
+    let actual = platform::file_identity(temp.as_file()).map_err(|failure| {
+        format!(
+            "检查更新偏好临时文件失败：{}",
+            describe_open_failure(failure)
+        )
+    })?;
+    if actual != expected {
+        return Err("更新偏好临时文件身份发生变化，未覆盖原文件".to_string());
+    }
+    let opened = open_regular_no_follow(temp.path(), true).map_err(|failure| {
+        format!(
+            "检查更新偏好临时文件失败：{}",
+            describe_open_failure(failure)
+        )
+    })?;
+    if opened.identity != expected {
+        return Err("更新偏好临时文件已被替换，未覆盖原文件".to_string());
     }
     Ok(())
 }
 
-fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
+fn describe_open_failure(failure: HandleOpenError) -> String {
+    match failure {
+        HandleOpenError::NotFound => "路径不存在".to_string(),
+        HandleOpenError::LinkOrReparse => "路径是符号链接或重解析点，拒绝访问".to_string(),
+        HandleOpenError::NotRegularFile => "路径不是普通文件，拒绝访问".to_string(),
+        HandleOpenError::NotDirectory => "路径的上级不是目录，拒绝访问".to_string(),
+        HandleOpenError::Io(error) => format!("访问失败：{error}"),
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        return metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+}
+
+fn open_regular_no_follow(path: &Path, share_write: bool) -> Result<OpenedHandle, HandleOpenError> {
+    platform::open_handle(path, false, share_write)
+}
+
+fn open_directory_no_follow(path: &Path) -> Result<OpenedHandle, HandleOpenError> {
+    platform::open_handle(path, true, true)
+}
+
+fn create_directory(path: &Path) -> Result<(), HandleOpenError> {
+    platform::create_directory(path)
+}
+
+#[cfg(unix)]
+mod platform {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "solaris",
+        target_os = "illumos"
+    ))]
+    const O_NOFOLLOW: i32 = 0x20000;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const O_NOFOLLOW: i32 = 0x0100;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "solaris",
+        target_os = "illumos",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    compile_error!("当前 Unix 目标缺少 O_NOFOLLOW 常量");
+
+    fn identity(metadata: &fs::Metadata) -> FileIdentity {
+        FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
     }
-    #[cfg(not(windows))]
-    {
-        false
+
+    pub(super) fn file_identity(file: &File) -> Result<FileIdentity, HandleOpenError> {
+        let metadata = file.metadata().map_err(HandleOpenError::Io)?;
+        if metadata.file_type().is_symlink() {
+            return Err(HandleOpenError::LinkOrReparse);
+        }
+        Ok(identity(&metadata))
+    }
+
+    pub(super) fn open_handle(
+        path: &Path,
+        directory: bool,
+        _share_write: bool,
+    ) -> Result<OpenedHandle, HandleOpenError> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(path)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => HandleOpenError::NotFound,
+                _ => HandleOpenError::Io(error),
+            })?;
+        let metadata = file.metadata().map_err(HandleOpenError::Io)?;
+        if metadata.file_type().is_symlink() {
+            return Err(HandleOpenError::LinkOrReparse);
+        }
+        if directory && !metadata.is_dir() {
+            return Err(HandleOpenError::NotDirectory);
+        }
+        if !directory && !metadata.is_file() {
+            return Err(HandleOpenError::NotRegularFile);
+        }
+        Ok(OpenedHandle {
+            identity: identity(&metadata),
+            len: metadata.len(),
+            file,
+        })
+    }
+
+    pub(super) fn create_directory(path: &Path) -> Result<(), HandleOpenError> {
+        match fs::create_dir(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(HandleOpenError::NotFound),
+            Err(error) => Err(HandleOpenError::Io(error)),
+        }
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        CreateDirectoryW, CreateFileW, FileAttributeTagInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, GetFileType, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+        OPEN_EXISTING,
+    };
+
+    struct HandleInfo {
+        identity: FileIdentity,
+        len: u64,
+        is_directory: bool,
+    }
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn windows_io_error(error: windows::core::Error) -> io::Error {
+        let code = error.code().0 as u32;
+        let win32 = if code & 0xFFFF_0000 == 0x8007_0000 {
+            code & 0x0000_FFFF
+        } else {
+            code
+        };
+        io::Error::from_raw_os_error(win32 as i32)
+    }
+
+    fn inspect_handle(file: &File) -> Result<HandleInfo, HandleOpenError> {
+        let handle = HANDLE(file.as_raw_handle());
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(handle, &mut info) }
+            .map_err(|error| HandleOpenError::Io(windows_io_error(error)))?;
+        let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+        unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileAttributeTagInfo,
+                &mut tag as *mut FILE_ATTRIBUTE_TAG_INFO as *mut c_void,
+                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        }
+        .map_err(|error| HandleOpenError::Io(windows_io_error(error)))?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            || tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            || tag.ReparseTag != 0
+        {
+            return Err(HandleOpenError::LinkOrReparse);
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DEVICE.0 != 0
+            || unsafe { GetFileType(handle) } != FILE_TYPE_DISK
+        {
+            return Err(HandleOpenError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "不是本地磁盘文件",
+            )));
+        }
+        Ok(HandleInfo {
+            identity: FileIdentity {
+                volume_serial: info.dwVolumeSerialNumber,
+                file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            },
+            len: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+            is_directory: info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+        })
+    }
+
+    pub(super) fn file_identity(file: &File) -> Result<FileIdentity, HandleOpenError> {
+        inspect_handle(file).map(|info| info.identity)
+    }
+
+    pub(super) fn open_handle(
+        path: &Path,
+        directory: bool,
+        share_write: bool,
+    ) -> Result<OpenedHandle, HandleOpenError> {
+        let wide = wide(path);
+        let access = if directory {
+            FILE_READ_ATTRIBUTES
+        } else {
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES
+        };
+        let share = if share_write {
+            FILE_SHARE_READ | FILE_SHARE_WRITE
+        } else {
+            FILE_SHARE_READ
+        };
+        let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
+        if directory {
+            flags |= FILE_FLAG_BACKUP_SEMANTICS;
+        }
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                access.0,
+                share,
+                None,
+                OPEN_EXISTING,
+                flags,
+                None,
+            )
+        }
+        .map_err(|error| {
+            let error = windows_io_error(error);
+            if error.kind() == io::ErrorKind::NotFound {
+                HandleOpenError::NotFound
+            } else {
+                HandleOpenError::Io(error)
+            }
+        })?;
+        let file = unsafe { File::from_raw_handle(handle.0) };
+        let info = inspect_handle(&file)?;
+        if directory && !info.is_directory {
+            return Err(HandleOpenError::NotDirectory);
+        }
+        if !directory && info.is_directory {
+            return Err(HandleOpenError::NotRegularFile);
+        }
+        Ok(OpenedHandle {
+            file,
+            identity: info.identity,
+            len: info.len,
+        })
+    }
+
+    pub(super) fn create_directory(path: &Path) -> Result<(), HandleOpenError> {
+        let wide = wide(path);
+        match unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), None) } {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let error = windows_io_error(error);
+                match error.kind() {
+                    io::ErrorKind::AlreadyExists => Ok(()),
+                    io::ErrorKind::NotFound => Err(HandleOpenError::NotFound),
+                    _ => Err(HandleOpenError::Io(error)),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod platform {
+    use super::*;
+
+    fn unsupported() -> HandleOpenError {
+        HandleOpenError::Io(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "当前平台不支持安全文件身份检查",
+        ))
+    }
+
+    pub(super) fn file_identity(_file: &File) -> Result<FileIdentity, HandleOpenError> {
+        Err(unsupported())
+    }
+
+    pub(super) fn open_handle(
+        _path: &Path,
+        _directory: bool,
+        _share_write: bool,
+    ) -> Result<OpenedHandle, HandleOpenError> {
+        Err(unsupported())
+    }
+
+    pub(super) fn create_directory(_path: &Path) -> Result<(), HandleOpenError> {
+        Err(unsupported())
     }
 }
 
@@ -444,8 +1010,8 @@ fn parse_preferences(text: &str) -> Result<UpdatePreferences, String> {
         .get("channel")
         .and_then(Value::as_str)
         .ok_or_else(|| "更新偏好缺少 channel".to_string())?;
-    let channel = UpdateChannel::parse(channel_text)
-        .ok_or_else(|| format!("更新偏好 channel 无效：{channel_text}"))?;
+    let channel =
+        UpdateChannel::parse(channel_text).ok_or_else(|| "更新偏好 channel 无效".to_string())?;
     let auto_check = match body.get("auto_check") {
         None | Some(Value::Null) => true,
         Some(Value::Bool(value)) => *value,
@@ -570,4 +1136,381 @@ fn has_numbered_prerelease(version: &str) -> bool {
             None | Some(b'.' | b'-')
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+
+    fn fixture(label: &str) -> (TempDir, PathBuf) {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let root = workspace_root
+            .join("tmp")
+            .join("um2api-s6-update-preferences");
+        fs::create_dir_all(&root).expect("create workspace temp root");
+        let temp = tempfile::Builder::new()
+            .prefix(label)
+            .tempdir_in(root)
+            .expect("create fixture temp dir");
+        let config_path = temp.path().join("instance").join("desktop.json");
+        (temp, config_path)
+    }
+
+    fn updates_path(config_path: &Path) -> PathBuf {
+        preferences_path(config_path).expect("preferences path")
+    }
+
+    fn preferences_bytes(version: &str) -> Vec<u8> {
+        serialize_preferences(&UpdatePreferences::initial_for_version(version))
+            .expect("serialize preferences")
+            .into_bytes()
+    }
+
+    fn assert_no_temp_or_lock_files(directory: &Path, expected: &[&str]) {
+        let mut names: Vec<String> = fs::read_dir(directory)
+            .expect("read fixture directory")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let mut expected: Vec<String> = expected.iter().map(|name| (*name).to_string()).collect();
+        expected.sort();
+        assert_eq!(names, expected);
+    }
+
+    #[cfg(unix)]
+    fn create_directory_link(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn create_directory_link(target: &Path, link: &Path) -> bool {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return true;
+        }
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn save_rechecks_corruption_before_persist_without_overwriting() {
+        let (_temp, config_path) = fixture("corrupt-race");
+        let original = UpdatePreferences::initial_for_version("1.0.0");
+        save_for_config(&config_path, &original).expect("seed preferences");
+        let path = updates_path(&config_path);
+        let hook_path = path.clone();
+        let _guard = install_test_hook(TestStage::BeforePersist, move || {
+            fs::write(&hook_path, b"{not-json").expect("corrupt preferences");
+        });
+        let mut candidate = original.clone();
+        candidate.select_channel(UpdateChannel::Preview);
+
+        let error = save_for_config(&config_path, &candidate)
+            .expect_err("corrupt file must not be overwritten");
+        assert!(error.contains("损坏"), "{error}");
+        assert!(error.contains("未覆盖"), "{error}");
+        assert_eq!(fs::read(&path).expect("read corrupt fixture"), b"{not-json");
+        assert_no_temp_or_lock_files(
+            path.parent().expect("preferences parent"),
+            &["updates.json"],
+        );
+    }
+
+    #[test]
+    fn save_rejects_replaced_file_before_persist() {
+        let (temp, config_path) = fixture("replaced-file");
+        let original = UpdatePreferences::initial_for_version("1.0.0");
+        save_for_config(&config_path, &original).expect("seed preferences");
+        let path = updates_path(&config_path);
+        let backup = temp.path().join("original.json");
+        let mut foreign = UpdatePreferences::initial_for_version("1.0.0");
+        foreign.set_auto_check(false);
+        let foreign_bytes = serialize_preferences(&foreign)
+            .expect("serialize foreign preferences")
+            .into_bytes();
+        let hook_path = path.clone();
+        let hook_backup = backup.clone();
+        let hook_bytes = foreign_bytes.clone();
+        let _guard = install_test_hook(TestStage::BeforePersist, move || {
+            fs::rename(&hook_path, &hook_backup).expect("move original aside");
+            fs::write(&hook_path, &hook_bytes).expect("write foreign preferences");
+        });
+        let mut candidate = original.clone();
+        candidate.select_channel(UpdateChannel::Preview);
+
+        let error = save_for_config(&config_path, &candidate)
+            .expect_err("replaced file must not be overwritten");
+        assert!(error.contains("冲突"), "{error}");
+        assert!(error.contains("未覆盖"), "{error}");
+        assert_eq!(
+            fs::read(&path).expect("read foreign fixture"),
+            foreign_bytes
+        );
+        assert_no_temp_or_lock_files(
+            path.parent().expect("preferences parent"),
+            &["updates.json"],
+        );
+    }
+
+    #[test]
+    fn save_rejects_foreign_file_created_before_persist() {
+        let (_temp, config_path) = fixture("created-file");
+        let path = updates_path(&config_path);
+        fs::create_dir_all(path.parent().expect("preferences parent"))
+            .expect("create fixture parent");
+        let mut foreign = UpdatePreferences::initial_for_version("1.0.0-preview.1");
+        foreign.set_auto_check(false);
+        let foreign_bytes = serialize_preferences(&foreign)
+            .expect("serialize foreign preferences")
+            .into_bytes();
+        let hook_path = path.clone();
+        let hook_bytes = foreign_bytes.clone();
+        let _guard = install_test_hook(TestStage::BeforePersist, move || {
+            fs::write(&hook_path, &hook_bytes).expect("write foreign preferences");
+        });
+        let candidate = UpdatePreferences::initial_for_version("1.0.0");
+
+        let error = save_for_config(&config_path, &candidate)
+            .expect_err("foreign file must not be overwritten");
+        assert!(error.contains("冲突"), "{error}");
+        assert!(error.contains("未覆盖"), "{error}");
+        assert_eq!(
+            fs::read(&path).expect("read foreign fixture"),
+            foreign_bytes
+        );
+        assert_no_temp_or_lock_files(
+            path.parent().expect("preferences parent"),
+            &["updates.json"],
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_rejects_file_replaced_with_symlink_before_persist() {
+        use std::os::unix::fs::symlink;
+
+        let (temp, config_path) = fixture("replaced-link");
+        let original = UpdatePreferences::initial_for_version("1.0.0");
+        save_for_config(&config_path, &original).expect("seed preferences");
+        let path = updates_path(&config_path);
+        let secret = temp.path().join("secret.json");
+        let secret_bytes = preferences_bytes("1.0.0-preview.1");
+        fs::write(&secret, &secret_bytes).expect("write secret fixture");
+        let hook_path = path.clone();
+        let hook_secret = secret.clone();
+        let _guard = install_test_hook(TestStage::BeforePersist, move || {
+            fs::remove_file(&hook_path).expect("remove original fixture");
+            symlink(&hook_secret, &hook_path).expect("replace with symlink");
+        });
+        let mut candidate = original.clone();
+        candidate.select_channel(UpdateChannel::Preview);
+
+        let error =
+            save_for_config(&config_path, &candidate).expect_err("symlink must not be replaced");
+        assert!(error.contains("未覆盖"), "{error}");
+        assert!(fs::symlink_metadata(&path)
+            .expect("link metadata")
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read(&secret).expect("read secret fixture"),
+            secret_bytes
+        );
+        assert_no_temp_or_lock_files(
+            path.parent().expect("preferences parent"),
+            &["secret.json", "updates.json"],
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_rejects_reparse_file_replacement_before_persist() {
+        use std::os::windows::fs::MetadataExt;
+
+        let (temp, config_path) = fixture("replaced-reparse");
+        let original = UpdatePreferences::initial_for_version("1.0.0");
+        save_for_config(&config_path, &original).expect("seed preferences");
+        let path = updates_path(&config_path);
+        let foreign_dir = temp.path().join("foreign");
+        fs::create_dir(&foreign_dir).expect("create foreign directory");
+        let foreign_bytes = preferences_bytes("1.0.0-preview.1");
+        let foreign_path = foreign_dir.join(UPDATE_PREFERENCES_FILE);
+        fs::write(&foreign_path, &foreign_bytes).expect("write foreign preferences");
+        let hook_path = path.clone();
+        let hook_foreign = foreign_dir.clone();
+        let _guard = install_test_hook(TestStage::BeforePersist, move || {
+            fs::remove_file(&hook_path).expect("remove original fixture");
+            assert!(
+                create_directory_link(&hook_foreign, &hook_path),
+                "create reparse replacement"
+            );
+        });
+        let mut candidate = original.clone();
+        candidate.select_channel(UpdateChannel::Preview);
+
+        let error = save_for_config(&config_path, &candidate)
+            .expect_err("reparse replacement must not be overwritten");
+        assert!(error.contains("未覆盖"), "{error}");
+        assert!(
+            fs::symlink_metadata(&path)
+                .expect("replacement metadata")
+                .file_attributes()
+                & 0x400
+                != 0
+        );
+        assert_eq!(
+            fs::read(&foreign_path).expect("read foreign preferences"),
+            foreign_bytes
+        );
+        assert_no_temp_or_lock_files(&foreign_dir, &["updates.json"]);
+    }
+
+    #[test]
+    fn save_rejects_replaced_parent_before_temp() {
+        let (temp, config_path) = fixture("replaced-parent");
+        let original = UpdatePreferences::initial_for_version("1.0.0");
+        save_for_config(&config_path, &original).expect("seed preferences");
+        let path = updates_path(&config_path);
+        let instance = path.parent().expect("instance dir").to_path_buf();
+        let backup = temp.path().join("instance-backup");
+        let foreign_dir = temp.path().join("foreign");
+        fs::create_dir(&foreign_dir).expect("create foreign directory");
+        let foreign_bytes = preferences_bytes("1.0.0-preview.1");
+        let foreign_path = foreign_dir.join(UPDATE_PREFERENCES_FILE);
+        fs::write(&foreign_path, &foreign_bytes).expect("write foreign preferences");
+
+        let swapped = Arc::new(AtomicBool::new(false));
+        let hook_swapped = Arc::clone(&swapped);
+        let hook_instance = instance.clone();
+        let hook_backup = backup.clone();
+        let hook_foreign = foreign_dir.clone();
+        let _guard = install_test_hook(TestStage::BeforeTemp, move || {
+            if fs::rename(&hook_instance, &hook_backup).is_err() {
+                return;
+            }
+            if !create_directory_link(&hook_foreign, &hook_instance) {
+                let _ = fs::rename(&hook_backup, &hook_instance);
+                return;
+            }
+            hook_swapped.store(true, Ordering::SeqCst);
+        });
+        let mut candidate = original.clone();
+        candidate.select_channel(UpdateChannel::Preview);
+
+        let result = save_for_config(&config_path, &candidate);
+        assert_eq!(
+            fs::read(&foreign_path).expect("read foreign preferences"),
+            foreign_bytes
+        );
+        if swapped.load(Ordering::SeqCst) {
+            let error = result.expect_err("replaced parent must not be written through");
+            assert!(error.contains("未覆盖"), "{error}");
+            assert_no_temp_or_lock_files(&foreign_dir, &["updates.json"]);
+        } else {
+            result.expect("blocked parent replacement must not corrupt save");
+            assert_eq!(
+                loaded_preferences(load_for_config(&config_path, "1.0.0")).channel(),
+                UpdateChannel::Preview
+            );
+            assert_no_temp_or_lock_files(&instance, &["updates.json"]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_rejects_file_replaced_with_symlink_before_open() {
+        use std::os::unix::fs::symlink;
+
+        let (temp, config_path) = fixture("load-file-link");
+        let path = updates_path(&config_path);
+        fs::create_dir_all(path.parent().expect("preferences parent"))
+            .expect("create fixture parent");
+        fs::write(&path, preferences_bytes("1.0.0")).expect("write original fixture");
+        let secret = temp.path().join("secret.json");
+        let secret_bytes = preferences_bytes("1.0.0-preview.1");
+        fs::write(&secret, &secret_bytes).expect("write secret fixture");
+        let hook_path = path.clone();
+        let hook_secret = secret.clone();
+        let _guard = install_test_hook(TestStage::AfterParentBeforeFileOpen, move || {
+            fs::remove_file(&hook_path).expect("remove original fixture");
+            symlink(&hook_secret, &hook_path).expect("replace with symlink");
+        });
+
+        let outcome = load_for_config(&config_path, "1.0.0");
+        assert!(
+            matches!(outcome, UpdatePreferencesLoad::Unreadable(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            fs::read(&secret).expect("read secret fixture"),
+            secret_bytes
+        );
+    }
+
+    #[test]
+    fn load_rejects_replaced_parent_before_open() {
+        let (temp, config_path) = fixture("load-parent");
+        let path = updates_path(&config_path);
+        fs::create_dir_all(path.parent().expect("preferences parent"))
+            .expect("create fixture parent");
+        fs::write(&path, preferences_bytes("1.0.0")).expect("write original fixture");
+        let instance = path.parent().expect("instance dir").to_path_buf();
+        let backup = temp.path().join("instance-backup");
+        let foreign_dir = temp.path().join("foreign");
+        fs::create_dir(&foreign_dir).expect("create foreign directory");
+        let foreign_bytes = preferences_bytes("1.0.0-preview.1");
+        fs::write(foreign_dir.join(UPDATE_PREFERENCES_FILE), &foreign_bytes)
+            .expect("write foreign preferences");
+
+        let swapped = Arc::new(AtomicBool::new(false));
+        let hook_swapped = Arc::clone(&swapped);
+        let hook_instance = instance.clone();
+        let hook_backup = backup.clone();
+        let hook_foreign = foreign_dir.clone();
+        let _guard = install_test_hook(TestStage::AfterParentBeforeFileOpen, move || {
+            if fs::rename(&hook_instance, &hook_backup).is_err() {
+                return;
+            }
+            if !create_directory_link(&hook_foreign, &hook_instance) {
+                let _ = fs::rename(&hook_backup, &hook_instance);
+                return;
+            }
+            hook_swapped.store(true, Ordering::SeqCst);
+        });
+
+        let outcome = load_for_config(&config_path, "1.0.0");
+        assert_eq!(
+            fs::read(foreign_dir.join(UPDATE_PREFERENCES_FILE)).expect("read foreign preferences"),
+            foreign_bytes
+        );
+        if swapped.load(Ordering::SeqCst) {
+            assert!(
+                matches!(outcome, UpdatePreferencesLoad::Unreadable(_)),
+                "{outcome:?}"
+            );
+        } else {
+            assert_eq!(loaded_preferences(outcome).channel(), UpdateChannel::Stable);
+        }
+    }
+
+    fn loaded_preferences(outcome: UpdatePreferencesLoad) -> UpdatePreferences {
+        match outcome {
+            UpdatePreferencesLoad::Loaded(preferences) => preferences,
+            other => panic!("expected loaded preferences, got {other:?}"),
+        }
+    }
 }

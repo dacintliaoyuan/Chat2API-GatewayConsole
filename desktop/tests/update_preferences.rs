@@ -251,6 +251,29 @@ fn corrupt_and_unreadable_preferences_block_auto_network_and_never_overwrite() {
 }
 
 #[test]
+fn invalid_channel_value_is_not_echoed_in_errors() {
+    let temp = WorkspaceTempDir::new("redacted");
+    let config_path = desktop_config_path(&temp);
+    let marker = "synthetic-secret-channel-value";
+    let original = format!(r#"{{"version":1,"channel":"{marker}"}}"#);
+    write_raw_preferences(&config_path, &original);
+
+    let UpdatePreferencesLoad::Corrupt(reason) = load_for_config(&config_path, "1.0.0") else {
+        panic!("invalid channel must be corrupt");
+    };
+    assert!(!reason.contains(marker), "{reason}");
+
+    let candidate = UpdatePreferences::initial_for_version("1.0.0");
+    let error = save_for_config(&config_path, &candidate).expect_err("must not overwrite");
+    assert!(error.contains("未覆盖"), "{error}");
+    assert!(!error.contains(marker), "{error}");
+    assert_eq!(
+        fs::read_to_string(updates_path(&config_path)).expect("original bytes"),
+        original
+    );
+}
+
+#[test]
 fn oversized_and_schema_invalid_documents_are_corrupt() {
     let temp = WorkspaceTempDir::new("invalid");
     let config_path = desktop_config_path(&temp);
