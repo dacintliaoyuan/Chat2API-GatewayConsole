@@ -113,7 +113,10 @@ impl Sample {
                 let code = error["code"].as_str().unwrap_or_default();
                 return if matches!(
                     code,
-                    "upstream_timeout" | "request_deadline_exceeded" | "request_timeout"
+                    "upstream_timeout"
+                        | "upstream_first_byte_timeout"
+                        | "request_deadline_exceeded"
+                        | "request_timeout"
                 ) {
                     "超时"
                 } else {
@@ -413,6 +416,47 @@ mod tests {
             assert_eq!(result, format!("已拒绝重定向（HTTP {status}）"));
             assert!(!result.contains("失败 · HTTP"), "{result}");
             assert_ne!(result, "成功");
+        }
+    }
+
+    #[test]
+    fn stream_error_codes_use_exact_timeout_allowlist() {
+        let sample = || Sample {
+            model: "fixture-model".into(),
+            standard: false,
+            report: None,
+            time: "2026-01-01 00:00:00".into(),
+            request_id: None,
+            first_ms: None,
+            total_ms: 0.,
+            output: None,
+            result: String::new(),
+        };
+        for code in [
+            "upstream_timeout",
+            "upstream_first_byte_timeout",
+            "request_deadline_exceeded",
+            "request_timeout",
+        ] {
+            let mut sample = sample();
+            let body = format!("data: {{\"error\":{{\"code\":\"{code}\"}}}}\n\n");
+            let response = ureq::Response::new(200, "OK", body.as_str()).unwrap();
+            assert_eq!(sample.consume(response, Instant::now()), "超时", "{code}");
+        }
+        for code in [
+            "upstream_stream_error",
+            "timeout",
+            "custom_timeout",
+            "request_deadline_exceeded_extra",
+        ] {
+            let mut sample = sample();
+            let body = format!("data: {{\"error\":{{\"code\":\"{code}\"}}}}\n\n");
+            let response = ureq::Response::new(200, "OK", body.as_str()).unwrap();
+            assert_eq!(
+                sample.consume(response, Instant::now()),
+                "失败 · 流错误",
+                "{code}"
+            );
         }
     }
 }
