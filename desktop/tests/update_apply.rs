@@ -61,6 +61,7 @@ struct State {
     switch_instance_on_wait: Option<usize>,
     switch_instance_on_event: Option<(String, usize)>,
     switch_instance_to: String,
+    change_package_on_event: Option<(String, usize, UpdateIdentity)>,
     instance_calls: usize,
     cancel_on_instance: Option<usize>,
     running: bool,
@@ -100,6 +101,7 @@ impl State {
             switch_instance_on_wait: None,
             switch_instance_on_event: None,
             switch_instance_to: "instance-b".into(),
+            change_package_on_event: None,
             instance_calls: 0,
             cancel_on_instance: None,
             running: true,
@@ -123,6 +125,11 @@ impl State {
         if let Some((name, at)) = &self.switch_instance_on_event {
             if name == event && *at == occurrence {
                 self.instance = self.switch_instance_to.clone();
+            }
+        }
+        if let Some((name, at, identity)) = &self.change_package_on_event {
+            if name == event && *at == occurrence {
+                self.last_verify = Some(identity.clone());
             }
         }
     }
@@ -390,6 +397,7 @@ fn confirmed_installed_update_drains_then_hands_off() {
             "verify",
             "prepare",
             "stop",
+            "verify",
             "handoff",
         ]
     );
@@ -409,7 +417,7 @@ fn confirmed_installed_update_drains_then_hands_off() {
     let state = fixture.state.borrow();
     assert_eq!(
         state.verify_seen,
-        vec!["staged-installer", "staged-installer"]
+        vec!["staged-installer", "staged-installer", "staged-installer"]
     );
     assert!(state.discarded.is_empty(), "交接成功后不得清理助手持有的包");
     assert_eq!(state.handed_off, vec![package]);
@@ -446,7 +454,14 @@ fn confirmed_portable_update_without_running_gateway_skips_drain_and_stop() {
     assert!(outcome.allows_app_exit());
     assert_eq!(
         fixture.events(),
-        vec!["verify", "begin_drain", "verify", "prepare", "handoff"]
+        vec![
+            "verify",
+            "begin_drain",
+            "verify",
+            "prepare",
+            "verify",
+            "handoff",
+        ]
     );
     let state = fixture.state.borrow();
     assert!(state.stop_leases.is_empty());
@@ -897,6 +912,165 @@ fn package_changing_while_waiting_aborts_at_checkpoint() {
 }
 
 #[test]
+fn package_changing_during_helper_prepare_restores_stopped_gateway_without_handoff() {
+    let fixture = Fixture::new();
+    let identity = installed_identity();
+    let changed = UpdateIdentity::new(
+        identity.version.clone(),
+        identity.channel,
+        identity.package,
+        digest('d'),
+    );
+    {
+        let mut state = fixture.state.borrow_mut();
+        state.verify.push_back(Ok(identity.clone()));
+        state.in_flight.push_back(Ok(0));
+        state.verify.push_back(Ok(identity.clone()));
+        state.change_package_on_event = Some(("prepare".into(), 1, changed));
+    }
+    let outcome = run(
+        &fixture,
+        StagedPackage::new("staged-installer"),
+        UserChoice::Confirm { identity },
+        Duration::from_secs(10),
+        &mut |_| {},
+    );
+    assert_eq!(
+        outcome,
+        InstallOutcome::Aborted {
+            error: ApplyError::new(ApplyErrorKind::PackageChanged),
+            recovery: Recovery {
+                service_restored: true,
+                package_cleaned: true,
+            },
+        }
+    );
+    assert_eq!(
+        fixture.events(),
+        vec![
+            "verify",
+            "begin_drain",
+            "in_flight",
+            "verify",
+            "prepare",
+            "stop",
+            "verify",
+            "restore",
+            "discard",
+        ]
+    );
+    let state = fixture.state.borrow();
+    assert_eq!(state.restore_calls, 1);
+    assert!(!state.stopped);
+    assert!(state.handed_off.is_empty());
+}
+
+#[test]
+fn package_changing_during_stop_restores_stopped_gateway_without_handoff() {
+    let fixture = Fixture::new();
+    let identity = installed_identity();
+    let changed = UpdateIdentity::new(
+        identity.version.clone(),
+        identity.channel,
+        identity.package,
+        digest('e'),
+    );
+    {
+        let mut state = fixture.state.borrow_mut();
+        state.verify.push_back(Ok(identity.clone()));
+        state.in_flight.push_back(Ok(0));
+        state.verify.push_back(Ok(identity.clone()));
+        state.change_package_on_event = Some(("stop".into(), 1, changed));
+    }
+    let outcome = run(
+        &fixture,
+        StagedPackage::new("staged-installer"),
+        UserChoice::Confirm { identity },
+        Duration::from_secs(10),
+        &mut |_| {},
+    );
+    assert_eq!(
+        outcome,
+        InstallOutcome::Aborted {
+            error: ApplyError::new(ApplyErrorKind::PackageChanged),
+            recovery: Recovery {
+                service_restored: true,
+                package_cleaned: true,
+            },
+        }
+    );
+    assert_eq!(
+        fixture.events(),
+        vec![
+            "verify",
+            "begin_drain",
+            "in_flight",
+            "verify",
+            "prepare",
+            "stop",
+            "verify",
+            "restore",
+            "discard",
+        ]
+    );
+    let state = fixture.state.borrow();
+    assert_eq!(state.restore_calls, 1);
+    assert!(!state.stopped);
+    assert!(state.handed_off.is_empty());
+}
+
+#[test]
+fn handoff_verification_failure_restores_stopped_gateway_without_handoff() {
+    let fixture = Fixture::new();
+    let identity = installed_identity();
+    {
+        let mut state = fixture.state.borrow_mut();
+        state.verify.push_back(Ok(identity.clone()));
+        state.in_flight.push_back(Ok(0));
+        state.verify.push_back(Ok(identity.clone()));
+        state
+            .verify
+            .push_back(Err("C:/private/staged-installer.exe changed".into()));
+    }
+    let outcome = run(
+        &fixture,
+        StagedPackage::new("staged-installer"),
+        UserChoice::Confirm { identity },
+        Duration::from_secs(10),
+        &mut |_| {},
+    );
+    assert_eq!(
+        outcome,
+        InstallOutcome::Aborted {
+            error: ApplyError::new(ApplyErrorKind::PackageVerifyFailed),
+            recovery: Recovery {
+                service_restored: true,
+                package_cleaned: true,
+            },
+        }
+    );
+    assert_eq!(
+        fixture.events(),
+        vec![
+            "verify",
+            "begin_drain",
+            "in_flight",
+            "verify",
+            "prepare",
+            "stop",
+            "verify",
+            "restore",
+            "discard",
+        ]
+    );
+    let state = fixture.state.borrow();
+    assert_eq!(state.restore_calls, 1);
+    assert!(!state.stopped);
+    assert!(state.handed_off.is_empty());
+    assert!(!outcome_error(&outcome).to_string().contains("private"));
+}
+
+#[test]
 fn cancel_at_checkpoint_aborts_before_helper() {
     let fixture = Fixture::new();
     let identity = installed_identity();
@@ -1190,6 +1364,7 @@ fn handoff_failure_restores_service_and_cleans_package() {
             "verify",
             "prepare",
             "stop",
+            "verify",
             "handoff",
             "restore",
             "discard",
@@ -1263,6 +1438,7 @@ fn handoff_and_restore_failure_reports_rollback_failed() {
             "verify",
             "prepare",
             "stop",
+            "verify",
             "handoff",
             "restore",
             "discard",
@@ -2091,6 +2267,7 @@ fn handoff_failure_after_process_switch_never_restores_old_service() {
             "verify",
             "prepare",
             "stop",
+            "verify",
             "handoff",
             "cancel_drain",
             "discard",

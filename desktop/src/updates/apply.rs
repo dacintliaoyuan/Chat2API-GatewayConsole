@@ -186,6 +186,7 @@ pub trait InstallHelper {
 
     /// 把暂存包所有权交给助手并开始实际安装。
     /// 成功只表示交接完成，不代表安装完成；失败时归还暂存包。
+    /// 协调器的最终复核与本次交接之间仍有窗口，助手必须自行绑定并核验已确认的字节。
     fn handoff(
         &mut self,
         ticket: HelperTicket,
@@ -605,6 +606,38 @@ pub fn install(
             context,
             package,
             ApplyErrorKind::InstanceChanged,
+            abort_state,
+        );
+    }
+    let handoff_verification = context.packages.verify(&package);
+    if context.cancel.load(Ordering::Acquire) {
+        return abort(context, package, ApplyErrorKind::Cancelled, abort_state);
+    }
+    if context.gateway.instance() != instance {
+        abort_state.instance_changed = true;
+        return abort(
+            context,
+            package,
+            ApplyErrorKind::InstanceChanged,
+            abort_state,
+        );
+    }
+    let handoff_identity = match handoff_verification {
+        Ok(identity) => identity,
+        Err(_) => {
+            return abort(
+                context,
+                package,
+                ApplyErrorKind::PackageVerifyFailed,
+                abort_state,
+            );
+        }
+    };
+    if handoff_identity != confirmed {
+        return abort(
+            context,
+            package,
+            ApplyErrorKind::PackageChanged,
             abort_state,
         );
     }
