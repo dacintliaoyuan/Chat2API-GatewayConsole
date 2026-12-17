@@ -1115,10 +1115,11 @@ fn credential_field_expression(selectors: &[&str]) -> String {
          var items=matches(selectors[i]);for(var j=0;j<items.length;j++){{\
          if(found.indexOf(items[j])<0)found.push(items[j]);}}}}if(!found.length)return 'missing';\
          if(found.length>1)return 'ambiguous';\
-         var field=found[0];if((field.value||'').trim().length>0)return 'filled';\
+         var field=found[0];\
          if(!(field instanceof HTMLInputElement)||field.readOnly||field.matches(':disabled')||\
          field.closest('[aria-disabled=\"true\"]')||!field.getBoundingClientRect().width||\
          !field.getBoundingClientRect().height)return 'missing';\
+         if((field.value||'').trim().length>0)return 'filled';\
          return field.matches(':-webkit-autofill')?'protected':'empty';}})({selectors})"
     )
 }
@@ -1559,6 +1560,7 @@ fn parse_websocket_url(url: &str) -> Result<(String, u16, String), String> {
     let invalid = || "invalid local browser websocket endpoint".to_string();
     let (authority, path) = url
         .strip_prefix("ws://127.0.0.1:")
+        .or_else(|| url.strip_prefix("ws://localhost:"))
         .and_then(|s| s.split_once('/'))
         .ok_or_else(invalid)?;
     let port = authority.parse::<u16>().map_err(|_| invalid())?;
@@ -1645,6 +1647,10 @@ mod tests {
             )
         );
         assert!(parse_websocket_url("wss://example.test/devtools").is_err());
+        assert_eq!(
+            parse_websocket_url("ws://localhost:9222/devtools/page/ABC").expect("localhost"),
+            parse_websocket_url("ws://127.0.0.1:9222/devtools/page/ABC").unwrap(),
+        );
     }
 
     #[test]
@@ -1653,6 +1659,8 @@ mod tests {
         assert!(parse_websocket_url("ws://127.0.0.1:9222/devtools/browser/aa-bb").is_ok());
         for url in [
             "ws://example.test:9222/devtools/page/ABC",
+            "ws://localhost.example.test:9222/devtools/page/ABC",
+            "ws://localhost:9222@example.test:9222/devtools/page/ABC",
             "ws://127.0.0.1:9222/devtools/page/ABC\r\nInjected: value",
             "ws://127.0.0.1:9222/not-a-browser",
         ] {

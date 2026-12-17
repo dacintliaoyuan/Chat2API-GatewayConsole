@@ -171,6 +171,9 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
           <input id="password" type="password" value="old-fixture-password">
           <input id="empty">
           <input id="hydrating" disabled>
+          <input id="disabled-filled" disabled value="fixture">
+          <input id="aria-filled" aria-disabled="true" value="fixture">
+          <input id="zero-width-filled" style="width:0;padding:0;border:none" value="fixture">
           <input id="pending" readonly>
           <input class="duplicate" value="first"><input class="duplicate" value="second">
           <input id="locked" readonly value="read-only">
@@ -246,7 +249,14 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
     assert!(page.any_visible(&["#protected-replaced"]));
     assert_eq!(page.credential_field(&["#account"]), CredentialField::Filled);
     assert_eq!(page.credential_field(&["#empty"]), CredentialField::Empty);
-    for selector in ["#hydrating", "#pending"] {
+    for selector in [
+        "#hydrating",
+        "#pending",
+        "#disabled-filled",
+        "#aria-filled",
+        "#zero-width-filled",
+        "#locked",
+    ] {
         assert_eq!(page.credential_field(&[selector]), CredentialField::Missing);
     }
     assert_eq!(page.credential_field(&["#absent"]), CredentialField::Missing);
