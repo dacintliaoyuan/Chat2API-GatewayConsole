@@ -532,15 +532,22 @@ impl SettingsPage {
         cx.notify();
     }
 
-    fn sync_address_copy(&mut self, cx: &mut Context<Self>) {
+    fn sync_address_copy(&self, cx: &mut Context<Self>) -> Option<&str> {
         let address = self
             .access
             .as_ref()
-            .filter(|view| !self.switching_port && view.address_available)
-            .map(|view| view.address.as_str())
-            .unwrap_or_default();
-        self.copy_address
-            .update(cx, |copy, cx| copy.set_text(address, cx));
+            .filter(|view| {
+                !self.switching_port
+                    && view.address_available
+                    && self.access_synced_snapshot.as_ref() == Some(&self.gateway_snapshot_key())
+            })
+            .map(|view| view.address.as_str());
+        let text = address.unwrap_or_default();
+        if self.copy_address.read(cx).text() != text {
+            self.copy_address
+                .update(cx, |copy, cx| copy.set_text(text, cx));
+        }
+        address
     }
 
     fn refresh_access(&mut self, cx: &mut Context<Self>) {
@@ -563,8 +570,8 @@ impl SettingsPage {
             Ok(target) => target,
             Err(error) => {
                 let view = self.access_target_error(&error);
-                self.show_access(view, cx);
                 self.access_synced_snapshot = Some(snapshot);
+                self.show_access(view, cx);
                 return;
             }
         };
@@ -607,8 +614,8 @@ impl SettingsPage {
                         Tone::Warn,
                     ),
                 };
-                page.show_access(view, cx);
                 page.access_synced_snapshot = current.then_some(snapshot);
+                page.show_access(view, cx);
                 if page
                     .access_read
                     .as_ref()
@@ -925,7 +932,6 @@ impl SettingsPage {
             return;
         }
         self.switching_port = true;
-        self.sync_address_copy(cx);
         self.port_progress_text = Some("正在准备端口切换…".to_string());
         self.port_status = None;
         *self
@@ -961,6 +967,8 @@ impl SettingsPage {
     }
 
     fn watch_port_switch(&self, cx: &mut Context<Self>) {
+        // Manual changes and imported settings share this transition.
+        self.sync_address_copy(cx);
         let progress = Arc::clone(&self.port_progress);
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| loop {
@@ -1036,9 +1044,7 @@ impl SettingsPage {
         if changed || superseded || matches!(outcome, PortSwitch::Rejected { .. }) {
             self.refresh_port_reads_if_needed(&snapshot, cx);
         }
-        if self.access_synced_snapshot.as_ref() == Some(&snapshot) {
-            self.sync_address_copy(cx);
-        }
+        self.sync_address_copy(cx);
         self.port_status = Some(if superseded {
             (format!("网关状态已变化，当前端口为 {actual}"), Tone::Warn)
         } else {
@@ -1476,15 +1482,15 @@ impl SettingsPage {
 
     fn gateway_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let switching = self.switching_port;
-        let address = if switching {
-            "切换中…".to_string()
-        } else {
-            match self.access.as_ref() {
-                Some(view) if view.address_available => view.address.clone(),
-                Some(_) => "地址不可用".to_string(),
-                None => "读取中…".to_string(),
-            }
-        };
+        // Import can finish on a different tab. Bind the label and the button
+        // to the same confirmed address when this card becomes visible.
+        let address = match self.sync_address_copy(cx) {
+            Some(address) => address,
+            None if switching => "切换中…",
+            None if self.access.is_none() => "读取中…",
+            None => "地址不可用",
+        }
+        .to_string();
         let access_status = self
             .access
             .as_ref()

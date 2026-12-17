@@ -2727,6 +2727,88 @@ fn check_port_switch(cx: &mut TestAppContext, switch_again_before_callback: bool
 }
 
 #[gpui_kit::test]
+fn importing_a_port_disables_copy_until_the_original_instance_is_confirmed(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-import-copy");
+    write_control_token(&dir);
+    let path = dir.path().join("desktop.json");
+    let original = DesktopConfig::default();
+    um_desktop::config::save_to(&path, &original).unwrap();
+    let svc = services(&dir, Some(path), original.clone(), LoadOutcome::Missing);
+    svc.publish_gateway_status(running_status(&svc, original.model_api_port));
+    let next = DesktopConfig {
+        model_api_port: free_port(),
+        ..original.clone()
+    };
+    let switch = Arc::new(FakePortSwitch::new(PortSwitch::Rejected {
+        from: original.model_api_port,
+        to: next.model_api_port,
+        reason: "fixture: 端口冲突".into(),
+    }));
+    let (mut window, page) = open_page(
+        cx,
+        svc.clone(),
+        sources(
+            Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report()))),
+            Arc::new(EchoAccess),
+            switch.clone(),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    click(&mut window, "settings-nav-advanced");
+    window.cx.run_until_parked();
+    render(&mut window);
+    let file = dir.path().join("new.json");
+    um_desktop::config_migration::export_to(&file, &next).unwrap();
+    click(&mut window, "migration-file");
+    window.update(|w, cx| w.input(&file.display().to_string(), cx));
+    window.cx.run_until_parked();
+    render(&mut window);
+    click(&mut window, "migration-preview");
+    window.cx.run_until_parked();
+    render(&mut window);
+    click(&mut window, "migration-apply");
+    click(&mut window, "settings-nav-gateway");
+    render(&mut window);
+    assert!(window.cx.update(|cx| page.read(cx).switching_port()));
+    assert_eq!(
+        label(&mut window, "settings-gateway-address").as_deref(),
+        Some("切换中…")
+    );
+    assert_eq!(
+        window.update(|w, _| w.find("settings-gateway-copy-button").disabled()),
+        Some(true)
+    );
+    click_without_render(&mut window, "settings-gateway-copy");
+    assert_eq!(
+        window.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())),
+        None
+    );
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(switch.calls(), 1);
+    assert!(!window.cx.update(|cx| page.read(cx).switching_port()));
+    assert_eq!(svc.config_snapshot(), original);
+    let old = format!("http://127.0.0.1:{}", original.model_api_port);
+    assert_eq!(
+        label(&mut window, "settings-gateway-address").as_deref(),
+        Some(old.as_str())
+    );
+    click(&mut window, "settings-gateway-copy");
+    assert_eq!(
+        window.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())),
+        Some(old)
+    );
+}
+
+#[gpui_kit::test]
 fn port_switch_click_disables_copy_before_and_after_publish(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(true));
