@@ -316,7 +316,7 @@ fn later_round_success_never_saves_the_previous_form(cx: &mut TestAppContext) {
     let dir = TempDir::new("login-replaced-round");
     let svc = services(&dir, LoadOutcome::Missing);
     svc.paths.ensure_dirs().unwrap();
-    um_desktop::gateway::ensure_control_token(&svc.paths.control_token).unwrap();
+    let control = um_desktop::gateway::ensure_control_token(&svc.paths.control_token).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     svc.set_port(address.port());
@@ -332,18 +332,35 @@ fn later_round_success_never_saves_the_previous_form(cx: &mut TestAppContext) {
             if reader.read_line(&mut line).unwrap_or(0) == 0 {
                 break;
             }
+            use um_gateway::desktop_identity::{answer, CHALLENGE_HEADER, PROOF_HEADER};
             let mut length = 0;
+            let mut proof = None;
+            let mut authorized = false;
             loop {
                 let mut header = String::new();
                 if reader.read_line(&mut header).unwrap() == 0 || header.trim().is_empty() {
                     break;
                 }
-                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                let (key, value) = header.split_once(':').unwrap();
+                if key.eq_ignore_ascii_case("Content-Length") {
                     length = value.trim().parse().unwrap();
+                } else if key.eq_ignore_ascii_case(CHALLENGE_HEADER) {
+                    proof = answer(control.expose(), value.trim());
+                } else if key.eq_ignore_ascii_case("X-Admin-Control") {
+                    authorized = value.trim() == control.expose();
                 }
+            }
+            if line.starts_with("GET /health ") {
+                assert!(!authorized);
+                let proof =
+                    proof.map_or_else(String::new, |value| format!("{PROOF_HEADER}: {value}\r\n"));
+                let body = r#"{"chat2api_version":"test","status":"ok"}"#;
+                write!(socket, "HTTP/1.1 200 OK\r\n{proof}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                continue;
             }
             std::io::Read::read_exact(&mut reader, &mut vec![0; length]).unwrap();
             let body = if line.starts_with("POST /admin/auth/login ") {
+                assert!(authorized);
                 submitted = true;
                 r#"{"state":"logging_in","recovery":{"round":7}}"#
             } else if submitted && line.starts_with("GET /admin/auth/status ") {

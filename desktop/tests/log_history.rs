@@ -81,82 +81,9 @@ fn the_query_sends_repeated_levels_source_cursor_and_limit() {
     assert!(text.contains("limit=100"), "{text}");
 }
 
-fn serve_once(
-    status: &str,
-    body: &str,
-) -> (
-    std::net::SocketAddr,
-    std::sync::mpsc::Receiver<String>,
-    std::thread::JoinHandle<()>,
-) {
-    serve_with_length(status, body, body.len())
-}
-
-fn serve_with_length(
-    status: &str,
-    body: &str,
-    length: usize,
-) -> (
-    std::net::SocketAddr,
-    std::sync::mpsc::Receiver<String>,
-    std::thread::JoinHandle<()>,
-) {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::mpsc::channel;
-
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("fake history server");
-    listener.set_nonblocking(true).expect("nonblocking fixture");
-    let address = listener.local_addr().unwrap();
-    let (sender, receiver) = channel();
-    let status = status.to_string();
-    let body = body.to_string();
-    let handle = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let (mut stream, _) = loop {
-            match listener.accept() {
-                Ok(connection) => break connection,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "fixture request timed out"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(error) => panic!("fixture accept failed: {error}"),
-            }
-        };
-        stream
-            .set_nonblocking(false)
-            .expect("blocking fixture stream");
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .expect("read timeout");
-        let mut buffer = Vec::new();
-        let mut chunk = [0u8; 1024];
-        loop {
-            let read = stream.read(&mut chunk).expect("read request");
-            if read == 0 {
-                break;
-            }
-            buffer.extend_from_slice(&chunk[..read]);
-            if String::from_utf8_lossy(&buffer).contains("\r\n\r\n") {
-                break;
-            }
-        }
-        sender
-            .send(String::from_utf8_lossy(&buffer).into_owned())
-            .expect("send request");
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            length
-        );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write response");
-    });
-    (address, receiver, handle)
-}
+#[path = "common/desktop_identity.rs"]
+mod desktop_identity;
+use desktop_identity::{serve_once, serve_with_length};
 
 fn marker_query(source: &str, keyword: &str) -> HistoryQuery {
     HistoryQuery {
@@ -172,9 +99,9 @@ fn marker_query(source: &str, keyword: &str) -> HistoryQuery {
 #[test]
 fn an_http_history_error_omits_url_query_and_response_body() {
     let body = r#"{"error":{"message":"fixture-response-detail-secret","password":"fixture-response-password-secret"},"raw":"fixture-response-raw-secret"}"#;
-    let (address, request, server) = serve_once("503 Service Unavailable", body);
-    let base = format!("http://{address}");
     let token = um_desktop::gateway::ControlToken::parse(&"ab".repeat(32)).expect("token");
+    let (address, request, server) = serve_once(&token, "503 Service Unavailable", body);
+    let base = format!("http://{address}");
     let query = marker_query(
         "api_key=fixture-query-source-secret",
         "fixture-query-keyword-secret",
@@ -215,9 +142,9 @@ fn an_http_history_error_omits_url_query_and_response_body() {
 #[test]
 fn an_invalid_json_history_error_omits_url_query_and_response_body() {
     let body = r#"{"fixture-response-raw-secret":"fixture-response-detail-secret","unterminated":"#;
-    let (address, request, server) = serve_once("200 OK", body);
-    let base = format!("http://{address}");
     let token = um_desktop::gateway::ControlToken::parse(&"cd".repeat(32)).expect("token");
+    let (address, request, server) = serve_once(&token, "200 OK", body);
+    let base = format!("http://{address}");
     let query = marker_query(
         "api_key=fixture-invalid-source-secret",
         "fixture-invalid-keyword-secret",
@@ -256,14 +183,11 @@ fn an_invalid_json_history_error_omits_url_query_and_response_body() {
 #[test]
 fn history_body_cut_short_omits_the_query_and_the_response_fragment() {
     let body = r#"{"secret":"fixture-truncated-response-secret"}"#;
-    let (address, request, server) = serve_with_length("200 OK", body, body.len() + 32);
+    let token = um_desktop::gateway::ControlToken::parse(&"ef".repeat(32)).unwrap();
+    let (address, request, server) = serve_with_length(&token, "200 OK", body, body.len() + 32);
     let query = marker_query("api_key=fixture-truncated-source", "fixture-local-keyword");
     let error = HttpHistoryClient::with_timeout(std::time::Duration::from_secs(2))
-        .read_history(
-            &format!("http://{address}"),
-            &um_desktop::gateway::ControlToken::parse(&"ef".repeat(32)).unwrap(),
-            &query,
-        )
+        .read_history(&format!("http://{address}"), &token, &query)
         .expect_err("an incomplete body must fail even after a valid JSON prefix");
     server.join().unwrap();
     let sent = request.recv().unwrap();

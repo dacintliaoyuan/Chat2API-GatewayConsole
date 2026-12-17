@@ -15,62 +15,9 @@ fn report(verdict: VerifyVerdict, reason: Option<&str>, status: Option<u16>) -> 
     }
 }
 
-fn serve_once(
-    status: &str,
-    body: &str,
-) -> (
-    std::net::SocketAddr,
-    std::sync::mpsc::Receiver<String>,
-    std::thread::JoinHandle<()>,
-) {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::mpsc::channel;
-
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("fake verify server");
-    let address = listener.local_addr().unwrap();
-    let (sender, receiver) = channel();
-    let status = status.to_string();
-    let body = body.to_string();
-    let handle = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("verify request");
-        let mut buffer = Vec::new();
-        let mut chunk = [0u8; 1024];
-        loop {
-            let read = stream.read(&mut chunk).expect("read request");
-            if read == 0 {
-                break;
-            }
-            buffer.extend_from_slice(&chunk[..read]);
-            let text = String::from_utf8_lossy(&buffer);
-            if let Some(head_end) = text.find("\r\n\r\n") {
-                let head = &text[..head_end];
-                let length = head
-                    .lines()
-                    .find_map(|line| {
-                        line.strip_prefix("Content-Length:")
-                            .or_else(|| line.strip_prefix("content-length:"))
-                    })
-                    .and_then(|value| value.trim().parse::<usize>().ok())
-                    .unwrap_or(0);
-                if buffer.len() >= head_end + 4 + length {
-                    break;
-                }
-            }
-        }
-        sender
-            .send(String::from_utf8_lossy(&buffer).into_owned())
-            .expect("send request");
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write response");
-    });
-    (address, receiver, handle)
-}
+#[path = "common/desktop_identity.rs"]
+mod desktop_identity;
+use desktop_identity::serve_once;
 
 #[test]
 fn the_verify_report_parses_the_gateway_payload() {
@@ -119,12 +66,13 @@ fn verify_reasons_are_explained_without_echoing_credentials() {
 
 #[test]
 fn http_auth_admin_verifies_with_the_control_token() {
+    let token = ControlToken::parse(&"9a".repeat(32)).unwrap();
     let (address, request, server) = serve_once(
+        &token,
         "200 OK",
         r#"{"verify":"valid","reason":null,"upstream_status":200,"checked_epoch":1765000000,"note":"single-shot upstream /api/models probe; auth state and model cache untouched"}"#,
     );
     let admin = HttpAuthAdmin::new();
-    let token = ControlToken::parse(&"9a".repeat(32)).unwrap();
     let report = admin
         .verify(&format!("http://{address}"), &token)
         .expect("verify");
@@ -145,12 +93,13 @@ fn http_auth_admin_verifies_with_the_control_token() {
 
 #[test]
 fn http_auth_admin_keeps_the_verify_failure_without_relaying_the_body() {
+    let token = ControlToken::parse(&"9b".repeat(32)).unwrap();
     let (address, _request, server) = serve_once(
+        &token,
         "503 Service Unavailable",
         r#"{"error":"control_denied","password":"super-secret"}"#,
     );
     let admin = HttpAuthAdmin::new();
-    let token = ControlToken::parse(&"9b".repeat(32)).unwrap();
     let error = admin
         .verify(&format!("http://{address}"), &token)
         .expect_err("503 must fail");
@@ -273,7 +222,7 @@ impl AuthAdmin for FakeAuthAdmin {
 
 fn auth_status(state: AuthState, manual_reason: Option<&str>) -> AuthStatus {
     AuthStatus {
-        round:None,
+        round: None,
         state,
         label: state.label().to_string(),
         error: None,

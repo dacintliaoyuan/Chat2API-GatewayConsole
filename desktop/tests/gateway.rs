@@ -1761,6 +1761,9 @@ fn http_gateway_requires_the_gateway_health_contract() {
     server.join().expect("health server");
 }
 
+#[path = "common/desktop_identity.rs"]
+mod desktop_identity;
+
 #[path = "common/redirect.rs"]
 mod redirect;
 
@@ -1769,7 +1772,7 @@ fn http_gateway_rejects_redirects_without_contacting_the_target() {
     use std::time::Duration;
     use um_desktop::gateway::{GatewayHttp, HttpGateway};
     let body = r#"{"chat2api_version":"fixture","status":"ok","error":{"message":"redirect-body-marker"}}"#;
-    redirect::assert_rejected("/health", true, body, |base| {
+    redirect::assert_rejected(None, "/health", true, body, |base| {
         HttpGateway::with_timeout(Duration::from_secs(1))
             .health(base)
             .expect_err("a redirect must never be a healthy gateway")
@@ -1781,7 +1784,7 @@ fn http_gateway_rejects_a_redirect_without_location_and_a_valid_body() {
     use std::time::Duration;
     use um_desktop::gateway::{GatewayHttp, HttpGateway};
     let body = r#"{"chat2api_version":"fixture","status":"ok"}"#;
-    redirect::assert_rejected("/health", false, body, |base| {
+    redirect::assert_rejected(None, "/health", false, body, |base| {
         HttpGateway::with_timeout(Duration::from_secs(1))
             .health(base)
             .expect_err("a redirect must not satisfy the health contract")

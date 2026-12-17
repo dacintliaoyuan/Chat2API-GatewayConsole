@@ -240,67 +240,16 @@ fn a_failed_snapshot_read_keeps_the_rows_and_keeps_the_reason() {
     assert_eq!(failed.budget, previous.budget);
 }
 
-fn serve_once(
-    status: &str,
-    body: &str,
-) -> (
-    std::net::SocketAddr,
-    std::sync::mpsc::Receiver<String>,
-    std::thread::JoinHandle<()>,
-) {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::mpsc::channel;
-
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("fake probe server");
-    let address = listener.local_addr().unwrap();
-    let (sender, receiver) = channel();
-    let status = status.to_string();
-    let body = body.to_string();
-    let handle = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("probe request");
-        let mut buffer = Vec::new();
-        let mut chunk = [0u8; 1024];
-        loop {
-            let read = stream.read(&mut chunk).expect("read request");
-            if read == 0 {
-                break;
-            }
-            buffer.extend_from_slice(&chunk[..read]);
-            let text = String::from_utf8_lossy(&buffer);
-            if let Some(head_end) = text.find("\r\n\r\n") {
-                let content_length = text[..head_end]
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .and_then(|value| value.trim().parse::<usize>().ok())
-                    })
-                    .unwrap_or(0);
-                if buffer.len() >= head_end + 4 + content_length {
-                    break;
-                }
-            }
-        }
-        sender
-            .send(String::from_utf8_lossy(&buffer).into_owned())
-            .expect("send request");
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write response");
-    });
-    (address, receiver, handle)
-}
+#[path = "common/desktop_identity.rs"]
+mod desktop_identity;
+use desktop_identity::serve_once;
 
 #[test]
 fn the_probe_client_reads_the_admin_snapshot_with_the_control_token() {
     use um_desktop::models::HttpProbeClient;
 
     let (address, request, server) = serve_once(
+        &token(),
         "200 OK",
         r#"{"running":false,"queue":[],"records":[],"budget":{"max_requests":20,"max_tokens":64}}"#,
     );
@@ -326,8 +275,11 @@ fn the_probe_client_reads_the_admin_snapshot_with_the_control_token() {
 fn the_probe_client_posts_the_selected_models() {
     use um_desktop::models::HttpProbeClient;
 
-    let (address, request, server) =
-        serve_once("202 Accepted", r#"{"status":"started","queued":1}"#);
+    let (address, request, server) = serve_once(
+        &token(),
+        "202 Accepted",
+        r#"{"status":"started","queued":1}"#,
+    );
     let client = HttpProbeClient::new();
     let token = token();
     let models = vec!["fixture-model-a".to_string()];
@@ -353,8 +305,11 @@ fn the_probe_client_posts_the_selected_models() {
 fn the_probe_client_deletes_to_stop_the_batch() {
     use um_desktop::models::HttpProbeClient;
 
-    let (address, request, server) =
-        serve_once("200 OK", r#"{"status":"stopping","stopped":true}"#);
+    let (address, request, server) = serve_once(
+        &token(),
+        "200 OK",
+        r#"{"status":"stopping","stopped":true}"#,
+    );
     let client = HttpProbeClient::new();
     let token = token();
     let payload = client

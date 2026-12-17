@@ -559,7 +559,8 @@ fn a_failed_post_start_status_check_stops_capture_and_reports_why() {
     let addr = listener.local_addr().expect("capture API address");
     let handle = thread::spawn(move || {
         for index in 0..3 {
-            let (mut stream, _) = listener.accept().expect("capture API request");
+            desktop_identity::prove(&listener, CONTROL_TOKEN);
+            let mut stream = desktop_identity::accept(&listener);
             read_request(&mut stream);
             let body = match index {
                 0 => json!({
@@ -993,22 +994,31 @@ fn attached_gateway_ends_the_old_recording_before_the_saved_retention_is_applied
     assert_eq!(attached.state().unwrap().retention_hours, 48);
 }
 
+#[path = "common/desktop_identity.rs"]
+mod desktop_identity;
+
 #[path = "common/redirect.rs"]
 mod redirect;
 
 #[test]
 fn capture_client_rejects_redirects_without_contacting_the_target() {
     let body = r#"{"error":{"message":"redirect-body-marker"}}"#;
-    redirect::assert_rejected("/admin/desktop/capture", true, body, |base| {
-        CaptureClient::with_instance_id(
-            base.to_owned(),
-            ControlToken::parse(CONTROL_TOKEN).expect("control token"),
-            INSTANCE_A,
-        )
-        .expect("capture client")
-        .status()
-        .expect_err("a redirect must never be a capture status")
-    });
+    redirect::assert_rejected(
+        Some(CONTROL_TOKEN),
+        "/admin/desktop/capture",
+        true,
+        body,
+        |base| {
+            CaptureClient::with_instance_id(
+                base.to_owned(),
+                ControlToken::parse(CONTROL_TOKEN).expect("control token"),
+                INSTANCE_A,
+            )
+            .expect("capture client")
+            .status()
+            .expect_err("a redirect must never be a capture status")
+        },
+    );
 }
 
 #[test]
@@ -1026,14 +1036,20 @@ fn capture_client_rejects_a_redirect_without_location_and_a_valid_body() {
         "storage_error": null
     });
     let body = serde_json::to_string(&body).expect("capture status JSON");
-    redirect::assert_rejected("/admin/desktop/capture", false, &body, |base| {
-        CaptureClient::with_instance_id(
-            base.to_owned(),
-            ControlToken::parse(CONTROL_TOKEN).expect("control token"),
-            INSTANCE_A,
-        )
-        .expect("capture client")
-        .status()
-        .expect_err("a redirect without a destination must be rejected")
-    });
+    redirect::assert_rejected(
+        Some(CONTROL_TOKEN),
+        "/admin/desktop/capture",
+        false,
+        &body,
+        |base| {
+            CaptureClient::with_instance_id(
+                base.to_owned(),
+                ControlToken::parse(CONTROL_TOKEN).expect("control token"),
+                INSTANCE_A,
+            )
+            .expect("capture client")
+            .status()
+            .expect_err("a redirect without a destination must be rejected")
+        },
+    );
 }

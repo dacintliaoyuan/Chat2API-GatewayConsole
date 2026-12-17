@@ -7,6 +7,9 @@
 
 mod common;
 
+#[path = "common/desktop_identity.rs"]
+mod desktop_identity;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -784,7 +787,8 @@ fn speed_fixture(dir: &TempDir, replies: Vec<String>) -> (Arc<Services>, Arc<Mut
     let log = seen.clone();
     std::thread::spawn(move || {
         for reply in replies {
-            let (mut stream, _) = listener.accept().unwrap();
+            desktop_identity::prove(&listener, &"ab".repeat(32));
+            let mut stream = desktop_identity::accept(&listener);
             let mut reader = BufReader::new(&stream);
             let mut head = String::new();
             while !head.ends_with("\r\n\r\n") {
