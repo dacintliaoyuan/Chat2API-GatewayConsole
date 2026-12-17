@@ -208,7 +208,7 @@ impl SettingsPage {
                                 });
                             }
                             theme::apply_appearance(&config, window, cx);
-                            page.sync_look(&config,true,window,cx);
+                            page.sync_look(&config,window,cx);
                             page.services.bump_refresh();
                             if switching {
                                 page.refresh_access(cx);
