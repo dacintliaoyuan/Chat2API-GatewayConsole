@@ -4,6 +4,11 @@ use um_desktop::account::{
     AccountSurface, AuthAdmin, AuthRead, AuthState, AuthStatus, Credentials, FormError,
     HttpAuthAdmin, LoadOutcome, PasswordInput, VerifyReport, VerifyVerdict,
 };
+#[cfg(windows)]
+use um_desktop::account::{
+    sync_verified_login_credentials, LoginCredentialAdmin, LoginCredentialCommit,
+    LoginCredentialLease, LoginCredentialSyncError,
+};
 use um_desktop::gateway::ControlToken;
 use um_desktop::overview::Tone;
 
@@ -23,9 +28,31 @@ fn a_corrupt_credentials_file_is_unusable_not_an_empty_account() {
     let path = dir.path().join("credentials.json");
     std::fs::write(&path, "{not json").unwrap();
     match load_from(&path) {
-        LoadOutcome::Unusable(reason) => assert!(reason.contains("JSON"), "{reason}"),
+        LoadOutcome::Unusable(reason) => {
+            assert!(reason.contains("JSON"), "{reason}");
+            #[cfg(windows)]
+            {
+                assert!(reason.contains("重新登录"), "{reason}");
+                assert_eq!(reason, "凭据文件不是有效 JSON，请重新登录");
+                assert!(!reason.contains("{not json"), "{reason}");
+            }
+        }
         other => panic!("a corrupt file must be unusable, got {other:?}"),
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn unreadable_credentials_and_invalid_json_have_distinct_safe_messages() {
+    let dir = TempDir::new("account-read-failure");
+    let path = dir.path().join("credentials.json");
+    std::fs::create_dir(&path).unwrap();
+    assert_safe_credential_error(
+        &path,
+        &["account-read-failure", "credentials.json"],
+        "读取凭据文件失败，请检查访问权限后重新登录",
+    );
+    assert!(path.is_dir());
 }
 
 #[test]
@@ -47,6 +74,7 @@ fn half_credentials_are_unusable_instead_of_configured() {
     }
 }
 
+#[cfg(not(windows))]
 #[test]
 fn saving_credentials_writes_plaintext_version_1_and_round_trips() {
     let dir = TempDir::new("account-save");
@@ -86,6 +114,268 @@ fn saving_credentials_writes_plaintext_version_1_and_round_trips() {
         assert!(aces >= 1);
         assert!(only_current_user, "credentials must be current-user only");
     }
+}
+
+#[cfg(windows)]
+struct RejectingCredentialAdmin {
+    error: LoginCredentialSyncError,
+}
+
+#[cfg(windows)]
+impl LoginCredentialAdmin for RejectingCredentialAdmin {
+    fn prepare_login_credentials(
+        &self,
+        _: &str,
+        _: &ControlToken,
+        round: u64,
+        remember: bool,
+    ) -> Result<LoginCredentialLease, LoginCredentialSyncError> {
+        Ok(LoginCredentialLease {
+            round,
+            remember,
+            sync_token: "fixture-sync-token".to_string(),
+        })
+    }
+
+    fn commit_login_credentials(
+        &self,
+        _: &str,
+        _: &ControlToken,
+        _: &LoginCredentialLease,
+        _: Option<&Credentials>,
+    ) -> Result<LoginCredentialCommit, LoginCredentialSyncError> {
+        Err(self.error.clone())
+    }
+}
+
+#[cfg(windows)]
+fn assert_unusable_without_leaking(path: &std::path::Path, forbidden: &[&str]) {
+    assert_safe_credential_error(path, forbidden, "已保存的凭据不可用，请重新登录");
+}
+
+#[cfg(windows)]
+fn assert_safe_credential_error(path: &std::path::Path, forbidden: &[&str], expected: &str) {
+    match load_from(path) {
+        LoadOutcome::Unusable(reason) => {
+            assert!(reason.contains("重新登录"), "{reason}");
+            assert_eq!(reason, expected);
+            for value in forbidden {
+                assert!(!reason.contains(value), "reason leaked {value:?}: {reason}");
+            }
+        }
+        other => panic!("expected unusable credentials, got {other:?}"),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_dpapi_credentials_round_trip_without_plaintext() {
+    let dir = TempDir::new("account-dpapi-roundtrip");
+    let path = credentials_path(dir.path());
+    let credentials = Credentials {
+        account: "fixture-account@example.invalid".to_string(),
+        password: "fixture-password-value".to_string(),
+    };
+    save_to(&path, &credentials).expect("save protected credentials");
+    let raw = std::fs::read_to_string(&path).expect("read protected credentials");
+    let body: serde_json::Value = serde_json::from_str(&raw).expect("protected wrapper json");
+    assert_eq!(body["format"], "windows-dpapi-current-user");
+    assert_eq!(body["version"], 1);
+    let ciphertext = body["ciphertext"].as_str().expect("ciphertext string");
+    assert!(!ciphertext.is_empty());
+    assert!(body.get("account").is_none());
+    assert!(body.get("password").is_none());
+    assert!(!raw.contains(&credentials.account), "{raw}");
+    assert!(!raw.contains(&credentials.password), "{raw}");
+    assert_eq!(load_from(&path), LoadOutcome::Loaded(credentials));
+
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        ["credentials.json"],
+        "no temp file may survive the save"
+    );
+    let (aces, only_current_user) = common::acl_ace_count(&path);
+    assert!(aces >= 1);
+    assert!(only_current_user, "credentials must be current-user only");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_dpapi_rejects_plaintext_unknown_truncated_and_tampered_files_without_leaking() {
+    let dir = TempDir::new("account-dpapi-invalid");
+    let path = credentials_path(dir.path());
+    let credentials = Credentials {
+        account: "fixture-account@example.invalid".to_string(),
+        password: "fixture-password-value".to_string(),
+    };
+    save_to(&path, &credentials).unwrap();
+    let protected = std::fs::read_to_string(&path).unwrap();
+    let body: serde_json::Value = serde_json::from_str(&protected).unwrap();
+    let ciphertext = body["ciphertext"].as_str().unwrap_or_default().to_string();
+    let path_text = path.to_string_lossy().into_owned();
+    let forbidden = [
+        credentials.account.as_str(),
+        credentials.password.as_str(),
+        ciphertext.as_str(),
+        path_text.as_str(),
+    ];
+
+    let plaintext = serde_json::json!({
+        "version": 1,
+        "account": credentials.account,
+        "password": credentials.password,
+    })
+    .to_string();
+    std::fs::write(&path, plaintext).unwrap();
+    assert_unusable_without_leaking(&path, &forbidden);
+
+    let unknown_format = serde_json::json!({
+        "format": "unknown-format",
+        "version": 1,
+        "ciphertext": ciphertext,
+    })
+    .to_string();
+    std::fs::write(&path, unknown_format).unwrap();
+    assert_unusable_without_leaking(&path, &forbidden);
+
+    let unknown_version = serde_json::json!({
+        "format": "windows-dpapi-current-user",
+        "version": 2,
+        "ciphertext": ciphertext,
+    })
+    .to_string();
+    std::fs::write(&path, unknown_version).unwrap();
+    assert_unusable_without_leaking(&path, &forbidden);
+
+    std::fs::write(&path, &protected.as_bytes()[..protected.len() / 2]).unwrap();
+    assert_safe_credential_error(&path, &forbidden, "凭据文件不是有效 JSON，请重新登录");
+
+    let truncated_ciphertext = &ciphertext[..ciphertext.len().saturating_sub(2)];
+    let truncated_ciphertext_file = serde_json::json!({
+        "format": "windows-dpapi-current-user",
+        "version": 1,
+        "ciphertext": truncated_ciphertext,
+    })
+    .to_string();
+    std::fs::write(&path, truncated_ciphertext_file).unwrap();
+    assert_unusable_without_leaking(&path, &forbidden);
+
+    let tampered_ciphertext = if ciphertext.is_empty() {
+        "00".to_string()
+    } else {
+        let mut tampered_bytes = ciphertext.clone().into_bytes();
+        tampered_bytes[0] = if tampered_bytes[0] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        String::from_utf8(tampered_bytes).unwrap()
+    };
+    let tampered_file = serde_json::json!({
+        "format": "windows-dpapi-current-user",
+        "version": 1,
+        "ciphertext": tampered_ciphertext,
+    })
+    .to_string();
+    std::fs::write(&path, tampered_file).unwrap();
+    let tampered_forbidden = [
+        credentials.account.as_str(),
+        credentials.password.as_str(),
+        tampered_ciphertext.as_str(),
+        ciphertext.as_str(),
+        path_text.as_str(),
+    ];
+    assert_unusable_without_leaking(&path, &tampered_forbidden);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_dpapi_snapshot_rollback_restores_protected_file() {
+    let dir = TempDir::new("account-dpapi-rollback");
+    let path = credentials_path(dir.path());
+    let original = Credentials {
+        account: "fixture-original@example.invalid".to_string(),
+        password: "fixture-original-password".to_string(),
+    };
+    save_to(&path, &original).unwrap();
+    let snapshot = std::fs::read(&path).unwrap();
+    let snapshot_text = String::from_utf8(snapshot.clone()).unwrap();
+    assert!(
+        !snapshot_text.contains(&original.account),
+        "{snapshot_text}"
+    );
+    assert!(
+        !snapshot_text.contains(&original.password),
+        "{snapshot_text}"
+    );
+    let next = Credentials {
+        account: "fixture-next@example.invalid".to_string(),
+        password: "fixture-next-password".to_string(),
+    };
+    let token = ControlToken::parse(&"ab".repeat(32)).unwrap();
+    let admin = RejectingCredentialAdmin {
+        error: LoginCredentialSyncError::RoundChanged {
+            detail: "fixture round changed".to_string(),
+            disk_restored: false,
+        },
+    };
+    let error = sync_verified_login_credentials(
+        &admin,
+        "http://fixture.invalid",
+        &token,
+        7,
+        &path,
+        Some(&next),
+    )
+    .unwrap_err();
+    match error {
+        LoginCredentialSyncError::RoundChanged { disk_restored, .. } => {
+            assert!(disk_restored, "snapshot rollback must succeed");
+        }
+        other => panic!("expected round changed, got {other:?}"),
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), snapshot);
+    assert_eq!(load_from(&path), LoadOutcome::Loaded(original));
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        ["credentials.json"],
+        "no temp file may survive the rollback"
+    );
+    let (aces, only_current_user) = common::acl_ace_count(&path);
+    assert!(aces >= 1);
+    assert!(
+        only_current_user,
+        "restored credentials must be current-user only"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_dpapi_clear_removes_protected_file() {
+    let dir = TempDir::new("account-dpapi-clear");
+    let path = credentials_path(dir.path());
+    let credentials = Credentials {
+        account: "fixture-clear@example.invalid".to_string(),
+        password: "fixture-clear-password".to_string(),
+    };
+    save_to(&path, &credentials).unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains(&credentials.account), "{raw}");
+    assert!(!raw.contains(&credentials.password), "{raw}");
+    assert!(clear(&path).expect("clear protected credentials"));
+    assert!(!path.exists());
+    assert_eq!(load_from(&path), LoadOutcome::Missing);
+    assert!(!clear(&path).expect("clear missing protected credentials"));
 }
 
 #[test]
