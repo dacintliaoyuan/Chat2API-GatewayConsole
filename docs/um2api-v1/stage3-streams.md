@@ -110,3 +110,11 @@ python -B -X utf8 "$s/done43.py" $gateway 10
 ```
 
 证据按本机文件前缀检索。容量和读取观察见 `capacity-base`、`sil1305-*`、`strict-baseline`、`strict1305`。队列见 `queuered1305`、`queue0bfc` 和 `queue_model`。短流见 `base285-1`、`measure1305`、`measuref6c4`。错误帧见 `writemore328`、`writemore6c4`、`linux/linwritemore6c4-run`。三协议对照见 `redfin42-fin_matrix`、`greenproto42-fin_matrix`、`winproto42` 和 `linux/linuxproto42-run`。未使用真实账号，也未验证外部服务的计费或终止推理行为。
+
+## 三协议断连与缓存计量复核
+
+2026-12-17，票枝 `s3-peer` 交付 `4473f99`，合入本地集成枝 `fd25f6f`。客户端还有未读字节时也检查半关闭。Messages 在取消、上游失败或失败帧未能交付时保留上游已经给出的缓存计量。测试样本为普通输入 7、缓存读取 1,000 和写入 20，合计 1,027。区分明确的零、部分字段和未报告。这里没有对真实上游发请求。
+
+- Windows 在票枝根目录执行 `cargo test --locked --offline -j 2 --manifest-path rust/Cargo.toml -p um-gateway --lib --test chat_aliases --test chat_budgets --test chat_commit_gate --test chat_completion --test chat_disconnect --test chat_forwarding --test chat_ledger --test chat_reasoning_commit --test chat_retry --test chat_stream_errors --test client_errors --test retry_cancel_matrix --test stream_silent_disconnect --test upstream_recovery_wait --test messages_stream --test responses_stream --test ingress -- --test-threads=1`，18 组通过 290 项、忽略 1 项。运行时处于 `c7b29e9` 加两份待提交文件，逐份 SHA-256 与交付相同。记录在主工作树 `tmp/um2api-phase3/resume1214/peerWin63.log`。
+- 在同目录用 `cargo test --locked --offline -j 2 --manifest-path rust/Cargo.toml --target x86_64-unknown-linux-musl -p um-gateway --no-run --lib` 另加下列六个 `--test` 目标交叉编译交付版，再用 `python -B -X utf8 "$logs/resume1214/linux42.py" peerlinux63 um_gateway chat_disconnect stream_silent_disconnect messages_stream responses_stream retry_cancel_matrix ingress` 在 WSL 串行执行。7 组通过 225 项、忽略 1 项。下文 `$logs` 表示主工作树 `tmp/um2api-phase3`，记录在 `silent3/linux/peerlinux63-run.log`。
+- 在集成树根目录运行 `python -B -X utf8 "$logs/silent3/dynamic_peer57c.py" delivered57 postPeer63 5`，另两次参数为 `held57 postPeer63 5` 和 `fin_matrix postPeer63 all`。交付版候选程序 SHA-256 为 `864d9cc38cd6b8670d039bc27e990f68c3760ade3ca2b4130a4ce1edfd98dab8`。模拟上游与动态回环端口下，已交付、暂停发送和断连组合分别通过 20、60、33 个场景。退出后端口可独占重绑。记录在 `silent3/post63*.log`。

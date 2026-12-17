@@ -88,3 +88,9 @@ python -B tools/test_collect_rust_notices.py -v
 - [seahash 4.1.0](https://gitlab.redox-os.org/redox-os/seahash/-/tree/94b632aeac099031c373599313d5b5f0acbbaec0) 的发布提交对应 17 条递归树记录。`Cargo.toml` 声明 MIT，未找到独立许可文本。
 
 这两项保留为待核实。没有把通用许可模板、其他版本文件或自行推断的版权人补进发行材料。候选打包时还应按实际分发内容核查文件覆盖关系、版权行、附加声明和最终安装包。
+
+## 合入后的五目标复核
+
+2026-12-17 在本地集成枝根目录 `5de9979` 复核收集工具 `5e8062b`。执行 `python -B tools/test_collect_rust_notices.py` 通过 15 项。按上文使用方式执行严格模式，退出码为 1，没有创建输出目录。加 `--inventory` 分别输出到 `tmp/rust-notices-green64` 和 `tmp/rust-notices-recheck64`，两次退出码为 0，均为 `complete=false`。清单 SHA-256 同为 `158a3abbed617d7fc5eaee47fced8ac0bd65a5f229b34bdc7a0aa7cce8e2c17f`。
+
+两份集成清单各含 405 个第三方包，另有 6 个本地包。390 个第三方包收集到共 723 份原文。首次要求票枝与集成枝清单完全相同时检查失败。核对后发现集成枝已引入网关实例验证，`hmac 0.12.1` 的适用目标从 1 个变成 5 个。逐项复核确认只有这一处目标列表变化，723 份原文逐字节相同。仍缺 15 份包级原文与 2 个仓库地址。日志在主工作树 `tmp/um2api-phase3/resume1214/ntVerify64.log` 和 `ntRecheck64.log`。此工具尚未接入发行打包流程，盘点结果不能用作发行许可审核结论。
