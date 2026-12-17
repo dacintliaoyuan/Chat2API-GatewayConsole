@@ -2727,6 +2727,250 @@ fn check_port_switch(cx: &mut TestAppContext, switch_again_before_callback: bool
 }
 
 #[gpui_kit::test]
+fn port_switch_click_disables_copy_before_and_after_publish(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-port-switch-copy");
+    let free = free_port();
+    write_control_token(&dir);
+    let services = services(
+        &dir,
+        Some(dir.path().join("desktop.json")),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    services.publish_gateway_status(running_status(&services, 7999));
+    let switch_services = Arc::clone(&services);
+    let switch = Arc::new(
+        FakePortSwitch::new(PortSwitch::Switched {
+            from: 7999,
+            to: free,
+        })
+        .with_on_switch(move || {
+            switch_services.publish_gateway_status(running_status(&switch_services, free));
+        }),
+    );
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report()))),
+            Arc::new(EchoAccess),
+            switch.clone(),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    click(&mut window, "settings-nav-gateway");
+    render(&mut window);
+    let old_address = "http://127.0.0.1:7999";
+    assert_eq!(
+        label(&mut window, "settings-gateway-address").as_deref(),
+        Some(old_address)
+    );
+    assert_eq!(
+        window.update(|window, _| window.find("settings-gateway-copy-button").disabled()),
+        None
+    );
+
+    click(&mut window, "settings-port-input");
+    window.update(|window, cx| window.press("ctrl-a", cx));
+    window.update(|window, cx| window.input(&free.to_string(), cx));
+    click(&mut window, "settings-port-switch");
+    render(&mut window);
+    assert!(window.cx.update(|cx| page.read(cx).switching_port()));
+    assert_eq!(
+        label(&mut window, "settings-gateway-address").as_deref(),
+        Some("切换中…")
+    );
+    assert_eq!(
+        window.update(|window, _| window.find("settings-gateway-copy-button").disabled()),
+        Some(true)
+    );
+    click_without_render(&mut window, "settings-gateway-copy");
+    render(&mut window);
+    assert_eq!(
+        window.update(|_, cx| cx.read_from_clipboard().and_then(|value| value.text())),
+        None,
+        "切换中点击复制不得写入旧地址"
+    );
+
+    for _ in 0..128 {
+        if switch.calls() > 0 && services.gateway_status().port == free {
+            break;
+        }
+        assert!(window.cx.executor().tick());
+    }
+    assert_eq!(switch.calls(), 1);
+    assert_eq!(services.gateway_status().port, free);
+    render(&mut window);
+    assert!(window.cx.update(|cx| page.read(cx).switching_port()));
+    assert_eq!(
+        label(&mut window, "settings-gateway-address").as_deref(),
+        Some("切换中…")
+    );
+    assert_eq!(
+        window.update(|window, _| window.find("settings-gateway-copy-button").disabled()),
+        Some(true)
+    );
+    click_without_render(&mut window, "settings-gateway-copy");
+    render(&mut window);
+    assert_eq!(
+        window.update(|_, cx| cx.read_from_clipboard().and_then(|value| value.text())),
+        None,
+        "新实例已发布但完成回调未处理时不得复制旧地址"
+    );
+
+    window.cx.run_until_parked();
+    render(&mut window);
+    let new_address = format!("http://127.0.0.1:{free}");
+    assert!(!window.cx.update(|cx| page.read(cx).switching_port()));
+    assert_eq!(
+        label(&mut window, "settings-gateway-address").as_deref(),
+        Some(new_address.as_str())
+    );
+    assert_eq!(
+        window.update(|window, _| window.find("settings-gateway-copy-button").disabled()),
+        None
+    );
+    click(&mut window, "settings-gateway-copy");
+    render(&mut window);
+    assert_eq!(
+        window.update(|_, cx| cx.read_from_clipboard().and_then(|value| value.text())),
+        Some(new_address)
+    );
+}
+
+#[gpui_kit::test]
+fn same_generation_rejected_keeps_completed_reads_and_copy(cx: &mut TestAppContext) {
+    check_preserved_reads(cx, false, false);
+}
+
+#[gpui_kit::test]
+fn rejected_same_instance_preserves_in_flight_reads(cx: &mut TestAppContext) {
+    check_preserved_reads(cx, false, true);
+}
+
+#[gpui_kit::test]
+fn unchanged_switch_restores_copy_without_rereading(cx: &mut TestAppContext) {
+    check_preserved_reads(cx, true, false);
+}
+
+fn check_preserved_reads(cx: &mut TestAppContext, unchanged: bool, refresh: bool) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-same-instance-switch");
+    write_control_token(&dir);
+    let services = services(
+        &dir,
+        Some(dir.path().join("desktop.json")),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    services.publish_gateway_status(running_status(&services, 7999));
+    let auth = Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report())));
+    let access = Arc::new(CountingEchoAccess {
+        read_calls: AtomicUsize::new(0),
+    });
+    let attempted = free_port();
+    let (outcome, message) = if unchanged {
+        (PortSwitch::Unchanged { port: 7999 }, "端口未变化")
+    } else {
+        (
+            PortSwitch::Rejected {
+                from: 7999,
+                to: attempted,
+                reason: "端口冲突".into(),
+            },
+            "端口冲突",
+        )
+    };
+    let switch = Arc::new(FakePortSwitch::new(outcome));
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            auth.clone(),
+            access.clone(),
+            switch.clone(),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    click(&mut window, "settings-nav-gateway");
+    render(&mut window);
+    assert_eq!(auth.read_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(access.read_calls.load(Ordering::SeqCst), 1);
+    let address = "http://127.0.0.1:7999";
+    assert_eq!(
+        label(&mut window, "settings-gateway-address").as_deref(),
+        Some(address)
+    );
+    assert_eq!(
+        window.update(|window, _| window.find("settings-gateway-copy-button").disabled()),
+        None
+    );
+
+    click(&mut window, "settings-port-input");
+    window.update(|window, cx| window.press("ctrl-a", cx));
+    window.update(|window, cx| window.input(&attempted.to_string(), cx));
+    click(&mut window, "settings-port-switch");
+    render(&mut window);
+    assert!(window.cx.update(|cx| page.read(cx).switching_port()));
+    assert_eq!(
+        label(&mut window, "settings-gateway-address").as_deref(),
+        Some("切换中…")
+    );
+    assert_eq!(
+        window.update(|window, _| window.find("settings-gateway-copy-button").disabled()),
+        Some(true)
+    );
+
+    // A manual refresh can be queued before the supervisor callback. The
+    // ongoing reads must finish and publish once, without replacement.
+    if refresh {
+        window
+            .cx
+            .update(|cx| page.update(cx, |p, cx| p.refresh_now(cx)));
+    }
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(switch.calls(), 1);
+    let expected = 1 + usize::from(refresh);
+    assert_eq!(auth.read_calls.load(Ordering::SeqCst), expected);
+    assert_eq!(access.read_calls.load(Ordering::SeqCst), expected);
+    assert!(!window.cx.update(|cx| page.read(cx).switching_port()));
+    assert!(window.cx.update(|cx| page.read(cx).auth().is_some()));
+    assert_eq!(
+        window
+            .cx
+            .update(|cx| page.read(cx).access().map(|v| v.address.clone())),
+        Some(address.to_string())
+    );
+    assert_eq!(
+        label(&mut window, "settings-gateway-address").as_deref(),
+        Some(address)
+    );
+    assert_eq!(
+        window.update(|window, _| window.find("settings-gateway-copy-button").disabled()),
+        None
+    );
+    assert!(port_status(&mut window, &page).contains(message));
+    click(&mut window, "settings-gateway-copy");
+    render(&mut window);
+    assert_eq!(
+        window.update(|_, cx| cx.read_from_clipboard().and_then(|value| value.text())),
+        Some(address.to_string())
+    );
+}
+
+#[gpui_kit::test]
 fn an_occupied_port_is_rejected_before_the_switch_starts(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(true));

@@ -527,11 +527,20 @@ impl SettingsPage {
     }
 
     fn show_access(&mut self, view: AccessInfoView, cx: &mut Context<Self>) {
-        self.copy_address.update(cx, |copy, cx| {
-            copy.set_text(view.address.clone(), cx);
-        });
         self.access = Some(view);
+        self.sync_address_copy(cx);
         cx.notify();
+    }
+
+    fn sync_address_copy(&mut self, cx: &mut Context<Self>) {
+        let address = self
+            .access
+            .as_ref()
+            .filter(|view| !self.switching_port && view.address_available)
+            .map(|view| view.address.as_str())
+            .unwrap_or_default();
+        self.copy_address
+            .update(cx, |copy, cx| copy.set_text(address, cx));
     }
 
     fn refresh_access(&mut self, cx: &mut Context<Self>) {
@@ -916,6 +925,7 @@ impl SettingsPage {
             return;
         }
         self.switching_port = true;
+        self.sync_address_copy(cx);
         self.port_progress_text = Some("正在准备端口切换…".to_string());
         self.port_status = None;
         *self
@@ -1023,11 +1033,11 @@ impl SettingsPage {
                 });
             }
         }
-        if changed || superseded {
+        if changed || superseded || matches!(outcome, PortSwitch::Rejected { .. }) {
             self.refresh_port_reads_if_needed(&snapshot, cx);
-        } else if matches!(outcome, PortSwitch::Rejected { .. }) {
-            self.refresh_auth(cx);
-            self.refresh_access(cx);
+        }
+        if self.access_synced_snapshot.as_ref() == Some(&snapshot) {
+            self.sync_address_copy(cx);
         }
         self.port_status = Some(if superseded {
             (format!("网关状态已变化，当前端口为 {actual}"), Tone::Warn)
@@ -1465,10 +1475,15 @@ impl SettingsPage {
     }
 
     fn gateway_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let address = match self.access.as_ref() {
-            Some(view) if view.address_available => view.address.clone(),
-            Some(_) => "地址不可用".to_string(),
-            None => "读取中…".to_string(),
+        let switching = self.switching_port;
+        let address = if switching {
+            "切换中…".to_string()
+        } else {
+            match self.access.as_ref() {
+                Some(view) if view.address_available => view.address.clone(),
+                Some(_) => "地址不可用".to_string(),
+                None => "读取中…".to_string(),
+            }
         };
         let access_status = self
             .access
@@ -1483,7 +1498,6 @@ impl SettingsPage {
                 (message, view.tone)
             });
         let mono = cx.theme().mono_font_family.clone();
-        let switching = self.switching_port;
 
         v_flex()
             .id("settings-gateway-card")
@@ -2325,42 +2339,61 @@ mod port_callback_tests {
             .unwrap();
             // The supervisor has published the new instance. A refresh can
             // finish either read before the port completion reaches the UI.
-            for (auth_pending, access_pending) in [(false, false), (true, false), (false, true)] {
-                page.update(cx, |p, cx| {
-                    let snapshot = p.gateway_snapshot_key();
-                    let instance = snapshot.identity.clone().expect("running instance");
-                    p.auth_read = auth_pending.then_some((p.auth_generation, instance.clone()));
-                    p.auth_synced_snapshot = (!auth_pending).then_some(snapshot.clone());
-                    p.access_read = access_pending.then_some((p.access_generation, instance));
-                    p.access_synced_snapshot = (!access_pending).then_some(snapshot);
-                    if access_pending {
-                        p.access = None;
-                        p.copy_address.update(cx, |b, cx| b.set_text("", cx));
-                    } else {
-                        p.show_access(view.clone(), cx);
+            for outcome in [
+                PortSwitch::Switched { from, to },
+                PortSwitch::Rejected {
+                    from: to,
+                    to: from,
+                    reason: "端口冲突".into(),
+                },
+            ] {
+                for (auth_pending, access_pending) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    page.update(cx, |p, cx| {
+                        let snapshot = p.gateway_snapshot_key();
+                        let instance = snapshot.identity.clone().expect("running instance");
+                        p.auth_read = auth_pending.then_some((p.auth_generation, instance.clone()));
+                        p.auth_synced_snapshot = (!auth_pending).then_some(snapshot.clone());
+                        p.access_read = access_pending.then_some((p.access_generation, instance));
+                        p.access_synced_snapshot = (!access_pending).then_some(snapshot);
+                        p.switching_port = true;
+                        if access_pending {
+                            p.access = None;
+                            p.copy_address.update(cx, |b, cx| b.set_text("", cx));
+                        } else {
+                            p.show_access(view.clone(), cx);
+                        }
+                        assert_eq!(p.copy_address.read(cx).text(), "");
+                        assert_eq!(p.access.as_ref(), (!access_pending).then_some(&view));
+                        let before = (p.auth_generation, p.access_generation);
+                        p.finish_port_switch(outcome.clone(), generation, w, cx);
+                        assert_eq!(
+                            (p.auth_generation, p.access_generation),
+                            before,
+                            "same-instance reads must not restart"
+                        );
+                        assert_eq!(p.auth_read.is_some(), auth_pending);
+                        assert_eq!(p.access_read.is_some(), access_pending);
+                        assert_eq!(p.access.as_ref(), (!access_pending).then_some(&view));
+                        assert_eq!(
+                            p.copy_address.read(cx).text(),
+                            if access_pending { "" } else { &view.address }
+                        );
+                        assert!(!p.switching_port);
+                    });
+                    w.render_frame(cx);
+                    assert!(w.find("settings-gateway-address").visible());
+                    if !access_pending {
+                        assert_eq!(
+                            w.find("settings-gateway-address").label(),
+                            Some(view.address.as_str())
+                        );
                     }
-                    let before = (p.auth_generation, p.access_generation);
-                    p.switching_port = true;
-                    p.finish_port_switch(PortSwitch::Switched { from, to }, generation, w, cx);
-                    assert_eq!(
-                        (p.auth_generation, p.access_generation),
-                        before,
-                        "same-instance reads must not restart"
-                    );
-                    assert_eq!(p.auth_read.is_some(), auth_pending);
-                    assert_eq!(p.access_read.is_some(), access_pending);
-                    assert_eq!(p.access.as_ref(), (!access_pending).then_some(&view));
-                    assert_eq!(
-                        p.copy_address.read(cx).text(),
-                        if access_pending { "" } else { &view.address }
-                    );
-                    assert!(!p.switching_port);
-                });
-                w.render_frame(cx);
-                assert!(w.find("settings-gateway-address").visible());
-                let button = w.find("settings-gateway-copy-button");
-                assert!(button.visible());
-                assert_eq!(button.disabled(), access_pending.then_some(true));
+                    let button = w.find("settings-gateway-copy-button");
+                    assert!(button.visible());
+                    assert_eq!(button.disabled(), access_pending.then_some(true));
+                }
             }
             // A new instance at the same port must not inherit either value.
             // There is no control file in this fixture, so refresh stops before IO.
