@@ -2170,7 +2170,13 @@ fn forward_stream_with_inner(
         // Only completed/incomplete events carry normalized usage in the
         // response payload. Other endings can still have real upstream usage.
         if !matches!(state.status.as_str(), "ok" | "incomplete") {
-            state.usage = translator.usage;
+            state.usage = if via_messages {
+                let fields =
+                    crate::ledger::anthropic_usage_fields(Some(&translator.usage), true, true);
+                crate::ledger::usage_fields_to_json(&fields)
+            } else {
+                translator.usage
+            };
         }
         if state.status == "client_disconnected" {
             record_stream_usage(
@@ -3705,14 +3711,20 @@ mod tests {
 
     #[test]
     fn failed_response_delivery_settles_observed_upstream_usage() {
-        for via_messages in [false, true] {
+        for (via_messages, cached) in [(false, false), (true, false), (true, true)] {
             let tmp = um_test_harness::TempDataDir::new("um-responses-delivery-").unwrap();
             let ledger = tmp.path().join("usage.jsonl");
             let first = if via_messages {
-                let mut first = Vec::new();
-                first.extend_from_slice(
-                    b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":7,\"output_tokens\":0}}}\n\n",
-                );
+                let mut usage = json!({"input_tokens": 7, "output_tokens": 0});
+                if cached {
+                    usage["cache_read_input_tokens"] = json!(1000);
+                    usage["cache_creation_input_tokens"] = json!(20);
+                }
+                let start = json!({"type": "message_start", "message": {
+                    "id": "msg_1", "type": "message", "role": "assistant", "model": "m",
+                    "content": [], "stop_reason": null, "stop_sequence": null, "usage": usage
+                }});
+                let mut first = format!("event: message_start\ndata: {start}\n\n").into_bytes();
                 first.extend_from_slice(
                     b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
                 );
@@ -3806,9 +3818,20 @@ mod tests {
             assert_eq!(rows[0]["status"], json!("upstream_stream_error"));
             assert_eq!(rows[0]["usage_source"], json!("upstream"));
             assert_eq!(rows[0]["estimated"], json!(false));
-            let (input_tokens, output_tokens) = if via_messages { (7, 2) } else { (11, 7) };
+            let (input_tokens, output_tokens, cached_input_tokens, cache_report_status) =
+                if via_messages {
+                    if cached {
+                        (1027, 2, 1000, "reported")
+                    } else {
+                        (7, 2, 0, "unreported")
+                    }
+                } else {
+                    (11, 7, 0, "unreported")
+                };
             assert_eq!(rows[0]["input_tokens"], json!(input_tokens));
             assert_eq!(rows[0]["output_tokens"], json!(output_tokens));
+            assert_eq!(rows[0]["cached_input_tokens"], json!(cached_input_tokens));
+            assert_eq!(rows[0]["cache_report_status"], json!(cache_report_status));
         }
     }
 
