@@ -16,7 +16,7 @@
 - 仓库根没有 `Cargo.lock`。桌面独立 crate 使用 [desktop/Cargo.lock](../../desktop/Cargo.lock)，其中 `gpui-kit-assets` 为 `0.13.0`，checksum 为 `74055c3cbad7e5a496ba680d688854d63684bda070af782ebeeba655b3259eb1`，`gpui-kit` 为 `0.13.0`，checksum 为 `87ca0063ec744a635833b5fa3e4b73d9cb2decc8de286e7132d02dc54ae104aa`。
 - [desktop/Cargo.toml](../../desktop/Cargo.toml) 将 `gpui-kit` 设为 `0.13.0`、`default-features = false`、features 为 `gpui-pre`、`component`、`assets`。缓存中的 `gpui-kit 0.13.0` 定义 `assets = ["dep:gpui-kit-assets"]`，并在 `src/lib.rs` 重导出 `gpui_kit_assets as assets`。
 - 在仓库根执行 `cargo metadata --offline --locked --format-version 1 --manifest-path desktop/Cargo.toml --filter-platform x86_64-pc-windows-msvc`，退出码为 0，解析到 `gpui-kit-assets@0.13.0`，source 为 `registry+https://github.com/rust-lang/crates.io-index`。
-- 离线缓存目录为 `$HOME/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gpui-kit-assets-0.13.0`。其中 `.cargo_vcs_info.json` 记录 VCS SHA-1 `24bbe05a8345e463355792e6d070f2269aec2e7a` 与 `path_in_vcs` 为 `crates/assets`。本次只使用仓库与该离线缓存，没有联网、编译、启动 GUI 或检查最终发行物。
+- 离线缓存目录为 `$HOME/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gpui-kit-assets-0.13.0`。其中 `.cargo_vcs_info.json` 记录 VCS SHA-1 `24bbe05a8345e463355792e6d070f2269aec2e7a` 与 `path_in_vcs` 为 `crates/assets`。这一步只核对仓库与离线缓存。本文末尾另列后续的本机优化构建复核。
 
 ## GPUI Kit 图标
 
@@ -192,7 +192,7 @@ print(raw.count(b"\r\n"), raw.count(b"\n") - raw.count(b"\r\n"), len(norm), hash
 - `python scripts/check_line_endings.py`，退出码 0。本文件同时以字节检查确认使用 LF。
 - `git -c core.whitespace=cr-at-eol diff --check`，退出码 0。
 - 主控提供的官方 Lucide 1.43.0 tree JSON 离线对照，退出码 0，1,818 项 size 与 Git blob SHA-1 逐项一致，12 项差集全部位于默认集合，根 `LICENSE` 与缓存 `LICENSE-LUCIDE` 的大小和 Git blob SHA-1 一致。
-- 本次只新增本文件，未运行应用、GUI、编译、打包、真实服务或联网测试。
+- 上述源码与缓存核对阶段仅新增本文件，没有构建或启动应用，也未打包、访问真实服务或运行联网测试。
 
 仍未验证的范围包括最终 Windows 可执行文件与安装包内实际保留的 SVG 字节、`AllAssets` 与 `embedded` 在链接阶段的裁剪结果、随包字体与许可文件、上游 `gpui-kit` 与 `google/fonts` 的当前内容、官方 tree 当前 API 响应与归档 SHA-256、12 个保留 GPUI Kit 图标的单独归属或许可声明，以及任何许可义务或权属判断。上述项目需由主控在构建、打包和上游核对时补齐。本文件不修改 [licensing.md](licensing.md) 的原始记录，仅提供当前版本的细化证据。
 
