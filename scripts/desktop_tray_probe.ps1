@@ -33,7 +33,7 @@ if ($Action -eq 'AfterWatch') { Wait-PreviewWatch }
 if ($Action -in 'Preflight','Finished','AfterWatch') {
     if (![Environment]::UserInteractive) { throw '没有交互桌面' }
     $mutex = $null
-    if ([Threading.Mutex]::TryOpenExisting('Local\Chat2API-UmDesktop',[ref]$mutex)) {
+    if ([Threading.Mutex]::TryOpenExisting('Local\UM2API',[ref]$mutex)) {
         $mutex.Dispose()
         throw '已有桌面实例，请保留现场'
     }
@@ -245,8 +245,16 @@ if ($Action -eq 'Quit') {
         if ($state -eq -1 -and ![PreviewWindow]::IsWindowVisible($menu)) { continue }
         if (($state -band 0x83) -ne 0x80) { throw "未确认退出菜单项 $state" }
         [PreviewWindow]::Post($AppId, $menu, 256, 13, 1)
-        [PreviewWindow]::Post($AppId, $menu, 257, 13, 0xc0000001L)
-        @{ positions=$visited; command=1002; attempt=$attempt + 1 } |
+        # 回车按下即可关闭原生菜单。原菜单已消失时不向其他窗口补发抬键，
+        # 仍由调用方检查两个进程的实际退出码、端口和计划任务。
+        $keyUpSent = $true
+        try {
+            [PreviewWindow]::Post($AppId, $menu, 257, 13, 0xc0000001L)
+        } catch {
+            if ([PreviewWindow]::IsWindowVisible($menu)) { throw }
+            $keyUpSent = $false
+        }
+        @{ positions=$visited; command=1002; attempt=$attempt + 1; keyUpSent=$keyUpSent } |
             ConvertTo-Json | Set-Content -LiteralPath "$Run/quit.json" -Encoding utf8
         return
     }

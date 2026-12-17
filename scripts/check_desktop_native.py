@@ -46,7 +46,7 @@ def verify_lifecycle(before, current):
 def prepare(run, parent_env):
     local = run / "Local"
     roaming = run / "Roaming"
-    app = local / "Chat2API"
+    app = local / "UM2API"
     local.mkdir()
     (app / "instance").mkdir(parents=True)
     roaming.mkdir()
@@ -56,12 +56,13 @@ def prepare(run, parent_env):
     env = {k: v for k, v in parent_env.items() if not k.upper().startswith(("UM_", "CHAT2API_"))}
     # 已由脚本启动本轮网关。若其退出，显式的不存在路径阻止查找任何其他网关。
     env.update(LOCALAPPDATA=str(local), APPDATA=str(roaming),
+               CHAT2API_UPSTREAM_FAULT_LOG=str(app / "instance" / "upstream-faults.json"),
                UM_DESKTOP_GATEWAY_BIN=str(run / "no-fallback.exe"), CHAT2API_NO_BROWSER="1")
     return env
 
 
 def gateway_args(run, port):
-    root = run / "Local/Chat2API/instance"
+    root = run / "Local/UM2API/instance"
     backend = f"http://{HOST}:{port}"
     (root / "admin-control-token").write_text(secrets.token_hex(32), encoding="ascii")
     (root / "token.json").write_text(json.dumps({
