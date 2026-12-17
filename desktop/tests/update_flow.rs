@@ -1547,6 +1547,25 @@ impl Read for PolluteThenInterruptReader {
 }
 
 #[test]
+fn a_failed_creation_and_cleanup_retains_the_cause_without_exposing_paths() {
+    use um_desktop::updates::staging::{CleanupError, StagingError};
+
+    let error = FlowError::Staging(StagingError::CleanupFailed {
+        reason: Box::new(StagingError::Io(io::Error::other("private-staging-path"))),
+        cleanup: CleanupError::Io(io::Error::other("private-cleanup-path")),
+    });
+    for message in [format!("{error}"), format!("{error:?}")] {
+        assert!(message.contains("CleanupFailed"));
+        assert!(!message.contains("private-"));
+    }
+    assert!(matches!(
+        error,
+        FlowError::Staging(StagingError::CleanupFailed { reason, .. })
+            if matches!(*reason, StagingError::Io(_))
+    ));
+}
+
+#[test]
 fn cleanup_failure_is_reported_explicitly() {
     let fixture = Fixture::new("1.0.1");
     let candidate = candidate_from(

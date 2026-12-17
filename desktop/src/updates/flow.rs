@@ -578,6 +578,7 @@ fn staging_kind(error: &StagingError) -> &'static str {
         StagingError::SizeMismatch { .. } => "SizeMismatch",
         StagingError::HardLink => "HardLink",
         StagingError::IdentityChanged => "IdentityChanged",
+        StagingError::CleanupFailed { .. } => "CleanupFailed",
         StagingError::Io(_) => "Io",
     }
 }

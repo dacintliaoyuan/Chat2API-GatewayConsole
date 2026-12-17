@@ -31,9 +31,16 @@ pub enum StagingError {
     UnsafeDirectory,
     CollisionExhausted,
     ExistingTarget,
-    SizeMismatch { expected: u64, actual: u64 },
+    SizeMismatch {
+        expected: u64,
+        actual: u64,
+    },
     HardLink,
     IdentityChanged,
+    CleanupFailed {
+        reason: Box<StagingError>,
+        cleanup: CleanupError,
+    },
     Io(io::Error),
 }
 
@@ -56,6 +63,9 @@ impl fmt::Display for StagingError {
             }
             Self::HardLink => write!(formatter, "暂存文件存在硬链接"),
             Self::IdentityChanged => write!(formatter, "暂存路径身份已经变化"),
+            Self::CleanupFailed { reason, cleanup } => {
+                write!(formatter, "{reason}；清理也失败：{cleanup}")
+            }
             Self::Io(error) => write!(formatter, "暂存文件操作失败：{error}"),
         }
     }
@@ -65,6 +75,7 @@ impl std::error::Error for StagingError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
+            Self::CleanupFailed { reason, .. } => Some(reason),
             _ => None,
         }
     }
@@ -166,6 +177,32 @@ impl StagedDownload {
         N: FnMut() -> io::Result<[u8; 16]>,
         H: FnOnce(&Path),
     {
+        Self::create_with_internal_hooks(
+            parent,
+            kind,
+            limit,
+            &mut next_token,
+            after_directory,
+            platform::create_file,
+            || Ok(()),
+        )
+    }
+
+    fn create_with_internal_hooks<N, H, C, P>(
+        parent: &Path,
+        kind: ArtifactKind,
+        limit: u64,
+        mut next_token: N,
+        after_directory: H,
+        create_file: C,
+        prepare_file: P,
+    ) -> Result<Self, StagingError>
+    where
+        N: FnMut() -> io::Result<[u8; 16]>,
+        H: FnOnce(&Path),
+        C: FnOnce(&Path) -> Result<File, StagingError>,
+        P: FnOnce() -> Result<(), StagingError>,
+    {
         if limit == 0 || limit > MAX_ARTIFACT_BYTES {
             return Err(StagingError::InvalidLimit);
         }
@@ -188,14 +225,22 @@ impl StagedDownload {
                 Ok(mut location) => {
                     let file_path = location.file_path(kind.file_name());
                     after_directory(&location.directory_path);
-                    let file = match platform::create_file(&file_path) {
-                        Ok(file) => file,
-                        Err(error) => return Err(error),
+                    let mut file = match create_file(&file_path) {
+                        Ok(file) => Some(file),
+                        Err(reason) => {
+                            return Err(creation_failure(&mut location, &mut None, reason));
+                        }
                     };
-                    location.prepare_file(file_path, &file)?;
+                    if let Err(reason) = location.prepare_file(
+                        file_path,
+                        file.as_ref().expect("刚创建的暂存文件仍然有效"),
+                        prepare_file,
+                    ) {
+                        return Err(creation_failure(&mut location, &mut file, reason));
+                    }
                     return Ok(Self {
                         inner: Some(Inner {
-                            file: Some(file),
+                            file,
                             kind,
                             written: 0,
                             limit,
@@ -221,6 +266,33 @@ impl StagedDownload {
         H: FnOnce(&Path),
     {
         Self::create_with_hooks(parent, kind, limit, next_token, after_directory)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_with_test_operation_hooks<N, H, C, P>(
+        parent: &Path,
+        kind: ArtifactKind,
+        limit: u64,
+        next_token: N,
+        after_directory: H,
+        create_file: C,
+        prepare_file: P,
+    ) -> Result<Self, StagingError>
+    where
+        N: FnMut() -> io::Result<[u8; 16]>,
+        H: FnOnce(&Path),
+        C: FnOnce(&Path) -> Result<File, StagingError>,
+        P: FnOnce() -> Result<(), StagingError>,
+    {
+        Self::create_with_internal_hooks(
+            parent,
+            kind,
+            limit,
+            next_token,
+            after_directory,
+            create_file,
+            prepare_file,
+        )
     }
 
     pub fn cancel(mut self) -> CleanupResult {
@@ -351,6 +423,20 @@ fn cleanup(inner: &mut Inner) -> CleanupResult {
     inner.location.cleanup(&mut inner.file)
 }
 
+fn creation_failure(
+    location: &mut platform::Location,
+    file: &mut Option<File>,
+    reason: StagingError,
+) -> StagingError {
+    match location.cleanup(file) {
+        Ok(()) => reason,
+        Err(cleanup) => StagingError::CleanupFailed {
+            reason: Box::new(reason),
+            cleanup,
+        },
+    }
+}
+
 fn write_checked<W: Write>(
     writer: &mut W,
     written: &mut u64,
@@ -390,6 +476,11 @@ pub(crate) fn simulate_write<W: Write>(
     buffer: &[u8],
 ) -> io::Result<usize> {
     write_checked(writer, written, limit, buffer)
+}
+
+#[cfg(test)]
+pub(crate) fn create_platform_file(path: &Path) -> Result<File, StagingError> {
+    platform::create_file(path)
 }
 
 fn random_token() -> io::Result<[u8; 16]> {
@@ -470,7 +561,7 @@ mod platform {
         pub(super) file_path: PathBuf,
         pub(super) directory_path: PathBuf,
         chain: Vec<ChainEntry>,
-        file_identity: Identity,
+        file_identity: Option<Identity>,
     }
 
     pub(super) enum CreateDirectoryError {
@@ -643,7 +734,7 @@ mod platform {
             file_path: PathBuf::new(),
             directory_path: directory,
             chain,
-            file_identity: identity,
+            file_identity: None,
         })
     }
 
@@ -662,13 +753,6 @@ mod platform {
             }
             Err(error) => return Err(StagingError::Io(error)),
         };
-        let info = handle_info(file.as_raw_handle())?;
-        if is_reparse(&info) || is_directory(&info) {
-            return Err(StagingError::UnsafeDirectory);
-        }
-        if info.nNumberOfLinks != 1 {
-            return Err(StagingError::HardLink);
-        }
         Ok(file)
     }
 
@@ -677,20 +761,26 @@ mod platform {
             self.directory_path.join(file_name)
         }
 
-        pub(super) fn prepare_file(
+        pub(super) fn prepare_file<P>(
             &mut self,
             path: PathBuf,
             file: &File,
-        ) -> Result<(), StagingError> {
+            before_checks: P,
+        ) -> Result<(), StagingError>
+        where
+            P: FnOnce() -> Result<(), StagingError>,
+        {
+            // 首次检查也可能失败。保留原始句柄和路径供清理时核对身份。
+            self.file_path = path;
+            before_checks()?;
             let info = handle_info(file.as_raw_handle())?;
+            self.file_identity = Some(Identity::from_info(&info));
             if is_reparse(&info) || is_directory(&info) {
                 return Err(StagingError::UnsafeDirectory);
             }
             if info.nNumberOfLinks != 1 {
                 return Err(StagingError::HardLink);
             }
-            self.file_path = path;
-            self.file_identity = Identity::from_info(&info);
             Ok(())
         }
 
@@ -712,14 +802,14 @@ mod platform {
             if is_reparse(&current_info) || is_directory(&current_info) {
                 return Err(StagingError::UnsafeDirectory);
             }
-            if Identity::from_info(&current_info) != self.file_identity {
+            if Some(Identity::from_info(&current_info)) != self.file_identity {
                 return Err(StagingError::IdentityChanged);
             }
             if current_info.nNumberOfLinks != 1 {
                 return Err(StagingError::HardLink);
             }
             let held_info = handle_info(file.as_raw_handle())?;
-            if Identity::from_info(&held_info) != self.file_identity {
+            if Some(Identity::from_info(&held_info)) != self.file_identity {
                 return Err(StagingError::IdentityChanged);
             }
             if held_info.nNumberOfLinks != 1 {
@@ -744,14 +834,16 @@ mod platform {
                 if is_reparse(&current_info) || is_directory(&current_info) {
                     return Err(CleanupError::IdentityChanged);
                 }
-                if Identity::from_info(&current_info) != self.file_identity {
-                    return Err(CleanupError::IdentityChanged);
-                }
                 if current_info.nNumberOfLinks != 1 {
                     return Err(CleanupError::HardLink);
                 }
                 let held_info = handle_info(handle.as_raw_handle()).map_err(cleanup_error)?;
-                if Identity::from_info(&held_info) != self.file_identity {
+                let original = Identity::from_info(&held_info);
+                if Identity::from_info(&current_info) != original
+                    || self
+                        .file_identity
+                        .is_some_and(|recorded| recorded != original)
+                {
                     return Err(CleanupError::IdentityChanged);
                 }
                 if held_info.nNumberOfLinks != 1 {
@@ -1011,7 +1103,7 @@ mod platform {
         pub(super) file_path: PathBuf,
         pub(super) directory_path: PathBuf,
         chain: Vec<ChainEntry>,
-        file_identity: Identity,
+        file_identity: Option<Identity>,
     }
 
     pub(super) enum CreateDirectoryError {
@@ -1120,7 +1212,7 @@ mod platform {
             file_path: PathBuf::new(),
             directory_path: directory,
             chain,
-            file_identity: identity,
+            file_identity: None,
         })
     }
 
@@ -1136,13 +1228,6 @@ mod platform {
             }
             Err(error) => return Err(StagingError::Io(error)),
         };
-        let metadata = file.metadata().map_err(StagingError::Io)?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(StagingError::UnsafeDirectory);
-        }
-        if metadata.nlink() != 1 {
-            return Err(StagingError::HardLink);
-        }
         Ok(file)
     }
 
@@ -1151,20 +1236,26 @@ mod platform {
             self.directory_path.join(file_name)
         }
 
-        pub(super) fn prepare_file(
+        pub(super) fn prepare_file<P>(
             &mut self,
             path: PathBuf,
             file: &File,
-        ) -> Result<(), StagingError> {
+            before_checks: P,
+        ) -> Result<(), StagingError>
+        where
+            P: FnOnce() -> Result<(), StagingError>,
+        {
+            // 首次检查也可能失败。保留原始句柄和路径供清理时核对身份。
+            self.file_path = path;
+            before_checks()?;
             let metadata = file.metadata().map_err(StagingError::Io)?;
+            self.file_identity = Some(Identity::from_metadata(&metadata));
             if metadata.file_type().is_symlink() || !metadata.is_file() {
                 return Err(StagingError::UnsafeDirectory);
             }
             if metadata.nlink() != 1 {
                 return Err(StagingError::HardLink);
             }
-            self.file_path = path;
-            self.file_identity = Identity::from_metadata(&metadata);
             Ok(())
         }
 
@@ -1180,14 +1271,14 @@ mod platform {
             if metadata.file_type().is_symlink() || !metadata.is_file() {
                 return Err(StagingError::UnsafeDirectory);
             }
-            if Identity::from_metadata(&metadata) != self.file_identity {
+            if Some(Identity::from_metadata(&metadata)) != self.file_identity {
                 return Err(StagingError::IdentityChanged);
             }
             if metadata.nlink() != 1 {
                 return Err(StagingError::HardLink);
             }
             let held = file.metadata().map_err(StagingError::Io)?;
-            if Identity::from_metadata(&held) != self.file_identity {
+            if Some(Identity::from_metadata(&held)) != self.file_identity {
                 return Err(StagingError::IdentityChanged);
             }
             if held.nlink() != 1 {
@@ -1198,7 +1289,7 @@ mod platform {
 
         pub(super) fn cleanup(&mut self, file: &mut Option<File>) -> CleanupResult {
             self.verify_parent_chain().map_err(cleanup_error)?;
-            if file.is_some() {
+            if let Some(handle) = file.as_ref() {
                 let metadata = fs::symlink_metadata(&self.file_path).map_err(|error| {
                     if error.kind() == io::ErrorKind::NotFound {
                         CleanupError::IdentityChanged
@@ -1209,10 +1300,16 @@ mod platform {
                 if metadata.file_type().is_symlink() || !metadata.is_file() {
                     return Err(CleanupError::IdentityChanged);
                 }
-                if Identity::from_metadata(&metadata) != self.file_identity {
+                let held = handle.metadata().map_err(CleanupError::Io)?;
+                let original = Identity::from_metadata(&held);
+                if Identity::from_metadata(&metadata) != original
+                    || self
+                        .file_identity
+                        .is_some_and(|recorded| recorded != original)
+                {
                     return Err(CleanupError::IdentityChanged);
                 }
-                if metadata.nlink() != 1 {
+                if metadata.nlink() != 1 || held.nlink() != 1 {
                     return Err(CleanupError::HardLink);
                 }
                 fs::remove_file(&self.file_path).map_err(CleanupError::Io)?;
