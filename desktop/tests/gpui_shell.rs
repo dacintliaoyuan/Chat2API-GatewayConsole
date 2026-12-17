@@ -1297,6 +1297,44 @@ fn explicit_sidebar_mode_change_cancels_the_transition(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn changing_rail_width_keeps_appearance_actions_under_the_pointer(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("appearance-stable");
+    let svc = services_with_sidebar(&dir, um_desktop::config::SidebarMode::IconsOnly);
+    let (mut window, _, _) = open_window(cx, svc, size(px(1060.), px(720.)));
+    window.update(|view, cx| {
+        view.render_frame(cx);
+        view.click("nav-settings", cx);
+        view.click("settings-nav-appearance", cx);
+        view.render_frame(cx);
+        let before = view.find("settings-sidebar-icons-button").bounds();
+        let color = view.find("settings-accent").bounds();
+        assert!(view.find("settings-sidebar-icons-button").visible());
+        view.click("sidebar-toggle", cx);
+        view.render_frame(cx);
+        let after = view.find("settings-sidebar-icons-button").bounds();
+        let narrower = view.find("settings-accent").bounds();
+        assert!(narrower.size.width < color.size.width);
+        assert_eq!(
+            after.center(),
+            before.center(),
+            "侧栏切换不应移开当前的设置选项"
+        );
+        assert_eq!(color.size.height, narrower.size.height);
+        for id in [
+            "look-swatch-rose",
+            "settings-accent-system-button",
+            "look-custom",
+        ] {
+            let item = view.find(id).bounds();
+            assert!(item.left() >= narrower.left() && item.right() <= narrower.right());
+            assert!(item.top() >= narrower.top() && item.bottom() <= narrower.bottom());
+        }
+    });
+}
+
+#[gpui_kit::test]
 fn sidebar_controls_share_the_rail_and_leave_the_caption_free(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("gpui-rail-top");

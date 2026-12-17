@@ -354,7 +354,6 @@ impl SettingsPage {
             .min_w_0()
             .flex_wrap()
             .gap_2()
-            .child(self.swatches(cfg, false, cx))
             .child(
                 Button::new("settings-accent-unified-button")
                     .ghost()
@@ -399,7 +398,14 @@ impl SettingsPage {
             IconName::Palette,
             "强调色",
             "用于主要操作、开关和导航指示条。透明色与卡片底色混合后保存。",
-            controls,
+            // Swatches and their actions keep separate lines while the rail moves.
+            v_flex()
+                .min_w_0()
+                .max_w_full()
+                .items_end()
+                .gap_1()
+                .child(self.swatches(cfg, false, cx))
+                .child(controls),
             cx,
         )
     }
