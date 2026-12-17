@@ -109,6 +109,14 @@ impl ConsoleApp {
             })
             .collect();
         account.update(cx, |input, cx| input.focus(window, cx));
+        let saved_unusable = matches!(
+            &*self
+                .services
+                .credentials
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            LoadOutcome::Unusable(_)
+        );
         self.login = Some(Dialog {
             opened: std::time::Instant::now(),
             first,
@@ -123,7 +131,7 @@ impl ConsoleApp {
             owner,
             remember: true,
             field: None,
-            error: None,
+            error: saved_unusable.then(|| "保存的登录信息不可用，请重新输入账号和密码".into()),
             _subscriptions: subscriptions,
         });
         cx.notify();
@@ -524,10 +532,14 @@ impl ConsoleApp {
         self.account_state = Some(AuthState::Valid);
         let recovering = self.login.as_ref().is_some_and(|dialog| dialog.recovering);
         self.dismiss_login(cx);
-        self._overview.update(cx, |page, cx| page.refresh_now(cx));
-        if !recovering {
+        // Navigation advances the read epoch. In-place recovery must
+        // invalidate pre-login snapshots too, before the new read starts.
+        if recovering {
+            self.services.bump_refresh();
+        } else {
             self.set_page_inner(Page::Overview, cx);
         }
+        self._overview.update(cx, |page, cx| page.refresh_now(cx));
     }
 
     pub(super) fn login_banner(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {

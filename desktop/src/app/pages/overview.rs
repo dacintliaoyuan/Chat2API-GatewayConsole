@@ -62,7 +62,7 @@ use um_console::local_um::{desktop_overview, DesktopOverview, UmQueryError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageEvent {
-    /// The first-open 「配置账号」 entry asks the shell for the settings page.
+    /// Ask the shell to open the UM sign-in dialog.
     ConfigureAccount,
     SignedOut,
     AccountChanged,
@@ -1238,18 +1238,6 @@ fn recovery_label(state: Option<&str>) -> String {
     }
 }
 
-fn auth_label(state: Option<&str>) -> String {
-    match state {
-        None => "暂无".to_string(),
-        Some("valid") => "已登录".to_string(),
-        Some("expired") | Some("needs_login") => "需要登录".to_string(),
-        Some("missing") | Some("unconfigured") => "尚未登录".to_string(),
-        Some("logging_in") => "登录中".to_string(),
-        Some("failed") => "登录失败".to_string(),
-        Some(other) => other.to_string(),
-    }
-}
-
 fn health_field<'a>(health: Option<&'a Value>, path: &[&str]) -> Option<&'a Value> {
     let mut value = health?;
     for key in path {
@@ -2021,18 +2009,15 @@ impl OverviewPage {
     ) -> impl IntoElement {
         let narrow = window.viewport_size().width < crate::app::theme::metric(cx, 800., 800.);
         let loading = !self.loaded_once;
-        let credentials = self
-            .services
-            .credentials
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let gateway_confirmed = self
-            .services
-            .gateway
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .confirms_running_at(&self.services.base_url());
+        let (auth_card, login_action) = crate::overview::account_display(
+            self.overview.as_ref(),
+            &self
+                .services
+                .credentials
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let pulse_auth = auth_card.value.clone();
         let (gateway_value, gateway_detail, gateway_tone) = match &self.overview {
             Some(overview) => (
                 overview.gateway.value.clone(),
@@ -2040,24 +2025,6 @@ impl OverviewPage {
                 overview.gateway.tone,
             ),
             None => (String::new(), String::new(), Tone::Neutral),
-        };
-
-        let auth_card = match &self.overview {
-            Some(overview) => {
-                let mut value = overview.auth.value.clone();
-                if gateway_confirmed
-                    && matches!(credentials, LoadOutcome::Missing)
-                    && value == "未知"
-                {
-                    value = "尚未登录".to_string();
-                }
-                (value, overview.auth.detail.clone(), overview.auth.tone)
-            }
-            None => (
-                "未知".to_string(),
-                "尚未读取认证状态".to_string(),
-                Tone::Warn,
-            ),
         };
 
         let (upstream_value, upstream_detail, upstream_tone) = match &self.overview {
@@ -2068,9 +2035,6 @@ impl OverviewPage {
             ),
             None => (String::new(), String::new(), Tone::Neutral),
         };
-
-        let show_configure = matches!(credentials, LoadOutcome::Missing)
-            && (self.overview.is_none() || auth_card.0 == "尚未登录");
 
         let refresh_failure = self
             .overview
@@ -2107,10 +2071,6 @@ impl OverviewPage {
         let watch = rounds
             .map(|rounds| format!("{rounds} 轮"))
             .unwrap_or_else(|| "暂无".to_string());
-        let auth_state = health_field(self.health.as_ref(), &["authentication", "state"])
-            .and_then(Value::as_str);
-        let pulse_auth = auth_label(auth_state);
-
         let usage_buckets = self
             .usage
             .as_ref()
@@ -2300,22 +2260,22 @@ impl OverviewPage {
                                     StatusCard::new(
                                         "overview-status-auth",
                                         "上游认证状态",
-                                        StatusTone::from(auth_card.2),
+                                        StatusTone::from(auth_card.tone),
                                     )
                                     .dot_id("overview-login-dot")
-                                    .value(auth_card.0)
-                                    .detail(auth_card.1)
+                                    .value(auth_card.value)
+                                    .detail(auth_card.detail)
                                     .loading(loading)
-                                    .when(show_configure, |this| {
+                                    .when_some(login_action, |this, login_action| {
                                         this.actions(
                                             div()
                                                 .id("overview-configure-account")
                                                 .test_support()
-                                                .aria_label("配置账号")
+                                                .aria_label(login_action)
                                                 .child(
                                                     Button::new("overview-configure-account-button")
                                                         .primary()
-                                                        .label("配置账号")
+                                                        .label(login_action)
                                                         .on_click(cx.listener(|_, _, _, cx| {
                                                             cx.emit(PageEvent::ConfigureAccount);
                                                         })),
