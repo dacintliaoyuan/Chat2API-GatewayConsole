@@ -24,6 +24,11 @@ use std::{
     time::Duration,
 };
 
+#[cfg(windows)]
+const REMEMBER_STORAGE_HINT: &str = "验证成功后，账号和密码由 Windows 当前用户 DPAPI 保护";
+#[cfg(not(windows))]
+const REMEMBER_STORAGE_HINT: &str = "验证成功后，账号和密码将保存在本机";
+
 fn login_failure_text(status: &account::AuthStatus) -> String {
     for code in [&status.error, &status.manual_reason, &status.detail]
         .into_iter()
@@ -847,7 +852,7 @@ impl Dialog {
         let t = super::theme::progress(Some(self.opened), 160, window, cx);
         let masked = self.masked;
         let storage = if self.remember {
-            "账号和密码将在本机明文保存"
+            REMEMBER_STORAGE_HINT
         } else {
             "不保存密码，仍可复用有效登录态"
         };
