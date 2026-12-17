@@ -730,6 +730,12 @@ fn external_writers_and_rename_are_blocked_while_staged_file_is_held() {
     let staged_file = stage_dir.join("UM2API-Setup-x64.exe");
 
     assert_eq!(fs::read(&staged_file).unwrap(), b"abc");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = fs::metadata(&staged_file).unwrap().permissions();
+        assert_eq!(permissions.mode() & 0o777, 0o400);
+    }
     let writer = fs::OpenOptions::new().write(true).open(&staged_file);
     assert!(writer.is_err(), "其他写句柄不得打开暂存文件");
     let moved_stage = base.join("moved-stage");

@@ -1509,8 +1509,16 @@ mod platform {
         CleanupError::Io(io::Error::other("无法确认新建暂存目录身份，未执行清理"))
     }
 
+    fn cleanup_metadata_error(error: io::Error) -> CleanupError {
+        if error.kind() == io::ErrorKind::NotFound {
+            CleanupError::IdentityChanged
+        } else {
+            CleanupError::Io(error)
+        }
+    }
+
     fn cleanup_created_directory(directory: &Path, identity: Identity) -> CleanupResult {
-        let metadata = fs::symlink_metadata(directory).map_err(cleanup_error)?;
+        let metadata = fs::symlink_metadata(directory).map_err(cleanup_metadata_error)?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(CleanupError::IdentityChanged);
         }
@@ -1533,7 +1541,8 @@ mod platform {
 
     pub(super) fn create_file(path: &Path) -> Result<File, StagingError> {
         let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
+        // 只允许创建时取得的描述符写入，普通用户后续打开文件只能读取。
+        options.write(true).create_new(true).mode(0o400);
         #[cfg(target_os = "linux")]
         options.custom_flags(0x2_0000);
         let file = match options.open(path) {
@@ -1605,13 +1614,8 @@ mod platform {
         pub(super) fn cleanup(&mut self, file: &mut Option<File>) -> CleanupResult {
             self.verify_parent_chain().map_err(cleanup_error)?;
             if let Some(handle) = file.as_ref() {
-                let metadata = fs::symlink_metadata(&self.file_path).map_err(|error| {
-                    if error.kind() == io::ErrorKind::NotFound {
-                        CleanupError::IdentityChanged
-                    } else {
-                        CleanupError::Io(error)
-                    }
-                })?;
+                let metadata =
+                    fs::symlink_metadata(&self.file_path).map_err(cleanup_metadata_error)?;
                 if metadata.file_type().is_symlink() || !metadata.is_file() {
                     return Err(CleanupError::IdentityChanged);
                 }
