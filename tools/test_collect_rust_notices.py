@@ -233,6 +233,15 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def make_directory_link(link: Path, target: Path) -> None:
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
 class CollectRustNoticesTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -1041,6 +1050,223 @@ class CollectRustNoticesTests(unittest.TestCase):
         self.assertIn(("missing-repo", "missing_repository"), issue_codes)
         self.assertIn(("missing-expr", "missing_license_expression"), issue_codes)
         self.assertIn(("cache-missing", "incomplete_cache"), issue_codes)
+
+    def test_linked_package_root_and_manifest_are_rejected(self) -> None:
+        target = tool.Target("app", "desktop/Cargo.toml", "x86_64-pc-windows-msvc")
+        for case in ("package_root", "manifest", "manifest_parent"):
+            with (
+                self.subTest(case=case),
+                tempfile.TemporaryDirectory(
+                    prefix="rust-notices-link-",
+                    dir=TMP_ROOT,
+                ) as tmp,
+            ):
+                fixture = Fixture(Path(tmp))
+                (fixture.root / "desktop").mkdir()
+                (fixture.root / "desktop" / "Cargo.toml").write_text(
+                    "[package]\n",
+                    encoding="utf-8",
+                )
+                local, _ = fixture.add_package("app", "0.1.0", source=None)
+                local["manifest_path"] = str(fixture.root / "desktop" / "Cargo.toml")
+                pkg, package_root = fixture.add_package(
+                    "linked",
+                    "1.0.0",
+                    files={},
+                    create_dir=False,
+                    create_manifest=False,
+                )
+                real_root = fixture.root / "real-linked"
+                real_root.mkdir()
+                (real_root / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
+                (real_root / "LICENSE").write_text("linked license\n", encoding="utf-8")
+                if case == "package_root":
+                    make_directory_link(package_root, real_root)
+                elif case == "manifest":
+                    package_root.mkdir()
+                    (package_root / "LICENSE").write_text(
+                        "manifest symlink license\n",
+                        encoding="utf-8",
+                    )
+                    (package_root / "Cargo.toml").symlink_to(real_root / "Cargo.toml")
+                else:
+                    package_root.mkdir()
+                    (package_root / "LICENSE").write_text(
+                        "manifest parent link license\n",
+                        encoding="utf-8",
+                    )
+                    linked_dir = package_root / "linked-dir"
+                    make_directory_link(linked_dir, real_root)
+                    pkg["manifest_path"] = str(linked_dir / "Cargo.toml")
+                fixture.set_tree(
+                    "app",
+                    target.target,
+                    [
+                        tree_line("app", "0.1.0", local_path=fixture.root / "desktop"),
+                        tree_line("linked", "1.0.0"),
+                    ],
+                )
+                fixture.set_metadata(target.manifest, target.target, [local, pkg])
+                fixture.write()
+
+                strict_code, _, _ = fixture.run_cli("tmp/strict", targets=[target])
+                self.assertNotEqual(strict_code, 0, case)
+                self.assertFalse((fixture.tmp / "strict").exists(), case)
+
+                inventory_code, _, inventory_err = fixture.run_cli(
+                    "tmp/inventory",
+                    inventory=True,
+                    targets=[target],
+                )
+                self.assertEqual(inventory_code, 0, inventory_err)
+                output_dir = fixture.tmp / "inventory"
+                manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
+                packages = {item["name"]: item for item in manifest["packages"]}
+                self.assertFalse(packages["linked"]["complete"], case)
+                self.assertEqual(packages["linked"]["files"], [], case)
+                self.assertIn(
+                    ("linked", "unsafe_link"),
+                    {(issue["package"], issue["code"]) for issue in manifest["issues"]},
+                    case,
+                )
+                relative_files = [
+                    path.relative_to(output_dir).as_posix()
+                    for path in output_dir.rglob("*")
+                    if path.is_file()
+                ]
+                self.assertEqual(relative_files, ["manifest.json"], case)
+
+    def test_cross_target_metadata_mismatch_marks_package_incomplete(self) -> None:
+        win = "x86_64-pc-windows-msvc"
+        linux = "x86_64-unknown-linux-gnu"
+        targets = [
+            tool.Target("app", "desktop/Cargo.toml", win),
+            tool.Target("app", "desktop/Cargo.toml", linux),
+        ]
+        for case in ("license", "repository", "license_file", "manifest_path"):
+            with (
+                self.subTest(case=case),
+                tempfile.TemporaryDirectory(
+                    prefix="rust-notices-mismatch-",
+                    dir=TMP_ROOT,
+                ) as tmp,
+            ):
+                fixture = Fixture(Path(tmp))
+                (fixture.root / "desktop").mkdir()
+                (fixture.root / "desktop" / "Cargo.toml").write_text(
+                    "[package]\n",
+                    encoding="utf-8",
+                )
+                local, _ = fixture.add_package("app", "0.1.0", source=None)
+                local["manifest_path"] = str(fixture.root / "desktop" / "Cargo.toml")
+                pkg_win, _ = fixture.add_package(
+                    "shared",
+                    "1.0.0",
+                    files={"LICENSE": "shared license\n"},
+                )
+                pkg_linux, root_linux = fixture.add_package(
+                    "shared",
+                    "1.0.0",
+                    files={"LICENSE": "shared license\n"},
+                )
+                if case == "license":
+                    pkg_linux["license"] = "Apache-2.0"
+                elif case == "repository":
+                    pkg_linux["repository"] = "https://example.invalid/shared-linux"
+                elif case == "license_file":
+                    pkg_linux["license_file"] = "LICENSE"
+                else:
+                    pkg_linux["manifest_path"] = str(root_linux / "Cargo.toml")
+                if case != "manifest_path":
+                    pkg_linux["manifest_path"] = pkg_win["manifest_path"]
+
+                fixture.set_tree(
+                    "app",
+                    win,
+                    [
+                        tree_line("app", "0.1.0", local_path=fixture.root / "desktop"),
+                        tree_line("shared", "1.0.0"),
+                    ],
+                )
+                fixture.set_tree(
+                    "app",
+                    linux,
+                    [
+                        tree_line("app", "0.1.0", local_path=fixture.root / "desktop"),
+                        tree_line("shared", "1.0.0"),
+                    ],
+                )
+                fixture.set_metadata(targets[0].manifest, win, [local, pkg_win])
+                fixture.set_metadata(targets[1].manifest, linux, [local, pkg_linux])
+                fixture.write()
+
+                strict_code, _, _ = fixture.run_cli("tmp/strict", targets=targets)
+                self.assertNotEqual(strict_code, 0, case)
+                self.assertFalse((fixture.tmp / "strict").exists(), case)
+
+                inventory_code, _, inventory_err = fixture.run_cli(
+                    "tmp/inventory",
+                    inventory=True,
+                    targets=targets,
+                )
+                self.assertEqual(inventory_code, 0, inventory_err)
+                manifest = json.loads(
+                    (fixture.tmp / "inventory" / "manifest.json").read_text(encoding="utf-8")
+                )
+                self.assertIn(
+                    ("shared", "ambiguous_package"),
+                    {(issue["package"], issue["code"]) for issue in manifest["issues"]},
+                    case,
+                )
+                packages = {item["name"]: item for item in manifest["packages"]}
+                self.assertFalse(packages["shared"]["complete"], case)
+
+    def test_empty_or_whitespace_tree_output_is_fatal(self) -> None:
+        target = tool.Target("app", "desktop/Cargo.toml", "x86_64-pc-windows-msvc")
+        for case, stdout in (("empty", ""), ("whitespace", " \t\n\n")):
+            with (
+                self.subTest(case=case),
+                tempfile.TemporaryDirectory(
+                    prefix="rust-notices-tree-",
+                    dir=TMP_ROOT,
+                ) as tmp,
+            ):
+                fixture = Fixture(Path(tmp))
+                (fixture.root / "desktop").mkdir()
+                (fixture.root / "desktop" / "Cargo.toml").write_text(
+                    "[package]\n",
+                    encoding="utf-8",
+                )
+                local, _ = fixture.add_package("app", "0.1.0", source=None)
+                local["manifest_path"] = str(fixture.root / "desktop" / "Cargo.toml")
+                fixture.set_tree("app", target.target, [])
+                fixture.scenario["tree"][f"app|{target.target}"]["stdout"] = stdout
+                fixture.set_metadata(target.manifest, target.target, [local])
+                fixture.write()
+
+                strict_code, _, _ = fixture.run_cli("tmp/strict", targets=[target])
+                self.assertNotEqual(strict_code, 0, case)
+                self.assertFalse((fixture.tmp / "strict").exists(), case)
+
+                inventory_code, _, _ = fixture.run_cli(
+                    "tmp/inventory",
+                    inventory=True,
+                    targets=[target],
+                )
+                self.assertNotEqual(inventory_code, 0, case)
+                manifest_path = fixture.tmp / "inventory" / "manifest.json"
+                self.assertTrue(manifest_path.is_file(), case)
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                self.assertFalse(manifest["complete"], case)
+                self.assertEqual(manifest["packages"], [], case)
+                self.assertEqual(manifest["summary"]["closure_packages"], 0, case)
+                tree_issues = [
+                    issue
+                    for issue in manifest["issues"]
+                    if issue["code"] == "incomplete_cache" and issue.get("command") == "tree"
+                ]
+                self.assertEqual(len(tree_issues), 1, case)
+                self.assertTrue(tree_issues[0]["fatal"], case)
 
     def test_ambiguous_package_and_cargo_failure_are_not_passed(self) -> None:
         fixture = self.fixture

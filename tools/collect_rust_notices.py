@@ -276,6 +276,8 @@ def _load_tree_entries(
             issues.append(_cache_issue(target, "tree", error))
         elif entry is not None:
             entries.append(entry)
+    if not entries and not issues:
+        issues.append(_cache_issue(target, "tree", "离线 cargo tree 输出为空或未解析出任何包"))
     return entries, issues
 
 
@@ -503,6 +505,17 @@ def _is_link(path: Path) -> bool:
         return True
 
 
+def _path_has_link(path: Path) -> bool:
+    current = path
+    while True:
+        if _is_link(current):
+            return True
+        parent = current.parent
+        if parent == current:
+            return False
+        current = parent
+
+
 def _safe_license_parts(raw: str) -> tuple[list[str] | None, str | None]:
     if "\x00" in raw or not raw.strip():
         return None, "unsafe_path"
@@ -613,6 +626,9 @@ def _collect_license_files(
     if not manifest_path.is_absolute():
         manifest_path = repo_root / manifest_path
     package_root = manifest_path.parent
+    if _path_has_link(manifest_path):
+        record("unsafe_link", "包根目录或 Cargo.toml 路径包含符号链接")
+        return files, issues
     try:
         root_exists = package_root.is_dir()
         manifest_exists = manifest_path.is_file()
@@ -898,6 +914,7 @@ def collect_notices(
                     "package": selected,
                     "targets": {target.label},
                     "proc_macro": entry.proc_macro,
+                    "issues": [],
                 }
                 continue
             existing["targets"].add(target.label)
@@ -906,7 +923,7 @@ def collect_notices(
             existing_package = existing["package"]
             identity_fields = ("license", "repository", "license_file", "manifest_path")
             if any(existing_package.get(field) != selected.get(field) for field in identity_fields):
-                issues.append(
+                existing["issues"].append(
                     _issue(
                         "ambiguous_package",
                         message="同一包、版本与来源在不同平台 metadata 中不一致",
@@ -938,6 +955,7 @@ def collect_notices(
             source=entry["source"],
             targets=target_labels,
         )
+        package_issues = [*entry["issues"], *package_issues]
         issues.extend(package_issues)
         slug = _package_slug(entry["name"], entry["version"], entry["source"])
         serialized_files = []
