@@ -22,7 +22,7 @@ use gpui_kit::{
     Subscription, Window,
 };
 
-use crate::account::{AuthAdmin as _, AuthStatus, HttpAuthAdmin};
+use crate::account::{AuthAdmin as _, AuthState, AuthStatus, HttpAuthAdmin};
 use crate::config::{self, RequestResult, SidebarMode, TimeRange};
 use crate::shell::{ShellAction, ShellEvent, ShellState};
 use pages::{HelpPage, LogsPage, ModelsPage, OverviewPage, Page, RequestsPage, SettingsPage};
@@ -57,7 +57,11 @@ pub struct ConsoleApp {
     login: Option<login::Dialog>,
     paused_login: Option<login::Dialog>,
     login_result: Option<String>,
-    signed_in: bool,
+    // None only while the initial local session is being checked.
+    account_state: Option<AuthState>,
+    // Once a private status read has settled, public health can no longer
+    // replace it, even if the private read could not confirm a session.
+    auth_polled: bool,
     pub(super) auth_status: Option<AuthStatus>,
     login_generation: u64,
     account_menu: bool,
@@ -114,11 +118,23 @@ impl ConsoleApp {
         ];
 
         let sidebar_collapsed = config.settings.sidebar == crate::config::SidebarMode::IconsOnly;
+        let account_state = match services
+            .gateway
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
+        {
+            crate::gateway::GatewayState::Starting
+            | crate::gateway::GatewayState::Running { .. } => None,
+            crate::gateway::GatewayState::Stopped => Some(AuthState::NeedsLogin),
+            _ => Some(AuthState::Unknown),
+        };
         let mut app = Self {
             login: None,
             paused_login: None,
             login_result: None,
-            signed_in: false,
+            account_state,
+            auth_polled: false,
             auth_status: None,
             login_generation: 0,
             account_menu: false,
@@ -166,12 +182,26 @@ impl ConsoleApp {
             &overview,
             window,
             |this, _, event: &pages::overview::PageEvent, window, cx| match event {
+                pages::overview::PageEvent::InitialAuth(state) => {
+                    // The first current overview can settle the sidebar before the
+                    // notification poll. A foreground login or later poll owns it after that.
+                    // An untouched first-run prompt can be skipped at any time.
+                    // Its presence alone does not make the health answer stale.
+                    if this.login.as_ref().is_none_or(login::Dialog::is_idle_intro)
+                        && !this.auth_polled
+                        && this.auth_status.is_none()
+                        && matches!(this.account_state, None | Some(AuthState::Unknown))
+                    {
+                        this.account_state = Some(*state);
+                        cx.notify();
+                    }
+                }
                 pages::overview::PageEvent::AccountChanged => {
                     this.paused_login = None;
                     this.dismissed_login_round = None;
                     this.login_generation = this.login_generation.wrapping_add(1);
                     this.auth_status = None;
-                    this.signed_in = true;
+                    this.account_state = Some(AuthState::Valid);
                     this.login_result = Some("已切换到核验通过的新账号".into());
                     this.settings.update(cx, |page, cx| page.refresh_now(cx));
                     cx.notify();
@@ -181,7 +211,8 @@ impl ConsoleApp {
                     this.dismissed_login_round = None;
                     this.login_generation = this.login_generation.wrapping_add(1);
                     this.auth_status = None;
-                    this.signed_in = false;
+                    this.account_state = Some(AuthState::NeedsLogin);
+                    this.account_menu = false;
                     this.login_result = Some("已退出本实例的 UM 登录".into());
                     this.settings.update(cx, |page, cx| page.refresh_now(cx));
                     cx.notify();
@@ -588,8 +619,12 @@ impl ConsoleApp {
         if recovered && paused {
             self.post_notice("auth_restored", "UM 已自动恢复", "登录核验通过", cx);
         }
+        self.auth_polled = true;
         self.auth_status = Some(auth.clone());
-        self.signed_in = auth.state == crate::account::AuthState::Valid;
+        self.account_state = Some(auth.state);
+        if auth.state != AuthState::Valid {
+            self.account_menu = false;
+        }
         self.settings
             .update(cx, |page, cx| page.accept_status(auth, cx));
         cx.notify();
@@ -727,8 +762,10 @@ impl ConsoleApp {
                         app.handle_auth_notification(&status, services.paused(), cx);
                     }
                     Err(_) => {
+                        app.auth_polled = true;
                         app.auth_status = None;
-                        app.signed_in = false;
+                        app.account_state = Some(AuthState::Unknown);
+                        app.account_menu = false;
                         cx.notify();
                     }
                 }

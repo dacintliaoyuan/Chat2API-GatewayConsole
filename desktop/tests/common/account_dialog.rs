@@ -131,7 +131,133 @@ fn until(window: &mut VisualTestContext, done: impl Fn(&mut Window) -> bool) {
             .advance_clock(Duration::from_millis(300));
     }
 }
+#[gpui_kit::test]
+fn skip_intro_while_gateway_starts_keeps_account_entry_available(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("skip-before-health");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let mut config = svc.config_snapshot();
+    config.intro_dismissed = false;
+    svc.store_config(&config);
+    svc.gateway.lock().unwrap().state = GatewayState::Starting;
+    let (mut window, _, _) = open_window(cx, svc, size(px(1060.), px(720.)));
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("login-skip").visible());
+        w.click("login-skip", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("login-dialog").is_none());
+        w.click("sidebar-account", cx);
+        w.render_frame(cx);
+        assert!(w.find("login-dialog").visible());
+        assert!(w.try_find("login-skip").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn failed_private_poll_is_not_replaced_by_public_overview_auth(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("poll-authority");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let upstream = Upstream::start();
+    svc.paths.ensure_dirs().unwrap();
+    let token = serde_json::json!({
+        "url": format!("http://{}", upstream.addr), "token": TOKEN,
+        "saved_at": "2026-12-10T12:00:00+08:00",
+    });
+    std::fs::write(&svc.paths.token, token.to_string()).unwrap();
+    let _server = upstream.gateway(&svc, Arc::new(Edge::default()), Duration::from_secs(20));
+    let (mut window, app, _) = open_window(cx, svc.clone(), size(px(1060.), px(720.)));
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("sidebar-account").label(), Some("UM 账号，已登录"));
+    });
+    // The isolated gateway keeps its own control token. The public health
+    // response remains valid but the next authenticated read must fail.
+    std::fs::write(&svc.paths.control_token, "9".repeat(64)).unwrap();
+    window.cx.executor().advance_clock(Duration::from_secs(5));
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("sidebar-account").label(), Some("UM 账号，状态未知"));
+        app.update(cx, |app, cx| app.refresh_overview_at(1_796_875_200_000, cx));
+    });
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        let auth = w.find("overview-status-auth-value");
+        assert!(auth.label().is_some_and(|s| s.contains("已登录")));
+        assert_eq!(w.find("sidebar-account").label(), Some("UM 账号，状态未知"));
+    });
+}
+
+#[gpui_kit::test]
+fn skipping_intro_keeps_the_initial_auth_answer_without_waiting_for_another_poll(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("account-skip-intro");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let mut config = svc.config_snapshot();
+    config.intro_dismissed = false;
+    svc.store_config(&config);
+    svc.paths.ensure_dirs().unwrap();
+    let upstream = Upstream::start();
+    let _server = upstream.gateway(&svc, Arc::new(Edge::default()), Duration::from_secs(20));
+    let (mut window, _, _) = open_window(cx, svc.clone(), size(px(1060.), px(720.)));
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("login-skip").visible());
+        w.click("login-skip", cx);
+        w.render_frame(cx);
+        assert!(svc.config_snapshot().intro_dismissed);
+        assert!(w.try_find("login-dialog").is_none());
+        assert_eq!(w.find("sidebar-account").label(), Some("登录 UM 账号"));
+        w.click("sidebar-account", cx);
+        w.render_frame(cx);
+        assert!(w.find("login-dialog").visible());
+        assert!(w.try_find("login-skip").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn startup_account_uses_the_first_confirmed_overview_without_waiting_for_poll(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("account-initial-health");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let upstream = Upstream::start();
+    svc.paths.ensure_dirs().unwrap();
+    let token = serde_json::json!({
+        "url": format!("http://{}", upstream.addr), "token": TOKEN,
+        "saved_at": "2026-12-10T12:00:00+08:00",
+    });
+    std::fs::write(&svc.paths.token, token.to_string()).unwrap();
+    let _server = upstream.gateway(&svc, Arc::new(Edge::default()), Duration::from_secs(20));
+    let (mut window, _, _) = open_window(cx, svc, size(px(1060.), px(720.)));
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        let auth = w.find("overview-status-auth-value");
+        assert!(
+            auth.label().is_some_and(|s| s.contains("已登录")),
+            "{:?}",
+            auth.label()
+        );
+        assert_eq!(w.find("sidebar-account").label(), Some("UM 账号，已登录"));
+        w.click("sidebar-account", cx);
+        w.render_frame(cx);
+        assert!(w.find("account-menu").visible());
+        assert!(w.try_find("login-account").is_none());
+    });
+}
+
 fn submit(window: &mut VisualTestContext, remember: bool) {
+    // Wait for the first local status before using the signed-out action.
+    window.cx.run_until_parked();
     window.update(|w, cx| {
         w.render_frame(cx);
         w.click("nav-help", cx);
@@ -228,6 +354,7 @@ fn unremembered_login_and_browser_do_not_persist_a_password(cx: &mut TestAppCont
         let _server = upstream.gateway(&svc, edge.clone(), Duration::from_secs(20));
         let (mut window, _, _) = open_window(cx, svc, size(px(1060.), px(720.)));
         if browser {
+            window.cx.run_until_parked();
             window.update(|w, cx| {
                 w.render_frame(cx);
                 w.click("sidebar-account", cx);

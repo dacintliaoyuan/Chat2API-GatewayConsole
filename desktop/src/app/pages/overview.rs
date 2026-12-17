@@ -66,6 +66,7 @@ pub enum PageEvent {
     ConfigureAccount,
     SignedOut,
     AccountChanged,
+    InitialAuth(crate::account::AuthState),
     /// The recent-issues 「查看证据」 entry asks for the request page.
     OpenRequests(RequestPreset),
     OpenLogin(crate::recent_issues::LoginEvidence),
@@ -657,6 +658,29 @@ impl OverviewPage {
         self.last_refresh = Some(read.now);
         self.overview = Some(read.overview);
         self.health = read.health;
+        if !matches!(
+            read.snapshot.gateway_status.state,
+            crate::gateway::GatewayState::Starting
+        ) {
+            let state = if read
+                .snapshot
+                .gateway_status
+                .confirms_running_at(&read.snapshot.base_url)
+            {
+                match health_field(self.health.as_ref(), &["authentication", "state"])
+                    .and_then(Value::as_str)
+                {
+                    Some("expired" | "missing" | "unconfigured") => {
+                        crate::account::AuthState::NeedsLogin
+                    }
+                    Some(value) => crate::account::AuthState::from_gateway(value),
+                    None => crate::account::AuthState::Unknown,
+                }
+            } else {
+                crate::account::AuthState::Unknown
+            };
+            cx.emit(PageEvent::InitialAuth(state));
+        }
         // A stationary mouse does not re-enter its legend row on refresh.
         // Follow the model even if a new sample changes its rank.
         let updated = std::rc::Rc::new(usage_chart::Projection::new(
