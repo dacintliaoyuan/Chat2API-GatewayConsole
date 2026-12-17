@@ -126,6 +126,7 @@ fn real_edge_persists_cookie_across_close_and_reopen() {
         executable: factory.resolve_browser().expect("installed Edge"),
         profile_dir: temp.path().join("isolated-profile"),
         headful: false,
+        start_minimized: false,
         display: None,
         initial_url: "about:blank".into(),
     };
@@ -158,6 +159,7 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
             executable: factory.resolve_browser().expect("installed Edge"),
             profile_dir: temp.path().join("isolated-profile"),
             headful: false,
+            start_minimized: false,
             display: None,
             initial_url: "about:blank".into(),
         })

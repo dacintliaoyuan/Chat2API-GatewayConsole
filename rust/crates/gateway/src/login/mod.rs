@@ -2178,11 +2178,15 @@ fn run_browser_session(
             reason: "visible_login_unavailable".to_string(),
         };
     }
-    let headful = visible || display.is_some();
+    // 主动提交的桌面登录保留同一个 Edge 会话，遇到 Duo 时无需重开或再次提交。
+    let start_minimized = inner.config.desktop_instance && session.supplied.is_some()
+        && !visible && (visible_login_supported() || display.is_some());
+    let headful = visible || display.is_some() || start_minimized;
     let mut request = LaunchRequest {
         executable: browser_path,
         profile_dir: inner.config.profile_dir.clone(),
         headful,
+        start_minimized,
         display,
         initial_url: inner.config.base_url.clone(),
     };
@@ -2208,6 +2212,15 @@ fn run_browser_session(
             upstream_status,
         } => match close_error {
             None => commit_token(inner, round, session, &token, verified_at, upstream_status),
+            // 已核验的令牌独立保存。仅桌面端已确认浏览器退出且验证成功时，
+            // 不因浏览器配置文件可能未写完而丢弃令牌。其他清理错误仍失败。
+            Some(detail) if inner.config.desktop_instance
+                && detail == "browser_graceful_close_timeout"
+                && matches!(upstream_status, Some(200..=299)) =>
+            {
+                inner.history.note_detail(round, Some("browser_graceful_close_timeout"));
+                commit_token(inner, round, session, &token, verified_at, upstream_status)
+            }
             Some(detail) => LoginOutcome::Terminal {
                 reason: format!("browser_cleanup_failed: {detail}"),
             },
@@ -2224,10 +2237,10 @@ fn run_browser_session(
     }
 }
 
-fn navigate_login_page(inner: &Arc<LoginInner>, round: u64, page: &dyn LoginPage) {
+fn navigate_login_page(inner: &Arc<LoginInner>, round: u64, page: &dyn LoginPage, foreground: bool) {
     let mut navigation_error = None;
     for _ in 0..inner.config.navigation_attempts.max(1) {
-        if page.bring_to_front().is_err() {
+        if foreground && page.bring_to_front().is_err() {
             // A missing front-most window is not a credential verdict.
         }
         match page.goto(&inner.config.base_url) {
@@ -2322,7 +2335,7 @@ fn drive_login(
     if inner.config.desktop_instance {
         note_entry_progress(inner, round, "opening_login_page", None, None, None);
     }
-    navigate_login_page(inner, round, page);
+    navigate_login_page(inner, round, page, !request.start_minimized);
     let deadline = session.deadline;
     let mut idle_deadline = Instant::now() + inner.config.idle_timeout;
     let mut last_url = page.url();
@@ -2349,6 +2362,7 @@ fn drive_login(
     let mut last_click_swallowed = false;
     let mut saw_umpass_form = false;
     let mut manual_account_takeover = false;
+    let mut manual_input = session.manual_browser;
 
     while Instant::now() < deadline {
         if session.cancel.load(Ordering::SeqCst) {
@@ -2369,7 +2383,7 @@ fn drive_login(
                 if inner.config.desktop_instance {
                     note_entry_progress(inner, round, "opening_login_page", None, None, None);
                 }
-                navigate_login_page(inner, round, page);
+                navigate_login_page(inner, round, page, !request.start_minimized);
                 if session.cancel.load(Ordering::SeqCst) {
                     return LoginOutcome::Cancelled {
                         reason: "cancelled".to_string(),
@@ -2617,6 +2631,12 @@ fn drive_login(
                 let since = *duo_manual_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= inner.config.click_observe_timeout {
                     if !duo_manual_published {
+                        if request.start_minimized && !visible {
+                            if page.reveal_for_confirmation().is_err() {
+                                return stop_for_manual(inner, round, page, "duo_prompt_waiting");
+                            }
+                            visible = true;
+                        }
                         duo_manual_published = true;
                         note_progress(
                             inner,
@@ -2752,7 +2772,14 @@ fn drive_login(
             }) {
                 saw_umpass_form = true;
             }
-            if session.manual_browser {
+            if request.start_minimized && !visible && page.any_visible(&UMPASS_MFA_SELECTORS) {
+                if page.reveal_for_confirmation().is_err() {
+                    return stop_for_manual(inner, round, page, "umpass_mfa_required");
+                }
+                visible = true;
+                manual_input = true;
+            }
+            if manual_input {
                 let fields_trusted = !fields.iter().any(|field| {
                     matches!(
                         field,
@@ -3015,6 +3042,11 @@ fn drive_login(
                             failure.unwrap_or("fill_calls_succeeded"),
                         );
                         if failure.is_some() {
+                            if request.start_minimized && page.reveal_for_confirmation().is_ok() {
+                                visible = true;
+                                manual_input = true;
+                                continue;
+                            }
                             return stop_for_manual(inner, round, page, "umpass_prefill_missing");
                         }
                     }

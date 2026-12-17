@@ -50,6 +50,8 @@ struct FakePage {
     submit_ambiguous: AtomicBool,
     click_steps: Mutex<Vec<(String, Option<String>)>>,
     fill_calls: AtomicUsize,
+    reveals: AtomicUsize,
+    close_timeout: AtomicBool,
     fail_fill_at: AtomicUsize,
     filled_values: Mutex<Vec<String>>,
     account_prefilled: AtomicBool,
@@ -91,6 +93,8 @@ impl FakePage {
             submit_ambiguous: AtomicBool::new(false),
             click_steps: Mutex::new(Vec::new()),
             fill_calls: AtomicUsize::new(0),
+            reveals: AtomicUsize::new(0),
+            close_timeout: AtomicBool::new(false),
             fail_fill_at: AtomicUsize::new(0),
             filled_values: Mutex::new(Vec::new()),
             account_prefilled: AtomicBool::new(false),
@@ -229,6 +233,11 @@ impl LoginPage for FakePage {
     }
 
     fn bring_to_front(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn reveal_for_confirmation(&self) -> Result<(), String> {
+        self.reveals.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -489,6 +498,9 @@ impl LoginBrowser for FakeBrowser {
     fn close(&mut self) -> Result<(), String> {
         self.state.closes.fetch_add(1, Ordering::SeqCst);
         self.page.close();
+        if self.page.close_timeout.load(Ordering::SeqCst) {
+            return Err("browser_graceful_close_timeout".into());
+        }
         Ok(())
     }
 }
@@ -1696,6 +1708,52 @@ fn protected_autofill_keeps_the_window_open_with_the_clear_hint() {
 }
 
 #[test]
+#[cfg(windows)]
+fn desktop_interactive_session_survives_a_fill_failure_and_verified_close_timeout() {
+    for mode in ["fill", "timeout", "duo"] {
+        let temp = TempDir::new("um-interactive-");
+        let stub = StubUpstream::start();
+        let page = FakePage::new("http://127.0.0.1:9", None);
+        page.submit_visible.store(true, Ordering::SeqCst);
+        page.close_timeout.store(mode == "timeout", Ordering::SeqCst);
+        page.fail_fill_at.store(1, Ordering::SeqCst);
+        if mode == "duo" {
+            page.set_duo_manual(true);
+        }
+        let target = if mode == "duo" { DUO_PROMPT_URL } else { trusted_umpass_url() };
+        *page.click_steps.lock().unwrap() = vec![(target.to_string(), None)];
+        let factory = FakeFactory::new(page.clone());
+        let mut config = gateway_config(&temp, &stub);
+        config.role = Role::Local;
+        config.desktop_instance = true;
+        config.share_config = None;
+        config.login_stage_settle_timeout = Duration::from_millis(20);
+        config.login_click_observe_timeout = Duration::from_millis(20);
+        config.login_timeout = Duration::from_secs(4);
+        let server = GatewayServer::start_with_login(config, factory.clone(), ScriptedProbe::valid()).unwrap();
+        let body = if mode == "timeout" { json!({"visible":true}) } else {
+            json!({"visible":false,"account":"fixture","password":"fixture"})
+        }.to_string();
+        let started = client_request(server.addr(), &ClientRequest::post("/admin/auth/login", &body)
+            .header("X-Admin-Control", CONTROL_TOKEN).json_body(&body)).unwrap();
+        assert_eq!(started.status, 202);
+        let status = wait_for_status(&server, |s| s["state"] != "logging_in" ||
+            s["login"]["phase"] == "browser_input" || s["login"]["manual_reason"] == "duo_prompt_waiting");
+        assert_eq!(status["state"], "logging_in", "{mode}");
+        assert!(factory.requests()[0].headful);
+        assert_eq!(factory.requests()[0].start_minimized, mode != "timeout");
+        assert_eq!(page.reveals.load(Ordering::SeqCst), usize::from(mode != "timeout"));
+        assert_eq!(page.submit_clicks(), 0);
+        page.set_duo_manual(false);
+        page.set_token(Some("fixture-approved"));
+        let result = wait_for_status(&server, |s| s["state"] != "logging_in");
+        assert_eq!(result["state"], "valid", "{mode}");
+        assert_eq!(factory.requests().len(), 1);
+        assert_eq!(factory.closes(), 1);
+    }
+}
+
+#[test]
 fn a_desktop_visible_browser_login_keeps_manual_umpass_input_and_correction_open() {
     for (name, prefilled, notice, expected_phase, expected_form) in [
         ("empty", false, false, "browser_input", "missing_fields"),
@@ -2052,18 +2110,18 @@ fn a_desktop_form_notice_yields_to_real_mfa() {
     )
     .expect("start desktop supplied login");
     let status = wait_for_status(&server, |status| {
-        status["state"] != json!("logging_in")
+        status["login"]["manual_reason"] == "umpass_mfa_required"
     });
-    assert_eq!(
-        status["login"]["manual_reason"],
-        json!("umpass_mfa_required"),
-        "{status}"
-    );
-    assert_eq!(
-        status["error"],
-        json!("manual_takeover_required:umpass_mfa_required"),
-        "{status}"
-    );
+    assert_eq!(status["login"]["manual_reason"], json!("umpass_mfa_required"));
+    if cfg!(windows) || std::env::var_os("DISPLAY").is_some() {
+        assert_eq!(status["state"], "logging_in");
+        assert!(status["error"].is_null());
+        page.set_token(Some("fixture-approved"));
+        wait_for_status(&server, |s| s["state"] == "valid");
+    } else {
+        let status = wait_for_status(&server, |s| s["state"] != "logging_in");
+        assert_eq!(status["error"], json!("manual_takeover_required:umpass_mfa_required"));
+    }
     assert_eq!(page.submit_clicks(), 1);
 }
 

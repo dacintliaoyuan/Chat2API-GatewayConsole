@@ -127,6 +127,9 @@ pub trait LoginPage: Send {
     fn reload(&self) -> Result<(), String>;
     fn wait(&self, duration: Duration) -> Result<(), String>;
     fn bring_to_front(&self) -> Result<(), String>;
+    fn reveal_for_confirmation(&self) -> Result<(), String> {
+        self.bring_to_front()
+    }
     fn goto(&self, url: &str) -> Result<(), String>;
     fn any_visible(&self, selectors: &[&str]) -> bool;
     fn any_visible_text(&self, selectors: &[&str]) -> bool;
@@ -173,6 +176,7 @@ pub struct LaunchRequest {
     pub executable: PathBuf,
     pub profile_dir: PathBuf,
     pub headful: bool,
+    pub start_minimized: bool,
     pub display: Option<DisplayEnvironment>,
     pub initial_url: String,
 }
@@ -306,7 +310,7 @@ fn launch_real_browser(request: &LaunchRequest) -> Result<Box<dyn LoginBrowser>,
         .arg("--disable-dev-shm-usage")
         .arg("--window-size=1280,900");
     if request.headful {
-        command.arg("--start-maximized");
+        command.arg(if request.start_minimized { "--start-minimized" } else { "--start-maximized" });
     } else {
         command.arg("--headless=new");
         command.arg("--disable-gpu");
@@ -568,8 +572,12 @@ impl LoginBrowser for RealBrowser {
             std::thread::sleep(Duration::from_millis(50));
         }
         // Only compensate for a broken/unresponsive DevTools close. Forced
-        // cleanup cannot certify a flushed profile and must not commit a token.
+        // cleanup cannot certify a flushed profile. Report timeout only after
+        // confirming that the owned browser has exited.
         kill_child_tree(&self.child)?;
+        if !browser_exited(&self.child)? {
+            return Err("browser_still_running".into());
+        }
         Err(if requested.is_err() {
             "browser_graceful_close_failed"
         } else {
@@ -661,6 +669,17 @@ impl LoginPage for RealPage {
     fn wait(&self, duration: Duration) -> Result<(), String> {
         std::thread::sleep(duration);
         Ok(())
+    }
+
+    fn reveal_for_confirmation(&self) -> Result<(), String> {
+        if let Ok(window) = self.call("Browser.getWindowForTarget", json!({})) {
+            if let Some(id) = window["windowId"].as_i64() {
+                self.call("Browser.setWindowBounds", json!({
+                    "windowId": id, "bounds": {"windowState": "normal"}
+                }))?;
+            }
+        }
+        self.bring_to_front()
     }
 
     fn bring_to_front(&self) -> Result<(), String> {

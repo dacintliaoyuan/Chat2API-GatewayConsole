@@ -56,10 +56,10 @@ pub(crate) fn material_description(config: &DesktopConfig, cx: &App) -> &'static
         return "系统未启用所选材质，当前使用纯色。";
     }
     match requested {
-        Material::Mica => "云母轻透桌面色彩，背景跟随强调色。",
-        Material::MicaAlt => "云母 Alt 的层次更深，背景跟随强调色。",
-        Material::Acrylic => "亚克力模糊窗口背后的内容，背景跟随强调色。",
-        Material::Solid => "纯色背景不透出窗口后的内容，底色跟随强调色。",
+        Material::Mica => "云母轻透桌面色彩。",
+        Material::MicaAlt => "云母 Alt 的层次更深。",
+        Material::Acrylic => "亚克力模糊窗口背后的内容。",
+        Material::Solid => "纯色背景不透出窗口后的内容。",
     }
 }
 

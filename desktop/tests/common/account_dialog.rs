@@ -343,7 +343,10 @@ fn account_dialog_waits_for_verified_session_before_saving(cx: &mut TestAppConte
     assert!(!path.exists());
     assert_eq!(upstream.checks.load(SeqCst), 0);
     assert!(edge.submitted.load(SeqCst));
-    assert!(!edge.headful.load(SeqCst));
+    assert_eq!(edge.headful.load(SeqCst), edge.minimized.load(SeqCst));
+    if cfg!(windows) {
+        assert!(edge.minimized.load(SeqCst));
+    }
     edge.allow_session.store(true, SeqCst);
     until(&mut window, |w| w.try_find("login-dialog").is_none());
     assert!(upstream.checks.load(SeqCst) > 0);
@@ -411,7 +414,13 @@ fn unremembered_login_and_browser_do_not_persist_a_password(cx: &mut TestAppCont
         }
         edge.allow_session.store(true, SeqCst);
         until(&mut window, |w| w.try_find("login-dialog").is_none());
-        assert_eq!(edge.headful.load(SeqCst), browser);
+        assert_eq!(
+            edge.headful.load(SeqCst) && !edge.minimized.load(SeqCst),
+            browser
+        );
+        if cfg!(windows) {
+            assert_eq!(edge.minimized.load(SeqCst), !browser);
+        }
         assert!(upstream.checks.load(SeqCst) > 0);
         assert!(!account::credentials_path(dir.path()).exists());
         if !browser {

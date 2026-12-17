@@ -578,7 +578,7 @@ impl OverviewPage {
                         return None;
                     }
                     let probe = CapturingProbe::new(sources.probe.clone());
-                    let overview =
+                    let mut overview =
                         read_overview_with_status(&probe, &base, &snapshot.gateway_status);
                     let health = probe.last();
                     if ReadSnapshot::current(&read_services).as_ref() != Some(&snapshot) {
@@ -610,10 +610,13 @@ impl OverviewPage {
                             LoginRounds::NotRead("本机网关未确认运行，未读取登录记录".to_string())
                         }
                     };
+                    let faults = read_fault_history(&faults_path);
+                    if let Some(body) = health.as_ref() {
+                        faults.apply_to(&mut overview, body);
+                    }
                     let service = service_view(&overview);
                     let ledger_snapshot =
                         ledger_snapshot_from_overview(ledger_overview, &login, Some(&service));
-                    let faults = read_fault_history(&faults_path);
                     Some(OverviewRead {
                         now,
                         snapshot,
