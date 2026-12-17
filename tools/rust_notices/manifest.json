@@ -294,6 +294,27 @@
       "version": "4.2.4"
     },
     {
+      "checksum": "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b",
+      "commit": "3088c5c912b70b586d27bf553fbe964e025a2c89",
+      "documents": [
+        {
+          "git_blob": "31aa79387f27e730e33d871925e152e35e428031",
+          "length": 1023,
+          "name": "LICENSE",
+          "path": "licenses/3088c5c912b70b586d27bf553fbe964e025a2c89/LICENSE",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ],
+      "license": "MIT",
+      "name": "seahash",
+      "purposes": [
+        "license_text"
+      ],
+      "repository": "https://gitlab.redox-os.org/redox-os/seahash",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "4.1.0"
+    },
+    {
       "checksum": "0193cc4331cfd2f3d2011ef287590868599a2f33c3e69bc22c1a3d3acf9e02fb",
       "commit": "93f414cd572b5c2781df93dbdc068ed13443d05a",
       "documents": [

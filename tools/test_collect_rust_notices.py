@@ -1254,6 +1254,132 @@ class CollectRustNoticesTests(unittest.TestCase):
         self.assertEqual(packages["locked-checksum"]["files"][0]["name"], "LICENSE")
         self.assertEqual(packages["locked-checksum"]["supplement"]["purposes"], ["license_text"])
 
+    def test_checked_in_supplement_resolves_seahash_and_preserves_mac_gap(self) -> None:
+        fixture = self.fixture
+        target = tool.Target("app", "desktop/Cargo.toml", "x86_64-pc-windows-msvc")
+        (fixture.root / "desktop").mkdir()
+        (fixture.root / "desktop" / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
+        local, _ = fixture.add_package("app", "0.1.0", source=None)
+        local["manifest_path"] = str(fixture.root / "desktop" / "Cargo.toml")
+        mac_checksum = "c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4"
+        seahash_checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
+        mac, _ = fixture.add_package(
+            "mac",
+            "0.1.1",
+            checksum=mac_checksum,
+            license_expr="MIT/Apache-2.0",
+            repository="https://github.com/reem/rust-mac.git",
+            files={},
+        )
+        seahash, _ = fixture.add_package(
+            "seahash",
+            "4.1.0",
+            checksum=seahash_checksum,
+            license_expr="MIT",
+            repository="https://gitlab.redox-os.org/redox-os/seahash",
+            files={},
+        )
+        fixture.set_tree(
+            "app",
+            target.target,
+            [
+                tree_line("app", "0.1.0", local_path=fixture.root / "desktop"),
+                tree_line("mac", "0.1.1"),
+                tree_line("seahash", "4.1.0"),
+            ],
+        )
+        fixture.set_metadata(target.manifest, target.target, [local, mac, seahash])
+
+        supplement_root = WORKTREE_ROOT / "tools" / "rust_notices"
+        source_manifest = json.loads(
+            (supplement_root / "manifest.json").read_text(encoding="utf-8")
+        )
+        seahash_entries = [
+            entry for entry in source_manifest["entries"] if entry["name"] == "seahash"
+        ]
+        self.assertEqual(len(seahash_entries), 1)
+        entry = seahash_entries[0]
+        self.assertEqual(entry["version"], "4.1.0")
+        self.assertEqual(entry["checksum"], seahash_checksum)
+        self.assertEqual(entry["license"], "MIT")
+        self.assertEqual(entry["repository"], "https://gitlab.redox-os.org/redox-os/seahash")
+        self.assertEqual(entry["commit"], "3088c5c912b70b586d27bf553fbe964e025a2c89")
+        self.assertEqual(entry["purposes"], ["license_text"])
+        self.assertEqual(len(entry["documents"]), 1)
+        document = entry["documents"][0]
+        self.assertEqual(document["name"], "LICENSE")
+        self.assertEqual(
+            document["path"], "licenses/3088c5c912b70b586d27bf553fbe964e025a2c89/LICENSE"
+        )
+        self.assertEqual(document["length"], 1023)
+        self.assertEqual(
+            document["sha256"],
+            "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        )
+        self.assertEqual(document["git_blob"], "31aa79387f27e730e33d871925e152e35e428031")
+        raw = (supplement_root / document["path"]).read_bytes()
+        self.assertEqual(len(raw), 1023)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), document["sha256"])
+        self.assertEqual(git_blob_text(raw), document["git_blob"])
+        write_supplement(
+            fixture.root,
+            [
+                {
+                    **entry,
+                    "documents": [
+                        {
+                            "name": document["name"],
+                            "path": document["path"],
+                            "sha256": document["sha256"],
+                            "length": document["length"],
+                            "git_blob": document["git_blob"],
+                            "_data": raw,
+                        }
+                    ],
+                }
+            ],
+        )
+        fixture.write()
+
+        strict = tool.collect_notices(
+            fixture.root,
+            "tmp/strict",
+            targets=[target],
+            cargo_prefix=fixture.cargo_prefix,
+        )
+        self.assertNotEqual(strict.exit_code, 0)
+        self.assertFalse((fixture.tmp / "strict").exists())
+
+        inventory = tool.collect_notices(
+            fixture.root,
+            "tmp/inventory",
+            targets=[target],
+            inventory=True,
+            cargo_prefix=fixture.cargo_prefix,
+        )
+        self.assertEqual(inventory.exit_code, 0, inventory.issues)
+        self.assertTrue(inventory.manifest is not None)
+        self.assertEqual(
+            [(issue.get("package"), issue["code"]) for issue in inventory.manifest["issues"]],
+            [("mac", "missing_license_file")],
+        )
+        packages = {package["name"]: package for package in inventory.manifest["packages"]}
+        self.assertTrue(packages["seahash"]["complete"])
+        self.assertEqual(
+            packages["seahash"]["supplement"]["commit"],
+            "3088c5c912b70b586d27bf553fbe964e025a2c89",
+        )
+        self.assertEqual(
+            packages["seahash"]["supplement"]["purposes"],
+            ["license_text"],
+        )
+        self.assertEqual(packages["seahash"]["files"][0]["name"], "LICENSE")
+        self.assertEqual(packages["seahash"]["files"][0]["sha256"], document["sha256"])
+        self.assertFalse(packages["mac"]["complete"])
+        self.assertEqual(packages["mac"]["files"], [])
+        self.assertEqual(inventory.manifest["summary"]["supplement_packages"], 1)
+        self.assertEqual(inventory.manifest["summary"]["supplement_license_files"], 1)
+
     def test_dedup_key_includes_source(self) -> None:
         fixture = self.fixture
         target = tool.Target("app", "desktop/Cargo.toml", "x86_64-pc-windows-msvc")
