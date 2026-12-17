@@ -53,7 +53,10 @@ fn dynamic_port_selection_skips_production_and_desktop_reserved_ports() {
 #[test]
 fn dynamic_port_selection_has_a_bounded_failure_diagnostic() {
     let attempts = gateway_ports::MAX_PORT_ATTEMPTS;
-    let candidates = std::iter::repeat((8090, ())).take(attempts);
+    // The next candidate would succeed if the selector exceeded its budget.
+    let candidates = std::iter::repeat((8090, ()))
+        .take(attempts)
+        .chain([(49152, ())]);
     let error =
         gateway_ports::select_test_port(candidates).expect_err("all reserved candidates must fail");
     assert!(error.contains(&attempts.to_string()), "{error}");
@@ -1761,8 +1764,7 @@ fn a_real_fake_gateway_receives_the_instance_args_and_stops() {
 fn http_gateway_requires_the_gateway_health_contract() {
     use std::io::{Read, Write};
 
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("health server");
-    let port = listener.local_addr().unwrap().port();
+    let (port, listener) = occupied_port();
     let server = std::thread::spawn(move || {
         for body in [
             r#"{"status":"ok"}"#,

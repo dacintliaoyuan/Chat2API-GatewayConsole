@@ -2226,7 +2226,7 @@ fn temporary_capture_is_opt_in_and_not_part_of_saved_settings(cx: &mut TestAppCo
         LoadOutcome::Missing,
     );
     write_control_token(&dir);
-    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (_, upstream) = occupied_port();
     let gateway = um_gateway::GatewayServer::start(um_gateway::GatewayConfig {
         candidate: true,
         desktop_instance: true,
