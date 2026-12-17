@@ -617,7 +617,19 @@ fn request_table_does_not_hijack_wheel_under_the_detail_drawer(cx: &mut TestAppC
         "抽屉退场时遮罩仍可见，不能把滚轮转给外层"
     );
     assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
-    // The table is at its bottom and could still scroll back up.
+
+    // Test the reverse direction on its own exit frame. Finish the first
+    // animation before reopening the row, even on a slow test machine.
+    window.cx.update(|cx| cx.set_reduce_motion(true));
+    render(&mut window);
+    assert!(window.update(|w, _| w.try_find("requests-drawer-leaving").is_none()));
+    click(&mut window, "requests-row-55");
+    render(&mut window);
+    assert!(window.update(|w, _| w.find("requests-drawer").visible()));
+    window.cx.update(|cx| cx.set_reduce_motion(false));
+    click(&mut window, "requests-drawer-close");
+    render(&mut window);
+    assert!(window.update(|w, _| w.find("requests-drawer-leaving").visible()));
     scroll_at(
         &mut window,
         shade,
