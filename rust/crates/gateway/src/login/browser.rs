@@ -153,6 +153,9 @@ pub trait LoginPage: Send {
         self.observe_controls(selectors)?.target
     }
     fn click(&self, target: &VisibleTarget) -> Result<(), String>;
+    fn activate_background_sso(&self, target: &VisibleTarget, _url: &str) -> Result<(), String> {
+        self.click(target)
+    }
     fn fill(&self, selectors: &[&str], value: &str) -> Result<(), String>;
     /// Positive page evidence that Duo waits for the account holder.
     ///
@@ -295,20 +298,17 @@ fn launch_real_browser(request: &LaunchRequest) -> Result<Box<dyn LoginBrowser>,
     command
         .arg(format!("--user-data-dir={}", request.profile_dir.display()))
         .arg("--remote-debugging-port=0")
-        .arg("--remote-allow-origins=*")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--disable-background-networking")
         .arg("--disable-sync")
         .arg("--disable-extensions")
         .arg("--disable-features=Translate")
-        // Ubuntu 23.10+ disables unprivileged user namespaces, so the bundled
-        // Chromium refuses to start without --no-sandbox. Playwright's own default
-        // (chromiumSandbox=false) passes the same flag; the login browser is a
-        // short-lived, single-purpose process with an isolated profile.
-        .arg("--no-sandbox")
         .arg("--disable-dev-shm-usage")
         .arg("--window-size=1280,900");
+    // 仅 Linux 兼容原有禁用用户命名空间的部署。Windows Edge 使用默认沙箱。
+    #[cfg(target_os = "linux")]
+    command.arg("--no-sandbox");
     if request.headful {
         command.arg(if request.start_minimized { "--start-minimized" } else { "--start-maximized" });
     } else {
@@ -763,6 +763,32 @@ impl LoginPage for RealPage {
                 index: 0,
             }),
         })
+    }
+
+    fn activate_background_sso(&self, target: &VisibleTarget, url: &str) -> Result<(), String> {
+        // 最小化的 Edge 会吞掉坐标点击。仅在原页面激活唯一的 SSO 入口，
+        // 仍要求可点击、未被遮挡。UMPASS 的密码提交始终走原生输入路径。
+        let selector = serde_json::to_string(&target.selector).map_err(|e| e.to_string())?;
+        let expected = serde_json::to_string(url).map_err(|e| e.to_string())?;
+        if self.evaluate(&click_scroll_expression(&selector))? != Value::Bool(true) {
+            return Err("SSO entry disappeared".into());
+        }
+        self.wait_for_click_actionable(&selector).map_err(|e| e.message())?;
+        let actionable = click_actionability_expression(&selector);
+        let activate = format!(
+            r#"(() => {{
+                if (location.href !== {expected} || !({actionable}).ok) return false;
+                const el = document.querySelector({selector});
+                if (!el || el.tagName !== 'BUTTON' || !el.innerText.includes('UMPASS')) return false;
+                el.click();
+                return true;
+            }})()"#
+        );
+        if self.evaluate(&activate)? == Value::Bool(true) {
+            Ok(())
+        } else {
+            Err("SSO entry changed".into())
+        }
     }
 
     fn click(&self, target: &VisibleTarget) -> Result<(), String> {

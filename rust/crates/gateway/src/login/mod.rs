@@ -2178,9 +2178,12 @@ fn run_browser_session(
             reason: "visible_login_unavailable".to_string(),
         };
     }
-    // 主动提交的桌面登录保留同一个 Edge 会话，遇到 Duo 时无需重开或再次提交。
-    let start_minimized = inner.config.desktop_instance && session.supplied.is_some()
-        && !visible && (visible_login_supported() || display.is_some());
+    // Windows 桌面巡检与主动登录共用可恢复的最小化会话。仅在确认需要
+    // 本人处理 Duo 时显示同一个窗口，不重开浏览器，也不再次提交密码。
+    let start_minimized = inner.config.desktop_instance
+        && (cfg!(windows) || session.supplied.is_some())
+        && !visible
+        && (visible_login_supported() || display.is_some());
     let headful = visible || display.is_some() || start_minimized;
     let mut request = LaunchRequest {
         executable: browser_path,
@@ -2721,7 +2724,12 @@ fn drive_login(
                 );
             } else if let Some(target) = observation.as_ref().and_then(|sample| sample.target.as_ref()) {
                 *count += 1;
-                match click_and_observe(inner, session, page, target, &url) {
+                if request.start_minimized {
+                    let _ = page.activate_background_sso(target, &url);
+                } else {
+                    let _ = page.click(target);
+                }
+                match observe_click(inner, session, page, target, &url) {
                     ClickOutcome::Cancelled => {
                         return LoginOutcome::Cancelled {
                             reason: "cancelled".to_string(),
@@ -3075,8 +3083,8 @@ fn drive_login(
             } else if let Some(target) = page.one_visible(&UMPASS_SUBMIT_SELECTORS) {
                 auto_submissions += 1;
                 note_submission(inner, round, Some(&url), auto_submissions);
-                last_click_swallowed = match click_and_observe(inner, session, page, &target, &url)
-                {
+                let _ = page.click(&target);
+                last_click_swallowed = match observe_click(inner, session, page, &target, &url) {
                     ClickOutcome::Cancelled => {
                         return LoginOutcome::Cancelled {
                             reason: "cancelled".to_string(),
@@ -3554,14 +3562,13 @@ enum ClickOutcome {
     Cancelled,
 }
 
-fn click_and_observe(
+fn observe_click(
     inner: &Arc<LoginInner>,
     session: &Arc<LoginSession>,
     page: &dyn LoginPage,
     target: &VisibleTarget,
     before_url: &str,
 ) -> ClickOutcome {
-    let _ = page.click(target);
     let deadline = Instant::now() + inner.config.click_observe_timeout;
     while Instant::now() < deadline {
         if session.cancel.load(Ordering::SeqCst) {

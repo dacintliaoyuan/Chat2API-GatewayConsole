@@ -290,7 +290,7 @@ fn real_edge_hides_login_form_until_confirmation() {
         initial_url: "about:blank".into(),
     }).unwrap();
     let page = browser.page();
-    let html = r#"<button id="entry" onclick="this.hidden=true">Continue</button><input id="user"><input type="password" id="pass"><div id="prompt" hidden>Confirm</div>
+    let html = r#"<button id="entry" style="position:fixed;left:48%;top:52%" onclick="if (event.detail===0 &amp;&amp; document.hidden) this.hidden=true">Continue with UMPASS</button><input id="user"><input type="password" id="pass"><div id="prompt" hidden>Confirm</div>
         <script>
         let early = !document.hidden;
         document.onvisibilitychange = () => {
@@ -305,7 +305,9 @@ fn real_edge_hides_login_form_until_confirmation() {
     let encoded = html.bytes().map(|byte| format!("%{byte:02X}")).collect::<String>();
     page.goto(&format!("data:text/html,{encoded}")).unwrap();
     let entry = page.observe_controls(&["#entry"]).unwrap().target.unwrap();
-    page.click(&entry).unwrap();
+    assert!(page.activate_background_sso(&entry, "about:blank").is_err());
+    assert!(page.any_visible(&["#entry"]));
+    page.activate_background_sso(&entry, &page.url()).unwrap();
     assert!(!page.any_visible(&["#entry"]));
     page.fill(&["#user"], "fixture").unwrap();
     page.fill(&["#pass"], "fixture").unwrap();

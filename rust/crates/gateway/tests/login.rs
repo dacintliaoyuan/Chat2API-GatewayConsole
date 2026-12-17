@@ -3858,6 +3858,43 @@ fn a_duo_manual_prompt_ends_with_the_round_timeout() {
     assert!(sink.published().is_empty());
 }
 
+#[cfg(windows)]
+#[test]
+fn desktop_watch_reveals_only_a_confirmed_duo_prompt_and_keeps_the_original_browser() {
+    for prompt in [false, true] {
+        let temp = TempDir::new("um-desktop-watch-duo-");
+        let page = duo_round_page();
+        page.set_duo_manual(prompt);
+        let sink = Arc::new(FakeSink::default());
+        let (service, factory) = login_service_with(
+            &temp, page.clone(), ScriptedProbe::valid(), sink.clone(), |config| {
+                duo_timing(config);
+                config.desktop_instance = true;
+            },
+        );
+        let watcher = service.clone();
+        let task = thread::spawn(move || watcher.reauthenticate_for(
+            Instant::now() + Duration::from_secs(4), ReauthTrigger::AuthWatch,
+        ));
+        let status = wait_for(&service, |s| {
+            s["login"]["phase"] == "awaiting_duo"
+                && (!prompt || s["login"]["manual_reason"] == "duo_prompt_waiting")
+        });
+        assert_eq!(status["recovery"]["trigger_source"], "auth_watch");
+        assert_eq!(page.reveals.load(Ordering::SeqCst), usize::from(prompt));
+        assert_eq!(factory.closes(), 0);
+        page.set_duo_manual(false);
+        page.set_token(Some("fixture-approved"));
+        let result = wait_for(&service, |s| s["state"] != "logging_in");
+        task.join().unwrap();
+        assert_eq!(result["state"], "valid");
+        assert_eq!(factory.requests().len(), 1);
+        assert_eq!(page.submit_clicks(), 1);
+        assert_eq!(page.reveals.load(Ordering::SeqCst), usize::from(prompt));
+        assert_eq!(factory.closes(), 1);
+    }
+}
+
 #[test]
 fn a_background_duo_manual_prompt_waits_for_the_visible_choice_in_the_same_round() {
     let temp = TempDir::new("um-rust-duo-background-choice-");
