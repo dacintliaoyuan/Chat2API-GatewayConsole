@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, TimeZone};
 
-use crate::logs::{parse_log_line, sanitize_text, LogEntry};
+use crate::logs::{parse_log_record, sanitize_text, LogEntry, LogSourceKey};
 
 /// The height of one log row in the Slint list.
 pub const LOG_ROW_HEIGHT: f32 = 36.0;
@@ -101,21 +101,31 @@ pub struct StreamLine {
     pub id: LineId,
     pub entry: LogEntry,
     pub detail: String,
+    source: LogSourceKey,
 }
 
 impl StreamLine {
     fn from_text(offset: u64, text: &str) -> Self {
-        let entry = parse_log_line(text);
+        let record = parse_log_record(text);
+        let entry = record.entry;
         let detail = if text == entry.text {
             entry.text.clone()
         } else {
             sanitize_text(text)
         };
         Self {
-            id: LineId { offset, hash: hash_line(text) },
+            id: LineId {
+                offset,
+                hash: hash_line(text),
+            },
             entry,
             detail,
+            source: record.source,
         }
+    }
+
+    pub(crate) fn source_key(&self) -> &LogSourceKey {
+        &self.source
     }
 }
 
@@ -442,10 +452,7 @@ impl LiveLog {
         let had_failure = self.last_failure.is_some();
         match stream.poll() {
             Ok(outcome)
-                if refresh
-                    || outcome.reset
-                    || !outcome.appended.is_empty()
-                    || had_failure =>
+                if refresh || outcome.reset || !outcome.appended.is_empty() || had_failure =>
             {
                 self.last_failure = None;
                 self.empty_reported = false;
@@ -699,7 +706,11 @@ pub fn read_history(
     let mut lines = Vec::new();
     let mut older = if end > DEFAULT_TAIL_BYTES {
         let boundary = tail.start;
-        Some(if boundary < end { boundary } else { end - DEFAULT_TAIL_BYTES })
+        Some(if boundary < end {
+            boundary
+        } else {
+            end - DEFAULT_TAIL_BYTES
+        })
     } else {
         None
     };

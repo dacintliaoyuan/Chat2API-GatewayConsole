@@ -36,6 +36,7 @@ use crate::log_history::{
 use crate::login_rounds::{
     self, HttpLoginRounds, LoginRoundRow, LoginRoundsApi, LoginRoundsQuery, LoginRoundsView,
 };
+use crate::logs::LogSourceKey;
 use crate::logstream::{self, plan_log_page, LevelFilter, LogReadError, LogStream, StreamLine};
 use crate::overview::Tone;
 
@@ -116,7 +117,7 @@ struct LiveState {
     selected: std::collections::HashSet<logstream::LineId>,
     hidden: std::collections::HashSet<logstream::LineId>,
     level: usize,
-    source: Option<String>,
+    source: Option<LogSourceKey>,
     copy: Option<Entity<crate::app::components::copy_button::CopyButton>>,
     filters_open: bool,
     stream: Option<LogStream>,
@@ -138,25 +139,16 @@ const LEVELS: [(&str, &str); 6] = [
     ("debug", "调试"),
     ("raw", "原始"),
 ];
-fn live_source(line: &StreamLine) -> String {
-    serde_json::from_str::<serde_json::Value>(&line.detail)
-        .ok()
-        .and_then(|v| {
-            v.get("source")
-                .or_else(|| v.get("category"))
-                .or_else(|| v.get("event"))
-                .and_then(|s| s.as_str())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "本机".into())
-}
 impl LiveState {
     fn matches(&self, line: &StreamLine) -> bool {
         let level = LEVELS[self.level].0;
         (level.is_empty()
             || line.entry.level.eq_ignore_ascii_case(level)
             || (level == "warn" && line.entry.level.eq_ignore_ascii_case("warning")))
-            && self.source.as_ref().is_none_or(|s| live_source(line) == *s)
+            && self
+                .source
+                .as_ref()
+                .is_none_or(|source| line.source_key() == source)
             && (self.keyword.is_empty()
                 || line.detail.to_lowercase().contains(&self.keyword)
                 || line.entry.text.to_lowercase().contains(&self.keyword))
@@ -185,6 +177,7 @@ struct RoundsState {
 }
 
 pub struct LogsPage {
+    reference_time: Option<chrono::DateTime<Local>>,
     // Page entities survive evidence navigation. Window-owned offsets do not.
     page_scroll: gpui_kit::ScrollHandle,
     history_scroll: gpui_kit::ScrollHandle,
@@ -224,6 +217,7 @@ impl LogsPage {
             services,
             sources,
             tab: LogsTab::Live,
+            reference_time: None,
             export_status: None,
             exporting: None,
             live: LiveState {
@@ -331,6 +325,17 @@ impl LogsPage {
     /// One refresh tick: poll the live tail and load the active tab's first read
     /// when it has not produced a view yet. Hidden windows pause the whole page.
     pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
+        self.reference_time = None;
+        self.refresh(cx);
+    }
+
+    /// Keep relative date labels anchored to the same instant while filtering a snapshot.
+    pub fn refresh_at(&mut self, now: chrono::DateTime<Local>, cx: &mut Context<Self>) {
+        self.reference_time = Some(now);
+        self.refresh(cx);
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.services.is_paused() {
             cx.notify();
             return;
@@ -1232,7 +1237,7 @@ impl LogsPage {
             })
             .collect::<Vec<_>>();
         let entity = cx.entity();
-        let now = Local::now();
+        let now = self.reference_time.unwrap_or_else(Local::now);
         let mono = theme.mono_font_family.clone();
         let list = v_virtual_list(
             entity,
@@ -1377,7 +1382,7 @@ impl LogsPage {
             .map(|view| view.tone == Tone::Bad)
             .unwrap_or(false);
         let earlier = view.as_ref().and_then(|view| view.earlier.clone());
-        let now = Local::now();
+        let now = self.reference_time.unwrap_or_else(Local::now);
         let mono = theme.mono_font_family.clone();
         let expanded = self.expanded_history.clone();
 

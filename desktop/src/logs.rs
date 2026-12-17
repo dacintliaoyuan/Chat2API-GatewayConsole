@@ -20,6 +20,36 @@ pub struct LogEntry {
     pub text: String,
 }
 
+const LOCAL_SOURCE: &str = "本机";
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct LogSourceKey(String);
+
+impl LogSourceKey {
+    fn new(raw: &str) -> Self {
+        Self(raw.to_owned())
+    }
+
+    fn local() -> Self {
+        Self(LOCAL_SOURCE.to_owned())
+    }
+
+    pub(crate) fn label(&self) -> String {
+        sanitize_text(&self.0)
+    }
+}
+
+impl std::fmt::Debug for LogSourceKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("LogSourceKey(<redacted>)")
+    }
+}
+
+pub(crate) struct ParsedLogRecord {
+    pub entry: LogEntry,
+    pub source: LogSourceKey,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogsView {
     Loaded(Vec<LogEntry>),
@@ -32,15 +62,29 @@ const MAX_LOG_BYTES: u64 = 256 * 1024;
 const MAX_LOG_LINES: usize = 400;
 
 pub fn parse_log_line(line: &str) -> LogEntry {
+    parse_log_record(line).entry
+}
+
+pub(crate) fn parse_log_record(line: &str) -> ParsedLogRecord {
     let line = line.trim();
     let Ok(body) = serde_json::from_str::<Value>(line) else {
-        return LogEntry {
-            at: None,
-            level: "raw".to_string(),
-            text: sanitize_text(line),
+        return ParsedLogRecord {
+            entry: LogEntry {
+                at: None,
+                level: "raw".to_string(),
+                text: sanitize_text(line),
+            },
+            source: LogSourceKey::local(),
         };
     };
     let event = body.get("event").and_then(Value::as_str);
+    let source = body
+        .get("source")
+        .or_else(|| body.get("category"))
+        .or_else(|| body.get("event"))
+        .and_then(Value::as_str)
+        .map(LogSourceKey::new)
+        .unwrap_or_else(LogSourceKey::local);
     let at = body.get("time").and_then(|time| {
         time.as_i64().or_else(|| {
             time.as_str()
@@ -66,7 +110,10 @@ pub fn parse_log_line(line: &str) -> LogEntry {
     } else {
         sanitize_text(line)
     };
-    LogEntry { at, level, text }
+    ParsedLogRecord {
+        entry: LogEntry { at, level, text },
+        source,
+    }
 }
 
 /// Escapes control characters and redacts credential-looking values before the
