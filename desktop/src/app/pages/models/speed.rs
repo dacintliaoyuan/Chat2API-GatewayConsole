@@ -46,10 +46,7 @@ impl Sample {
             output: None,
             result: String::new(),
         };
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout(Duration::from_secs(90))
-            .build();
+        let agent = crate::local_http::agent(Duration::from_secs(90));
         let request = agent
             .post(&format!("{base}/v1/chat/completions"))
             .set("X-Admin-Control", token.expose())
@@ -208,8 +205,7 @@ impl Sample {
 
     fn save(&self, path: &Path) -> io::Result<()> {
         let _retention =
-            um_gateway::retention_lock::RetentionLock::acquire(path)
-                .map_err(io::Error::other)?;
+            um_gateway::retention_lock::RetentionLock::acquire(path).map_err(io::Error::other)?;
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         let mut data = serde_json::to_vec(self)?;
         data.push(b'\n');

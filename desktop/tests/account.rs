@@ -233,7 +233,7 @@ fn first_login_is_requested_only_when_the_gateway_is_not_valid_or_already_loggin
         (AuthState::Unknown, true),
     ] {
         let status = AuthStatus {
-            round:None,
+            round: None,
             state,
             label: String::new(),
             error: None,
@@ -255,71 +255,19 @@ fn manual_reasons_are_explained_without_leaking_sensitive_values() {
     assert!(!other.contains("password"));
 }
 
-fn serve_once(
-    status: &str,
-    body: &str,
-) -> (
-    std::net::SocketAddr,
-    std::sync::mpsc::Receiver<String>,
-    std::thread::JoinHandle<()>,
-) {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::mpsc::channel;
-
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("fake auth server");
-    let address = listener.local_addr().unwrap();
-    let (sender, receiver) = channel();
-    let status = status.to_string();
-    let body = body.to_string();
-    let handle = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("auth request");
-        let mut buffer = Vec::new();
-        let mut chunk = [0u8; 1024];
-        loop {
-            let read = stream.read(&mut chunk).expect("read request");
-            if read == 0 {
-                break;
-            }
-            buffer.extend_from_slice(&chunk[..read]);
-            let text = String::from_utf8_lossy(&buffer);
-            if let Some(head_end) = text.find("\r\n\r\n") {
-                let head = &text[..head_end];
-                let length = head
-                    .lines()
-                    .find_map(|line| {
-                        line.strip_prefix("Content-Length:")
-                            .or_else(|| line.strip_prefix("content-length:"))
-                    })
-                    .and_then(|value| value.trim().parse::<usize>().ok())
-                    .unwrap_or(0);
-                if buffer.len() >= head_end + 4 + length {
-                    break;
-                }
-            }
-        }
-        sender
-            .send(String::from_utf8_lossy(&buffer).into_owned())
-            .expect("send request");
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write response");
-    });
-    (address, receiver, handle)
-}
+#[path = "common/desktop_identity.rs"]
+mod desktop_identity;
+use desktop_identity::serve_once;
 
 #[test]
 fn http_auth_admin_reads_status_with_the_control_token() {
+    let token = ControlToken::parse(&"ab".repeat(32)).unwrap();
     let (address, request, server) = serve_once(
+        &token,
         "200 OK",
         r#"{"state":"valid","label":"认证有效","error":null,"login":null}"#,
     );
     let admin = HttpAuthAdmin::new();
-    let token = ControlToken::parse(&"ab".repeat(32)).unwrap();
     let status = admin
         .read_status(&format!("http://{address}"), &token)
         .expect("status");
@@ -338,12 +286,13 @@ fn http_auth_admin_reads_status_with_the_control_token() {
 
 #[test]
 fn http_auth_admin_posts_one_visible_login() {
+    let token = ControlToken::parse(&"cd".repeat(32)).unwrap();
     let (address, request, server) = serve_once(
+        &token,
         "202 Accepted",
         r#"{"state":"logging_in","label":"登录中","login":{"phase":"awaiting_umpass"}}"#,
     );
     let admin = HttpAuthAdmin::new();
-    let token = ControlToken::parse(&"cd".repeat(32)).unwrap();
     let status = admin
         .start_visible_login(&format!("http://{address}"), &token)
         .expect("visible login");
@@ -365,12 +314,13 @@ fn http_auth_admin_posts_one_visible_login() {
 
 #[test]
 fn http_auth_admin_cancels_the_exact_round() {
+    let token = ControlToken::parse(&"dc".repeat(32)).unwrap();
     let (address, request, server) = serve_once(
+        &token,
         "200 OK",
         r#"{"cancelled":true,"state":"cancelled"}"#,
     );
     let admin = HttpAuthAdmin::new();
-    let token = ControlToken::parse(&"dc".repeat(32)).unwrap();
     admin
         .cancel_round(&format!("http://{address}"), &token, 7)
         .expect("round cancel");
@@ -393,12 +343,13 @@ fn http_auth_admin_cancels_the_exact_round() {
 
 #[test]
 fn http_auth_admin_never_relays_the_response_body_on_failure() {
+    let token = ControlToken::parse(&"ef".repeat(32)).unwrap();
     let (address, _request, server) = serve_once(
+        &token,
         "403 Forbidden",
         r#"{"error":"control_denied","password":"super-secret"}"#,
     );
     let admin = HttpAuthAdmin::new();
-    let token = ControlToken::parse(&"ef".repeat(32)).unwrap();
     let error = admin
         .read_status(&format!("http://{address}"), &token)
         .expect_err("403 must fail");
@@ -411,9 +362,9 @@ fn http_auth_admin_never_relays_the_response_body_on_failure() {
 
 #[test]
 fn http_auth_admin_rejects_a_status_without_a_state() {
-    let (address, _request, server) = serve_once("200 OK", r#"{"label":"x"}"#);
-    let admin = HttpAuthAdmin::new();
     let token = ControlToken::parse(&"12".repeat(32)).unwrap();
+    let (address, _request, server) = serve_once(&token, "200 OK", r#"{"label":"x"}"#);
+    let admin = HttpAuthAdmin::new();
     let error = admin
         .read_status(&format!("http://{address}"), &token)
         .expect_err("missing state");
@@ -423,7 +374,7 @@ fn http_auth_admin_rejects_a_status_without_a_state() {
 
 fn status(state: AuthState) -> AuthStatus {
     AuthStatus {
-        round:None,
+        round: None,
         state,
         label: state.label().to_string(),
         error: None,
@@ -557,7 +508,10 @@ fn not_logged_in_stays_not_logged_in_in_the_overview_and_offers_login() {
     );
     assert_eq!(logging_in.state_value, "登录中");
     assert_eq!(logging_in.overview_label, "登录中");
-    assert!(logging_in.pulse, "a login round keeps the status dot breathing");
+    assert!(
+        logging_in.pulse,
+        "a login round keeps the status dot breathing"
+    );
     assert!(!logging_in.can_continue_login);
 
     let failed = account_view(&saved, Some(&AuthRead::Status(status(AuthState::Failed))));
@@ -793,7 +747,7 @@ impl AuthAdmin for RecordingAuthAdmin {
         self.started
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(AuthStatus {
-            round:None,
+            round: None,
             state: AuthState::LoggingIn,
             label: "登录中".to_string(),
             error: None,
@@ -815,7 +769,7 @@ fn a_first_login_posts_exactly_one_visible_login() {
     assert!(matches!(
         auth,
         AuthRead::Status(AuthStatus {
-            round:None,
+            round: None,
             state: AuthState::LoggingIn,
             ..
         })
@@ -834,7 +788,7 @@ fn a_running_auto_relogin_is_not_triggered_again() {
     assert!(matches!(
         auth,
         AuthRead::Status(AuthStatus {
-            round:None,
+            round: None,
             state: AuthState::LoggingIn,
             ..
         })
@@ -853,7 +807,7 @@ fn a_valid_login_does_not_open_the_visible_edge() {
     assert!(matches!(
         auth,
         AuthRead::Status(AuthStatus {
-            round:None,
+            round: None,
             state: AuthState::Valid,
             ..
         })

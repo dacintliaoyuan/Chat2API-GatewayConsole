@@ -6,6 +6,9 @@
 
 mod common;
 
+#[path = "common/desktop_identity.rs"]
+mod desktop_identity;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -2308,14 +2311,15 @@ fn temporary_body_privacy(cx: &mut TestAppContext, interleave: CaptureLogInterle
         &sources.ledger,
         &[ledger_row(&beijing(now, 1), "alpha", "ok", REQUEST_A)],
     );
-    um_desktop::gateway::ensure_control_token(&services.paths.control_token).unwrap();
+    let control = um_desktop::gateway::ensure_control_token(&services.paths.control_token).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     services.set_port(listener.local_addr().unwrap().port());
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let worker = std::thread::spawn(move || {
         for (index, method) in ["GET", "DELETE", "GET", "GET"].into_iter().enumerate() {
-            let mut stream = listener.accept().unwrap().0;
+            desktop_identity::prove(&listener, control.expose());
+            let mut stream = desktop_identity::accept(&listener);
             stream
                 .set_read_timeout(Some(Duration::from_secs(4)))
                 .unwrap();

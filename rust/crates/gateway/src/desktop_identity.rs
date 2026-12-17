@@ -31,7 +31,9 @@ impl Challenge {
     }
 }
 
-pub(crate) fn answer(token: &str, challenge: &str) -> Option<String> {
+/// Build the proof for a local desktop health response using this instance's token.
+/// The caller must independently enforce the listener, host and origin checks.
+pub fn answer(token: &str, challenge: &str) -> Option<String> {
     if token.is_empty()
         || challenge.len() != 64
         || !challenge.bytes().all(|byte| byte.is_ascii_hexdigit())

@@ -5,12 +5,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub fn assert_rejected(
+    token: Option<&str>,
     route: &str,
     with_location: bool,
     body: &str,
     fetch_error: impl Fn(&str) -> String,
 ) {
-    assert_rejected_with("GET", route, with_location, body, fetch_error, &[]);
+    assert_rejected_with("GET", route, with_location, body, fetch_error, token);
 }
 
 #[allow(dead_code)]
@@ -21,7 +22,14 @@ pub fn assert_post_rejected(
     body: &str,
     fetch_error: impl Fn(&str) -> String,
 ) {
-    assert_rejected_with("POST", route, with_location, body, fetch_error, &[secret]);
+    assert_rejected_with(
+        "POST",
+        route,
+        with_location,
+        body,
+        fetch_error,
+        Some(secret),
+    );
 }
 
 fn assert_rejected_with(
@@ -30,7 +38,7 @@ fn assert_rejected_with(
     with_location: bool,
     body: &str,
     fetch_error: impl Fn(&str) -> String,
-    extra_forbidden: &[&str],
+    token: Option<&str>,
 ) {
     for code in [300, 301, 302, 303, 304, 307, 308, 399] {
         let target = listener();
@@ -48,7 +56,13 @@ fn assert_rejected_with(
             "HTTP/1.1 {code} Redirect\r\n{location}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
-        let server = thread::spawn(move || reply(origin, wire));
+        let control = token.map(str::to_owned);
+        let server = thread::spawn(move || {
+            if let Some(control) = control {
+                crate::desktop_identity::prove(&origin, &control);
+            }
+            reply(origin, wire)
+        });
         let error = fetch_error(&base);
         assert_eq!(server.join().unwrap(), format!("{method} {route} HTTP/1.1"));
         // A synchronous redirect must have connected by now. Inspect the
@@ -74,7 +88,7 @@ fn assert_rejected_with(
             route,
             base.as_str(),
         ];
-        forbidden.extend_from_slice(extra_forbidden);
+        forbidden.extend(token);
         for marker in forbidden {
             assert!(!error.contains(marker), "{error}");
         }
