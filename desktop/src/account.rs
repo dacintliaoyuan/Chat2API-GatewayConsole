@@ -1127,9 +1127,8 @@ impl HttpAuthAdmin {
             .set("X-Admin-Control", token.expose())
             .call()
             .map_err(|error| admin_error(&url, error))?;
-        let body: Value = response
-            .into_json()
-            .map_err(|_| "核验结果不是有效 JSON".to_string())?;
+        let body: Value = crate::local_http::read_json(response)
+            .map_err(|error| error.message("核验结果不是有效 JSON"))?;
         VerifyReport::parse(&body)
     }
 }
@@ -1192,9 +1191,9 @@ impl LoginCredentialAdmin for HttpAuthAdmin {
                 "remember": remember,
             }))
             .map_err(|error| credential_admin_error(&url, error))?;
-        let body: Value = response
-            .into_json()
-            .map_err(|_| LoginCredentialSyncError::Gateway("预检结果不是有效 JSON".to_string()))?;
+        let body: Value = crate::local_http::read_json(response).map_err(|error| {
+            LoginCredentialSyncError::Gateway(error.message("预检结果不是有效 JSON"))
+        })?;
         let response_round = body.get("round").and_then(Value::as_u64);
         let response_remember = body.get("remember").and_then(Value::as_bool);
         let sync_token = body
@@ -1254,9 +1253,9 @@ impl LoginCredentialAdmin for HttpAuthAdmin {
             .set("X-Admin-Control", token.expose())
             .send_json(body)
             .map_err(|error| credential_admin_error(&url, error))?;
-        let body: Value = response
-            .into_json()
-            .map_err(|_| LoginCredentialSyncError::Gateway("提交结果不是有效 JSON".to_string()))?;
+        let body: Value = crate::local_http::read_json(response).map_err(|error| {
+            LoginCredentialSyncError::Gateway(error.message("提交结果不是有效 JSON"))
+        })?;
         let round = body.get("round").and_then(Value::as_u64);
         let remembered = body.get("remember").and_then(Value::as_bool);
         if body.get("updated") != Some(&Value::Bool(true))
@@ -1280,22 +1279,8 @@ fn credential_admin_error(_url: &str, error: ureq::Error) -> LoginCredentialSync
             if (300..400).contains(&code) {
                 return LoginCredentialSyncError::Gateway(crate::local_http::redirect_error(code));
             }
-            let reason = response
-                .into_json::<Value>()
-                .ok()
-                .and_then(|body| {
-                    body.get("error")
-                        .and_then(|error| {
-                            error
-                                .as_object()
-                                .and_then(|error| error.get("code"))
-                                .and_then(Value::as_str)
-                                .or_else(|| error.as_str())
-                        })
-                        .map(str::to_string)
-                })
-                .filter(|reason| safe_reason(reason));
-            match (code, reason.as_deref()) {
+            let (message, reason) = crate::local_http::response_failure(code, response);
+            match (code, reason) {
                 (409, Some("login_round_stale")) => {
                     return LoginCredentialSyncError::StaleRound(
                         "登录轮次已变化，未更新运行态凭据".to_string(),
@@ -1308,10 +1293,7 @@ fn credential_admin_error(_url: &str, error: ureq::Error) -> LoginCredentialSync
                 }
                 _ => {}
             }
-            LoginCredentialSyncError::Gateway(match reason {
-                Some(reason) => format!("本机网关返回 HTTP {code}（{reason}）"),
-                None => format!("本机网关返回 HTTP {code}"),
-            })
+            LoginCredentialSyncError::Gateway(message)
         }
         ureq::Error::Transport(error) => {
             LoginCredentialSyncError::Gateway(crate::local_http::transport_error(&error).message())
@@ -1324,46 +1306,12 @@ fn credential_admin_error(_url: &str, error: ureq::Error) -> LoginCredentialSync
 /// Only the gateway's short error code is kept, so a response that echoes a
 /// credential cannot reach the page.
 fn admin_error(_url: &str, error: ureq::Error) -> String {
-    match error {
-        ureq::Error::Status(code, response) => {
-            if (300..400).contains(&code) {
-                return crate::local_http::redirect_error(code);
-            }
-            let detail = response
-                .into_json::<Value>()
-                .ok()
-                .and_then(|body| {
-                    body.get("error")
-                        .and_then(|error| {
-                            error
-                                .as_str()
-                                .or_else(|| error.get("code").and_then(Value::as_str))
-                        })
-                        .map(str::to_string)
-                })
-                .filter(|detail| safe_reason(detail));
-            match detail {
-                Some(detail) => format!("本机网关返回 HTTP {code}（{detail}）"),
-                None => format!("本机网关返回 HTTP {code}"),
-            }
-        }
-        ureq::Error::Transport(error) => crate::local_http::transport_error(&error).message(),
-    }
-}
-
-/// A gateway reason code is short and contains no credential text.
-fn safe_reason(reason: &str) -> bool {
-    !reason.is_empty()
-        && reason.len() <= 120
-        && reason
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte))
+    crate::local_http::request_error(_url, error)
 }
 
 fn parse_response(_url: &str, response: ureq::Response) -> Result<AuthStatus, String> {
-    let body: Value = response
-        .into_json()
-        .map_err(|_| "认证状态不是有效 JSON".to_string())?;
+    let body: Value = crate::local_http::read_json(response)
+        .map_err(|error| error.message("认证状态不是有效 JSON"))?;
     AuthStatus::parse(&body)
 }
 

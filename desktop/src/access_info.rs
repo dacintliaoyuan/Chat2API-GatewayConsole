@@ -239,40 +239,13 @@ impl AccessInfoReader for HttpAccessInfoReader {
             .set("X-Admin-Control", token.expose())
             .call()
             .map_err(|error| connection_error(&url, error))?;
-        response
-            .into_json::<Value>()
-            .map_err(|_| "接入信息不是有效 JSON".to_string())
+        crate::local_http::read_json::<Value>(response)
+            .map_err(|error| error.message("接入信息不是有效 JSON"))
     }
 }
 
 fn connection_error(_url: &str, error: ureq::Error) -> String {
-    match error {
-        ureq::Error::Status(code, response) => {
-            if (300..400).contains(&code) {
-                return crate::local_http::redirect_error(code);
-            }
-            let detail = response
-                .into_json::<Value>()
-                .ok()
-                .and_then(|body| {
-                    body.get("error")
-                        .and_then(|error| {
-                            error
-                                .get("code")
-                                .and_then(Value::as_str)
-                                .or_else(|| error.get("message").and_then(Value::as_str))
-                                .or_else(|| error.as_str())
-                        })
-                        .map(str::to_string)
-                })
-                .filter(|detail| !detail.is_empty() && detail.len() <= 120);
-            match detail {
-                Some(detail) => format!("本机网关返回 HTTP {code}（{detail}）"),
-                None => format!("本机网关返回 HTTP {code}"),
-            }
-        }
-        ureq::Error::Transport(error) => crate::local_http::transport_error(&error).message(),
-    }
+    crate::local_http::request_error(_url, error)
 }
 
 #[cfg(test)]

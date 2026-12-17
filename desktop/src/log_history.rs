@@ -208,13 +208,11 @@ impl HistoryClient for HttpHistoryClient {
             .map_err(history_error)?;
         // Keep the I/O cause separate from syntax errors. Neither the
         // upstream body nor the parser's excerpt belongs in a status label.
-        serde_json::from_reader(response.into_reader()).map_err(|error| {
-            let reason = match error.io_error_kind() {
-                Some(kind) if crate::local_http::is_timeout_kind(kind) => "读取响应超时",
-                Some(_) => "响应未完整接收",
-                None => "响应为无效 JSON",
-            };
-            format!("{HISTORY_REQUEST_FAILED}{reason}")
+        crate::local_http::read_json::<Value>(response).map_err(|error| {
+            format!(
+                "{HISTORY_REQUEST_FAILED}{}",
+                error.message("响应为无效 JSON")
+            )
         })
     }
 }

@@ -144,9 +144,8 @@ impl CatalogReader for HttpCatalogReader {
             .set("X-Admin-Control", token.expose())
             .call()
             .map_err(|error| catalog_error(&url, error))?;
-        response
-            .into_json::<Value>()
-            .map_err(|_| "模型目录不是有效 JSON".to_string())
+        crate::local_http::read_json::<Value>(response)
+            .map_err(|error| error.message("模型目录不是有效 JSON"))
     }
 }
 
@@ -203,29 +202,7 @@ pub fn catalog_failure(reason: String, previous: Option<&CatalogView>) -> Catalo
 }
 
 fn catalog_error(_url: &str, error: ureq::Error) -> String {
-    match error {
-        ureq::Error::Status(code, response) => {
-            if (300..400).contains(&code) {
-                return crate::local_http::redirect_error(code);
-            }
-            let detail = response
-                .into_json::<Value>()
-                .ok()
-                .and_then(|body| {
-                    body.get("error")
-                        .and_then(|error| error.get("message"))
-                        .or_else(|| body.get("error"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .filter(|detail| !detail.is_empty() && detail.len() <= 120);
-            match detail {
-                Some(detail) => format!("本机网关返回 HTTP {code}（{detail}）"),
-                None => format!("本机网关返回 HTTP {code}"),
-            }
-        }
-        ureq::Error::Transport(error) => crate::local_http::transport_error(&error).message(),
-    }
+    crate::local_http::request_error(_url, error)
 }
 
 fn clock_now() -> String {
@@ -496,9 +473,8 @@ impl ProbeClient for HttpProbeClient {
             .set("X-Admin-Control", token.expose())
             .call()
             .map_err(|error| catalog_error(&url, error))?;
-        response
-            .into_json::<Value>()
-            .map_err(|_| "上下文探测快照不是有效 JSON".to_string())
+        crate::local_http::read_json::<Value>(response)
+            .map_err(|error| error.message("上下文探测快照不是有效 JSON"))
     }
 
     fn start_probes(
@@ -517,9 +493,8 @@ impl ProbeClient for HttpProbeClient {
             .set("X-Admin-Control", token.expose())
             .send_json(serde_json::json!({ "models": models }))
             .map_err(|error| catalog_error(&url, error))?;
-        response
-            .into_json::<Value>()
-            .map_err(|_| "上下文探测响应不是有效 JSON".to_string())
+        crate::local_http::read_json::<Value>(response)
+            .map_err(|error| error.message("上下文探测响应不是有效 JSON"))
     }
 
     fn stop_probes(&self, base_url: &str, token: &ControlToken) -> Result<Value, String> {
@@ -533,9 +508,8 @@ impl ProbeClient for HttpProbeClient {
             .set("X-Admin-Control", token.expose())
             .call()
             .map_err(|error| catalog_error(&url, error))?;
-        response
-            .into_json::<Value>()
-            .map_err(|_| "停止探测响应不是有效 JSON".to_string())
+        crate::local_http::read_json::<Value>(response)
+            .map_err(|error| error.message("停止探测响应不是有效 JSON"))
     }
 }
 
@@ -1156,6 +1130,40 @@ mod tests {
             "fresh=1",
             "proof",
             "fixture-proof-secret",
+        ] {
+            assert!(!reason.contains(leaked), "{leaked} leaked in {reason}");
+        }
+    }
+
+    #[test]
+    fn http_errors_do_not_relay_unrecognized_response_fields() {
+        let url = "http://127.0.0.1:0/admin/models?fresh=1&proof=fixture-proof-secret";
+        let response = ureq::Response::new(
+            403,
+            "Forbidden",
+            r#"{
+                "error": {
+                    "code": "https://127.0.0.1:8000/?token=fixture-code-secret",
+                    "message": "203.0.113.7:443?key=fixture-message-secret",
+                    "detail": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "status": "alpha.beta.gamma"
+                },
+                "detail": "fixture-top-detail-secret",
+                "status": "fixture-top-status-secret"
+            }"#,
+        )
+        .unwrap();
+        let reason = catalog_error(url, ureq::Error::Status(403, response));
+        assert_eq!(reason, "本机网关返回 HTTP 403");
+        for leaked in [
+            "127.0.0.1",
+            "203.0.113.7",
+            "fixture-code-secret",
+            "fixture-message-secret",
+            "fixture-top-detail-secret",
+            "fixture-top-status-secret",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "alpha.beta.gamma",
         ] {
             assert!(!reason.contains(leaked), "{leaked} leaked in {reason}");
         }

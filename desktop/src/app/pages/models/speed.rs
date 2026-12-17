@@ -80,8 +80,15 @@ impl Sample {
         for line in BufReader::new(response.into_reader().take(4 * 1024 * 1024)).lines() {
             let line = match line {
                 Ok(line) => line,
-                Err(e) if is_timeout(&e) => return "超时".into(),
-                Err(_) => return "失败 · 流读取中断".into(),
+                Err(error) => {
+                    return match crate::local_http::body_io_error(&error) {
+                        crate::local_http::BodyReadError::Timeout => "超时",
+                        crate::local_http::BodyReadError::Truncated => "失败 · 流读取截断",
+                        crate::local_http::BodyReadError::Interrupted
+                        | crate::local_http::BodyReadError::InvalidJson => "失败 · 流读取中断",
+                    }
+                    .into()
+                }
             };
             if let Some(data) = line.strip_prefix("data:") {
                 event.push_str(data.trim_start());
@@ -104,7 +111,10 @@ impl Sample {
             event.clear();
             if let Some(error) = chunk.get("error").filter(|e| !e.is_null()) {
                 let code = error["code"].as_str().unwrap_or_default();
-                return if code.contains("timeout") || code.contains("deadline") {
+                return if matches!(
+                    code,
+                    "upstream_timeout" | "request_deadline_exceeded" | "request_timeout"
+                ) {
                     "超时"
                 } else {
                     "失败 · 流错误"
@@ -206,10 +216,6 @@ impl Sample {
 fn rate(output: Option<u64>, ms: f64) -> Option<f64> {
     let tokens = output?;
     (ms > 0. && tokens > 0).then(|| tokens as f64 * 1000. / ms)
-}
-
-fn is_timeout(e: &io::Error) -> bool {
-    crate::local_http::is_timeout_kind(e.kind())
 }
 
 fn transport_result(error: &ureq::Transport) -> String {

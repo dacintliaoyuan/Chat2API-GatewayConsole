@@ -525,9 +525,8 @@ impl GatewayHttp for HttpGateway {
             .get(&url)
             .call()
             .map_err(|error| crate::local_http::request_error(&url, error))?;
-        let body: serde_json::Value = response
-            .into_json()
-            .map_err(|_| "健康响应不是有效 JSON".to_string())?;
+        let body: serde_json::Value = crate::local_http::read_json(response)
+            .map_err(|error| error.message("健康响应不是有效 JSON"))?;
         if body.get("chat2api_version").is_none() {
             return Err("不是本机网关".to_string());
         }
@@ -538,7 +537,7 @@ impl GatewayHttp for HttpGateway {
         if status == "ok" {
             Ok(())
         } else {
-            Err(format!("本机网关 status={status}"))
+            Err("本机网关状态异常".to_string())
         }
     }
 
@@ -579,9 +578,8 @@ impl GatewayHttp for HttpGateway {
         if response.status() != expected_status {
             return Err(format!("意外的 HTTP {}", response.status()));
         }
-        let body: serde_json::Value = response
-            .into_json()
-            .map_err(|_| "端口切换响应不是有效 JSON".to_string())?;
+        let body: serde_json::Value = crate::local_http::read_json(response)
+            .map_err(|error| error.message("端口切换响应不是有效 JSON"))?;
         match action {
             DrainAction::Wait => body
                 .get("in_flight")

@@ -223,11 +223,8 @@ impl CaptureClient {
             .call()
             .map_err(|err| match err {
                 ureq::Error::Status(404, response) => {
-                    if !response
-                        .into_json::<serde_json::Value>()
-                        .ok()
-                        .is_some_and(|json| json["error"]["code"] == "capture_not_found")
-                    {
+                    let (_, code) = crate::local_http::response_failure(404, response);
+                    if code != Some("capture_not_found") {
                         return "读取临时正文失败，当前网关不支持这项操作。".to_string();
                     }
                     "本条请求没有可用的临时正文，可能未开启记录或已过期。".to_string()
@@ -239,9 +236,11 @@ impl CaptureClient {
                     crate::local_http::UnconfirmedInstance.to_string()
                 }
                 other => format!("读取临时正文失败，{}", self.error(other)),
-            })?
-            .into_json()
-            .map_err(|_| "读取临时正文失败，正文格式无效。".to_string())
+            })
+            .and_then(|response| {
+                crate::local_http::read_json(response)
+                    .map_err(|error| error.message("读取临时正文失败，正文格式无效。"))
+            })
     }
 
     pub fn delete_request(&self, id: &str) -> Result<bool, String> {
@@ -250,18 +249,17 @@ impl CaptureClient {
             .request("DELETE", &format!("/admin/desktop/capture/requests/{id}"))
             .call()
             .map_err(|error| self.error(error))?;
-        response
-            .into_json::<DeletedRequest>()
+        crate::local_http::read_json::<DeletedRequest>(response)
             .map(|deleted| deleted.deleted)
-            .map_err(|_| "采集删除响应无效".to_string())
+            .map_err(|error| error.message("采集删除响应无效"))
     }
 
     fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, String> {
-        self.request("GET", path)
+        let response = self
+            .request("GET", path)
             .call()
-            .map_err(|error| self.error(error))?
-            .into_json::<T>()
-            .map_err(|_| "采集响应无效".to_string())
+            .map_err(|error| self.error(error))?;
+        crate::local_http::read_json::<T>(response).map_err(|error| error.message("采集响应无效"))
     }
 
     fn send_json<T: for<'de> Deserialize<'de>>(
@@ -270,11 +268,11 @@ impl CaptureClient {
         path: &str,
         body: serde_json::Value,
     ) -> Result<T, String> {
-        self.request(method, path)
+        let response = self
+            .request(method, path)
             .send_json(body)
-            .map_err(|error| self.error(error))?
-            .into_json::<T>()
-            .map_err(|_| "采集响应无效".to_string())
+            .map_err(|error| self.error(error))?;
+        crate::local_http::read_json::<T>(response).map_err(|error| error.message("采集响应无效"))
     }
 
     fn send_empty<T: for<'de> Deserialize<'de>>(
@@ -282,11 +280,11 @@ impl CaptureClient {
         method: &str,
         path: &str,
     ) -> Result<T, String> {
-        self.request(method, path)
+        let response = self
+            .request(method, path)
             .call()
-            .map_err(|error| self.error(error))?
-            .into_json::<T>()
-            .map_err(|_| "采集响应无效".to_string())
+            .map_err(|error| self.error(error))?;
+        crate::local_http::read_json::<T>(response).map_err(|error| error.message("采集响应无效"))
     }
 
     fn request(&self, method: &str, path: &str) -> ureq::Request {

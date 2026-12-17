@@ -635,48 +635,13 @@ impl LoginRoundsApi for HttpLoginRounds {
             .set("X-Admin-Control", token)
             .call()
             .map_err(|error| api_error(url, error))?;
-        response
-            .into_json::<Value>()
-            .map_err(|_| "登录轮次不是有效 JSON".to_string())
+        crate::local_http::read_json::<Value>(response)
+            .map_err(|error| error.message("登录轮次不是有效 JSON"))
     }
 }
 
 fn api_error(_url: &str, error: ureq::Error) -> String {
-    match error {
-        ureq::Error::Status(code, response) => {
-            if (300..400).contains(&code) {
-                return crate::local_http::redirect_error(code);
-            }
-            let detail = response
-                .into_json::<Value>()
-                .ok()
-                .and_then(|body| {
-                    body.get("error")
-                        .and_then(|error| {
-                            error
-                                .get("code")
-                                .and_then(Value::as_str)
-                                .or_else(|| error.get("message").and_then(Value::as_str))
-                                .or_else(|| error.as_str())
-                        })
-                        .map(str::to_string)
-                })
-                .filter(|detail| safe_reason(detail));
-            match detail {
-                Some(detail) => format!("本机网关返回 HTTP {code}（{detail}）"),
-                None => format!("本机网关返回 HTTP {code}"),
-            }
-        }
-        ureq::Error::Transport(error) => crate::local_http::transport_error(&error).message(),
-    }
-}
-
-fn safe_reason(reason: &str) -> bool {
-    !reason.is_empty()
-        && reason.len() <= 120
-        && reason
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte))
+    crate::local_http::request_error(_url, error)
 }
 
 /// Builds the read URL. A non-numeric round is rejected before the request so the
