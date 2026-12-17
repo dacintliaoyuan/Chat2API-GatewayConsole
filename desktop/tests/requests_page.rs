@@ -15,8 +15,8 @@ use common::TempDir;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    point, px, size, AnyWindowHandle, AppContext as _, Context, Entity, InputEvent as _, Pixels,
-    Point, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, Window,
+    point, px, size, AnyWindowHandle, AppContext as _, Bounds, Context, Entity, InputEvent as _,
+    Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, Window,
 };
 use serde_json::{json, Value};
 
@@ -155,6 +155,48 @@ fn refresh(window: &mut VisualTestContext, page: &Entity<RequestsPage>) {
 fn click(window: &mut VisualTestContext, id: &'static str) {
     window.update(|window, cx| window.click(id, cx));
     window.update(|window, cx| window.render_frame(cx));
+}
+
+fn notice_span(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    text: &str,
+    start: usize,
+    end: usize,
+) -> (Point<Pixels>, Point<Pixels>, usize) {
+    let mut style = window.text_style();
+    style.font_size = gpui_kit::rems(0.75).into();
+    let font_size = style.font_size.to_pixels(window.rem_size());
+    let runs = vec![style.to_run(text.len())];
+    let wrapped = window
+        .text_system()
+        .shape_text(
+            text.to_owned().into(),
+            font_size,
+            &runs,
+            Some(bounds.size.width),
+            None,
+        )
+        .expect("shape export notice");
+    let rows = wrapped[0].wrap_boundaries().len() + 1;
+    let line_height = bounds.size.height / rows as f32;
+    let start = wrapped[0]
+        .position_for_index(start, line_height)
+        .expect("notice start");
+    let end = wrapped[0]
+        .position_for_index(end, line_height)
+        .expect("notice end");
+    (
+        point(
+            bounds.left() + start.x + px(0.5),
+            bounds.top() + start.y + line_height / 2.,
+        ),
+        point(
+            bounds.left() + end.x - px(0.5),
+            bounds.top() + end.y + line_height / 2.,
+        ),
+        rows,
+    )
 }
 
 fn scroll_at(window: &mut VisualTestContext, position: Point<Pixels>, delta: ScrollDelta) {
@@ -1917,6 +1959,165 @@ fn export_csv_writes_every_page_of_the_current_filter(cx: &mut TestAppContext) {
             window.find("requests-notice").label()
         );
     });
+}
+
+#[gpui_kit::test]
+fn request_export_notice_path_can_be_selected_and_copied_with_ctrl_c(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-notice-copy");
+    let export_dir = dir.path().join("导出 目录 [诊断](1)").join(
+        "很长的目录名称 用于验证长路径软换行 和 精确复制文件路径 包含中文 空格 方括号 圆括号",
+    );
+    std::fs::create_dir_all(&export_dir).unwrap();
+    let services = services(&dir);
+    let mut config = services.config_snapshot();
+    config.settings.export_dir = Some(export_dir.clone());
+    services.store_config(&config);
+    let sources = sources(&dir);
+    let rows = (0..78)
+        .map(|index| {
+            ledger_row(
+                &beijing(noon_ms(), index + 1),
+                "fixture-model",
+                "ok",
+                &format!("{:032x}", index + 1),
+            )
+        })
+        .collect::<Vec<_>>();
+    write_rows(&sources.ledger, &rows);
+    let (mut window, page, _) = open_page(cx, services, sources);
+    refresh(&mut window, &page);
+
+    click(&mut window, "requests-export");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    let exported = export_dir.join("requests.csv");
+    let expected_path = exported.display().to_string();
+    let expected_notice = format!("已导出当前筛选 78 条请求到 {expected_path}");
+    let (notice_bounds, label) = window.update(|window, _| {
+        let notice = window.find("requests-notice");
+        (notice.bounds(), notice.label().map(str::to_owned))
+    });
+    assert_eq!(label.as_deref(), Some(expected_notice.as_str()));
+    assert_eq!(
+        window.update(|_, cx| { cx.read_from_clipboard().and_then(|item| item.text()) }),
+        None,
+        "导出成功提示不能自动复制"
+    );
+    #[cfg(windows)]
+    assert!(expected_path.contains('\\'), "{expected_path}");
+
+    let path_start = expected_notice
+        .find(&expected_path)
+        .expect("notice contains the exported path");
+    let path_end = path_start + expected_path.len();
+    let (start, end, rows) = window.update(|window, _| {
+        notice_span(
+            window,
+            notice_bounds,
+            &expected_notice,
+            path_start,
+            path_end,
+        )
+    });
+    assert!(rows > 1, "长路径应在提示中软换行");
+
+    window.update(|window, cx| window.drag(start, end, cx));
+    let selected =
+        window.update(|window, cx| gpui_kit::base::TextSelection::selected_text(window, cx));
+    assert_eq!(selected, expected_path);
+
+    let (selected, copied) = window.update(|window, cx| {
+        window.press("ctrl-c", cx);
+        (
+            gpui_kit::base::TextSelection::selected_text(window, cx),
+            cx.read_from_clipboard().and_then(|item| item.text()),
+        )
+    });
+    assert_eq!(selected, expected_path);
+    assert_eq!(copied, Some(expected_path.clone()));
+    window.update(|window, _| {
+        let notice = window.find("requests-notice");
+        assert!(notice.value().is_none(), "提示不能变成输入框");
+    });
+    window.update(|window, cx| window.input("不可编辑", cx));
+    render(&mut window);
+    window.update(|window, _| {
+        assert_eq!(
+            window.find("requests-notice").label(),
+            Some(expected_notice.as_str())
+        );
+    });
+    assert_eq!(
+        window.update(|_, cx| { cx.read_from_clipboard().and_then(|item| item.text()) }),
+        Some(expected_path)
+    );
+}
+
+#[gpui_kit::test]
+fn updated_request_notice_does_not_copy_the_previous_selection(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-notice-update");
+    let export_dir = dir.path().join("旧导出 目录 [一](1)");
+    std::fs::create_dir_all(&export_dir).unwrap();
+    let services = services(&dir);
+    let mut config = services.config_snapshot();
+    config.settings.export_dir = Some(export_dir.clone());
+    services.store_config(&config);
+    let sources = sources(&dir);
+    write_rows(
+        &sources.ledger,
+        &[ledger_row(&beijing(noon_ms(), 1), "alpha", "ok", REQUEST_A)],
+    );
+    let (mut window, page, _) = open_page(cx, services, sources);
+    refresh(&mut window, &page);
+
+    click(&mut window, "requests-export");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    let old_path = export_dir.join("requests.csv").display().to_string();
+    let (notice_bounds, notice_label) = window.update(|window, _| {
+        let notice = window.find("requests-notice");
+        (notice.bounds(), notice.label().map(str::to_owned))
+    });
+    let old_notice = notice_label.expect("request export notice");
+    let old_start = old_notice.find(&old_path).expect("old path in notice");
+    let old_end = old_start + old_path.len();
+    let (start, end, _) = window
+        .update(|window, _| notice_span(window, notice_bounds, &old_notice, old_start, old_end));
+    window.update(|window, cx| window.drag(start, end, cx));
+    assert_eq!(
+        window.update(|window, cx| { gpui_kit::base::TextSelection::selected_text(window, cx) }),
+        old_path
+    );
+
+    page.update(cx, |page, cx| page.toggle_chart(cx));
+    render(&mut window);
+
+    let updated =
+        window.update(|window, _| window.find("requests-notice").label().map(str::to_owned));
+    assert_eq!(
+        updated.as_deref(),
+        Some("图表已切换，本次选择未保存。无法定位配置文件")
+    );
+    assert!(!updated.unwrap().contains(&old_path));
+    assert_eq!(
+        window.update(|window, cx| { gpui_kit::base::TextSelection::selected_text(window, cx) }),
+        "",
+        "更新提示后不应保留旧选区"
+    );
+
+    window.update(|_, cx| {
+        um_desktop::clipboard::write_in_app("sentinel", cx).unwrap();
+    });
+    window.update(|window, cx| window.press("ctrl-c", cx));
+    assert_eq!(
+        window.update(|_, cx| { cx.read_from_clipboard().and_then(|item| item.text()) }),
+        Some("sentinel".to_string()),
+        "更新提示后不能复制上一次选区"
+    );
 }
 
 #[gpui_kit::test]

@@ -35,6 +35,7 @@ use gpui_kit::{
 use crate::app::components::{
     copy_button::CopyButton, drawer::Drawer, export_button, icon_button, kpi_card::KpiCard,
     page_header::PageHeader, refresh_button, section_card::SectionCard,
+    selectable::SelectableNotice,
 };
 use crate::app::services::Services;
 use crate::app::theme;
@@ -2044,15 +2045,11 @@ impl Render for RequestsPage {
             .w_full()
             .gap_3()
             .when_some(notice, |this, notice| {
-                this.child(
-                    div()
-                        .id("requests-notice")
-                        .test_support()
-                        .aria_label(notice.clone())
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(notice),
-                )
+                this.child(SelectableNotice::new(
+                    "requests-notice",
+                    notice,
+                    cx.theme().muted_foreground,
+                ))
             })
             .child(filters)
             .child(SectionCard::new("requests-summary", "所选范围").child(kpis))
