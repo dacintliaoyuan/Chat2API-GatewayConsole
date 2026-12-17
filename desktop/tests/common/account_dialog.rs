@@ -163,7 +163,7 @@ fn failed_private_poll_is_not_replaced_by_public_overview_auth(cx: &mut TestAppC
     svc.paths.ensure_dirs().unwrap();
     let token = serde_json::json!({
         "url": format!("http://{}", upstream.addr), "token": TOKEN,
-        "saved_at": chrono::Utc::now().to_rfc3339(),
+        "saved_at": "2026-12-10T12:00:00+08:00",
     });
     std::fs::write(&svc.paths.token, token.to_string()).unwrap();
     let _server = upstream.gateway(&svc, Arc::new(Edge::default()), Duration::from_secs(20));
@@ -181,9 +181,7 @@ fn failed_private_poll_is_not_replaced_by_public_overview_auth(cx: &mut TestAppC
     window.update(|w, cx| {
         w.render_frame(cx);
         assert_eq!(w.find("sidebar-account").label(), Some("UM 账号，状态未知"));
-        app.update(cx, |app, cx| {
-            app.refresh_overview_at(chrono::Utc::now().timestamp_millis(), cx)
-        });
+        app.update(cx, |app, cx| app.refresh_overview_at(1_796_875_200_000, cx));
     });
     window.cx.run_until_parked();
     window.update(|w, cx| {
@@ -235,7 +233,7 @@ fn startup_account_uses_the_first_confirmed_overview_without_waiting_for_poll(
     svc.paths.ensure_dirs().unwrap();
     let token = serde_json::json!({
         "url": format!("http://{}", upstream.addr), "token": TOKEN,
-        "saved_at": chrono::Utc::now().to_rfc3339(),
+        "saved_at": "2026-12-10T12:00:00+08:00",
     });
     std::fs::write(&svc.paths.token, token.to_string()).unwrap();
     let _server = upstream.gateway(&svc, Arc::new(Edge::default()), Duration::from_secs(20));
