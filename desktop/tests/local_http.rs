@@ -25,7 +25,7 @@ fn no_read_or_control_is_sent_before_the_listener_proves_its_identity() {
     target.set_nonblocking(true).unwrap();
     let redirect = target.local_addr().unwrap();
     let mut previous = None;
-    for index in 0..5 {
+    for index in 0..7 {
         let server_listener = listener.try_clone().unwrap();
         let expected = token.clone();
         let replay = previous.take();
@@ -53,14 +53,17 @@ fn no_read_or_control_is_sent_before_the_listener_proves_its_identity() {
                 ),
                 2 => format!("{PROOF_HEADER}: {}\r\n", replay.unwrap()),
                 3 => one.repeat(2),
+                5 | 6 => one,
                 _ => format!("{one}Location: http://{redirect}/must-not-be-contacted\r\n"),
             };
-            let status = if index == 4 {
-                "307 Temporary Redirect"
-            } else {
-                "200 OK"
+            let status = match index {
+                4 => "307 Temporary Redirect",
+                5 => "201 Created",
+                6 => "204 No Content",
+                _ => "200 OK",
             };
             let body = r#"{"status":"ok","chat2api_version":"fixture","in_flight":0}"#;
+            let body = if index == 6 { "" } else { body };
             write!(
                 socket,
                 "HTTP/1.1 {status}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -70,7 +73,7 @@ fn no_read_or_control_is_sent_before_the_listener_proves_its_identity() {
         });
         let result = match index {
             0 => reader.read_connection(&base, &token).map(|_| ()),
-            1 => http.shutdown(&base, &token),
+            1 | 5 | 6 => http.shutdown(&base, &token),
             i => {
                 let action = [DrainAction::Wait, DrainAction::Cancel, DrainAction::Commit][i - 2];
                 http.port_switch_drain(&base, &token, &lease, action)
@@ -97,6 +100,9 @@ fn no_read_or_control_is_sent_before_the_listener_proves_its_identity() {
         let err = result.expect_err("missing or invalid proof must fail");
         assert!(!err.contains(token.expose()) && !err.contains(&lease) && !err.contains(nonce));
         assert!(!err.contains("must-not-be-contacted"));
+        if index != 0 {
+            assert_eq!(err, "未能确认本机网关归属，未发送管理请求");
+        }
         for pending in [&listener, &target] {
             assert!(matches!(pending.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock));
         }
