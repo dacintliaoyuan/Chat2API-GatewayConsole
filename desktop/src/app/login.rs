@@ -144,12 +144,10 @@ impl ConsoleApp {
     }
 
     fn show_login_dialog(&mut self, mut dialog: Dialog, cx: &mut Context<Self>) {
-        if let Some(auth) = self
-            .auth_status
-            .as_ref()
-            .filter(|s| s.limit_message().is_some())
-        {
-            if dialog.limit.as_ref() != Some(auth) {
+        if let Some(auth) = &self.auth_status {
+            if auth.limit_message().is_none() {
+                dialog.limit = None;
+            } else if dialog.limit.as_ref() != Some(auth) {
                 dialog.set_limit(auth.clone(), cx);
             }
         }
@@ -433,6 +431,7 @@ impl ConsoleApp {
                             _ => {
                                 d.progress = None;
                                 if status.limit_message().is_some() {
+                                    app.auth_status = Some(status.clone());
                                     d.set_limit(status, cx);
                                 } else {
                                     d.error = Some(

@@ -454,6 +454,27 @@ fn reopening_a_saved_form_observes_the_current_shared_login_limit(cx: &mut TestA
             assert_eq!(w.find(id).disabled(), Some(true), "{id}");
         }
         w.click("login-close", cx);
+        let released =
+            account::AuthStatus::parse(&serde_json::json!({"state":"needs_login"})).unwrap();
+        app.update(cx, |app, cx| {
+            app.handle_auth_notification(&released, false, cx);
+        });
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("login-error").is_none());
+        for id in ["login-submit", "login-browser"] {
+            assert_ne!(w.find(id).disabled(), Some(true), "{id}");
+        }
+        w.click("login-close", cx);
+        app.update(cx, |app, cx| {
+            app.handle_auth_notification(&blocked, false, cx);
+        });
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("login-browser").disabled(), Some(true));
+        w.click("login-close", cx);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         svc.set_port(listener.local_addr().unwrap().port());
         let ready =
