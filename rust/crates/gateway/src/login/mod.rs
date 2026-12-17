@@ -2764,7 +2764,7 @@ fn drive_login(
                         round,
                         "browser_input",
                         None,
-                        None,
+                        Some("umpass_mfa_required"),
                         FormState {
                             form,
                             detail: None,
@@ -3336,7 +3336,8 @@ fn note_form(
         submit_count: form.submit_count,
     });
     if let Some(reason) = manual_reason {
-        if LOGIN_TERMINAL_MANUAL_REASONS.contains(&reason) {
+        // 已在可见窗口等待用户完成验证，当前轮次仍然运行。
+        if phase != "browser_input" && LOGIN_TERMINAL_MANUAL_REASONS.contains(&reason) {
             state.error = Some(format!("{MANUAL_TAKEOVER_REQUIRED_PREFIX}{reason}"));
         }
     }

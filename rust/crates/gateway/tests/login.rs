@@ -2108,6 +2108,19 @@ fn a_desktop_visible_login_publishes_real_progress_without_leaking_page_data() {
     });
     assert_eq!(input["login"]["origin"], Value::Null, "{input}");
     assert_eq!(input["login"]["detail"], Value::Null, "{input}");
+
+    page.mfa_visible.store(true, Ordering::SeqCst);
+    let mfa = wait_for_status(&server, |status| {
+        status["login"]["manual_reason"] == json!("umpass_mfa_required")
+    });
+    assert_eq!(mfa["state"], json!("logging_in"), "{mfa}");
+    assert_eq!(mfa["error"], Value::Null, "{mfa}");
+    page.mfa_visible.store(false, Ordering::SeqCst);
+    let resumed = wait_for_status(&server, |status| {
+        status["login"]["phase"] == json!("browser_input")
+            && status["login"]["manual_reason"].is_null()
+    });
+    assert_eq!(resumed["error"], Value::Null, "{resumed}");
     assert_eq!(page.fill_calls(), 0);
     assert_eq!(page.submit_clicks(), 0);
     assert_eq!(factory.closes(), 0);
