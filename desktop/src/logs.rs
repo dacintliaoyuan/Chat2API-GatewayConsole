@@ -1,6 +1,7 @@
 //! Bounded run-log view over the app instance's own service log.
 //!
-//! The gateway writes JSONL events to `%LOCALAPPDATA%\Chat2API\instance\gateway.log`.
+//! The gateway writes JSONL events to `<app_data_root>/instance/gateway.log`,
+//! where the root is `%LOCALAPPDATA%\UM2API` or `<exe_dir>/data`.
 //! The live incremental reader and its backfill live in [`crate::logstream`]; this
 //! module parses one line and keeps the page status. The gateway only appends the
 //! file after a request finally fails, so a missing file is the legal "no log

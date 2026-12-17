@@ -15,8 +15,9 @@ pub trait ExistingWindow {
     fn activate(&self) -> bool;
 }
 
-pub const APP_MUTEX: &str = "Local\\Chat2API-UmDesktop";
-pub const WINDOW_TITLE: &str = "本机控制台";
+pub const APP_ID: &str = "UM2API";
+pub const APP_MUTEX: &str = "Local\\UM2API";
+pub const WINDOW_TITLE: &str = "UM2API";
 
 pub fn activate_existing(window: &dyn ExistingWindow) -> bool {
     window.activate()

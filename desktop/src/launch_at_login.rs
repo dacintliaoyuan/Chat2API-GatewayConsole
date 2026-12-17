@@ -10,7 +10,7 @@ use std::path::Path;
 /// The per-user Run key. No machine-wide key is ever touched.
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// The value name shown in Task Manager's startup tab.
-pub const VALUE_NAME: &str = "Chat2API UmDesktop";
+pub const VALUE_NAME: &str = "UM2API";
 
 /// The quoted command line stored in the Run key.
 ///
