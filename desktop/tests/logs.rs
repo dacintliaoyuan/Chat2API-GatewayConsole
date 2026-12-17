@@ -547,6 +547,175 @@ fn nested_inline_json_preserves_safe_fields_for_exact_and_prefixed_management_ke
 }
 
 #[test]
+fn escaped_prefixed_json_management_keys_redact_nested_values_and_hide_diagnostic() {
+    for (key, decoded_key) in [
+        ("my-x-api-key", "my-x-api-key"),
+        (r"my-x-api\u002dkey", "my-x-api-key"),
+        ("my_x_api_key", "my_x_api_key"),
+        (r"my_x_api\u005fkey", "my_x_api_key"),
+    ] {
+        for raw in [
+            format!(r#"{{"outer":{{"{key}":"TEST-local","safe":"KEEP-ME","input_tokens":123}}}}"#),
+            format!(r#"{{"outer":[{{"{key}":"TEST-local"}},"KEEP-ME"],"input_tokens":123}}"#),
+        ] {
+            let display = sanitize_text(&raw);
+            assert!(!display.contains("TEST-"), "{raw} -> {display}");
+            assert!(display.contains("KEEP-ME"), "{raw} -> {display}");
+            assert!(
+                display.contains(r#""input_tokens":123"#),
+                "{raw} -> {display}"
+            );
+            assert_eq!(sanitize_text(&display), display, "{raw} -> {display}");
+            assert_eq!(diagnostic_text(&raw), "[敏感字段已隐藏]", "{raw}");
+            assert_eq!(
+                diagnostic_text(&display),
+                "[敏感字段已隐藏]",
+                "{raw} -> {display}"
+            );
+            let row: serde_json::Value =
+                serde_json::from_str(&display).expect("valid redacted JSON");
+            let redacted = if let Some(outer) = row.get("outer").and_then(|value| value.as_object())
+            {
+                assert_eq!(outer["input_tokens"], 123, "{raw} -> {display}");
+                &outer[decoded_key]
+            } else {
+                assert_eq!(row["input_tokens"], 123, "{raw} -> {display}");
+                &row["outer"][0][decoded_key]
+            };
+            assert_eq!(redacted, "[redacted]", "{raw} -> {display}");
+        }
+    }
+}
+
+#[test]
+fn single_quoted_escaped_prefixed_keys_decode_unicode_without_breaking_backslashes() {
+    for key in [r"my\'x-api\u002dkey", r"my\\\'x-api\u002dkey"] {
+        let raw =
+            format!(r#"{{'outer':{{'{key}':'TEST-local','safe':'KEEP-ME','input_tokens':123}}}}"#);
+        let display = sanitize_text(&raw);
+        assert!(!display.contains("TEST-"), "{raw} -> {display}");
+        assert!(display.contains("'safe':'KEEP-ME'"), "{raw} -> {display}");
+        assert!(display.contains("'input_tokens':123"), "{raw} -> {display}");
+        assert_eq!(sanitize_text(&display), display, "{raw} -> {display}");
+        assert_eq!(diagnostic_text(&raw), "[敏感字段已隐藏]", "{raw}");
+        assert_eq!(
+            diagnostic_text(&display),
+            "[敏感字段已隐藏]",
+            "{raw} -> {display}"
+        );
+    }
+
+    let literal_backslash = r#"{{'outer':{'my-x-api\\u002dkey':'KEEP-ME','input_tokens':123}}}"#;
+    let display = sanitize_text(literal_backslash);
+    assert_eq!(display, literal_backslash, "{display}");
+}
+
+#[test]
+fn nested_trailing_comma_closers_keep_outer_safe_fields() {
+    for raw in [
+        r#"{"outer":{"x-api-key":"TEST-local",},"safe":"KEEP-ME","input_tokens":123}"#,
+        r#"{"outer":[{"x-api-key":"TEST-local",},],"safe":"KEEP-ME","input_tokens":123}"#,
+        r#"{"outer":[{"x-api-key":"TEST-local"},],"safe":"KEEP-ME","input_tokens":123}"#,
+    ] {
+        let display = sanitize_text(&raw);
+        assert!(!display.contains("TEST-"), "{raw} -> {display}");
+        assert!(
+            display.contains(r#""safe":"KEEP-ME""#),
+            "{raw} -> {display}"
+        );
+        assert!(
+            display.contains(r#""input_tokens":123"#),
+            "{raw} -> {display}"
+        );
+        assert!(display.contains("[redacted]"), "{raw} -> {display}");
+        assert_eq!(sanitize_text(&display), display, "{raw} -> {display}");
+        let diagnostic = diagnostic_text(&raw);
+        assert!(!diagnostic.contains("TEST-"), "{raw} -> {diagnostic}");
+        assert!(diagnostic.contains("KEEP-ME"), "{raw} -> {diagnostic}");
+        assert!(diagnostic.contains("123"), "{raw} -> {diagnostic}");
+    }
+}
+
+#[test]
+fn recovery_after_a_damaged_closer_resumes_at_a_quoted_object_member() {
+    for raw in [
+        r#"{"outer":{"x-api-key":"TEST-local"}TEST-TAIL,"detail":"KEEP-ME","input_tokens":123}"#,
+        r#"{"outer":{'x-api-key':'TEST-local'}TEST-TAIL,'detail':'KEEP-ME',"input_tokens":123}"#,
+        r#"{"outer":{"x-api-key":TEST-local}TEST-TAIL,"password":"TEST-more","detail":"KEEP-ME","input_tokens":123}"#,
+    ] {
+        let display = sanitize_text(raw);
+        for text in [&display, &sanitize_text(&display)] {
+            assert!(!text.contains("TEST-"), "{raw} -> {text}");
+            assert!(text.contains("KEEP-ME"), "{raw} -> {text}");
+            assert!(text.contains("123"), "{raw} -> {text}");
+        }
+        let diagnostic = diagnostic_text(raw);
+        if raw.contains("password") {
+            assert_eq!(diagnostic, "[敏感字段已隐藏]");
+        } else {
+            assert!(!diagnostic.contains("TEST-"));
+            assert!(diagnostic.contains("KEEP-ME"));
+            assert!(diagnostic.contains("123"));
+        }
+    }
+    for raw in [
+        r#"X-Api-Key: first}TEST-local,"detail":"TEST-TAIL" input_tokens=123"#,
+        r#"{"outer":{"x-api-key":"first"}TEST-local,"detail"="TEST-TAIL" input_tokens=123}"#,
+    ] {
+        let display = sanitize_text(raw);
+        assert!(!display.contains("TEST-"), "{raw} -> {display}");
+        assert!(display.contains("123"), "{raw} -> {display}");
+    }
+}
+
+#[test]
+fn irregular_closing_tails_are_masked_while_keeping_reason_and_metrics() {
+    for raw in [
+        r#"{"outer":{"x-api-key":"TEST-local"}TEST-TAIL,"reason":"timeout","input_tokens":123}"#,
+        r#"{"outer":{"x-api-key":TEST-local}TEST-TAIL,"reason":"timeout","input_tokens":123}"#,
+        r#"{"outer":{"x-api-key":"TEST-local"}TEST-TAIL},"reason":"timeout","input_tokens":123}"#,
+    ] {
+        let display = sanitize_text(&raw);
+        assert!(!display.contains("TEST-local"), "{raw} -> {display}");
+        assert!(!display.contains("TEST-TAIL"), "{raw} -> {display}");
+        assert!(
+            display.contains(r#""reason":"timeout""#),
+            "{raw} -> {display}"
+        );
+        assert!(
+            display.contains(r#""input_tokens":123"#),
+            "{raw} -> {display}"
+        );
+        assert_eq!(sanitize_text(&display), display, "{raw} -> {display}");
+        let diagnostic = diagnostic_text(&raw);
+        assert!(!diagnostic.contains("TEST-local"), "{raw} -> {diagnostic}");
+        assert!(!diagnostic.contains("TEST-TAIL"), "{raw} -> {diagnostic}");
+        assert!(diagnostic.contains("timeout"), "{raw} -> {diagnostic}");
+        assert!(diagnostic.contains("123"), "{raw} -> {diagnostic}");
+    }
+
+    let closed = sanitize_text(
+        r#"{"outer":{"x-api-key":"TEST-local"}TEST-TAIL},"reason":"timeout","input_tokens":123}"#,
+    );
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&closed).is_ok(),
+        "{closed}"
+    );
+
+    let free_text = "KEEP-ME X-Api-Key: first,foo=TEST-TAIL input_tokens=123";
+    let display = sanitize_text(free_text);
+    assert!(!display.contains("TEST-TAIL"), "{display}");
+    assert!(display.contains("KEEP-ME"), "{display}");
+    assert!(display.contains("input_tokens=123"), "{display}");
+
+    let free_text_reason = "KEEP-ME X-Api-Key: first,reason=TEST-TAIL input_tokens=123";
+    let display = sanitize_text(free_text_reason);
+    assert!(!display.contains("TEST-TAIL"), "{display}");
+    assert!(display.contains("KEEP-ME"), "{display}");
+    assert!(display.contains("input_tokens=123"), "{display}");
+}
+
+#[test]
 fn diagnostic_hides_unrecognized_management_key_mentions() {
     for line in [
         "control_token is set TEST-UNKNOWN input_tokens=123",
