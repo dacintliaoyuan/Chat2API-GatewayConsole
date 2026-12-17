@@ -9,7 +9,10 @@ use um_desktop::gateway::{
 };
 
 mod common;
+#[path = "common/gateway_ports.rs"]
+mod gateway_ports;
 use common::TempDir;
+use gateway_ports::{free_port, occupied_port};
 
 #[test]
 fn default_instance_port_is_7999_and_test_instance_is_7998() {
@@ -18,6 +21,46 @@ fn default_instance_port_is_7999_and_test_instance_is_7998() {
     assert_eq!(TEST_INSTANCE_PORT, 7998);
     assert_eq!(GOVERNED_PORTS, [8000, 8001, 8002, 8003]);
     assert_eq!(UPSTREAM_BASE_URL, "https://chat.genai.um.edu.mo");
+}
+
+#[test]
+fn dynamic_port_selection_skips_production_and_desktop_reserved_ports() {
+    let accepted: Vec<u16> = [
+        0, 5173, 5901, 7996, 7999, 8000, 8009, 8090, 8119, 8300, 8399, 18096,
+    ]
+    .into_iter()
+    .filter(|port| gateway_ports::is_usable_test_port(*port))
+    .collect();
+    assert!(accepted.is_empty(), "保留端口被当作可用端口：{accepted:?}");
+
+    let selected = gateway_ports::select_test_port([
+        (8090, "8090"),
+        (8300, "8300"),
+        (18096, "18096"),
+        (7996, "7996"),
+        (7999, "7999"),
+        (49152, "49152"),
+    ]);
+    assert_eq!(selected, Ok((49152, "49152")));
+
+    let sequential = (8300..=8400).map(|port| (port, port));
+    assert_eq!(
+        gateway_ports::select_test_port(sequential),
+        Ok((8400, 8400))
+    );
+}
+
+#[test]
+fn dynamic_port_selection_has_a_bounded_failure_diagnostic() {
+    let attempts = gateway_ports::MAX_PORT_ATTEMPTS;
+    // The next candidate would succeed if the selector exceeded its budget.
+    let candidates = std::iter::repeat((8090, ()))
+        .take(attempts)
+        .chain([(49152, ())]);
+    let error =
+        gateway_ports::select_test_port(candidates).expect_err("all reserved candidates must fail");
+    assert!(error.contains(&attempts.to_string()), "{error}");
+    assert!(error.contains("127.0.0.1:8090"), "{error}");
 }
 
 #[test]
@@ -868,8 +911,7 @@ fn a_restart_after_the_managed_child_exited_does_not_claim_it() {
 fn an_occupied_port_is_a_distinct_state_and_spawns_nothing() {
     let dir = TempDir::new("gateway-port-in-use");
     let world = FakeWorld::new();
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("occupy a port");
-    let port = listener.local_addr().unwrap().port();
+    let (port, listener) = occupied_port();
     let mut supervisor = world.supervisor(&dir, port);
     let status = supervisor.start_or_attach();
     match status.state {
@@ -1328,8 +1370,7 @@ fn switch_port_rejects_an_occupied_port_and_keeps_the_old_listener() {
     let world = FakeWorld::new();
     let mut supervisor = world.supervisor(&dir, 7997);
     let _ = supervisor.start_or_attach();
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("occupy a port");
-    let new_port = listener.local_addr().unwrap().port();
+    let (new_port, listener) = occupied_port();
     let mut saved = Vec::new();
     let outcome = supervisor.switch_port(new_port, &mut |port| {
         saved.push(port);
@@ -1552,19 +1593,13 @@ fn switch_port_rejects_governed_ports_without_touching_the_listener() {
 fn switch_port_recovers_from_an_occupied_old_port() {
     let dir = TempDir::new("gateway-switch-recover-port");
     let world = FakeWorld::new();
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("occupy a port");
-    let old_port = listener.local_addr().unwrap().port();
+    let (old_port, listener) = occupied_port();
     let mut supervisor = world.supervisor(&dir, old_port);
     assert!(matches!(
         supervisor.start_or_attach().state,
         GatewayState::PortInUse { .. }
     ));
-    let new_port = {
-        let probe = TcpListener::bind(("127.0.0.1", 0)).expect("free a port");
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-        port
-    };
+    let new_port = free_port();
     let mut saved = Vec::new();
     let outcome = supervisor.switch_port(new_port, &mut |port| {
         saved.push(port);
@@ -1650,12 +1685,7 @@ fn a_real_fake_gateway_receives_the_instance_args_and_stops() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = TempDir::new("gateway-real-process");
-    let port = {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("free port");
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        port
-    };
+    let port = free_port();
     let state_dir = dir.path().join("fake-state");
     std::fs::create_dir_all(&state_dir).unwrap();
     std::env::set_var("FAKE_GATEWAY_STATE_DIR", &state_dir);
@@ -1734,8 +1764,7 @@ fn a_real_fake_gateway_receives_the_instance_args_and_stops() {
 fn http_gateway_requires_the_gateway_health_contract() {
     use std::io::{Read, Write};
 
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("health server");
-    let port = listener.local_addr().unwrap().port();
+    let (port, listener) = occupied_port();
     let server = std::thread::spawn(move || {
         for body in [
             r#"{"status":"ok"}"#,

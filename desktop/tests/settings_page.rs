@@ -6,6 +6,8 @@
 //! config files live under a temp directory.
 
 mod common;
+#[path = "common/gateway_ports.rs"]
+mod gateway_ports;
 #[path = "common/retention_panel.rs"]
 mod retention_panel;
 
@@ -15,6 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::TempDir;
+use gateway_ports::{free_port, occupied_port};
 use gpui_kit::base::Root;
 use gpui_kit::component::Theme;
 use gpui_kit::test::TestWindowExt as _;
@@ -345,30 +348,6 @@ fn port_status(window: &mut VisualTestContext, page: &Entity<SettingsPage>) -> S
             .map(|(message, _)| message.clone())
             .unwrap_or_default()
     })
-}
-
-fn reserved_for_gateway_tests(port: u16) -> bool {
-    (7996..=8003).contains(&port)
-}
-
-fn free_port() -> u16 {
-    loop {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("free port");
-        let port = listener.local_addr().expect("local addr").port();
-        if !reserved_for_gateway_tests(port) {
-            return port;
-        }
-    }
-}
-
-fn occupied_port() -> (u16, std::net::TcpListener) {
-    loop {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind fixture");
-        let port = listener.local_addr().expect("local addr").port();
-        if !reserved_for_gateway_tests(port) {
-            return (port, listener);
-        }
-    }
 }
 
 #[test]
@@ -2247,7 +2226,7 @@ fn temporary_capture_is_opt_in_and_not_part_of_saved_settings(cx: &mut TestAppCo
         LoadOutcome::Missing,
     );
     write_control_token(&dir);
-    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (_, upstream) = occupied_port();
     let gateway = um_gateway::GatewayServer::start(um_gateway::GatewayConfig {
         candidate: true,
         desktop_instance: true,
