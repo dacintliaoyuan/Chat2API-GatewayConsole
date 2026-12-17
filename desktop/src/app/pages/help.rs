@@ -36,7 +36,7 @@ const UNAVAILABLE_KEYWORDS: &[&str] = &["凭据", "损坏", "不可读", "重新
 const UNAVAILABLE_KEYWORDS: &[&str] = &["凭据", "损坏", "不可读", "重新登录", "重新录入"];
 
 #[cfg(windows)]
-const UNAVAILABLE_BODY: &str = "已保存的凭据不可用（例如移动便携包、更换 Windows 用户或文件损坏）时，账号卡片显示「凭据不可用」及原因，并提示重新登录。重新录入账号密码并保存即可恢复；清除已保存凭据也需要二次确认。";
+const UNAVAILABLE_BODY: &str = "已保存的凭据不可用（例如换到另一台电脑、更换 Windows 用户或文件损坏）时，账号卡片显示「凭据不可用」及原因，并提示重新登录。重新录入账号密码并保存即可恢复；清除已保存凭据也需要二次确认。";
 #[cfg(not(windows))]
 const UNAVAILABLE_BODY: &str = "已保存的凭据损坏或不可读时，账号卡片显示「凭据不可用」及原因，请重新登录并重新录入账号密码；清除已保存凭据也需要二次确认。";
 

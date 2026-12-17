@@ -182,7 +182,7 @@ fn credential_help_matches_platform_protection_and_relogin_copy() {
         assert!(!credentials.body.contains("明文"));
         assert_eq!(
             unavailable.body,
-            "已保存的凭据不可用（例如移动便携包、更换 Windows 用户或文件损坏）时，账号卡片显示「凭据不可用」及原因，并提示重新登录。重新录入账号密码并保存即可恢复；清除已保存凭据也需要二次确认。"
+            "已保存的凭据不可用（例如换到另一台电脑、更换 Windows 用户或文件损坏）时，账号卡片显示「凭据不可用」及原因，并提示重新登录。重新录入账号密码并保存即可恢复；清除已保存凭据也需要二次确认。"
         );
         assert!(filter_sections("DPAPI", &sections)
             .iter()
