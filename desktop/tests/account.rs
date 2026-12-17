@@ -233,7 +233,7 @@ fn first_login_is_requested_only_when_the_gateway_is_not_valid_or_already_loggin
         (AuthState::Unknown, true),
     ] {
         let status = AuthStatus {
-            round:None,
+            round: None,
             state,
             label: String::new(),
             error: None,
@@ -365,10 +365,8 @@ fn http_auth_admin_posts_one_visible_login() {
 
 #[test]
 fn http_auth_admin_cancels_the_exact_round() {
-    let (address, request, server) = serve_once(
-        "200 OK",
-        r#"{"cancelled":true,"state":"cancelled"}"#,
-    );
+    let (address, request, server) =
+        serve_once("200 OK", r#"{"cancelled":true,"state":"cancelled"}"#);
     let admin = HttpAuthAdmin::new();
     let token = ControlToken::parse(&"dc".repeat(32)).unwrap();
     admin
@@ -423,7 +421,7 @@ fn http_auth_admin_rejects_a_status_without_a_state() {
 
 fn status(state: AuthState) -> AuthStatus {
     AuthStatus {
-        round:None,
+        round: None,
         state,
         label: state.label().to_string(),
         error: None,
@@ -557,7 +555,10 @@ fn not_logged_in_stays_not_logged_in_in_the_overview_and_offers_login() {
     );
     assert_eq!(logging_in.state_value, "登录中");
     assert_eq!(logging_in.overview_label, "登录中");
-    assert!(logging_in.pulse, "a login round keeps the status dot breathing");
+    assert!(
+        logging_in.pulse,
+        "a login round keeps the status dot breathing"
+    );
     assert!(!logging_in.can_continue_login);
 
     let failed = account_view(&saved, Some(&AuthRead::Status(status(AuthState::Failed))));
@@ -756,13 +757,18 @@ fn an_unreachable_gateway_keeps_its_reason_and_does_not_claim_login() {
 fn the_tray_tooltip_reports_the_login_state_without_sensitive_values() {
     let valid = AuthRead::Status(status(AuthState::Valid));
     assert!(tray_tooltip(Some(&valid), false).contains("已登录"));
+    assert_eq!(tray_tooltip(Some(&valid), false), "UM2API · 已登录");
     let logging_in = AuthRead::Status(status(AuthState::LoggingIn));
     assert!(tray_tooltip(Some(&logging_in), false).contains("登录中"));
+    assert_eq!(tray_tooltip(Some(&logging_in), false), "UM2API · 登录中");
     assert!(tray_tooltip(None, false).contains("尚未登录"));
+    assert_eq!(tray_tooltip(None, false), "UM2API · 尚未登录");
     let unreachable = AuthRead::Unavailable("连接被拒绝".to_string());
     assert!(!tray_tooltip(Some(&unreachable), false).contains("已登录"));
+    assert_eq!(tray_tooltip(Some(&unreachable), false), "UM2API · 尚未登录");
     assert!(tray_tooltip(None, true).contains("日志已暂停"));
     assert!(!tray_tooltip(None, true).contains("已登录"));
+    assert_eq!(tray_tooltip(None, true), "UM2API · 尚未登录 · 日志已暂停");
 }
 
 struct RecordingAuthAdmin {
@@ -793,7 +799,7 @@ impl AuthAdmin for RecordingAuthAdmin {
         self.started
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(AuthStatus {
-            round:None,
+            round: None,
             state: AuthState::LoggingIn,
             label: "登录中".to_string(),
             error: None,
@@ -815,7 +821,7 @@ fn a_first_login_posts_exactly_one_visible_login() {
     assert!(matches!(
         auth,
         AuthRead::Status(AuthStatus {
-            round:None,
+            round: None,
             state: AuthState::LoggingIn,
             ..
         })
@@ -834,7 +840,7 @@ fn a_running_auto_relogin_is_not_triggered_again() {
     assert!(matches!(
         auth,
         AuthRead::Status(AuthStatus {
-            round:None,
+            round: None,
             state: AuthState::LoggingIn,
             ..
         })
@@ -853,7 +859,7 @@ fn a_valid_login_does_not_open_the_visible_edge() {
     assert!(matches!(
         auth,
         AuthRead::Status(AuthStatus {
-            round:None,
+            round: None,
             state: AuthState::Valid,
             ..
         })
