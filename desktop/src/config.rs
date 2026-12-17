@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use crate::retention::RetentionConfig;
 
 mod appearance;
+pub mod update;
 
 pub(crate) use appearance::{format_rgb, is_local_absolute_path, parse_rgb};
 pub use appearance::{BackgroundTint, DarkStyle, Look, Material};

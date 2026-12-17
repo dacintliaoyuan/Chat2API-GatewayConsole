@@ -32,5 +32,6 @@ pub mod shell;
 pub mod tail;
 pub mod tray;
 pub mod um_service;
+pub mod updates;
 pub mod usage;
 pub mod window_icon;
