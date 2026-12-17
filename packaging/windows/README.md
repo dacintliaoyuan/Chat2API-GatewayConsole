@@ -1,12 +1,12 @@
 # 在 Windows x64 构建本机预览
 
-两个包使用同一份桌面程序和网关。安装版默认放在 `%LOCALAPPDATA%\Programs\UM2API`，数据放在 `%LOCALAPPDATA%\UM2API`。便携版要把整个 `UM2API` 文件夹解压到可写位置，保留 `portable.flag`，数据在同级的 `data` 中。两种版本共用一个运行实例。切换版本前，从托盘退出并等待网关停止。
+两个包使用同一份桌面程序和网关。安装版默认放在 `%LOCALAPPDATA%\Programs\UM2API`，数据放在 `%LOCALAPPDATA%\UM2API`。便携版要把整个 `UM2API` 文件夹解压到可写位置，保留 `portable.flag`，数据在同级的 `data` 中。安装目录不能位于便携版目录或其子目录。两种版本共用一个运行实例。切换版本前，从托盘退出并等待网关停止。
 
 这是给维护者的构建流程。预览程序未签名，不会自动发布。它使用真实网关，登录后发起模型调用会产生实际用量。已有的旧程序目录、用户数据和登录材料不要放进打包目录。
 
 ## 构建与复核
 
-在检出目标提交的仓库根使用 PowerShell。需要 Windows x64 Rust MSVC 工具链、已缓存的锁定依赖、Python 3.11 或更高版本和带简体中文语言文件的 Inno Setup 7。把 `$env:ISCC` 设为本机 `ISCC.exe` 的绝对路径。当前脚本仅接受预览 4，构建编号应与 `desktop/Cargo.toml` 中的预览版本一致。选择未占用的输出目录。
+在检出目标提交的仓库根使用 PowerShell。需要 Windows x64 Rust MSVC 工具链、已缓存的锁定依赖、Python 3.14（与仓库的 CI 版本一致）和带简体中文语言文件的 Inno Setup 7。把 `$env:ISCC` 设为本机 `ISCC.exe` 的绝对路径。当前脚本仅接受预览 4，构建编号应与 `desktop/Cargo.toml` 中的预览版本一致。选择未占用的输出目录。
 
 ```powershell
 $ErrorActionPreference = 'Stop'

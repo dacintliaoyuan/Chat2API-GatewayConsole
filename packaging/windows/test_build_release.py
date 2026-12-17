@@ -91,7 +91,8 @@ class PackageTests(unittest.TestCase):
 
     def test_keeps_licence_and_cargo_license_file_paths(self):
         records = self.manifest["packages"][0]["files"]
-        for name in ("LICENCE", "legal/TERMS.txt", "docs/custom rights.md"):
+        for name in ("LICENCE", "legal/TERMS.txt", "docs/custom rights.md", "license-apache-2.0",
+                     "LICENSE-Apache-2.0_WITH_LLVM-exception", "LICENSE-MIT.md"):
             source = self.lic.parent / name
             source.parent.mkdir(exist_ok=True)
             source.write_bytes(b"sample license")
@@ -107,6 +108,8 @@ class PackageTests(unittest.TestCase):
     def test_rejects_unsafe_matching_names_and_aliases(self):
         for name in ("desktop.json", "credentials.json", "logs/secret.key", "legal/../LICENSE",
                      "token", "legal/control-token.txt", "logs/log.txt", "LICENSE.exe",
+                     "LICENSE.py", "legal/COPYING.zip", "NOTICE.svg", "NOTICE.md.exe",
+                     "COPYRIGHT.ps1", "LICENSE-APACHE.dll", "legal/key.pfx",
                      "legal//LICENSE", "legal/../data", "legal/CON.txt", "legal/LICENSE.",
                      "a:/COPYING", r"legal\COPYING", "legal/LICENCE:stream", "legal/ /LICENSE"):
             self.record.update(name=name, path="licenses/demo/" + name)

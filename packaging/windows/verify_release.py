@@ -60,12 +60,16 @@ def license_path(entry) -> str:
             raise ValueError("许可文件路径不安全")
     # 只读清单指定的文档，不因增加子目录支持而纳入配置、密钥或可执行文件。
     suffix = PureWindowsPath(parts[-1]).suffix.lower()
-    if (suffix in (".exe", ".dll", ".cmd", ".bat", ".ps1", ".json", ".key", ".pem", ".log")
-            or re.search(r"(?:^|[._ /-])(?:token|credentials?|password|secret|logs?|config)(?:$|[._ /-])",
-                         entry["name"], re.IGNORECASE | re.ASCII)
-            or (suffix not in (".txt", ".md", ".rst", ".html")
-                and not re.fullmatch(r"(?:LICEN[CS]E|UNLICENSE|COPYING|COPYRIGHT|NOTICE)(?:[._-].*)?",
-                                     parts[-1], re.IGNORECASE | re.ASCII))):
+    # Dotted version numbers (e.g. LICENSE-APACHE-2.0) are part of the
+    # license name. A license prefix cannot override an unrelated extension.
+    named_license = re.fullmatch(
+        r"(?:LICEN[CS]E|UNLICENSE|COPYING|COPYRIGHT|NOTICE)(?:[-_][A-Za-z0-9+_-]+(?:\.[0-9]+[A-Za-z0-9+_-]*)*)?",
+        parts[-1], re.IGNORECASE | re.ASCII,
+    )
+    if (not named_license and suffix not in (".txt", ".md", ".rst")) or re.search(
+        r"(?:^|[._ /-])(?:token|credentials?|password|secret|logs?|config)(?:$|[._ /-])",
+        entry["name"], re.IGNORECASE | re.ASCII,
+    ):
         raise ValueError("许可清单含非文档文件")
     return path
 

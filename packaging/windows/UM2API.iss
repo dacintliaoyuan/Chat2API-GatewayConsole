@@ -82,6 +82,25 @@ begin
   end;
 end;
 
+function WithinPortableTree(Folder: String): Boolean;
+var
+  Parent, Marker: String;
+begin
+  Folder := RemoveBackslashUnlessRoot(Folder);
+  Result := True;
+  while Folder <> '' do
+  begin
+    Marker := AddBackslash(Folder) + 'portable.flag';
+    if FileExists(Marker) or DirExists(Marker) then
+      exit;
+    Parent := ExtractFileDir(Folder);
+    if Length(Parent) >= Length(Folder) then
+      break;
+    Folder := Parent;
+  end;
+  Result := False;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Folder, DataDir: String;
@@ -90,7 +109,7 @@ begin
   DataDir := AddBackslash(ExpandConstant('{localappdata}\UM2API'));
   Result := CustomMessage('ChooseSeparateFolder');
   if (CompareText(Copy(Folder, 1, Length(DataDir)), DataDir) = 0) or
-     FileExists(Folder + 'portable.flag') or DirExists(Folder + 'portable.flag') then
+     WithinPortableTree(Folder) then
     exit;
   if DirectoryInUse(Folder) and not
      (FileExists(Folder + 'UM2API.exe') and FileExists(Folder + 'um-gateway.exe') and
