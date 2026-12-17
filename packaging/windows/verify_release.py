@@ -211,12 +211,30 @@ def inventory_files(manifest):
     return records
 
 
+def package_directory(package):
+    """与 collect_rust_notices._package_slug 的清单目录约定保持一致。"""
+    for key in ("name", "version", "source"):
+        value = package.get(key)
+        if (not isinstance(value, str) or not value.strip() or value != value.strip()
+                or any(ord(char) < 32 for char in value)):
+            raise ValueError("许可清单的依赖身份无效")
+    name, version = (
+        re.sub(r"[^A-Za-z0-9._-]+", "_", package[key]).strip("._")
+        for key in ("name", "version")
+    )
+    if not name or not version:
+        raise ValueError("许可清单缺少依赖名称或版本")
+    origin = sha256(package["source"].encode("utf-8")).hexdigest()[:12]
+    return f"licenses/{name}-{version}-{origin}/"
+
+
 def require_complete_inventory(manifest):
     if not isinstance(manifest, dict):
         raise ValueError("许可清单格式无效")
     packages = manifest.get("packages")
     if not isinstance(packages, list) or not packages:
         raise ValueError("许可清单缺少依赖记录")
+    directories = set()
     for package in packages:
         if not isinstance(package, dict):
             raise ValueError("许可清单的依赖记录格式无效")
@@ -225,6 +243,13 @@ def require_complete_inventory(manifest):
             raise ValueError("许可清单的依赖缺少许可材料")
         if type(package.get("complete")) is not bool or not package["complete"]:
             raise ValueError("许可清单存在未完成的依赖")
+        directory = package_directory(package)
+        if directory.casefold() in directories:
+            raise ValueError("许可清单的依赖目录重复")
+        directories.add(directory.casefold())
+        if any(not isinstance(item, dict) or not license_path(item).startswith(directory)
+               for item in files):
+            raise ValueError("许可文件所在目录与依赖身份不符")
     records = inventory_files(manifest)
     summary = manifest.get("summary")
     if (manifest.get("mode") != "strict" or manifest.get("complete") is not True

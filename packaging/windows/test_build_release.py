@@ -49,7 +49,9 @@ class PackageTests(unittest.TestCase):
             '[package]\nname = "um-desktop"\nversion = "1.0.0-rc.1"\n',
             encoding="utf-8",
         )
-        self.lic = self.inventory / "licenses" / "demo-1.0-1234" / "LICENSE"
+        source = "registry+https://github.com/rust-lang/crates.io-index"
+        slug = "demo-1.0-" + hashlib.sha256(source.encode()).hexdigest()[:12]
+        self.lic = self.inventory / "licenses" / slug / "LICENSE"
         self.lic.parent.mkdir(parents=True)
         self.lic.write_bytes(b"sample license")
         self.record = {
@@ -62,7 +64,7 @@ class PackageTests(unittest.TestCase):
             "mode": "inventory",
             "complete": False,
             "issues": [{"code": "missing_repository", "package": "demo"}],
-            "packages": [{"name": "demo", "version": "1.0", "files": [self.record]}],
+            "packages": [{"name": "demo", "version": "1.0", "source": source, "files": [self.record]}],
             "summary": {"copied_license_files": 1, "third_party_packages": 1, "issue_count": 1},
             "targets": [
                 {"package": package, "target": "x86_64-pc-windows-msvc"}
@@ -457,6 +459,17 @@ class PackageTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.build_version(compiler=lambda *_: self.fail("不应调用编译器"))
                 self.assertFalse(self.output.exists())
+
+    def test_release_refuses_anonymous_or_misattributed_licenses(self):
+        self.make_strict_manifest()
+        verify.require_complete_inventory(self.manifest)
+        for field in ("name", "version", "source"):
+            for value in (None, "", " ", "other"):
+                with self.subTest(field=field, value=value):
+                    candidate = json.loads(json.dumps(self.manifest))
+                    candidate["packages"][0][field] = value
+                    with self.assertRaises(ValueError):
+                        verify.require_complete_inventory(candidate)
 
     def test_strict_inventory_requires_explicit_completion_and_gap_counts(self):
         cases = (
