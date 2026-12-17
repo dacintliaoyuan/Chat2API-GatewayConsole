@@ -363,6 +363,20 @@ impl BoundedReader {
         Ok(())
     }
 
+    fn read_next(&mut self, buffer: &mut [u8]) -> Result<usize, UpdateError> {
+        // 遇到不消耗字节的系统中断时，重新检查取消。连续中断也保留终止条件。
+        for attempt in 0..=8 {
+            self.check_cancel_and_progress()?;
+            let result = self.inner.read(buffer);
+            self.check_cancel_and_progress()?;
+            match result {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted && attempt < 8 => continue,
+                other => return other.map_err(classify_read_error),
+            }
+        }
+        Err(UpdateError::Network)
+    }
+
     fn read_chunk(&mut self, buffer: &mut [u8]) -> Result<usize, UpdateError> {
         self.check_cancel_and_progress()?;
         if self.finished {
@@ -378,11 +392,7 @@ impl BoundedReader {
         };
         let allowed = usize::try_from(available).unwrap_or(usize::MAX);
         let allowed = allowed.min(buffer.len());
-        let count = self
-            .inner
-            .read(&mut buffer[..allowed])
-            .map_err(classify_read_error)?;
-        self.check_cancel_and_progress()?;
+        let count = self.read_next(&mut buffer[..allowed])?;
         if count > allowed {
             return Err(UpdateError::ResponseFormat);
         }
@@ -408,8 +418,7 @@ impl BoundedReader {
 
         if self.expected == Some(self.read) {
             let mut extra = [0u8; 1];
-            let extra_count = self.inner.read(&mut extra).map_err(classify_read_error)?;
-            self.check_cancel_and_progress()?;
+            let extra_count = self.read_next(&mut extra)?;
             if extra_count > 1 {
                 return Err(UpdateError::ResponseFormat);
             }

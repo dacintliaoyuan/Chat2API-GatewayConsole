@@ -514,6 +514,28 @@ fn asset_reader_requires_the_full_exact_size_and_reads_to_eof() {
 }
 
 #[test]
+fn intermittent_reads_resume_during_payload_and_eof_checks() {
+    struct Interrupted(bool);
+    impl Read for Interrupted {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                Ok(0)
+            } else {
+                Err(io::ErrorKind::Interrupted.into())
+            }
+        }
+    }
+    let payload = Interrupted(false)
+        .chain(&b"demo"[..])
+        .chain(Interrupted(false));
+    let transport = MockTransport::new(vec![Ok(HttpResponse::new(200, payload))]);
+    let name = "UM2API-Windows-x64.zip";
+    let release = release_with_asset(name, 41, 4);
+    let reader = fetch_asset_reader(&transport, &release, name, &CancellationToken::new()).unwrap();
+    assert_eq!(read_asset(reader).unwrap(), b"demo");
+}
+
+#[test]
 fn asset_reader_maps_reader_timeouts_and_network_failures() {
     let release = release_with_asset("UM2API-Windows-x64.zip", 41, 4);
     for (kind, expected) in [
