@@ -999,6 +999,15 @@ impl SettingsPage {
         cx.notify();
     }
 
+    fn reflect_port(&mut self, port: u16, window: &mut Window, cx: &mut Context<Self>) {
+        self.port_input = port.to_string();
+        if let Some(input) = &self.port_input_state {
+            input.update(cx, |input, cx| {
+                input.set_value(self.port_input.clone(), window, cx);
+            });
+        }
+    }
+
     fn finish_port_switch(
         &mut self,
         outcome: PortSwitch,
@@ -1034,12 +1043,7 @@ impl SettingsPage {
                 | PortSwitch::RestoreFailed { .. }
         );
         if superseded || changed {
-            self.port_input = actual.to_string();
-            if let Some(input) = &self.port_input_state {
-                input.update(cx, |input, cx| {
-                    input.set_value(actual.to_string(), window, cx);
-                });
-            }
+            self.reflect_port(actual, window, cx);
         }
         if changed || superseded || matches!(outcome, PortSwitch::Rejected { .. }) {
             self.refresh_port_reads_if_needed(&snapshot, cx);

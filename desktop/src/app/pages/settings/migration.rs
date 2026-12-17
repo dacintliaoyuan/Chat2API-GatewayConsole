@@ -197,24 +197,22 @@ impl SettingsPage {
                 let _ = this.update(cx, |page, cx| {
                     page.switching_port = false;
                     page.port_progress_text = None;
+                    *page
+                        .port_progress
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                     match result {
                         Ok((config, sync_error)) => {
                             page.cancel_purge();
                             page.limits = Default::default();
-                            page.port_input = config.model_api_port.to_string();
-                            if let Some(input) = &page.port_input_state {
-                                input.update(cx, |input, cx| {
-                                    input.set_value(page.port_input.clone(), window, cx)
-                                });
+                            if !switching {
+                                page.reflect_port(config.model_api_port, window, cx);
                             }
                             theme::apply_appearance(&config, window, cx);
                             if config.settings.accent != AccentMode::System {
                                 theme::apply_accent_mode(config.settings.accent, Some(window), cx);
                             }
                             page.services.bump_refresh();
-                            if switching {
-                                page.refresh_access(cx);
-                            }
                             cx.emit(SettingsEvent::SidebarMode(config.settings.sidebar));
                             cx.emit(imported);
                             if let Some(reason) = sync_error {
@@ -234,6 +232,17 @@ impl SettingsPage {
                         Err(error) => page
                             .migration
                             .finish(format!("导入失败：{error}"), Tone::Bad),
+                    }
+                    if switching {
+                        let (status, identity, generation) =
+                            page.services.gateway_instance_state();
+                        let snapshot = GatewaySnapshotKey {
+                            identity,
+                            generation,
+                        };
+                        page.reflect_port(status.port, window, cx);
+                        page.refresh_port_reads_if_needed(&snapshot, cx);
+                        page.sync_address_copy(cx);
                     }
                     cx.notify();
                 });
