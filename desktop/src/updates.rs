@@ -223,6 +223,19 @@ pub struct PreferredRelease<'a> {
 }
 
 impl UpdateVersion {
+    /// 仅本机构建可带 SemVer 构建信息。清单和标签必须继续使用严格解析。
+    pub fn parse_installed(text: &str) -> Result<Self, UpdateError> {
+        let Some((version, metadata)) = text.split_once('+') else {
+            return Self::parse(text);
+        };
+        if metadata.split('.').any(|part| {
+            part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }) {
+            return Err(UpdateError::InvalidVersion);
+        }
+        Self::parse(version)
+    }
+
     pub fn parse(text: &str) -> Result<Self, UpdateError> {
         if text.is_empty() || !text.is_ascii() {
             return Err(UpdateError::InvalidVersion);
@@ -539,11 +552,21 @@ where
     let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = [0u8; COPY_BUFFER_BYTES];
     let mut actual = 0u64;
+    let mut interruptions = 0;
     loop {
         if is_cancelled() {
             return Err(UpdateError::Cancelled);
         }
-        let read = reader.read(&mut buffer).map_err(UpdateError::Io)?;
+        // 本次读取被系统中断时没有消耗数据。回到取消检查，避免重复写入，
+        // 也避免异常的 Reader 一直中断导致死循环。
+        let read = match reader.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted && interruptions < 8 => {
+                interruptions += 1;
+                continue;
+            }
+            result => result.map_err(UpdateError::Io)?,
+        };
+        interruptions = 0;
         if read == 0 {
             if is_cancelled() {
                 return Err(UpdateError::Cancelled);

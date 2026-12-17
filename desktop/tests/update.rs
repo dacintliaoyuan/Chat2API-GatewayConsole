@@ -447,6 +447,42 @@ fn manifest_attachment_size_boundaries_are_inclusive() {
 }
 
 #[test]
+fn interrupted_read_resumes_without_duplicating_the_attachment() {
+    struct Once(bool);
+    impl Read for Once {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                Ok(0)
+            } else {
+                Err(io::ErrorKind::Interrupted.into())
+            }
+        }
+    }
+    let mut reader = (&b"a"[..]).chain(Once(false)).chain(&b"bc"[..]);
+    let mut writer = Vec::new();
+    copy_and_verify_attachment(&mut reader, &mut writer, &abc_attachment(), || false).unwrap();
+    assert_eq!(writer, b"abc");
+}
+
+#[test]
+fn only_the_installed_version_can_carry_build_metadata() {
+    let base = "1.4.0-preview.1";
+    let installed = "1.4.0-preview.1+build.7";
+    assert_eq!(
+        UpdateVersion::parse_installed(installed).unwrap(),
+        UpdateVersion::parse(base).unwrap()
+    );
+    assert_eq!(
+        UpdateVersion::parse_installed(base).unwrap(),
+        UpdateVersion::parse(base).unwrap()
+    );
+    assert!(UpdateVersion::parse(installed).is_err());
+    for bad in ["1.0.0+", "1.0.0+a..b", "1.0.0+a+b", "1.0.0+a/b"] {
+        assert!(UpdateVersion::parse_installed(bad).is_err());
+    }
+}
+
+#[test]
 fn version_parser_is_strict_and_follows_semver_order() {
     let valid = [
         "0.0.0",
