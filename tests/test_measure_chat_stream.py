@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -9,6 +10,37 @@ from scripts import measure_chat_stream as bench
 
 
 class ChatMeasurementTests(unittest.TestCase):
+    def test_instance_root_follows_usage_log_for_each_native_directory_name(self):
+        temp_root = bench.native.ROOT / "tmp"
+        temp_root.mkdir(parents=True, exist_ok=True)
+        for name in ("Chat2API", "UM2API"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory(dir=temp_root) as parent:
+                run = Path(parent)
+                expected = run / "Local" / name / "instance"
+                flags = ["--mode", "production", "--usage-log", str(expected / "usage.jsonl")]
+                self.assertEqual(bench.instance_root(flags, run), expected)
+
+    def test_instance_root_rejects_missing_duplicate_or_outside_usage_log(self):
+        temp_root = bench.native.ROOT / "tmp"
+        temp_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=temp_root) as parent:
+            run = Path(parent)
+            inside = run / "Local" / "UM2API" / "instance" / "usage.jsonl"
+            outside = run.parent / "outside" / "usage.jsonl"
+            for flags in (
+                ["--mode", "production"],
+                ["--usage-log"],
+                ["--usage-log", ""],
+                ["--usage-log", str(inside), "--usage-log", str(inside)],
+                ["--usage-log", str(outside)],
+                [
+                    "--usage-log",
+                    str(run / "Local" / "UM2API" / ".." / ".." / ".." / "outside" / "usage.jsonl"),
+                ],
+            ):
+                with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, "usage-log"):
+                    bench.instance_root(flags, run)
+
     @patch.object(subprocess, "CREATE_NO_WINDOW", 0, create=True)
     def test_failed_probe_reports_its_exit_and_reason_instead_of_a_snapshot(self):
         gateway = Mock(pid=123)
