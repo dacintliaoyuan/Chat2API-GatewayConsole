@@ -425,7 +425,7 @@ fn rejects_invalid_retention_and_never_echoes_untrusted_fields_or_values() {
 }
 
 #[test]
-fn look_migration_exports_non_path_fields_and_preserves_local_image() {
+fn look_migration_exports_active_fields_and_preserves_local_legacy_values() {
     use um_desktop::config_migration::{export_json, preview_text};
 
     let exported = DesktopConfig {
@@ -462,9 +462,9 @@ fn look_migration_exports_non_path_fields_and_preserves_local_image() {
         .expect("settings.look object");
     assert_eq!(look["dark"], "black");
     assert_eq!(look["material"], "mica_alt");
-    assert_eq!(look["tint"], "#123ABC");
+    assert!(!look.contains_key("tint"));
     assert_eq!(look["accent_rgb"], "#ABCDEF");
-    assert_eq!(look["image_opacity"], 64);
+    assert!(!look.contains_key("image_opacity"));
     assert!(!look.contains_key("image"), "迁移导出不得包含本地图片路径");
 
     let preview = preview_text(&text, &local).expect("preview look");
@@ -472,16 +472,22 @@ fn look_migration_exports_non_path_fields_and_preserves_local_image() {
     assert_eq!(preview.candidate.settings.look.material, Material::MicaAlt);
     assert_eq!(
         preview.candidate.settings.look.tint,
-        BackgroundTint::Color(0x123ABC)
+        local.settings.look.tint
     );
     assert_eq!(preview.candidate.settings.look.accent_rgb, Some(0xABCDEF));
     assert_eq!(
         preview.candidate.settings.look.image,
         local.settings.look.image
     );
-    assert_eq!(preview.candidate.settings.look.image_opacity, 64);
-    for field in ["深色风格", "窗口材质", "背景色调", "强调色值", "图片透明度"]
-    {
+    assert_eq!(
+        preview.candidate.settings.look.image_opacity,
+        local.settings.look.image_opacity
+    );
+    assert!(!preview
+        .changes
+        .iter()
+        .any(|change| matches!(change.field.as_str(), "背景色调" | "图片透明度")));
+    for field in ["深色风格", "窗口材质", "强调色值"] {
         assert!(
             preview.changes.iter().any(|change| change.field == field),
             "缺少 {field} 差异：{:?}",
@@ -554,14 +560,17 @@ fn partial_look_import_keeps_local_image_and_rollback_restores_original_look() {
     assert_eq!(preview.candidate.settings.look.material, Material::Solid);
     assert_eq!(
         preview.candidate.settings.look.tint,
-        BackgroundTint::Color(0x123456)
+        original.settings.look.tint
     );
     assert_eq!(preview.candidate.settings.look.accent_rgb, None);
     assert_eq!(
         preview.candidate.settings.look.image,
         original.settings.look.image
     );
-    assert_eq!(preview.candidate.settings.look.image_opacity, 80);
+    assert_eq!(
+        preview.candidate.settings.look.image_opacity,
+        original.settings.look.image_opacity
+    );
 
     let exported = DesktopConfig {
         settings: Settings {

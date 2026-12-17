@@ -2,15 +2,13 @@
 //! theme, Mica or opaque fallback, and the saved sidebar/auto-refresh defaults.
 
 mod appearance;
-pub mod backdrop;
-pub(crate) use appearance::{panel_surface, set_wallpaper};
+pub(crate) use appearance::{material_description, panel_surface};
 
 use gpui_kit::component::{Theme, ThemeMode as ComponentThemeMode};
 use gpui_kit::{App, Hsla, Rgba, Window, WindowBackgroundAppearance};
 
 use crate::config::{
-    AccentMode, AutoRefresh, BackgroundTint, DarkStyle, DesktopConfig, MotionPreference,
-    SidebarMode, ThemeMode,
+    AccentMode, AutoRefresh, DarkStyle, DesktopConfig, MotionPreference, SidebarMode, ThemeMode,
 };
 use crate::overview::Tone;
 
@@ -206,14 +204,17 @@ pub fn shell_background(config: &DesktopConfig) -> Hsla {
 
 /// The current-theme surface used by the title bar, sidebar and content root.
 pub fn shell_surface(config: &DesktopConfig, cx: &App) -> Hsla {
-    let base = Theme::global(cx).background;
+    use crate::config::Material;
+    let theme = Theme::global(cx);
+    let base = theme.background;
+    let dark = theme.is_dark();
     match appearance::effective(config, cx) {
-        crate::config::Material::Solid => base,
-        _ => base.opacity(if Theme::global(cx).is_dark() {
-            0.68
-        } else {
-            0.62
-        }),
+        Material::Solid => base,
+        Material::Mica => base.opacity(if dark { 0.76 } else { 0.72 }),
+        Material::MicaAlt => {
+            blend(base, theme.foreground, 0.055).opacity(if dark { 0.66 } else { 0.62 })
+        }
+        Material::Acrylic => base.opacity(if dark { 0.58 } else { 0.54 }),
     }
 }
 
@@ -627,41 +628,12 @@ fn palette(theme: &mut Theme, config: &DesktopConfig, custom: Option<Hsla>) {
         theme.accent = primary.opacity(if dark { 0.15 } else { 0.10 });
         theme.accent_foreground = primary;
     }
-    let tint = match look.tint {
-        BackgroundTint::Default => None,
-        BackgroundTint::Accent => Some(theme.primary),
-        BackgroundTint::Color(rgb) => Some(hex(rgb)),
-        BackgroundTint::Paper => Some(hex(0xc49145)),
-        BackgroundTint::White => None,
-    };
-    if let Some(tint) = tint {
-        let amount = if dark { 0.115 } else { 0.085 };
-        theme.background = blend(theme.background, tint, amount);
-        theme.secondary = blend(theme.secondary, tint, amount * 0.35);
-        theme.popover = blend(theme.popover, tint, amount * 0.4);
-    }
-    if !dark && look.tint == BackgroundTint::White {
-        theme.background = hex(0xffffff);
-    }
+    // 旧配置中的独立色调只保留兼容读取，界面统一从当前强调色取色。
+    let amount = if dark { 0.105 } else { 0.075 };
+    theme.background = blend(theme.background, theme.primary, amount);
+    theme.secondary = blend(theme.secondary, theme.primary, amount * 0.28);
+    theme.popover = blend(theme.popover, theme.primary, amount * 0.32);
     theme.sidebar = theme.background;
-}
-
-pub(crate) fn wallpaper_ink(dark: bool) -> Hsla {
-    hex(if dark { 0xc9ced8 } else { 0x363d48 })
-}
-
-fn default_muted_ink(dark: bool) -> Hsla {
-    hex(if dark { 0x9aa1ad } else { 0x5f6672 })
-}
-
-#[cfg(test)]
-pub(crate) fn worst_wallpaper_background(dark: bool, alpha: f32) -> Rgba {
-    let base = if dark { 0x38393c } else { 0xdedfe1 };
-    let tint = if dark { 0xffffff } else { 0x000000 };
-    gpui_kit::rgb(base).blend(gpui_kit::Rgba {
-        a: alpha,
-        ..gpui_kit::rgb(tint)
-    })
 }
 
 /// Accent preferences store RGB only. Flatten the picker's optional alpha

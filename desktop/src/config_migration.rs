@@ -319,9 +319,7 @@ fn exported_settings(config: &DesktopConfig) -> Value {
         "look": {
             "dark": look.dark.key(),
             "material": look.material.key(),
-            "tint": look.tint.storage(),
             "accent_rgb": look.accent_rgb.map(config::format_rgb),
-            "image_opacity": look.image_opacity,
         },
         "notifications": notification_values(settings),
         "gateway_limits": settings.gateway_limits,
@@ -479,7 +477,8 @@ fn parse_look(value: &Value, settings: &mut Settings) -> Result<(), String> {
             .ok_or_else(|| "settings.look.material 取值无效".to_string())?;
     }
     if let Some(value) = values.get("tint") {
-        settings.look.tint = BackgroundTint::parse(string(value, "settings.look.tint")?)
+        // 旧备份可导入。先校验已退役字段的格式，不覆盖本机的历史偏好。
+        BackgroundTint::parse(string(value, "settings.look.tint")?)
             .ok_or_else(|| "settings.look.tint 取值无效".to_string())?;
     }
     if let Some(value) = values.get("accent_rgb") {
@@ -495,12 +494,11 @@ fn parse_look(value: &Value, settings: &mut Settings) -> Result<(), String> {
         };
     }
     if let Some(value) = values.get("image_opacity") {
-        let opacity = value
+        value
             .as_u64()
             .and_then(|value| u8::try_from(value).ok())
             .filter(|opacity| *opacity <= 100)
             .ok_or_else(|| "settings.look.image_opacity 必须是 0-100 的整数".to_string())?;
-        settings.look.image_opacity = opacity;
     }
     Ok(())
 }
@@ -645,19 +643,9 @@ fn differences(current: &DesktopConfig, candidate: &DesktopConfig) -> Vec<Change
         format_material(candidate.settings.look.material),
     );
     push(
-        "背景色调",
-        format_tint(current.settings.look.tint),
-        format_tint(candidate.settings.look.tint),
-    );
-    push(
         "强调色值",
         format_accent_rgb(current.settings.look.accent_rgb),
         format_accent_rgb(candidate.settings.look.accent_rgb),
-    );
-    push(
-        "图片透明度",
-        format!("{}%", current.settings.look.image_opacity),
-        format!("{}%", candidate.settings.look.image_opacity),
     );
     for (index, (key, label, _)) in config::NOTICES.iter().enumerate() {
         push(
@@ -793,16 +781,6 @@ fn format_material(value: Material) -> String {
         Material::Solid => "纯色",
     }
     .to_string()
-}
-
-fn format_tint(value: BackgroundTint) -> String {
-    match value {
-        BackgroundTint::Default => "默认".to_string(),
-        BackgroundTint::Accent => "强调色".to_string(),
-        BackgroundTint::Paper => "纸色".to_string(),
-        BackgroundTint::White => "白色".to_string(),
-        BackgroundTint::Color(rgb) => config::format_rgb(rgb),
-    }
 }
 
 fn format_accent_rgb(value: Option<u32>) -> String {

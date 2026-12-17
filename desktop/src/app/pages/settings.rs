@@ -12,7 +12,6 @@ mod capture;
 mod limits;
 mod migration;
 mod navigation;
-mod picture;
 mod retention;
 
 use navigation::Navigation;
@@ -183,7 +182,6 @@ pub struct SettingsPage {
     sources: SettingsSources,
     navigation: Navigation,
     appearance: appearance::Appearance,
-    picture: picture::Picture,
     retention: retention::Panel,
     limits: limits::Editor,
     migration: migration::Panel,
@@ -242,7 +240,6 @@ impl SettingsPage {
             sources,
             navigation: Navigation::new(cx),
             appearance: Default::default(),
-            picture: Default::default(),
             retention: Default::default(),
             limits: Default::default(),
             migration: Default::default(),
@@ -325,7 +322,6 @@ impl SettingsPage {
             return;
         }
         self.started = true;
-        self.restore_picture(cx);
         self.observe_cleanup(cx);
         self.schedule_retention(cx);
         self.check_config(cx);
@@ -1428,7 +1424,7 @@ impl SettingsPage {
                     .child(info_button(
                         "settings-transparency-info",
                         "降低透明说明",
-                        "暂时隐藏背景图片并停用半透明材质。之前的选择会保留。",
+                        "使用不透明背景。关闭后恢复所选材质。",
                     ))
                     .child(
                         Switch::new("settings-reduce-transparency")
@@ -1518,7 +1514,6 @@ impl SettingsPage {
             ))
             .child(setting_group_title("背景", cx))
             .child(self.materials(&config, cx))
-            .child(self.picture_card(&config, cx))
     }
 
     fn paths_card(&self, cx: &mut Context<Self>) -> impl IntoElement {

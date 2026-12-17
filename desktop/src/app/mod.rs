@@ -43,7 +43,6 @@ pub enum SettingsEvent {
     SidebarMode(SidebarMode),
     /// A theme, accent or transparency change needs a shell re-render.
     AppearanceChanged,
-    BackgroundChanged,
     Imported {
         requests: bool,
         history: bool,
@@ -99,6 +98,16 @@ impl ConsoleApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, services: Arc<Services>) -> Self {
         let config = services.config_snapshot();
         theme::apply_appearance(&config, window, cx);
+        // GPUI Kit 在应用视图构造完成后才挂载 Root。清除组件默认的不透明底色，
+        // 由 console-root 单独绘制一层材质，浮窗、卡片和对话框保留各自背景。
+        window.defer(cx, |window, cx| {
+            if let Some(root) = window.root::<gpui_kit::base::Root>().flatten() {
+                root.update(cx, |root, cx| {
+                    root.style().background = Some(gpui_kit::transparent_black().into());
+                    cx.notify();
+                });
+            }
+        });
 
         let overview = cx.new(|cx| OverviewPage::new(cx, services.clone()));
         let requests = cx.new(|cx| RequestsPage::new(cx, services.clone()));
@@ -255,12 +264,6 @@ impl ConsoleApp {
             &settings_page,
             window,
             |this, _, event: &SettingsEvent, window, cx| {
-                let config = this.services.config_snapshot();
-                theme::set_wallpaper(this.settings.read(cx).picture_visible(&config), cx);
-                if matches!(event, SettingsEvent::BackgroundChanged) {
-                    cx.notify();
-                    return;
-                }
                 if let SettingsEvent::Imported { requests, history } = *event {
                     this.requests
                         .update(cx, |page, cx| page.apply_import(requests, cx));
@@ -1014,7 +1017,7 @@ impl Render for ConsoleApp {
                 root.cursor(gpui_kit::CursorStyle::ResizeLeftRight)
             })
             .child(shell::render_title_bar(
-                surface,
+                gpui_kit::transparent_black(),
                 window.is_maximized(),
                 on_close,
                 cx,
@@ -1071,7 +1074,7 @@ impl Render for ConsoleApp {
                             .items_stretch()
                             .relative()
                             .child(
-                                Sidebar::new(self.page, collapsed, surface)
+                                Sidebar::new(self.page, collapsed, gpui_kit::transparent_black())
                                     .expansion(rail)
                                     .expanded_width(rail_width)
                                     .when(!forced, |sidebar| sidebar.on_toggle(on_toggle))
@@ -1083,17 +1086,8 @@ impl Render for ConsoleApp {
                                     .flex_1()
                                     .min_w_0()
                                     .min_h_0()
-                                    .bg(if self.settings.read(cx).picture_visible(&config) {
-                                        gpui_kit::component::Theme::global(cx).background
-                                    } else {
-                                        surface
-                                    })
                                     .relative()
                                     .opacity(opacity)
-                                    .when_some(
-                                        self.settings.read(cx).wallpaper(&config, cx),
-                                        |layer, paper| layer.child(paper),
-                                    )
                                     .child(
                                         self.trail.last().map(|v| v.view.clone()).unwrap_or_else(
                                             || self.pages[self.page.index()].clone(),
