@@ -210,7 +210,7 @@ impl HistoryClient for HttpHistoryClient {
         // upstream body nor the parser's excerpt belongs in a status label.
         serde_json::from_reader(response.into_reader()).map_err(|error| {
             let reason = match error.io_error_kind() {
-                Some(std::io::ErrorKind::TimedOut) => "读取响应超时",
+                Some(kind) if crate::local_http::is_timeout_kind(kind) => "读取响应超时",
                 Some(_) => "响应未完整接收",
                 None => "响应为无效 JSON",
             };
@@ -222,25 +222,10 @@ impl HistoryClient for HttpHistoryClient {
 const HISTORY_REQUEST_FAILED: &str = "历史日志请求失败：";
 
 fn history_error(error: ureq::Error) -> String {
-    use std::error::Error;
-    use std::io::ErrorKind;
     let reason = match error {
         ureq::Error::Status(code @ 300..=399, _) => crate::local_http::redirect_error(code),
         ureq::Error::Status(code, _) => format!("本机网关返回 HTTP {code}"),
-        // ureq groups multiple causes under ConnectionFailed, including
-        // timeouts. Only label a refusal when the OS actually reported one.
-        ureq::Error::Transport(error) if crate::local_http::unconfirmed_transport(&error) => {
-            crate::local_http::UnconfirmedInstance.to_string()
-        }
-        ureq::Error::Transport(error) => match error
-            .source()
-            .and_then(|cause| cause.downcast_ref::<std::io::Error>())
-            .map(std::io::Error::kind)
-        {
-            Some(ErrorKind::ConnectionRefused) => "无法连接本机网关（连接被拒绝）".to_string(),
-            Some(ErrorKind::TimedOut) => "连接本机网关超时".to_string(),
-            _ => "无法连接本机网关".to_string(),
-        },
+        ureq::Error::Transport(error) => crate::local_http::transport_error(&error).message(),
     };
     format!("{HISTORY_REQUEST_FAILED}{reason}")
 }
@@ -546,6 +531,38 @@ mod tests {
         }
         let status = history_failure(error.clone(), None).status;
         assert_eq!(status, error);
+
+        let (_, error) = history_transport_error(ErrorKind::WouldBlock);
+        assert!(error.contains("超时"), "{error}");
+        assert!(!error.contains("连接被拒绝"), "{error}");
+    }
+
+    #[test]
+    fn a_history_interruption_is_distinct_from_refusal_and_timeout() {
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::BrokenPipe,
+        ] {
+            let (base, error) = history_transport_error(kind);
+            assert!(error.contains("连接中断"), "{kind:?}: {error}");
+            for forbidden in [
+                "连接被拒绝",
+                "超时",
+                "JSON",
+                base.as_str(),
+                "127.0.0.1",
+                "/admin/um/logs",
+                "source=",
+                "fixture-",
+            ] {
+                assert!(
+                    !error.contains(forbidden),
+                    "{kind:?}: {forbidden} in {error}"
+                );
+            }
+        }
     }
 
     fn history_marker_error() -> (String, String) {

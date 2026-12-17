@@ -72,6 +72,7 @@ impl Sample {
             .map(str::to_owned);
         match response.status() {
             200 => (),
+            status @ 300..=399 => return crate::local_http::redirect_error(status),
             408 | 504 => return "超时".into(),
             code => return format!("失败 · HTTP {code}"),
         }
@@ -208,25 +209,18 @@ fn rate(output: Option<u64>, ms: f64) -> Option<f64> {
 }
 
 fn is_timeout(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-    )
+    crate::local_http::is_timeout_kind(e.kind())
 }
 
 fn transport_result(error: &ureq::Transport) -> String {
-    use std::error::Error;
-    if crate::local_http::unconfirmed_transport(error) {
-        return crate::local_http::UnconfirmedInstance.to_string();
-    }
-    if error
-        .source()
-        .and_then(|e| e.downcast_ref::<io::Error>())
-        .is_some_and(is_timeout)
-    {
-        "超时".into()
-    } else {
-        "失败 · 连接异常".into()
+    match crate::local_http::transport_error(error) {
+        crate::local_http::TransportError::UnconfirmedInstance => {
+            crate::local_http::UnconfirmedInstance.to_string()
+        }
+        crate::local_http::TransportError::Timeout => "超时".into(),
+        crate::local_http::TransportError::Refused => "失败 · 连接被拒绝".into(),
+        crate::local_http::TransportError::Interrupted => "失败 · 连接中断".into(),
+        crate::local_http::TransportError::Other => "失败 · 连接异常".into(),
     }
 }
 
@@ -373,13 +367,46 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_transport_errors_keep_timeout_and_connection_abnormal_labels() {
+    fn transport_errors_keep_timeout_refusal_interruption_and_ordinary_labels() {
         let timeout = transport_error(io::ErrorKind::TimedOut, "fixture-timeout-secret");
         assert_eq!(transport_result(&timeout), "超时");
+        let would_block = transport_error(io::ErrorKind::WouldBlock, "fixture-would-block-secret");
+        assert_eq!(transport_result(&would_block), "超时");
         let permission =
             transport_error(io::ErrorKind::PermissionDenied, "fixture-permission-secret");
         assert_eq!(transport_result(&permission), "失败 · 连接异常");
         let refused = transport_error(io::ErrorKind::ConnectionRefused, "fixture-refused-secret");
-        assert_eq!(transport_result(&refused), "失败 · 连接异常");
+        assert_eq!(transport_result(&refused), "失败 · 连接被拒绝");
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::BrokenPipe,
+        ] {
+            let error = transport_error(kind, "fixture-interrupted-secret");
+            assert_eq!(transport_result(&error), "失败 · 连接中断", "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn redirect_statuses_are_rejected_instead_of_success_or_ordinary_http_failure() {
+        for status in [300, 301, 302, 303, 304, 307, 308, 399] {
+            let mut sample = Sample {
+                model: "fixture-model".into(),
+                standard: false,
+                report: None,
+                time: "2026-01-01 00:00:00".into(),
+                request_id: None,
+                first_ms: None,
+                total_ms: 0.,
+                output: None,
+                result: String::new(),
+            };
+            let response = ureq::Response::new(status, "Redirect", "").unwrap();
+            let result = sample.consume(response, Instant::now());
+            assert_eq!(result, format!("已拒绝重定向（HTTP {status}）"));
+            assert!(!result.contains("失败 · HTTP"), "{result}");
+            assert_ne!(result, "成功");
+        }
     }
 }

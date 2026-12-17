@@ -120,7 +120,7 @@ impl LoginRoundsReader for HttpLoginRoundsReader {
             .map_err(|error| crate::local_http::request_error(&url, error))?;
         response
             .into_json::<Value>()
-            .map_err(|error| format!("{url}: 登录轮次不是有效 JSON：{error}"))
+            .map_err(|_| "登录轮次不是有效 JSON".to_string())
     }
 }
 

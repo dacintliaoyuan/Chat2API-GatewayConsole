@@ -637,11 +637,11 @@ impl LoginRoundsApi for HttpLoginRounds {
             .map_err(|error| api_error(url, error))?;
         response
             .into_json::<Value>()
-            .map_err(|error| format!("{url}: 登录轮次不是有效 JSON：{error}"))
+            .map_err(|_| "登录轮次不是有效 JSON".to_string())
     }
 }
 
-fn api_error(url: &str, error: ureq::Error) -> String {
+fn api_error(_url: &str, error: ureq::Error) -> String {
     match error {
         ureq::Error::Status(code, response) => {
             if (300..400).contains(&code) {
@@ -663,19 +663,11 @@ fn api_error(url: &str, error: ureq::Error) -> String {
                 })
                 .filter(|detail| safe_reason(detail));
             match detail {
-                Some(detail) => format!("{url}: 本机网关返回 HTTP {code}（{detail}）"),
-                None => format!("{url}: 本机网关返回 HTTP {code}"),
+                Some(detail) => format!("本机网关返回 HTTP {code}（{detail}）"),
+                None => format!("本机网关返回 HTTP {code}"),
             }
         }
-        ureq::Error::Transport(error) if crate::local_http::unconfirmed_transport(&error) => {
-            crate::local_http::UnconfirmedInstance.to_string()
-        }
-        ureq::Error::Transport(error) => match error.kind() {
-            ureq::ErrorKind::ConnectionFailed => {
-                format!("{url}: 无法连接本机网关（连接被拒绝）")
-            }
-            _ => format!("{url}: 无法连接本机网关"),
-        },
+        ureq::Error::Transport(error) => crate::local_http::transport_error(&error).message(),
     }
 }
 
@@ -736,7 +728,7 @@ pub fn read(
     match api.get_json(&url, token.expose()) {
         Ok(payload) => match parse_login_rounds(&payload, query) {
             Ok(view) => view,
-            Err(reason) => LoginRoundsView::failed(format!("{url}: {reason}")),
+            Err(reason) => LoginRoundsView::failed(reason),
         },
         Err(error) => LoginRoundsView::failed(error),
     }
@@ -772,17 +764,37 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_transport_and_http_errors_keep_their_semantics() {
-        let url = "http://127.0.0.1:0/admin/um/login-rounds";
-        let error: ureq::Error = std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "fixture-permission-secret",
-        )
-        .into();
-        let reason = api_error(url, error);
-        assert_eq!(reason, format!("{url}: 无法连接本机网关"));
-        assert!(!reason.contains("未能确认本机网关归属"));
-        assert!(!reason.contains("fixture-permission-secret"));
+    fn transport_and_http_errors_keep_distinct_short_reasons() {
+        let url = "http://127.0.0.1:0/admin/um/login-rounds?q=fixture-query-secret";
+        for (kind, expected) in [
+            (std::io::ErrorKind::TimedOut, "连接本机网关超时"),
+            (std::io::ErrorKind::WouldBlock, "连接本机网关超时"),
+            (
+                std::io::ErrorKind::ConnectionRefused,
+                "无法连接本机网关（连接被拒绝）",
+            ),
+            (std::io::ErrorKind::ConnectionReset, "本机网关连接中断"),
+            (std::io::ErrorKind::ConnectionAborted, "本机网关连接中断"),
+            (std::io::ErrorKind::UnexpectedEof, "本机网关连接中断"),
+            (std::io::ErrorKind::PermissionDenied, "无法连接本机网关"),
+        ] {
+            let error: ureq::Error =
+                std::io::Error::new(kind, "fixture-raw-transport-secret").into();
+            let reason = api_error(url, error);
+            assert_eq!(reason, expected, "{kind:?}");
+            for leaked in [
+                "127.0.0.1",
+                "/admin/um/login-rounds",
+                "q=",
+                "fixture-query-secret",
+                "fixture-raw-transport-secret",
+                "未能确认本机网关归属",
+                "PermissionDenied",
+                "Network Error",
+            ] {
+                assert!(!reason.contains(leaked), "{leaked} leaked in {reason}");
+            }
+        }
 
         let response = ureq::Response::new(302, "Found", "").unwrap();
         assert_eq!(
@@ -790,9 +802,15 @@ mod tests {
             "已拒绝重定向（HTTP 302）"
         );
         let response = ureq::Response::new(503, "Service Unavailable", "").unwrap();
-        assert_eq!(
-            api_error(url, ureq::Error::Status(503, response)),
-            format!("{url}: 本机网关返回 HTTP 503")
-        );
+        let reason = api_error(url, ureq::Error::Status(503, response));
+        assert_eq!(reason, "本机网关返回 HTTP 503");
+        for leaked in [
+            "127.0.0.1",
+            "/admin/um/login-rounds",
+            "q=",
+            "fixture-query-secret",
+        ] {
+            assert!(!reason.contains(leaked), "{leaked} leaked in {reason}");
+        }
     }
 }
