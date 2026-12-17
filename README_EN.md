@@ -2,104 +2,60 @@
 
 English | [简体中文](README.md)
 
-UM2API lets UM users on Windows run a model gateway on their own computer. Point your favorite client’s Base URL at the local gateway and use the models through it. The gateway talks to UM and helps complete or recover UM sign-in when needed.
+UM2API gives UM users on Windows x64 a local model gateway and a native desktop console. Download the installer or portable package, sign in to UM, copy the model API URL, and call models from your own client. Regular use does not require running deployment scripts or installing Python, Node.js, or Rust development tools.
 
-> **Windows x64 local preview 04** · We built and tested `1.0.0-preview.4` in an isolated local environment on 17 December 2026. This unsigned build is for private testing. It is unavailable on GitHub.
+> **Windows x64 release candidate: `v1.0.0-rc.1`**
+>
+> Target release page: [GitHub Releases v1.0.0-rc.1](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1)
+>
+> Target assets: `UM2API-Setup-x64.exe` (installer) and `UM2API-Windows-x64.zip` (portable). Upload, signing, checksums, and acceptance status are governed by the actual release page and the [release candidate notes](docs/um2api-v1/release-candidate.md). This page does not claim that the candidate assets have been uploaded, signed, or accepted.
 
-[First use](#first-use) · [Client setup](#client-setup) · [Limits and privacy](#limits-and-privacy) · [FAQ](#faq) · [Development and operations](#development-and-operations)
+[Quick Start](#quick-start) · [First Use](#first-use) · [Client Setup](#client-setup) · [UM Sign-in and Duo](#um-sign-in-and-duo) · [Tray and Exit](#tray-and-exit) · [Limits and Privacy](#limits-and-privacy) · [Troubleshooting](#troubleshooting) · [Development and Operations](#development-and-operations) · [Attribution and Licensing](#attribution-and-licensing)
 
-## Experience
+## Quick Start
 
-### Available Now, Development Preview, and First-Release Target
-
-| Status | What it is now | What you can do |
-| --- | --- | --- |
-| Local Preview 04 | Private, unsigned Windows x64 build | If you have the files, follow the [preview notes](docs/um2api-v1/preview-notes.en.md). |
-| Source deployment | The existing local gateway and console (`8000/8001`) and the separate cloud route (`8002/8003`) | See “Development and Operations.” These routes do not depend on the desktop preview. |
-| Formal release | Not published yet | This page does not provide a download URL. |
-
-The Preview 04 files are `UM2API-Setup-x64.exe`, `UM2API-Windows-x64.zip`, and `SHA256SUMS.txt`. Choose either the installer or the portable package.
-
-Preview 04 cannot check for, download, or install updates in the app.
-
-### Read First
-
-| To learn about | Read |
-| --- | --- |
-| Local Preview 04 status, files, and limits | [Local Preview 04 notes](docs/um2api-v1/preview-notes.en.md), [中文说明](docs/um2api-v1/preview-notes.md) |
-| User decisions, the plan, progress, and first-run behavior | [Decisions](docs/um2api-v1/decisions.md), [UM2API v1.0.0 plan](docs/um2api-v1/README.md), [progress](docs/um2api-v1/progress.md), [first-run and exit study](docs/um2api-v1/runtime-study.md) |
-| Retirement scope for the local web console | [Local web retirement scope](docs/um2api-v1/web-retirement.md) |
-| Project conventions and development entry points | [AGENTS.md](AGENTS.md), [coding standards](CODING_STANDARDS.md) |
-| Domain terms and product boundaries | [GLOSSARY.md](GLOSSARY.md), [PRODUCT.md](PRODUCT.md), [DESIGN.md](DESIGN.md) |
-| Local gateway operations and UM flows | [Local gateway operations](docs/agents/local-gateway.md), [local UM flows](docs/local-um-flows.md) |
-| Desktop build, preview, and safe restart | [desktop/README.md](desktop/README.md), [desktop build, preview, and safe restart](docs/agents/desktop-preview.md) |
-| Cloud deployment, sharing, and onboarding | [um-cloud-deploy/README.md](um-cloud-deploy/README.md), [SHARING.md](SHARING.md), [cloud onboarding](docs/agents/cloud-onboarding.md) |
-| Frontend and API contracts | [web/README.md](web/README.md), [docs/rust-contract.md](docs/rust-contract.md), [rust/README.md](rust/README.md) |
-
-### Roles and Entry Points
-
-| Role | Common entry point | Current status |
-| --- | --- | --- |
-| Desktop local preview | `UM2API-Setup-x64.exe` or `UM2API-Windows-x64.zip` | Preview 04 is a private local build; GitHub has no release yet |
-| Local gateway and web console | `一键部署本机网关.bat`, `scripts/Open-GatewayConsole.ps1`, `invoke-gateway-service.ps1` | Existing source route; does not depend on the desktop preview |
-| Desktop development preview | `um-desktop` in `desktop/` | For development and acceptance |
-| Cloud console and sharing API | `um-cloud-deploy/` | Separate advanced route; not started by the local deployment |
-| Formal release packages | `UM2API-Setup-x64.exe`, `UM2API-Windows-x64.zip` | Not published; no download URL |
+1. Download `UM2API-Setup-x64.exe` or `UM2API-Windows-x64.zip` from the [target release page](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1), and verify the checksums and signing status published there first.
+2. Use the installer wizard for the installed build. For the portable build, extract the entire archive to a writable folder, keep `portable.flag` and `data/` together, and run `UM2API.exe`.
+3. You can choose **暂时跳过** on first launch. To call models, sign in to UM from **UM 账号** at the bottom of the sidebar.
+4. In Overview, choose **复制模型 API 地址**, enter the URL ending in `/v1` as your client's Base URL, and use **接入配置** to copy a snippet and run the local connectivity test.
+5. Closing the window may only hide the app to the tray. To exit completely and stop the gateway, choose **退出并停止网关** from the tray menu.
 
 ## First Use
 
-If you have the Preview 04 files, [verify their SHA-256 checksums](docs/um2api-v1/preview-notes.en.md) before opening them. The desktop app includes its own gateway.
+### Download and Choose
 
-### Desktop development preview
+- **Installer**: `UM2API-Setup-x64.exe` installs for the current user. The default directory is `%LOCALAPPDATA%\Programs\UM2API`; you can choose the install directory and shortcuts, and the installer does not start the app automatically. User data stays separately in `%LOCALAPPDATA%\UM2API` and is preserved on uninstall.
+- **Portable**: `UM2API-Windows-x64.zip` contains `UM2API.exe`, `um-gateway.exe`, `portable.flag`, the readme, and third-party notices. Extract the entire `UM2API` folder to a writable location. Do not copy only the executable or omit `portable.flag` or `data/`.
+- Choose one package. Only one desktop instance runs at a time. Before switching between packages, choose **退出并停止网关** from the tray and wait for the gateway to stop. Do not place the install directory inside the portable folder or its subfolders, and do not install into the user data directory.
+- After downloading, verify the SHA-256 published on the release page (compare each entry if `SHA256SUMS.txt` is provided) and the signing status. Do not run a package if the checksum or signature does not match. Whether the candidate is signed or has completed acceptance is governed by the actual release page and the [release candidate notes](docs/um2api-v1/release-candidate.md).
 
-1. Choose the installer or the portable package. Each runs independently.
-2. **Installer** — Run `UM2API-Setup-x64.exe`. By default, the app goes in `%LOCALAPPDATA%\Programs\UM2API`. User data stays in `%LOCALAPPDATA%\UM2API`, even after uninstalling.
-3. **Portable** — Extract all of `UM2API-Windows-x64.zip` to a writable folder and run `UM2API.exe`. Keep `portable.flag` and `data` beside the executable.
-4. You can temporarily skip sign-in on first launch. Sign in from inside the app when needed.
-5. Closing the window may hide the app to the system tray, depending on your settings. To exit completely, use the tray menu.
-6. Data from the old Chat2API is not migrated automatically.
+### Launch and Interface
 
-Preview 04 runs a real gateway with no sample data. Model requests count toward your UM usage.
-
-### Signing In to UM
-
-Open **UM 账号** at the bottom of the sidebar. Follow the prompts to sign in within the app or use a browser.
-
-If you choose to remember your account and password, the app encrypts them with Windows DPAPI for the current user. Sign in again if you switch Windows accounts, move to another PC, or the saved credentials become unreadable.
-
-We have yet to test sign-in with a real UM account or installation on a clean Windows machine.
+1. Run `UM2API.exe`. The desktop app starts and manages its own local loopback gateway; use the address shown in Overview. It does not take over local `8000/8001` or cloud `8002/8003`.
+2. On first launch, you can choose **暂时跳过** to view Overview, Requests, Logs, Models, Settings, and Help first. Complete UM sign-in before calling models.
+3. Overview shows gateway status, UM sign-in status, upstream status, usage analysis, and recent issues. The model API URL and access requirements are also shown in Overview.
+4. The gateway uses real forwarding with no sample data. Model calls count toward your UM usage and depend on account permissions and upstream status.
 
 ## Client Setup
 
-### Check the Copied URL and Available Models
+### Copy the URL and Verify Models
 
-#### Know which URL you copied
+- In Overview, choose **复制模型 API 地址** to get the URL ending in `/v1`. Enter it as the Base URL in an OpenAI-compatible client, with only one `/v1`.
+- **复制网关地址** gives the root URL without `/v1` for clients that append protocol paths themselves.
+- Overview and console pages are not the model API. Do not enter them into a model client.
+- Choose **接入配置** to copy snippets for general OpenAI-compatible clients, Claude Code, Codex / OpenAI SDK, and curl, and to run **一键本地连通自测**. Copying a snippet does not read or modify other clients' configuration.
+- Follow the access requirements shown in Overview. A local loopback instance may not require an API key. If a key is required, use the instructions or snippets in Overview, and do not write keys to logs or commit them to the repository.
 
-- In Overview, select **复制模型 API 地址**. For an OpenAI-compatible client, use the copied Base URL ending in `/v1`. Include `/v1` only once.
-- **复制网关地址** copies the root URL without `/v1` for clients that append the protocol path themselves.
-- The Overview and console pages are not the model API. Do not put a console page URL into a model client.
-- Follow the access requirements shown in Overview. Sign in to UM if prompted.
+### Verify with `/v1/models` and Send a Test
 
-#### Verify with `/v1/models`
-
-These PowerShell examples assume Overview says your local instance requires no API key. Paste the model API URL when prompted. If the instance requires a key, use the client instructions in Overview.
+The following PowerShell example assumes Overview says no API key is required. Paste the contents of **复制模型 API 地址** when prompted. If a key is required, add `Authorization: Bearer <你的调用密钥>` to the request, or use a snippet from **接入配置** directly.
 
 ```powershell
 $baseUrl = (Read-Host 'Paste the model API URL ending in /v1').Trim().TrimEnd('/')
 (Invoke-RestMethod -Uri "$baseUrl/models").data.id
 ```
 
-The returned IDs identify the models the gateway can list. Access depends on your account permissions and the upstream service.
-
-### Client Setup Examples
-
-| Setting | What to enter |
-| --- | --- |
-| Base URL | The model API URL from Overview, ending in `/v1` |
-| Access requirements | The requirements shown in Overview |
-| Model ID | An ID returned by `/v1/models` |
-
-In the same PowerShell window, enter one of the returned model IDs to send a test request. This counts toward your UM usage.
+The returned model IDs identify what the gateway can currently list. Actual availability still depends on account permissions and upstream status. Copy an exact ID and send a test request:
 
 ```powershell
 $body = @{
@@ -112,114 +68,74 @@ Invoke-RestMethod -Uri "$baseUrl/chat/completions" `
     -Method Post -ContentType 'application/json' -Body $body
 ```
 
-After changing the gateway port, copy the updated URL from Overview.
+After changing the gateway port, copy the updated URL from Overview. Do not guess the port or hard-code a fixed port in your client.
+
+## UM Sign-in and Duo
+
+- Open **UM 账号** at the bottom of the sidebar. You can skip sign-in on first launch; calling models requires a usable UM sign-in state.
+- UM sign-in uses Microsoft Edge installed on the PC. If Edge is not found, the sign-in browser cannot open.
+- When you sign in with account and password, the same desktop instance starts a minimized Edge window in the background and submits automatically once after confirming a trusted UMPASS form can be uniquely identified. After submission, it only observes late prompts and does not submit again.
+- Edge is brought to the foreground only when Duo confirmation or manual takeover is needed. Waiting for Duo is not a failure: approve the push on your phone as prompted, and the same round continues automatically. For manual takeover, follow the prompt in the same sign-in round and do not click sign-in again.
+- Choose **使用浏览器登录** to fill in and complete sign-in directly in Edge. This is the manual browser sign-in entry and does not use background automatic submission. Account/password sign-in and browser sign-in share the attempt limit and retry time; when the limit is reached, wait as prompted before trying again.
+- **记住账号和密码** is your choice. After successful verification on Windows, the saved account and password are protected with DPAPI for the current Windows user. You will be prompted to sign in again after switching Windows users or PCs, or if the credential becomes unreadable. If unchecked, no password is saved, and a valid sign-in session can still be reused.
+- When the password is explicitly rejected, automatic resubmission stops. Follow the Overview or sidebar prompt to update the account and password or continue manual handling.
+
+## Tray and Exit
+
+- Closing the main window usually hides the app to the system tray, and the gateway keeps running. The icon may appear in the notification area or in the hidden icons menu opened from the up arrow.
+- Left-click the tray icon to restore the window; right-click to open the menu. To exit completely and stop this instance's gateway, choose **退出并停止网关**.
+- If requests are in flight, the app waits for them to finish by default and pauses new requests meanwhile. You can choose **取消** or **立即中断**. A wait timeout or cancellation resumes accepting requests without stopping the gateway; **立即中断** truncates answers that are still generating.
+- If the tray is unavailable, closing the main window keeps the window open and explains why. If the app is already hidden and the icon disappears, it tries to restore the icon; if that fails, it minimizes the window to the taskbar while the gateway keeps running.
+- The app does not register autostart automatically. To start with Windows, enable **随 Windows 登录自启** manually in **设置 → 常规**.
 
 ## Limits and Privacy
 
 ### Current Limits
 
-- Preview 04 is an unsigned, private Windows x64 build for local testing.
-- Isolated local tests covered installation, in-place upgrades, uninstallation, and port release on exit.
-- Testing with a real UM account and on a clean Windows system is still pending.
-- This build does not support in-app updates.
-- The app includes no sample data. Requests count toward your UM usage.
-- Data from the old Chat2API is not migrated to Preview 04.
+- For local use on Windows x64. Each desktop instance manages one UM account; it is not a multi-account pool or a sharing gateway. The desktop instance binds only to a local loopback address and does not take over local `8000/8001` or cloud `8002/8003`.
+- It runs a real gateway with no sample data. Model calls count toward your UM usage and depend on account permissions and upstream status.
+- Whether the candidate assets have been uploaded, signed, have completed clean Windows acceptance, and have passed real UM, Duo, and client tests is governed by the actual release page and the [release candidate notes](docs/um2api-v1/release-candidate.md). This page does not replace that evidence.
+- Old Chat2API data is not scanned, migrated, or deleted. Keep the old directory and avoid mixing the two installations.
 
-### Tray Exit and Ports
+### Update Target Boundaries
 
-- Closing the main window may hide the app to the system tray, depending on your settings. The app may keep running. Use the tray menu to exit completely.
-- Use the connection address shown in Overview for clients. Do not guess the port or hard-code a fixed port.
-- The existing source-based local route uses `8000/8001`, and the cloud route uses `8002/8003`. They run independently of the desktop preview.
+- In-app updates are a separate integration scope. Until the final candidate package confirms them, do not treat checking, downloading, or installing updates as available now.
+- Target: updates come only from `dacintliaoyuan/UM2API` GitHub Releases. Stable receives stable releases by default; Preview receives prereleases and stable releases by default. The initial package determines the default channel, and the user can switch channels.
+- Target: automatic and manual checks, release notes, downloads, verification, and confirmed installation, with protection for in-flight requests; a failed update keeps the previous version usable. These are target boundaries and do not mean this candidate already provides or has verified all of them.
+- The update manifest uses independent Ed25519 signatures and SHA-256 verification. This differs from Windows Authenticode code signing; neither replaces the other. Actual signing status is governed by the release page.
 
-### Privacy and Data
+### Data Locations and Privacy
 
-- The installed app keeps user data in `%LOCALAPPDATA%\UM2API`. Uninstalling leaves this data in place.
-- The portable package keeps `data` beside the program. Keep `portable.flag` and `data` together when moving or backing up.
-- On Windows, remembered sign-in credentials are protected with current-user DPAPI. If the credential becomes damaged, sign in again.
-- Logs, ledgers, tokens, browser profiles, and local data may contain private information. Do not commit, upload, or share them.
-- Real requests consume UM usage. Confirm your data and account boundaries before sharing or exposing the service.
+- The installer places the app in `%LOCALAPPDATA%\Programs\UM2API` by default and keeps the user data root in `%LOCALAPPDATA%\UM2API`. Uninstalling preserves user data. The portable package keeps data in `data/` beside the app when a regular `portable.flag` file is present in the same directory.
+- The data root stores settings, credentials (if remembered), the control token, login token, Edge sign-in profile, login history, usage ledger, runtime logs, and optional temporary content. `logs/` stores desktop supervision logs. Temporary content is off by default and can be retained or deleted in **设置 → 数据与隐私**.
+- When moving or backing up the portable package, keep `portable.flag` and `data/` together. Do not send a used portable folder, data root, logs, or credentials to anyone else.
+- Logs, ledgers, tokens, browser profiles, and local data may contain private information. Do not commit, upload, or share them publicly. The desktop instance is for local use only; do not expose its loopback gateway directly to the public internet. Confirm UM account, upstream terms, and data boundaries before sharing or offering it as a service.
 
-## FAQ
-
-### Minimal Troubleshooting
+## Troubleshooting
 
 | Symptom | Check first | What to do |
 | --- | --- | --- |
-| No download on GitHub | Release status | Preview 04 is a private local build. |
-| Must I deploy `8000/8001` before using the desktop app? | Whether you mixed up two routes | No. The desktop preview and the existing source deployment are independent. |
-| A client cannot connect | The address and access requirements in Overview, gateway state, and UM sign-in | Re-enter the address and requirements shown in Overview, confirm the gateway is running, and complete UM sign-in. |
-| HTTP `401` or `403` | Access requirements and UM sign-in state | Follow the access requirements in Overview, then check or restore UM sign-in. |
-| Model not found or invalid parameters | Whether the model ID came from the model list | Read `/v1/models` again and copy an exact ID from the response. |
-| The app still runs after I close the window | Window-close setting and the tray icon | The app may hide to the tray. Use the tray menu to exit. |
-| Saved sign-in no longer works | Changes to your Windows account, PC, or credentials file | Sign in again and save credentials under the current Windows account. |
-| Data remains after uninstalling | Package type | The installer preserves user data in `%LOCALAPPDATA%\UM2API`. |
-| I cannot find old Chat2API data | Whether you expected automatic migration | Preview 04 does not migrate old data. Keep the old data and avoid mixing the two setups. |
-| In-app updates are unavailable | App version | Preview 04 does not support in-app updates. |
-
-For more troubleshooting, see [local gateway operations](docs/agents/local-gateway.md) and [local UM flows](docs/local-um-flows.md).
+| No assets or checksums on the release page | Whether the candidate package has been uploaded | A target link does not mean it has been uploaded. Use the actual release page and the [release candidate notes](docs/um2api-v1/release-candidate.md). |
+| A client cannot connect | Gateway status, model API URL, and port in Overview | Confirm the gateway is running, then copy the URL from Overview again. Update the client after changing the port. |
+| HTTP `401` or `403` | Access requirements and UM sign-in state in Overview | Configure the API key if required, then check or restore UM sign-in. |
+| Model not found or invalid parameters | Whether the model ID came from the current catalog | Read `/v1/models` again and copy an exact ID. Check account permissions and upstream status. |
+| Sign-in stops at Duo or asks for manual action | The prompt and the Edge window | Approve Duo on your phone without starting another sign-in. For manual action, use **继续登录** or **使用浏览器登录** in Edge. |
+| Saved credentials are unavailable | Whether you switched Windows users or PCs, or the credential is damaged | Enter and save the account and password again under the current Windows user. Clear the old credential if needed. |
+| The app keeps running after closing the window | Whether the tray icon is in the notification area or hidden icons | Right-click the tray icon and choose **退出并停止网关**. If the tray is unavailable or the icon is lost, follow the prompt to restore the window. |
+| Data remains after uninstalling | The installer preserves user data | Exit from the tray first, then back up or delete `%LOCALAPPDATA%\UM2API` yourself. |
+| Old Chat2API data is missing | Whether you expected automatic migration | It is not migrated. Keep the old directory and do not mix the two installations. |
+| In-app update check is unavailable | Whether this candidate has integrated updates | Updates are a separate integration scope. Use the actual app interface and release notes. |
+| The installed and portable builds cannot run together | Single-instance limit | Exit from the tray and wait for the gateway to stop before switching packages. |
 
 ## Development and Operations
 
-### Current local `8000/8001`
+Regular users do not need this section. The desktop app, the existing local source route, and the cloud route are independent; source development and acceptance do not replace final candidate acceptance.
 
-This is the existing source-based deployment route, not a prerequisite for the desktop preview. It uses the local gateway on `8000` and the local web console on `8001`. Port `8001` serves the browser management page, not the model API.
+### Desktop Development
 
-#### 1. Get the source and prepare the tools
-
-Use `git clone` to get this repository and keep its `.git` directory. One-click deployment needs Windows x64, Git, Rust and Cargo, Node.js and npm, and Microsoft Edge for UM sign-in. PowerShell 7 (`pwsh`) is recommended. Regular use does not need Python.
-
-#### 2. Prepare UM sign-in
-
-Prepare UM sign-in:
-
-```powershell
-pwsh -NoProfile -File scripts/Set-LocalUmCredentials.ps1
-```
-
-This source route stores credentials in `%LOCALAPPDATA%\Chat2API\credentials.json`, readable and writable only by the current user. It is not Windows protected credential storage. See [local UM flows](docs/local-um-flows.md) for details.
-
-#### 3. Deploy local `8000/8001` with one click
-
-One-click deployment:
-
-```powershell
-pwsh -NoProfile -File scripts/deploy-local-gateway.ps1
-```
-
-Deployment sends one real short request for acceptance and may consume UM usage. If UM is temporarily unavailable, enter the batch name from the output and resume:
-
-```powershell
-$batch = Read-Host 'Batch name'
-pwsh -NoProfile -File scripts/deploy-local-gateway.ps1 -Resume $batch
-```
-
-#### 4. Daily use
-
-Daily open, start, and stop:
-
-```powershell
-pwsh -NoProfile -File scripts/Open-GatewayConsole.ps1
-pwsh -NoProfile -File invoke-gateway-service.ps1 -Key chat2api -Action Start
-pwsh -NoProfile -File invoke-gateway-service.ps1 -Key chat2api -Action Stop
-```
-
-For deployment verification, recovery, and release records, see [local gateway operations](docs/agents/local-gateway.md).
-
-### Quick Start
-
-#### 5. Development entry points
-
-To develop only the web console:
-
-```powershell
-cd web
-npm ci
-npm run dev
-```
-
-See [web/README.md](web/README.md) for the full frontend gate.
-
-To develop or try the desktop app, build the gateway and desktop binaries from the repository root:
+- For builds, tests, isolated data, and native window acceptance, see [desktop/README.md](desktop/README.md) and [desktop build, preview, and safe restart](docs/agents/desktop-preview.md).
+- The desktop crate is `desktop/` with binary `um-desktop`, outside the `rust/` workspace. In Windows release packages, the app is `UM2API.exe` and the gateway is `um-gateway.exe`. The desktop crate declares Rust `1.95` and needs the Windows build tools.
+- Build the matching development gateway and desktop app from the repository root:
 
 ```powershell
 cargo build --locked -j 2 --manifest-path rust/Cargo.toml -p um-gateway --bin um-gateway-candidate
@@ -228,87 +144,38 @@ $env:UM_DESKTOP_GATEWAY_BIN = (Resolve-Path 'rust/target/debug/um-gateway-candid
 .\desktop\target\debug\um-desktop.exe
 ```
 
-The desktop app manages its own loopback instance and does not take over `8000/8001`. The desktop crate declares Rust `1.95` and needs the Windows build tools. For isolated data and native window acceptance, see [desktop/README.md](desktop/README.md) and [desktop build, preview, and safe restart](docs/agents/desktop-preview.md).
+The desktop app manages its own loopback instance and does not take over local `8000/8001` or cloud `8002/8003`. A development build reads local configuration; use the scripts in [desktop/README.md](desktop/README.md) for isolated drills.
 
-### Cloud Deployment
+### Existing Local and Cloud Routes
 
-The cloud console and sharing API are a separate advanced route. They run on a Linux cloud host on `8002/8003` and are not started by local `8000/8001` or the desktop preview. For installation, updates, rollback, sharing keys, and Cloudflare boundaries, see [um-cloud-deploy/README.md](um-cloud-deploy/README.md) and [SHARING.md](SHARING.md). Only trusted colleagues should read the [cloud onboarding guide](docs/agents/cloud-onboarding.md).
+- Local `8000/8001` source deployment, verification, and recovery: [local gateway operations](docs/agents/local-gateway.md), [local UM flows](docs/local-um-flows.md).
+- Cloud `8002/8003` console and sharing API: [um-cloud-deploy/README.md](um-cloud-deploy/README.md), [SHARING.md](SHARING.md), [cloud onboarding](docs/agents/cloud-onboarding.md). The old Windows local sharing chain is retired.
+- Architecture, product, and design boundaries: [GLOSSARY.md](GLOSSARY.md), [PRODUCT.md](PRODUCT.md), [DESIGN.md](DESIGN.md), [ADR 0016](docs/adr/0016-retire-local-web-console.md), [ADR 0018](docs/adr/0018-desktop-gpui-kit-and-six-page-architecture.md), [ADR 0019](docs/adr/0019-desktop-um-account-change-and-sign-out.md), [ADR 0020](docs/adr/0020-desktop-temporary-content-capture.md), [ADR 0021](docs/adr/0021-desktop-gateway-maintenance.md).
+- Plan, progress, and release notes: [UM2API v1.0.0 plan](docs/um2api-v1/README.md), [decisions](docs/um2api-v1/decisions.md), [progress](docs/um2api-v1/progress.md), [release candidate notes](docs/um2api-v1/release-candidate.md).
 
-### Advanced Operations
+### Repository and Verification
 
-| Task | Read |
-| --- | --- |
-| Deploy, verify, or recover local `8000/8001` | [Local gateway operations](docs/agents/local-gateway.md), [local UM flows](docs/local-um-flows.md) |
-| Build or accept the desktop GPUI preview | [desktop/README.md](desktop/README.md), [desktop build, preview, and safe restart](docs/agents/desktop-preview.md) |
-| Develop or gate the frontend | [web/README.md](web/README.md), [scripts/check.sh](scripts/check.sh) |
-| Inspect the Rust implementation and contracts | [rust/README.md](rust/README.md), [docs/rust-contract.md](docs/rust-contract.md) |
-| Read architecture decisions | [ADR 0016](docs/adr/0016-retire-local-web-console.md), [ADR 0018](docs/adr/0018-desktop-gpui-kit-and-six-page-architecture.md), [ADR 0019](docs/adr/0019-desktop-um-account-change-and-sign-out.md), [ADR 0020](docs/adr/0020-desktop-temporary-content-capture.md), [ADR 0021](docs/adr/0021-desktop-gateway-maintenance.md) |
-| Review the first-release plan, risks, and unverified areas | [UM2API v1.0.0 plan](docs/um2api-v1/README.md), [decisions](docs/um2api-v1/decisions.md), [progress](docs/um2api-v1/progress.md), [first-run and exit study](docs/um2api-v1/runtime-study.md) |
+- `desktop/` is the standalone desktop app; `rust/` holds the production gateway and console; `web/` is the TypeScript/Vite frontend; `scripts/` and `lib/` hold deployment, launch, verification, and check scripts; `share/` and `um-cloud-deploy/` hold the cloud sharing chain and Linux deployment tools; `docs/`, `tests/`, and `assets/` hold documentation, regression tests, and icon source files.
+- Documentation and line-ending checks from the repository root: `python scripts/check_line_endings.py`, `python scripts/check_docs_references.py`, `git -c core.whitespace=cr-at-eol diff --check`.
+- The full gate entry is `scripts/check.sh`; for a first setup, run `bash scripts/install-hooks.sh`. For the desktop test entry and targeted frontend, Python, and Rust checks, see [desktop/README.md](desktop/README.md), [web/README.md](web/README.md), and [scripts/check.sh](scripts/check.sh). Real UM sign-in, clean Windows testing, and formal releases still require separate acceptance.
 
-### Repository Layout
+## Attribution and Licensing
 
-- `rust/`: production Rust implementation. `um-gateway` serves local `8000` and cloud `8003`; `um-console` serves local `8001` and cloud `8002`.
-- `desktop/`: standalone GPUI Kit desktop app, binary `um-desktop`, outside the `rust/` workspace.
-- `web/`: TypeScript/Vite frontend that builds either the local or cloud console by build-time role. Production pages are not committed.
-- `scripts/` and `lib/`: deployment, launch, release verification, port checks, and tests.
-- `share/` and `um-cloud-deploy/`: cloud broker, sharing chain, Linux deployment, and rollback tools.
-- `docs/`: ADRs, operations guides, acceptance records, and the UM2API v1.0.0 plan. `tests/` holds regressions; `assets/` holds icon sources and notes.
+### Historical Attribution and Thanks
 
-### Verification
+The early `chat2api` implementation was based on a modified version of Sozbo-Tang/openwebui-chat2api. Thank you to the upstream author and contributors for their work. The current desktop app uses GPUI Kit (`longbridge/gpui-kit`) and the Lucide icons supplied with the crate. Thanks also to the GPUI Kit, Lucide, MiSans, and JetBrains Mono projects and their contributors.
 
-Documentation and whitespace checks from the repository root:
-
-```powershell
-python scripts/check_line_endings.py
-python scripts/check_docs_references.py
-git -c core.whitespace=cr-at-eol diff --check
-```
-
-The full gate is `scripts/check.sh`. For a first setup, run `bash scripts/install-hooks.sh`. The targeted checks below start from the repository root:
-
-```powershell
-# Frontend
-Push-Location web
-try {
-    npm run check:cloud-console
-    npm run check:um
-}
-finally {
-    Pop-Location
-}
-
-# Python regressions from the repository root
-python -m unittest discover -s tests -p "test_*.py"
-
-# Rust gateway and console from the repository root
-bash scripts/check-rust.sh
-
-# Desktop development preview from the repository root
-python scripts/check_desktop_clipboard.py
-$env:CARGO_INCREMENTAL = '0'
-cargo test -j 2 --manifest-path desktop/Cargo.toml --lib --tests
-```
-
-These are development checks, not installation steps for end users. Real-account sign-in, clean-machine checks, and formal releases still need separate acceptance.
-
-## Open-Source Attribution and Thanks
-
-The early `chat2api` implementation was a modified version of Sozbo-Tang/openwebui-chat2api. Thank you to its author and contributors. The current desktop app uses GPUI Kit (`longbridge/gpui-kit`) and the Lucide icons supplied with the crate. Thanks also to the GPUI Kit, Lucide, MiSans, and JetBrains Mono projects and their contributors.
-
-Existing licenses and third-party code, fonts, icons, and notices stay in their original directories, with the original text unchanged:
+Existing licenses, third-party code, fonts, icons, historical provenance, and notices remain in their original directories with the original text unchanged:
 
 - [web/LICENSE](web/LICENSE)
-- [font and third-party notices](web/public/fonts/NOTICE.txt), [MiSans license](web/public/fonts/MiSans-license.pdf), [JetBrains Mono license](web/public/fonts/jetbrains-mono/OFL.txt)
+- [Third-party components and attribution](THIRD_PARTY_NOTICES.md)
+- [Font and third-party notices](web/public/fonts/NOTICE.txt), [MiSans license](web/public/fonts/MiSans-license.pdf), [JetBrains Mono license](web/public/fonts/jetbrains-mono/OFL.txt)
 - [rolling-number license text](web/public/licenses/rolling-number.txt)
 - [console icon source notes](assets/console-icon-source/README.md), [cloud icon source notes](assets/cloud-console-icon-source/README.md)
-- [desktop icon provenance](desktop/README.md#图标)
+- [desktop icon provenance and license notes](desktop/README.md#图标)
 
-There is no single root `LICENSE` file today, so the repository as a whole cannot be described as MIT. Planning documents propose MIT for own code that the project is entitled to license, after checking provenance and third-party notices in release packages. That is not a blanket commitment to relicense the whole repository.
+### Third-Party and License Scope
 
-### Boundaries
-
-- Local `8000/8001` and cloud `8002/8003` run independently. The old Windows local sharing chain is retired; cloud sharing follows `um-cloud-deploy/` and `SHARING.md`.
-- The Python local rollback closure is retired. If a machine still keeps an offline `tmp/python-rollback-<date>.tar.gz` archive, it is a local backup outside the repository, not part of the current installation. See [ADR 0010](docs/adr/0010-retire-python-rollback.md).
-- Local production builds must set `CONSOLE_PRODUCTION_BUILD=1`, `CONSOLE_ROLE=local`, and `CONSOLE_LOCAL_SHARE_RETIRED=1`. Cloud production builds use `CONSOLE_PRODUCTION_BUILD=1` and `CONSOLE_ROLE=cloud` and do not require `CONSOLE_LOCAL_SHARE_RETIRED=1`. The build guard refuses undeclared production-directory overwrites; one-click deployment stages and validates first.
-- Credentials, runtime data, browser profiles, logs, ledgers, and build outputs are not committed. Sharing keys in plain text exist only in restricted delivery files; logs, handoffs, and commits record the storage class, not the value.
-- Push, merge, tag, and release actions require explicit maintainer authorization. This page and local builds do not authorize publishing.
+- The root [LICENSE](LICENSE) is the standard MIT text with `Copyright (c) 2026 UM2API contributors`. It covers only parts owned by the project that the project is entitled to license under MIT. It does not cover or change historical `chat2api` attribution, the existing copyright notice in [web/LICENSE](web/LICENSE), or any third-party code, fonts, icons, or license texts.
+- Third-party Rust crates, GPUI Kit, Lucide, MiSans, JetBrains Mono, rolling-number, historical sources, and materials whose ownership is not yet confirmed remain under their original directories, [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and the notices actually shipped in release packages. Do not read the root MIT license as a unified license for the whole repository or all assets.
+- Before release, final bundled license materials and the strict third-party license audit still need to be completed. This is not legal advice; specific obligations are governed by each license text.
