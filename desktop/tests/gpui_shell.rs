@@ -749,6 +749,52 @@ fn authentication_does_not_move_settings_at_large_zoom(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn account_menu_dismisses_without_activating_the_control_below(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("account-dismiss");
+    let services = services(&dir, LoadOutcome::Missing);
+    let (mut window, app, _) = open_window(cx, services, size(px(1060.), px(720.)));
+    let valid =
+        um_desktop::account::AuthStatus::parse(&serde_json::json!({"state":"valid"})).unwrap();
+    app.update(cx, |app, cx| {
+        app.handle_auth_notification(&valid, false, cx)
+    });
+    let click = |window: &mut gpui_kit::VisualTestContext, id: &'static str| {
+        let at = window.update(|w, cx| {
+            w.render_frame(cx);
+            w.find(id).bounds().center()
+        });
+        window.simulate_click(at, Default::default());
+        window.update(|w, cx| w.render_frame(cx));
+    };
+    let open = |window: &mut gpui_kit::VisualTestContext| {
+        window.update(|w, _| w.try_find("account-menu").is_some())
+    };
+    click(&mut window, "sidebar-account");
+    assert!(open(&mut window));
+    click(&mut window, "account-menu-name");
+    assert!(open(&mut window), "菜单内点击不应被外层拦截");
+    click(&mut window, "nav-requests");
+    assert!(!open(&mut window), "点击账号菜单外必须收起");
+    window.update(|_, cx| assert_eq!(app.read(cx).page(), Page::Overview));
+    click(&mut window, "nav-requests");
+    window.update(|_, cx| assert_eq!(app.read(cx).page(), Page::Requests));
+    click(&mut window, "sidebar-account");
+    assert!(open(&mut window));
+    click(&mut window, "sidebar-account");
+    assert!(!open(&mut window));
+    click(&mut window, "sidebar-account");
+    assert!(open(&mut window));
+    window.update(|w, cx| {
+        w.press("escape", cx);
+        w.render_frame(cx);
+    });
+    assert!(!open(&mut window));
+    window.update(|_, cx| assert_eq!(app.read(cx).page(), Page::Requests));
+}
+
+#[gpui_kit::test]
 fn enlarged_account_entry_keeps_its_name_and_status_in_the_sidebar(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(true));

@@ -632,6 +632,17 @@ impl ConsoleApp {
         v_flex()
             .id("account-menu")
             .test_support()
+            .track_focus(&self.account_focus)
+            .on_key_down(
+                cx.listener(|app, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        app.account_menu = false;
+                        app.account_focus.focus(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            )
             .absolute()
             .left(px(8.))
             .bottom(px(84.))
@@ -747,6 +758,9 @@ impl ConsoleApp {
         let row = h_flex()
             .id("sidebar-account")
             .test_support()
+            .when(!self.account_menu, |row| {
+                row.track_focus(&self.account_focus)
+            })
             .aria_label(label.clone())
             .items_center()
             .gap(px(8.))
@@ -761,6 +775,7 @@ impl ConsoleApp {
             .on_click(cx.listener(|this, _, w, cx| {
                 if this.signed_in {
                     this.account_menu = !this.account_menu;
+                    this.account_focus.focus(w, cx);
                     cx.notify();
                 } else {
                     this.open_login(false, w, cx);
