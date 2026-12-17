@@ -170,6 +170,8 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
           <input id="account" value="old-fixture-account">
           <input id="password" type="password" value="old-fixture-password">
           <input id="empty">
+          <input id="hydrating" disabled>
+          <input id="pending" readonly>
           <input class="duplicate" value="first"><input class="duplicate" value="second">
           <input id="locked" readonly value="read-only">
           <button id="submit">Sign in</button>
@@ -244,6 +246,9 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
     assert!(page.any_visible(&["#protected-replaced"]));
     assert_eq!(page.credential_field(&["#account"]), CredentialField::Filled);
     assert_eq!(page.credential_field(&["#empty"]), CredentialField::Empty);
+    for selector in ["#hydrating", "#pending"] {
+        assert_eq!(page.credential_field(&[selector]), CredentialField::Missing);
+    }
     assert_eq!(page.credential_field(&["#absent"]), CredentialField::Missing);
     assert_eq!(
         page.credential_field(&[".duplicate"]),
@@ -285,7 +290,7 @@ fn real_edge_hides_login_form_until_confirmation() {
         initial_url: "about:blank".into(),
     }).unwrap();
     let page = browser.page();
-    let html = r#"<input id="user"><input type="password" id="pass"><div id="prompt" hidden>Confirm</div>
+    let html = r#"<button id="entry" onclick="this.hidden=true">Continue</button><input id="user"><input type="password" id="pass"><div id="prompt" hidden>Confirm</div>
         <script>
         let early = !document.hidden;
         document.onvisibilitychange = () => {
@@ -299,6 +304,9 @@ fn real_edge_hides_login_form_until_confirmation() {
         </script>"#;
     let encoded = html.bytes().map(|byte| format!("%{byte:02X}")).collect::<String>();
     page.goto(&format!("data:text/html,{encoded}")).unwrap();
+    let entry = page.observe_controls(&["#entry"]).unwrap().target.unwrap();
+    page.click(&entry).unwrap();
+    assert!(!page.any_visible(&["#entry"]));
     page.fill(&["#user"], "fixture").unwrap();
     page.fill(&["#pass"], "fixture").unwrap();
     assert!(page.any_visible(&["body#quiet"]), "form surfaced before confirmation");

@@ -2966,9 +2966,18 @@ fn drive_login(
                     );
                 }
             } else if fields != [CredentialField::Filled; 2] {
-                if seen.elapsed() < inner.config.stage_settle_timeout {
-                    // 页面渲染和浏览器已保存密码的自动填充都是异步的。
-                    // 使用既有稳定预算等待，不能因没有明文环境配置而提前判缺失。
+                // 桌面已有整对凭据、且两个字段都已识别时，不需要等浏览器自动填充。
+                // 页面仍在渲染、识别不唯一或需要浏览器补齐凭据时沿用原等待预算。
+                let ready_to_fill = desktop
+                    && trusted_umpass_credential_origin(&url)
+                    && !um_account.is_empty()
+                    && !um_password.is_empty()
+                    && fields.iter().all(|field| matches!(
+                        field,
+                        CredentialField::Empty | CredentialField::Filled | CredentialField::ProtectedAutofill
+                    ));
+                if !ready_to_fill && seen.elapsed() < inner.config.stage_settle_timeout {
+                    // 下一轮重新读取字段，避免在表单就绪前写入或误报缺少凭据。
                 } else {
                     // Only type credentials into the exact HTTPS SSO origins.
                     if !trusted_umpass_credential_origin(&url) {

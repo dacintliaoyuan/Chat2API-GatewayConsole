@@ -57,6 +57,7 @@ struct FakePage {
     account_prefilled: AtomicBool,
     account_value: Mutex<Option<String>>,
     password_prefilled: AtomicBool,
+    empty_fields: AtomicBool,
     autofill_protected: AtomicBool,
     password_cleared: AtomicBool,
     reject_submit: AtomicBool,
@@ -100,6 +101,7 @@ impl FakePage {
             account_prefilled: AtomicBool::new(false),
             account_value: Mutex::new(None),
             password_prefilled: AtomicBool::new(false),
+            empty_fields: AtomicBool::new(false),
             autofill_protected: AtomicBool::new(false),
             password_cleared: AtomicBool::new(false),
             reject_submit: AtomicBool::new(false),
@@ -302,6 +304,8 @@ impl LoginPage for FakePage {
         }
         if self.fill_calls.load(Ordering::SeqCst) >= 2 {
             CredentialField::Filled
+        } else if self.empty_fields.load(Ordering::SeqCst) {
+            CredentialField::Empty
         } else if self.autofill_protected.load(Ordering::SeqCst) {
             CredentialField::ProtectedAutofill
         } else {
@@ -1811,6 +1815,43 @@ fn a_desktop_visible_browser_login_keeps_manual_umpass_input_and_correction_open
         assert_eq!(status["recovery"]["round"], json!(1), "{status}");
         assert_eq!(factory.closes(), 1);
     }
+}
+
+#[test]
+fn desktop_credentials_fill_ready_fields_before_the_browser_autofill_deadline() {
+    let temp = TempDir::new("um-ready-credentials-");
+    let stub = StubUpstream::start();
+    let page = FakePage::new("http://127.0.0.1:9", None);
+    page.empty_fields.store(true, Ordering::SeqCst);
+    page.submit_visible.store(true, Ordering::SeqCst);
+    *page.click_steps.lock().unwrap() = vec![
+        (trusted_umpass_url().to_string(), None),
+        ("http://127.0.0.1:9".to_string(), Some("fixture-verified".to_string())),
+    ];
+    let factory = FakeFactory::new(page.clone());
+    let mut config = gateway_config(&temp, &stub);
+    config.role = Role::Local;
+    config.desktop_instance = true;
+    config.share_config = None;
+    // A ready form must finish even when the autofill budget exceeds the entire round.
+    config.login_stage_settle_timeout = Duration::from_secs(20);
+    config.login_timeout = Duration::from_secs(2);
+    let server = GatewayServer::start_with_login(config, factory.clone(), ScriptedProbe::valid())
+        .expect("start desktop gateway");
+    let body = json!({"visible":false,"account":"fixture","password":"fixture-password"}).to_string();
+    let started = client_request(
+        server.addr(),
+        &ClientRequest::post("/admin/auth/login", &body)
+            .header("X-Admin-Control", CONTROL_TOKEN)
+            .json_body(&body),
+    ).unwrap();
+    assert_eq!(started.status, 202);
+    let result = wait_for_status(&server, |s| s["state"] != "logging_in");
+    assert_eq!(result["state"], "valid", "{}", result["error"]);
+    assert_eq!(page.fill_calls(), 2);
+    assert_eq!(page.submit_clicks(), 1);
+    assert_eq!(page.reveals.load(Ordering::SeqCst), 0);
+    assert_eq!(factory.requests().len(), 1);
 }
 
 #[test]

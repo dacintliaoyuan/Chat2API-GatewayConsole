@@ -1049,6 +1049,9 @@ fn credential_field_expression(selectors: &[&str]) -> String {
          if(found.indexOf(items[j])<0)found.push(items[j]);}}}}if(!found.length)return 'missing';\
          if(found.length>1)return 'ambiguous';\
          var field=found[0];if((field.value||'').trim().length>0)return 'filled';\
+         if(!(field instanceof HTMLInputElement)||field.readOnly||field.matches(':disabled')||\
+         field.closest('[aria-disabled=\"true\"]')||!field.getBoundingClientRect().width||\
+         !field.getBoundingClientRect().height)return 'missing';\
          return field.matches(':-webkit-autofill')?'protected':'empty';}})({selectors})"
     )
 }
