@@ -791,6 +791,24 @@ fn enlarged_account_entry_keeps_its_name_and_status_in_the_sidebar(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn starting_account_never_opens_a_second_login_before_confirmation(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("account-starting");
+    let svc = services(&dir, LoadOutcome::Missing);
+    svc.gateway.lock().unwrap().state = GatewayState::Starting;
+    let (mut window, _, _) = open_window(cx, svc, size(px(1060.), px(720.)));
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("sidebar-account").label(), Some("UM 账号，确认中"));
+        w.click("sidebar-account", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("login-account").is_none());
+        assert!(w.try_find("account-menu").is_none());
+    });
+}
+
+#[gpui_kit::test]
 fn capture_startup_failure_never_claims_recording_is_off(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("startup-capture");

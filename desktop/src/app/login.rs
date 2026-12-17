@@ -521,7 +521,7 @@ impl ConsoleApp {
         self.dismissed_login_round = None;
         self.login_result = Some(message);
         self.auth_status = Some(status);
-        self.signed_in = true;
+        self.account_state = Some(AuthState::Valid);
         let recovering = self.login.as_ref().is_some_and(|dialog| dialog.recovering);
         self.dismiss_login(cx);
         self._overview.update(cx, |page, cx| page.refresh_now(cx));
@@ -728,16 +728,17 @@ impl ConsoleApp {
         collapsed: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let name = if self.signed_in {
-            self.account_name().unwrap_or_else(|| "UM 账号".into())
-        } else {
-            "登录 UM 账号".to_string()
+        let (name, status) = match self.account_state {
+            None => ("UM 账号".to_string(), Some("确认中")),
+            Some(AuthState::Unknown) => ("UM 账号".to_string(), Some("状态未知")),
+            Some(AuthState::Valid) => (
+                self.account_name().unwrap_or_else(|| "UM 账号".into()),
+                Some("已登录"),
+            ),
+            Some(AuthState::LoggingIn) => ("UM 账号".to_string(), Some("登录中")),
+            _ => ("登录 UM 账号".to_string(), None),
         };
-        let label = if self.signed_in {
-            format!("{name}，已登录")
-        } else {
-            name.clone()
-        };
+        let label = status.map_or_else(|| name.clone(), |text| format!("{name}，{text}"));
         // 登录状态异步返回时，保持上方设置和帮助的点击位置不变。
         let height = if !collapsed {
             px(44.).max(cx.theme().font_size * 2.65)
@@ -754,19 +755,20 @@ impl ConsoleApp {
             .h(height)
             .flex_shrink_0()
             .rounded_md()
-            .cursor_pointer()
-            .hover(|s| s.bg(cx.theme().secondary_hover))
+            .when(self.account_state.is_some(), |row| {
+                row.cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().secondary_hover))
+            })
             .when(collapsed, |s| s.justify_center())
             .tooltip(move |w, c| Tooltip::new(label.clone()).build(w, c))
-            .on_click(cx.listener(|this, _, w, cx| {
-                if this.signed_in {
+            .on_click(cx.listener(|this, _, w, cx| match this.account_state {
+                None => {}
+                Some(AuthState::Valid) => {
                     this.account_menu = !this.account_menu;
                     cx.notify();
-                } else {
-                    this.open_login(false, w, cx);
                 }
+                Some(_) => this.open_login(false, w, cx),
             }));
-        let signed_in = self.signed_in;
         let muted = cx.theme().muted_foreground;
         super::components::inline_action("sidebar-account", IconName::User, move |glyph| {
             row.child(glyph.size(px(18.)).flex_shrink_0())
@@ -785,15 +787,15 @@ impl ConsoleApp {
                                     .text_sm()
                                     .child(name),
                             )
-                            .when(signed_in, |column| {
+                            .when_some(status, |column, text| {
                                 column.child(
                                     div()
                                         .id("sidebar-account-status")
                                         .test_support()
-                                        .aria_label("已登录")
+                                        .aria_label(text)
                                         .text_xs()
                                         .text_color(muted)
-                                        .child("已登录"),
+                                        .child(text),
                                 )
                             }),
                     )

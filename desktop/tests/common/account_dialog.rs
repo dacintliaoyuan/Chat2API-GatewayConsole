@@ -131,7 +131,42 @@ fn until(window: &mut VisualTestContext, done: impl Fn(&mut Window) -> bool) {
             .advance_clock(Duration::from_millis(300));
     }
 }
+#[gpui_kit::test]
+fn startup_account_uses_the_first_confirmed_overview_without_waiting_for_poll(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("account-initial-health");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let upstream = Upstream::start();
+    svc.paths.ensure_dirs().unwrap();
+    let token = serde_json::json!({
+        "url": format!("http://{}", upstream.addr), "token": TOKEN,
+        "saved_at": chrono::Utc::now().to_rfc3339(),
+    });
+    std::fs::write(&svc.paths.token, token.to_string()).unwrap();
+    let _server = upstream.gateway(&svc, Arc::new(Edge::default()), Duration::from_secs(20));
+    let (mut window, _, _) = open_window(cx, svc, size(px(1060.), px(720.)));
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        let auth = w.find("overview-status-auth-value");
+        assert!(
+            auth.label().is_some_and(|s| s.contains("已登录")),
+            "{:?}",
+            auth.label()
+        );
+        assert_eq!(w.find("sidebar-account").label(), Some("UM 账号，已登录"));
+        w.click("sidebar-account", cx);
+        w.render_frame(cx);
+        assert!(w.find("account-menu").visible());
+        assert!(w.try_find("login-account").is_none());
+    });
+}
+
 fn submit(window: &mut VisualTestContext, remember: bool) {
+    // Wait for the first local status before using the signed-out action.
+    window.cx.run_until_parked();
     window.update(|w, cx| {
         w.render_frame(cx);
         w.click("nav-help", cx);
@@ -228,6 +263,7 @@ fn unremembered_login_and_browser_do_not_persist_a_password(cx: &mut TestAppCont
         let _server = upstream.gateway(&svc, edge.clone(), Duration::from_secs(20));
         let (mut window, _, _) = open_window(cx, svc, size(px(1060.), px(720.)));
         if browser {
+            window.cx.run_until_parked();
             window.update(|w, cx| {
                 w.render_frame(cx);
                 w.click("sidebar-account", cx);
