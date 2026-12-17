@@ -126,6 +126,8 @@ python -B tools/test_collect_rust_notices.py -v
 - 适用依据是 `4.1.0` 已在 `Cargo.toml` 声明 MIT，而官方后续提交以该发布提交为父提交，明确补齐缺失的 MIT 原文，且只新增许可文件。清单以新增文件的提交 `3088c5...` 记录来源，并按 registry 来源、版本、checksum、许可表达式和仓库链接精确匹配 `4.1.0`。`tools/rust_notices/licenses/3088c5.../LICENSE` 已加入补录目录并暂存，大小、SHA-256 与 Git blob 均与官方原文一致。
 - 补录后盘点中 `seahash 4.1.0` 为 `complete=true`，`supplement.commit` 为 `3088c5...`，`supplement.purposes` 为 `["license_text"]`；严格模式不再报告 `seahash`。
 
+- 再核对锁定的 `seahash-4.1.0.crate` 时，使用 Python `tarfile` 只读遍历普通文件并检查 `copyright`、`©` 和年份前的 `(c)`，未检出单列的版权声明。`Cargo.toml.orig` 的 `package.authors` 列出 ticki 和 Tom Almeida。上游许可原文自身也没有单列版权行。保留原文及摘要不变，随包声明另列作者和来源，不推断权利人或年份。严格检查的 `complete` 只表示清单及文件核对结果。
+
 ### mac 0.1.1
 
 - crates.io 版本记录给出 `license = "MIT/Apache-2.0"`、`repository = "https://github.com/reem/rust-mac.git"` 和 checksum `c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4`；精确发布包 `mac-0.1.1.crate` 的 SHA-256 与锁定值一致，12 个文件中没有许可样式文件。
