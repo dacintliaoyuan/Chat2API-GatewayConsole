@@ -63,6 +63,7 @@ const MISSING_FIELDS_HINT: &str = "UMPASS 表单未就绪，请在 Edge 窗口�
 const AMBIGUOUS_SUBMIT_HINT: &str = "UMPASS 页面有多个提交按钮，请在 Edge 窗口中手动登录";
 const UNRECOGNIZED_SUBMIT_HINT: &str = "UMPASS 页面未识别到唯一提交按钮，请在 Edge 窗口中手动登录";
 const SUBMITTED_HINT: &str = "已自动提交 UMPASS 登录，正在等待结果";
+const FORM_NOTICE_HINT: &str = "UMPASS 页面出现提示，请使用浏览器登录确认";
 const UNTRUSTED_ORIGIN_HINT: &str = "UMPASS 页面来源不可信，已停止自动提交";
 const REJECTED_HINT: &str = "上游拒绝了当前账号密码，请人工处理";
 const ACCOUNT_MISMATCH_HINT: &str = "UMPASS 页面账号与已保存账号不一致，请确认使用哪个账号";
@@ -139,6 +140,19 @@ pub const UMPASS_ERROR_SELECTORS: [&str; 8] = [
     "[id$=\"-error\"]",
     ".pf-c-form__helper-text.pf-m-error",
 ];
+const UMPASS_FIELD_ERROR_SELECTORS: [&str; 5] = [
+    "#usernameError",
+    "#passwordError",
+    "#input-error",
+    "[id$=\"-error\"]",
+    ".pf-c-form__helper-text.pf-m-error",
+];
+const UMPASS_GENERIC_NOTICE_SELECTORS: [&str; 3] = [
+    "[role=\"alert\"]",
+    "#errorText",
+    ".error",
+];
+const UMPASS_FORM_NOTICE: &str = "umpass_form_notice";
 pub const DUO_WAIT_HOSTS: [&str; 1] = ["duosecurity.com"];
 
 const AUTH_LABELS: [(&str, &str); 6] = [
@@ -532,6 +546,7 @@ struct LoginState {
 
 struct LoginSession {
     supplied: Option<(String,String)>,
+    manual_browser: bool,
     deadline: Instant,
     cancel: AtomicBool,
     result: Mutex<Option<LoginOutcome>>,
@@ -1569,8 +1584,13 @@ fn begin_round_locked(
         "window_s": inner.config.attempt_window.as_secs_f64(),
         "checked_epoch": profile::epoch_now(),
     }));
+    let manual_browser = inner.config.desktop_instance
+        && inner.config.role == Role::Local
+        && visible
+        && supplied.is_none();
     let session = Arc::new(LoginSession {
         supplied,
+        manual_browser,
         deadline,
         cancel: AtomicBool::new(false),
         result: Mutex::new(None),
@@ -2166,6 +2186,9 @@ fn run_browser_session(
         display,
         initial_url: inner.config.base_url.clone(),
     };
+    if inner.config.desktop_instance {
+        note_entry_progress(inner, round, "opening_browser", None, None, None);
+    }
     let mut browser = match inner.factory.launch(&request) {
         Ok(browser) => Some(browser),
         Err(error) => {
@@ -2296,6 +2319,9 @@ fn drive_login(
     };
     let (um_account, um_password) = (&um_account, &um_password);
     let page = browser.as_ref().expect("active login browser").page();
+    if inner.config.desktop_instance {
+        note_entry_progress(inner, round, "opening_login_page", None, None, None);
+    }
     navigate_login_page(inner, round, page);
     let deadline = session.deadline;
     let mut idle_deadline = Instant::now() + inner.config.idle_timeout;
@@ -2340,6 +2366,9 @@ fn drive_login(
                     return outcome;
                 }
                 let page = browser.as_ref().expect("active visible browser").page();
+                if inner.config.desktop_instance {
+                    note_entry_progress(inner, round, "opening_login_page", None, None, None);
+                }
                 navigate_login_page(inner, round, page);
                 if session.cancel.load(Ordering::SeqCst) {
                     return LoginOutcome::Cancelled {
@@ -2630,6 +2659,20 @@ fn drive_login(
         } else if stage == "unknown" && verifying.is_none() {
             stage_seen.entry(stage.clone()).or_insert_with(Instant::now);
             return stop_for_manual(inner, round, page, "unrecognized_page");
+        } else if inner.config.desktop_instance
+            && stage == "umpass"
+            && verifying.is_none()
+            && manual_reason.as_deref() == Some("umpass_click_swallowed")
+        {
+            // 提交后页面可能延迟出现提示。只观察，不再填写或点击。
+            if !page.duo_requires_confirmation() && page.any_visible(&UMPASS_MFA_SELECTORS) {
+                return stop_for_manual(inner, round, page, "umpass_mfa_required");
+            }
+            if let Some(outcome) =
+                desktop_umpass_notice_outcome(inner, round, page, &url, auto_submissions)
+            {
+                return outcome;
+            }
         } else if manual_reason.is_some() || verifying.is_some() {
             // The automatic flow already stopped (an inconclusive probe, a
             // human-only page, a changed site): never act on a page again,
@@ -2690,6 +2733,9 @@ fn drive_login(
             }
         } else if stage == "umpass" && !manual_account_takeover {
             let seen = *stage_seen.entry(stage.clone()).or_insert_with(Instant::now);
+            if inner.config.desktop_instance {
+                note_entry_progress(inner, round, "umpass_form", None, None, None);
+            }
             // After the one allowed submission the old form can disappear
             // during navigation. Observe rejection, MFA and session evidence
             // without inspecting the credential inputs again.
@@ -2705,6 +2751,85 @@ fn drive_login(
                 matches!(field, CredentialField::Filled | CredentialField::ProtectedAutofill)
             }) {
                 saw_umpass_form = true;
+            }
+            if session.manual_browser {
+                let fields_trusted = !fields.iter().any(|field| {
+                    matches!(
+                        field,
+                        CredentialField::ReadFailed | CredentialField::Ambiguous
+                    )
+                });
+                let mfa_visible = page.any_visible(&UMPASS_MFA_SELECTORS);
+                let field_rejected = umpass_credential_rejected(page, true).is_some();
+                let generic_notice = umpass_generic_notice(page).is_some();
+                let correction = fields_trusted && (field_rejected || generic_notice);
+                let form = if fields == [CredentialField::Filled; 2] {
+                    FORM_READY
+                } else if fields.contains(&CredentialField::ProtectedAutofill) {
+                    FORM_PROTECTED_AUTOFILL
+                } else {
+                    FORM_MISSING_FIELDS
+                };
+                if verifying.is_some() {
+                    // 核验中的候选凭据优先，不被表单观察覆盖。
+                } else if mfa_visible {
+                    note_form(
+                        inner,
+                        round,
+                        "browser_input",
+                        None,
+                        Some("umpass_mfa_required"),
+                        FormState {
+                            form,
+                            detail: None,
+                            submit_count: auto_submissions,
+                        },
+                    );
+                } else if correction {
+                    note_form(
+                        inner,
+                        round,
+                        "browser_correction",
+                        None,
+                        None,
+                        FormState {
+                            form,
+                            detail: None,
+                            submit_count: auto_submissions,
+                        },
+                    );
+                } else if fields_trusted && seen.elapsed() >= inner.config.stage_settle_timeout {
+                    note_form(
+                        inner,
+                        round,
+                        "browser_input",
+                        None,
+                        None,
+                        FormState {
+                            form,
+                            detail: None,
+                            submit_count: auto_submissions,
+                        },
+                    );
+                }
+                let poll = inner
+                    .config
+                    .poll_interval
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                if let Err(error) = page.wait(poll) {
+                    if let Some(outcome) = check_login_window(page, visible) {
+                        return outcome;
+                    }
+                    return LoginOutcome::Transient { reason: error };
+                }
+                continue;
+            }
+            let desktop = inner.config.desktop_instance;
+            if desktop
+                && !page.duo_requires_confirmation()
+                && page.any_visible(&UMPASS_MFA_SELECTORS)
+            {
+                return stop_for_manual(inner, round, page, "umpass_mfa_required");
             }
             // #125: a browser-prefilled account is never overwritten or
             // submitted when it differs from the account the app saved. Pause
@@ -2751,7 +2876,11 @@ fn drive_login(
             // A rejection is only acted on once a UMPASS form was recognized in
             // this round (automatically submitted or completed by the operator).
             // A page that only prompts for credentials must stay a form wait.
-            let rejection = umpass_credential_rejected(page);
+            let rejection = if desktop && page.duo_requires_confirmation() {
+                None
+            } else {
+                umpass_credential_rejected(page, desktop)
+            };
             let rejection_visible = rejection.is_some();
             let manual_rejection = auto_submissions == 0
                 && saw_umpass_form
@@ -2777,12 +2906,23 @@ fn drive_login(
                     reason: "upstream_credential_rejected".to_string(),
                 };
             }
-            if page.any_visible(&UMPASS_MFA_SELECTORS) {
+            if !desktop && page.any_visible(&UMPASS_MFA_SELECTORS) {
                 return stop_for_manual(inner, round, page, "umpass_mfa_required");
             }
             if auto_submissions > 0 {
                 // #101: one automatic submission per round. A swallowed submit
                 // must not type and submit the same old credentials again.
+                if desktop {
+                    if let Some(outcome) = desktop_umpass_notice_outcome(
+                        inner,
+                        round,
+                        page,
+                        &url,
+                        auto_submissions,
+                    ) {
+                        return outcome;
+                    }
+                }
                 if manual_reason.is_none() && last_click_swallowed {
                     manual_reason = Some("umpass_click_swallowed".to_string());
                     note_form(
@@ -2915,7 +3055,17 @@ fn drive_login(
                 if let Some(outcome) = check_login_window(page, visible) {
                     return outcome;
                 }
-                if let Some(selector) = umpass_credential_rejected(page) {
+                if desktop {
+                    if let Some(outcome) = desktop_umpass_notice_outcome(
+                        inner,
+                        round,
+                        page,
+                        &url,
+                        auto_submissions,
+                    ) {
+                        return outcome;
+                    }
+                } else if let Some(selector) = umpass_credential_rejected(page, false) {
                     note_form(
                         inner,
                         round,
@@ -3200,12 +3350,53 @@ fn note_form(
         submit_count: form.submit_count,
     });
     if let Some(reason) = manual_reason {
-        if LOGIN_TERMINAL_MANUAL_REASONS.contains(&reason) {
+        // 已在可见窗口等待用户完成验证，当前轮次仍然运行。
+        if phase != "browser_input" && LOGIN_TERMINAL_MANUAL_REASONS.contains(&reason) {
             state.error = Some(format!("{MANUAL_TAKEOVER_REQUIRED_PREFIX}{reason}"));
         }
     }
     inner.history.note_submission(round, form.submit_count);
     inner.condvar.notify_all();
+}
+
+fn note_entry_progress(
+    inner: &Arc<LoginInner>,
+    round: u64,
+    phase: &str,
+    origin: Option<&str>,
+    manual_reason: Option<&str>,
+    detail: Option<&str>,
+) {
+    let allowed = {
+        let state = inner.state.lock().expect("login state poisoned");
+        if state.round != round {
+            return;
+        }
+        let current = state
+            .login
+            .as_ref()
+            .and_then(|login| login.phase.as_deref());
+        match phase {
+            "opening_browser" => current.is_none(),
+            "opening_login_page" => matches!(
+                current,
+                None | Some("opening_browser" | "opening_login_page")
+            ),
+            "umpass_form" => matches!(
+                current,
+                None | Some(
+                    "opening_browser"
+                        | "opening_login_page"
+                        | "openwebui_clicked"
+                        | "umpass_form"
+                )
+            ),
+            _ => false,
+        }
+    };
+    if allowed {
+        note_progress(inner, round, phase, origin, manual_reason, detail);
+    }
 }
 
 fn note_submission(inner: &Arc<LoginInner>, round: u64, origin: Option<&str>, submit_count: usize) {
@@ -3223,15 +3414,102 @@ fn note_submission(inner: &Arc<LoginInner>, round: u64, origin: Option<&str>, su
     );
 }
 
-fn umpass_credential_rejected(page: &dyn LoginPage) -> Option<&'static str> {
+fn on_umpass_host(page: &dyn LoginPage) -> bool {
     let host = url_host(&page.url());
-    if !UMPASS_SSO_HOSTS
+    UMPASS_SSO_HOSTS
         .iter()
         .any(|allowed| host_matches(&host, allowed))
+}
+
+fn umpass_credential_rejected(
+    page: &dyn LoginPage,
+    desktop_instance: bool,
+) -> Option<&'static str> {
+    if !on_umpass_host(page) {
+        return None;
+    }
+    if desktop_instance {
+        page.first_visible(&UMPASS_FIELD_ERROR_SELECTORS)
+    } else {
+        page.first_visible(&UMPASS_ERROR_SELECTORS)
+    }
+}
+
+fn umpass_generic_notice(page: &dyn LoginPage) -> Option<&'static str> {
+    if !on_umpass_host(page) {
+        return None;
+    }
+    page.first_visible(&UMPASS_GENERIC_NOTICE_SELECTORS)
+}
+
+fn desktop_umpass_notice_outcome(
+    inner: &Arc<LoginInner>,
+    round: u64,
+    page: &dyn LoginPage,
+    url: &str,
+    submit_count: usize,
+) -> Option<LoginOutcome> {
+    if !inner.config.desktop_instance
+        || !on_umpass_host(page)
+        || page.duo_requires_confirmation()
     {
         return None;
     }
-    page.first_visible(&UMPASS_ERROR_SELECTORS)
+    let may_handle = {
+        let state = inner.state.lock().expect("login state poisoned");
+        if state.round != round {
+            return None;
+        }
+        let login = state.login.as_ref();
+        let phase = login.and_then(|login| login.phase.as_deref());
+        let manual_reason = login.and_then(|login| login.manual_reason.as_deref());
+        phase.is_none()
+            || phase == Some("umpass_submitted")
+            || (phase == Some("manual_takeover")
+                && manual_reason == Some("umpass_click_swallowed"))
+    };
+    if !may_handle {
+        return None;
+    }
+    if page.any_visible(&UMPASS_MFA_SELECTORS) {
+        return None;
+    }
+    if let Some(selector) = umpass_credential_rejected(page, true) {
+        note_form(
+            inner,
+            round,
+            "manual_takeover",
+            Some(url),
+            None,
+            FormState {
+                form: FORM_REJECTED,
+                detail: Some(REJECTED_HINT),
+                submit_count,
+            },
+        );
+        inner.history.note_detail(round, Some(selector));
+        return Some(LoginOutcome::Rejected {
+            reason: "upstream_credential_rejected".to_string(),
+        });
+    }
+    if umpass_generic_notice(page).is_some() {
+        note_form(
+            inner,
+            round,
+            "umpass_submitted",
+            None,
+            Some(UMPASS_FORM_NOTICE),
+            FormState {
+                form: FORM_SUBMITTED,
+                detail: Some(FORM_NOTICE_HINT),
+                submit_count,
+            },
+        );
+        return Some(LoginOutcome::Manual {
+            reason: UMPASS_FORM_NOTICE.to_string(),
+        });
+    }
+    None
 }
 
 enum ClickOutcome {
