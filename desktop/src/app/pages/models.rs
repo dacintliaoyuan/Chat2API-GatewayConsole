@@ -19,9 +19,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{v_flex, ActiveTheme as _};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{
-    div, px, Context, Entity, IntoElement, ParentElement, Render, Styled, Task, Window,
-};
+use gpui_kit::{div, Context, Entity, IntoElement, ParentElement, Render, Styled, Task, Window};
 use serde_json::Value;
 
 use crate::app::components::model_table::{
@@ -976,37 +974,44 @@ impl Render for ModelsPage {
         });
         // A vertical wheel must move the list or page, never the model ID column.
         // Keep the scrollbar outside the moving content so it stays reachable.
+        let columns_scroll = self.columns_scroll.clone();
         let catalog_table = div()
             .id("models-catalog-status")
             .test_support()
             .aria_label(catalog_status.clone())
             .relative()
             .w_full()
-            .flex_shrink_0()
-            .child(
+            // Let the table take the height left by the tools and history.
+            // On short windows the outer page still scrolls to the last row.
+            .flex_1()
+            .min_h(crate::app::theme::metric(cx, 188., 168.))
+            .child(gpui_kit::container_query(move |size, _, cx| {
+                let min_width = crate::app::theme::metric(cx, 790., 790.);
+                // The horizontal GPUI track overlays 16 px of its host.
+                let height = if size.width < min_width {
+                    size.height - gpui_kit::px(16.)
+                } else {
+                    size.height
+                };
                 div()
                     .id("models-table-wrap")
                     .w_full()
+                    .h(height)
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
-                    .track_scroll(&self.columns_scroll)
+                    .track_scroll(&columns_scroll)
                     .child(
-                        v_flex()
-                            .w_full()
-                            .min_w(crate::app::theme::metric(cx, 790., 790.))
-                            .child(header)
-                            .child(
-                                div()
-                                    .id("models-table")
-                                    .test_support()
-                                    .w_full()
-                                    .h(px(320.))
-                                    .child(
-                                        List::new(&list_state).scrollbar_visible(true).size_full(),
-                                    ),
-                            ),
-                    ),
-            )
+                        v_flex().size_full().min_w(min_width).child(header).child(
+                            div()
+                                .id("models-table")
+                                .test_support()
+                                .w_full()
+                                .flex_1()
+                                .min_h_0()
+                                .child(List::new(&list_state).scrollbar_visible(true).size_full()),
+                        ),
+                    )
+            }))
             .horizontal_scrollbar(&self.columns_scroll);
         v_flex()
             .id("page-models")
@@ -1142,7 +1147,7 @@ mod tests {
     use crate::gateway::{GatewayState, GatewayStatus, InstancePaths};
     use gpui_kit::base::Root;
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{size, TestAppContext, VisualTestContext};
+    use gpui_kit::{px, size, TestAppContext, VisualTestContext};
     use std::sync::Mutex;
 
     #[gpui_kit::test]
