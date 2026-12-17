@@ -67,6 +67,22 @@ def run_context(binary, rounds):
     }
 
 
+def instance_root(flags, run):
+    indexes = [index for index, flag in enumerate(flags) if flag == "--usage-log"]
+    if len(indexes) != 1 or indexes[0] + 1 >= len(flags):
+        raise ValueError("网关参数必须包含唯一的 --usage-log 路径")
+    value = flags[indexes[0] + 1]
+    if not value or value.startswith("--"):
+        raise ValueError("网关参数缺少有效的 --usage-log 路径")
+    path = Path(value)
+    if not path.is_absolute():
+        path = run / path
+    root = path.resolve().parent
+    if not root.is_relative_to(run.resolve()):
+        raise ValueError("网关 --usage-log 路径越出本轮隔离目录")
+    return root
+
+
 @dataclass
 class Exchange:
     case: str
@@ -382,7 +398,6 @@ def main():
     print(f"本轮隔离目录 {run}", flush=True)
     native.verify_port_free(native.PORT)
     env = native.prepare(run, os.environ)
-    root = run / "Local/Chat2API/instance"
     binary = Path(shutil.copyfile(source, run / "um-gateway-candidate.exe"))
     with ExitStack() as stack:
         stack.callback(native.verify_port_free, native.PORT)
@@ -390,6 +405,7 @@ def main():
         threading.Thread(target=server.serve_forever, daemon=True).start()
         stack.callback(server.shutdown)
         flags = native.gateway_args(run, server.server_port)
+        root = instance_root(flags, run)
         gateway = stack.enter_context(native.child(binary, flags, env, run))
         native.probe("Ready", run, gateway=gateway)
         timings, snapshots = measure(server, root, args.rounds, gateway)
