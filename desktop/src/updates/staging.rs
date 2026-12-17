@@ -561,7 +561,7 @@ mod platform {
         pub(super) file_path: PathBuf,
         pub(super) directory_path: PathBuf,
         chain: Vec<ChainEntry>,
-        file_identity: Identity,
+        file_identity: Option<Identity>,
     }
 
     pub(super) enum CreateDirectoryError {
@@ -734,7 +734,7 @@ mod platform {
             file_path: PathBuf::new(),
             directory_path: directory,
             chain,
-            file_identity: identity,
+            file_identity: None,
         })
     }
 
@@ -753,13 +753,6 @@ mod platform {
             }
             Err(error) => return Err(StagingError::Io(error)),
         };
-        let info = handle_info(file.as_raw_handle())?;
-        if is_reparse(&info) || is_directory(&info) {
-            return Err(StagingError::UnsafeDirectory);
-        }
-        if info.nNumberOfLinks != 1 {
-            return Err(StagingError::HardLink);
-        }
         Ok(file)
     }
 
@@ -772,21 +765,23 @@ mod platform {
             &mut self,
             path: PathBuf,
             file: &File,
-            after_checks: P,
+            before_checks: P,
         ) -> Result<(), StagingError>
         where
             P: FnOnce() -> Result<(), StagingError>,
         {
-            let info = handle_info(file.as_raw_handle())?;
+            // 首次检查也可能失败。保留原始句柄和路径供清理时核对身份。
             self.file_path = path;
-            self.file_identity = Identity::from_info(&info);
+            before_checks()?;
+            let info = handle_info(file.as_raw_handle())?;
+            self.file_identity = Some(Identity::from_info(&info));
             if is_reparse(&info) || is_directory(&info) {
                 return Err(StagingError::UnsafeDirectory);
             }
             if info.nNumberOfLinks != 1 {
                 return Err(StagingError::HardLink);
             }
-            after_checks()
+            Ok(())
         }
 
         pub(super) fn verify_file(&self, file: &File) -> Result<u64, StagingError> {
@@ -807,14 +802,14 @@ mod platform {
             if is_reparse(&current_info) || is_directory(&current_info) {
                 return Err(StagingError::UnsafeDirectory);
             }
-            if Identity::from_info(&current_info) != self.file_identity {
+            if Some(Identity::from_info(&current_info)) != self.file_identity {
                 return Err(StagingError::IdentityChanged);
             }
             if current_info.nNumberOfLinks != 1 {
                 return Err(StagingError::HardLink);
             }
             let held_info = handle_info(file.as_raw_handle())?;
-            if Identity::from_info(&held_info) != self.file_identity {
+            if Some(Identity::from_info(&held_info)) != self.file_identity {
                 return Err(StagingError::IdentityChanged);
             }
             if held_info.nNumberOfLinks != 1 {
@@ -839,14 +834,16 @@ mod platform {
                 if is_reparse(&current_info) || is_directory(&current_info) {
                     return Err(CleanupError::IdentityChanged);
                 }
-                if Identity::from_info(&current_info) != self.file_identity {
-                    return Err(CleanupError::IdentityChanged);
-                }
                 if current_info.nNumberOfLinks != 1 {
                     return Err(CleanupError::HardLink);
                 }
                 let held_info = handle_info(handle.as_raw_handle()).map_err(cleanup_error)?;
-                if Identity::from_info(&held_info) != self.file_identity {
+                let original = Identity::from_info(&held_info);
+                if Identity::from_info(&current_info) != original
+                    || self
+                        .file_identity
+                        .is_some_and(|recorded| recorded != original)
+                {
                     return Err(CleanupError::IdentityChanged);
                 }
                 if held_info.nNumberOfLinks != 1 {
@@ -1106,7 +1103,7 @@ mod platform {
         pub(super) file_path: PathBuf,
         pub(super) directory_path: PathBuf,
         chain: Vec<ChainEntry>,
-        file_identity: Identity,
+        file_identity: Option<Identity>,
     }
 
     pub(super) enum CreateDirectoryError {
@@ -1215,7 +1212,7 @@ mod platform {
             file_path: PathBuf::new(),
             directory_path: directory,
             chain,
-            file_identity: identity,
+            file_identity: None,
         })
     }
 
@@ -1231,13 +1228,6 @@ mod platform {
             }
             Err(error) => return Err(StagingError::Io(error)),
         };
-        let metadata = file.metadata().map_err(StagingError::Io)?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(StagingError::UnsafeDirectory);
-        }
-        if metadata.nlink() != 1 {
-            return Err(StagingError::HardLink);
-        }
         Ok(file)
     }
 
@@ -1250,21 +1240,23 @@ mod platform {
             &mut self,
             path: PathBuf,
             file: &File,
-            after_checks: P,
+            before_checks: P,
         ) -> Result<(), StagingError>
         where
             P: FnOnce() -> Result<(), StagingError>,
         {
-            let metadata = file.metadata().map_err(StagingError::Io)?;
+            // 首次检查也可能失败。保留原始句柄和路径供清理时核对身份。
             self.file_path = path;
-            self.file_identity = Identity::from_metadata(&metadata);
+            before_checks()?;
+            let metadata = file.metadata().map_err(StagingError::Io)?;
+            self.file_identity = Some(Identity::from_metadata(&metadata));
             if metadata.file_type().is_symlink() || !metadata.is_file() {
                 return Err(StagingError::UnsafeDirectory);
             }
             if metadata.nlink() != 1 {
                 return Err(StagingError::HardLink);
             }
-            after_checks()
+            Ok(())
         }
 
         pub(super) fn verify_file(&self, file: &File) -> Result<u64, StagingError> {
@@ -1279,14 +1271,14 @@ mod platform {
             if metadata.file_type().is_symlink() || !metadata.is_file() {
                 return Err(StagingError::UnsafeDirectory);
             }
-            if Identity::from_metadata(&metadata) != self.file_identity {
+            if Some(Identity::from_metadata(&metadata)) != self.file_identity {
                 return Err(StagingError::IdentityChanged);
             }
             if metadata.nlink() != 1 {
                 return Err(StagingError::HardLink);
             }
             let held = file.metadata().map_err(StagingError::Io)?;
-            if Identity::from_metadata(&held) != self.file_identity {
+            if Some(Identity::from_metadata(&held)) != self.file_identity {
                 return Err(StagingError::IdentityChanged);
             }
             if held.nlink() != 1 {
@@ -1297,7 +1289,7 @@ mod platform {
 
         pub(super) fn cleanup(&mut self, file: &mut Option<File>) -> CleanupResult {
             self.verify_parent_chain().map_err(cleanup_error)?;
-            if file.is_some() {
+            if let Some(handle) = file.as_ref() {
                 let metadata = fs::symlink_metadata(&self.file_path).map_err(|error| {
                     if error.kind() == io::ErrorKind::NotFound {
                         CleanupError::IdentityChanged
@@ -1308,10 +1300,16 @@ mod platform {
                 if metadata.file_type().is_symlink() || !metadata.is_file() {
                     return Err(CleanupError::IdentityChanged);
                 }
-                if Identity::from_metadata(&metadata) != self.file_identity {
+                let held = handle.metadata().map_err(CleanupError::Io)?;
+                let original = Identity::from_metadata(&held);
+                if Identity::from_metadata(&metadata) != original
+                    || self
+                        .file_identity
+                        .is_some_and(|recorded| recorded != original)
+                {
                     return Err(CleanupError::IdentityChanged);
                 }
-                if metadata.nlink() != 1 {
+                if metadata.nlink() != 1 || held.nlink() != 1 {
                     return Err(CleanupError::HardLink);
                 }
                 fs::remove_file(&self.file_path).map_err(CleanupError::Io)?;
