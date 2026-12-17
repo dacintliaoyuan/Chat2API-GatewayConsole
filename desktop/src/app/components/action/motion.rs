@@ -15,13 +15,14 @@ const NUDGE: Duration = Duration::from_millis(220);
 pub(super) struct Feedback {
     entered: bool,
     held: bool,
-    started: Option<Instant>,
+    nudge: Option<Instant>,
+    turn: Option<(Instant, f32)>,
 }
 
 impl Feedback {
     fn hover(&mut self, over: bool, now: Instant) {
-        if over && !self.entered && self.started.is_none() {
-            self.started = Some(now);
+        if over && !self.entered && self.turn.is_none() {
+            self.nudge = Some(now);
         }
         self.entered = over;
         if !over {
@@ -30,38 +31,50 @@ impl Feedback {
     }
 
     pub(super) fn activate(&mut self, now: Instant) {
-        self.started.get_or_insert(now);
+        if self.turn.is_none() {
+            // Continue from the small angle already on screen, but give the
+            // action its own clock even when the request completes immediately.
+            let offset = self.nudge.take().map_or(0., |start| {
+                refresh_hint(now.saturating_duration_since(start))
+            });
+            self.turn = Some((now, offset));
+        }
         self.held = false;
     }
 
     fn sample(&mut self, icon: IconName, now: Instant, busy: bool, enabled: bool) -> Option<f32> {
         if !enabled {
-            self.started = None;
-            self.entered = false;
-            self.held = false;
+            *self = Self::default();
             return None;
         }
         if busy {
             self.activate(now);
         }
-        let start = self.started?;
-        let duration = if icon == IconName::RefreshCw {
-            TURN
-        } else {
-            NUDGE
-        };
-        let elapsed = now.saturating_duration_since(start);
-        if elapsed >= duration && !busy {
-            self.started = None;
+        if let Some((start, offset)) = self.turn {
+            let elapsed = now.saturating_duration_since(start);
+            if elapsed >= TURN {
+                if !busy {
+                    self.turn = None;
+                    return None;
+                }
+                // Retain the current turn until the next upright position.
+                let within = Duration::from_nanos((elapsed.as_nanos() % TURN.as_nanos()) as u64);
+                self.turn = Some((now - within, 0.));
+                return Some(within.as_secs_f32() / TURN.as_secs_f32());
+            }
+            let t = elapsed.as_secs_f32() / TURN.as_secs_f32();
+            return Some(t + offset * (1. - t).powi(3));
+        }
+        let elapsed = now.saturating_duration_since(self.nudge?);
+        if elapsed >= NUDGE {
+            self.nudge = None;
             return None;
         }
-        // A busy read can span arbitrarily many frames. Keep only the
-        // current turn so completion settles at the next upright position.
-        let within = Duration::from_nanos((elapsed.as_nanos() % duration.as_nanos()) as u64);
-        if elapsed >= duration {
-            self.started = Some(now - within);
-        }
-        Some(within.as_secs_f32() / duration.as_secs_f32())
+        Some(if icon == IconName::RefreshCw {
+            refresh_hint(elapsed)
+        } else {
+            elapsed.as_secs_f32() / NUDGE.as_secs_f32()
+        })
     }
 
     pub(super) fn icon(
@@ -81,6 +94,12 @@ impl Feedback {
         }
         glyph.transform(transform(icon, phase.unwrap_or_default(), self.held))
     }
+}
+
+// A single 16° acknowledgment. Staying on the button never starts a turn.
+fn refresh_hint(elapsed: Duration) -> f32 {
+    let t = (elapsed.as_secs_f32() / NUDGE.as_secs_f32()).min(1.);
+    (PI * t).sin().powi(2) * (16. / 360.)
 }
 
 fn transform(icon: IconName, phase: f32, held: bool) -> Transformation {
@@ -254,20 +273,56 @@ mod tests {
     }
 
     #[test]
+    fn refresh_hover_only_nudges_once_and_click_gets_its_own_turn() {
+        let now = Instant::now();
+        let mut feedback = Feedback::default();
+        feedback.hover(true, now);
+        for millis in 0..=220 {
+            let time = now + Duration::from_millis(millis);
+            feedback.hover(true, time);
+            let angle = feedback
+                .sample(IconName::RefreshCw, time, false, true)
+                .unwrap_or_default()
+                * TAU;
+            assert!(angle.abs() <= PI / 10. + 0.001, "hover rotated {angle} rad");
+            if millis == 66 {
+                assert!(angle.abs() >= PI / 18.);
+            }
+        }
+        for time in [NUDGE, TURN, TURN * 2] {
+            feedback.hover(true, now + time);
+            assert_eq!(
+                feedback.sample(IconName::RefreshCw, now + time, false, true),
+                None
+            );
+        }
+        let click = now + TURN * 3;
+        feedback.activate(click);
+        assert_eq!(
+            feedback.sample(IconName::RefreshCw, click + TURN / 2, false, true),
+            Some(0.5)
+        );
+        assert_eq!(
+            feedback.sample(IconName::RefreshCw, click + TURN, false, true),
+            None
+        );
+    }
+
+    #[test]
     fn refresh_stays_continuous_through_hover_slow_io_and_completion() {
         let now = Instant::now();
         let mut feedback = Feedback::default();
         feedback.hover(true, now);
-        assert_eq!(
-            feedback.sample(IconName::RefreshCw, now + TURN / 4, false, true),
-            Some(0.25)
-        );
-        feedback.activate(now + TURN / 4);
+        let click = now + NUDGE / 2;
+        let hint = feedback.sample(IconName::RefreshCw, click, false, true);
+        assert_eq!(hint, Some(16. / 360.));
+        feedback.activate(click);
         let mut at = |time, busy| feedback.sample(IconName::RefreshCw, time, busy, true);
-        assert_eq!(at(now + TURN / 4, true), Some(0.25));
-        assert_eq!(at(now + TURN * 3 + TURN / 2, true), Some(0.5));
-        assert_eq!(at(now + TURN * 3 + TURN / 2, false), Some(0.5));
-        assert_eq!(at(now + TURN * 4, false), None);
+        assert_eq!(at(click, true), hint);
+        assert!(at(click + TURN / 4, true).is_some_and(|angle| (0.25..0.30).contains(&angle)));
+        assert_eq!(at(click + TURN * 3 + TURN / 2, true), Some(0.5));
+        assert_eq!(at(click + TURN * 3 + TURN / 2, false), Some(0.5));
+        assert_eq!(at(click + TURN * 4, false), None);
     }
 
     #[test]
