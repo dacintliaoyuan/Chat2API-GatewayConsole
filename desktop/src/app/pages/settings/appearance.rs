@@ -10,6 +10,7 @@ use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPick
 pub(super) struct Appearance {
     picker: Option<Entity<ColorPickerState>>,
     dragging_color: bool,
+    pub(super) stack_colors: bool,
 }
 
 fn changed_fields(cfg: &DesktopConfig) -> Vec<&'static str> {
@@ -241,7 +242,14 @@ impl SettingsPage {
     }
 
     fn theme_previews(&self, cfg: &DesktopConfig, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut cards = h_flex().min_w_0().flex_wrap().gap_2();
+        // The three previews must also fit at the first expandable window
+        // width, where the expanded rail leaves 360 px inside this card.
+        let stacked = self.appearance.stack_colors;
+        let mut cards = h_flex()
+            .min_w_0()
+            .flex_wrap()
+            .gap_2()
+            .when(stacked, |row| row.gap(px(6.)));
         let primary = cx.theme().primary;
         for (id, label, mode) in [
             ("light", "浅色", ThemeMode::Light),
@@ -256,7 +264,7 @@ impl SettingsPage {
                 .accessibility_label(label)
                 .p_1()
                 .h(px(74.) + theme::metric(cx, 24., 22.))
-                .w(px(118.))
+                .w(px(if stacked { 114. } else { 118. }))
                 .rounded_lg()
                 .border_1()
                 .border_color(if chosen { primary } else { cx.theme().border })
@@ -287,7 +295,15 @@ impl SettingsPage {
                 }));
             cards = cards.child(button);
         }
-        setting_row_card("settings-theme", IconName::Palette, "主题", "", cards, cx)
+        setting_card(
+            "settings-theme",
+            IconName::Palette,
+            "主题",
+            "",
+            cards,
+            self.appearance.stack_colors,
+            cx,
+        )
     }
 
     fn swatches(
@@ -393,7 +409,7 @@ impl SettingsPage {
                         ),
                 )
             });
-        setting_row_card(
+        setting_card(
             "settings-accent",
             IconName::Palette,
             "强调色",
@@ -406,6 +422,7 @@ impl SettingsPage {
                 .gap_1()
                 .child(self.swatches(cfg, false, cx))
                 .child(controls),
+            self.appearance.stack_colors,
             cx,
         )
     }

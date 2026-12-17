@@ -1648,6 +1648,10 @@ impl SettingsPage {
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(window, cx);
+        // Budget for the widest rail, category navigation, label and three
+        // previews. The available card width itself changes on every frame.
+        self.appearance.stack_colors =
+            window.viewport_size().width < theme::metric(cx, 1080., 1080.);
         let access_modal = self.access_modal_open.then(|| {
             div()
                 .id("settings-access-modal-overlay")
@@ -1782,7 +1786,7 @@ fn setting_label(
     title: &'static str,
     subtitle: &'static str,
     cx: &App,
-) -> impl IntoElement {
+) -> gpui_kit::Div {
     h_flex()
         .flex_1()
         .min_w(px(180.))
@@ -1825,6 +1829,18 @@ fn setting_row_card(
     control: impl IntoElement,
     cx: &App,
 ) -> impl IntoElement {
+    setting_card(id, icon, title, subtitle, control, false, cx)
+}
+
+fn setting_card(
+    id: impl Into<gpui_kit::SharedString>,
+    icon: IconName,
+    title: &'static str,
+    subtitle: &'static str,
+    control: impl IntoElement,
+    stacked: bool,
+    cx: &App,
+) -> impl IntoElement {
     let id = id.into();
     h_flex()
         .id(id)
@@ -1835,13 +1851,16 @@ fn setting_row_card(
         .justify_between()
         .gap_3()
         .flex_wrap()
+        .when(stacked, |row| {
+            row.flex_col().flex_nowrap().items_start().gap_2()
+        })
         .rounded_lg()
         .border_1()
         .border_color(cx.theme().border)
         .bg(theme::panel_surface(cx))
         .px_4()
         .py_3()
-        .child(setting_label(icon, title, subtitle, cx))
+        .child(setting_label(icon, title, subtitle, cx).when(stacked, |label| label.flex_none()))
         .child(control)
 }
 
