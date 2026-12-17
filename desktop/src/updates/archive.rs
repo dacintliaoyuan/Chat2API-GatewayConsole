@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use zip::{CompressionMethod, ZipArchive, ZipReadOptions};
@@ -28,7 +28,10 @@ const PROGRAM_HEADER_BYTES: usize = 65_536;
 
 #[derive(Debug)]
 pub enum PortableArchiveError {
-    ArchiveTooLarge { actual: u64, max: u64 },
+    ArchiveTooLarge {
+        actual: u64,
+        max: u64,
+    },
     InvalidArchive(String),
     DuplicateEntry,
     CaseAlias(String),
@@ -38,9 +41,19 @@ pub enum PortableArchiveError {
     MissingEntry(String),
     EntryTypeRejected(String),
     EncryptedEntry(String),
-    UnsupportedCompression { name: String, method: String },
-    EntryTooLarge { name: String, size: u64, max: u64 },
-    ExtractedTooLarge { actual: u64, max: u64 },
+    UnsupportedCompression {
+        name: String,
+        method: String,
+    },
+    EntryTooLarge {
+        name: String,
+        size: u64,
+        max: u64,
+    },
+    ExtractedTooLarge {
+        actual: u64,
+        max: u64,
+    },
     EmptyEntry(String),
     NonEmptyMarker(String),
     InvalidProgram(String),
@@ -50,6 +63,10 @@ pub enum PortableArchiveError {
     ReparsePoint(String),
     InvalidDestination(String),
     Cancelled,
+    CleanupFailed {
+        cause: Box<PortableArchiveError>,
+        reason: String,
+    },
     Io(io::Error),
 }
 
@@ -94,6 +111,9 @@ impl fmt::Display for PortableArchiveError {
                 write!(formatter, "便携包目标目录无效：{reason}")
             }
             Self::Cancelled => formatter.write_str("便携包解压已取消"),
+            Self::CleanupFailed { cause, reason } => {
+                write!(formatter, "便携包清理失败（原错误：{cause}）：{reason}")
+            }
             Self::Io(error) => write!(formatter, "便携包读写失败：{error}"),
         }
     }
@@ -103,6 +123,7 @@ impl std::error::Error for PortableArchiveError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
+            Self::CleanupFailed { cause, .. } => Some(cause.as_ref()),
             _ => None,
         }
     }
@@ -117,22 +138,67 @@ impl From<io::Error> for PortableArchiveError {
 pub fn extract_portable_archive<C>(
     source: &[u8],
     destination: &Path,
-    mut is_cancelled: C,
+    is_cancelled: C,
 ) -> Result<PathBuf, PortableArchiveError>
 where
     C: FnMut() -> bool,
 {
-    if source.len() as u64 > MAX_PORTABLE_ARCHIVE_BYTES {
+    let expected_len = source.len() as u64;
+    extract_portable_archive_reader(Cursor::new(source), expected_len, destination, is_cancelled)
+}
+
+pub fn extract_portable_archive_from_file<C>(
+    source: &File,
+    destination: &Path,
+    is_cancelled: C,
+) -> Result<PathBuf, PortableArchiveError>
+where
+    C: FnMut() -> bool,
+{
+    let metadata = source.metadata()?;
+    if !metadata.is_file() {
+        return Err(PortableArchiveError::InvalidArchive(
+            "来源不是普通文件".to_owned(),
+        ));
+    }
+    let expected_len = metadata.len();
+    extract_portable_archive_reader(source, expected_len, destination, is_cancelled)
+}
+
+pub fn extract_portable_archive_reader<R, C>(
+    mut source: R,
+    expected_len: u64,
+    destination: &Path,
+    mut is_cancelled: C,
+) -> Result<PathBuf, PortableArchiveError>
+where
+    R: Read + Seek,
+    C: FnMut() -> bool,
+{
+    if expected_len > MAX_PORTABLE_ARCHIVE_BYTES {
         return Err(PortableArchiveError::ArchiveTooLarge {
-            actual: source.len() as u64,
+            actual: expected_len,
             max: MAX_PORTABLE_ARCHIVE_BYTES,
         });
     }
     if is_cancelled() {
         return Err(PortableArchiveError::Cancelled);
     }
-    validate_destination(destination)?;
-    let mut archive = ZipArchive::new(Cursor::new(source))
+    let actual_len = source.seek(SeekFrom::End(0))?;
+    if actual_len > MAX_PORTABLE_ARCHIVE_BYTES {
+        return Err(PortableArchiveError::ArchiveTooLarge {
+            actual: actual_len,
+            max: MAX_PORTABLE_ARCHIVE_BYTES,
+        });
+    }
+    if actual_len != expected_len {
+        return Err(PortableArchiveError::InvalidArchive(
+            "归档长度与已复核长度不一致".to_owned(),
+        ));
+    }
+    source.seek(SeekFrom::Start(0))?;
+    let destination_snapshot = validate_destination(destination)?;
+    let mut archive = ZipArchive::new(source)
         .map_err(|error| PortableArchiveError::InvalidArchive(error.to_string()))?;
     let names = validate_names(&archive)?;
     archive
@@ -140,10 +206,11 @@ where
         .map_err(|error| PortableArchiveError::InvalidArchive(error.to_string()))?;
     let plans = validate_entries(&archive, &names)?;
     let root = destination.join(PORTABLE_DIRECTORY);
-    check_new_root(&root)?;
     if is_cancelled() {
         return Err(PortableArchiveError::Cancelled);
     }
+    verify_directories(&destination_snapshot).map_err(PortableArchiveError::InvalidDestination)?;
+    check_new_root(&root)?;
     match fs::create_dir(&root) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -153,28 +220,42 @@ where
         }
         Err(error) => return Err(PortableArchiveError::Io(error)),
     }
+    let root_snapshot = capture_real_directory(&root, PORTABLE_DIRECTORY)
+        .map_err(|reason| PortableArchiveError::InvalidDestination(reason))?;
     let mut created_files = Vec::new();
     let result = extract_entries(
         &mut archive,
         &plans,
         &root,
+        &root_snapshot,
+        &destination_snapshot,
         &mut created_files,
         &mut is_cancelled,
-    );
+    )
+    .and_then(|()| {
+        verify_directories(&destination_snapshot)
+            .map_err(PortableArchiveError::InvalidDestination)?;
+        verify_directory(&root_snapshot).map_err(PortableArchiveError::InvalidDestination)
+    });
     match result {
         Ok(()) => Ok(root),
-        Err(error) => {
-            cleanup(&created_files, &root);
-            Err(error)
-        }
+        Err(error) => match cleanup(&created_files, &root, &root_snapshot, &destination_snapshot) {
+            Ok(()) => Err(error),
+            Err(reason) => Err(PortableArchiveError::CleanupFailed {
+                cause: Box::new(error),
+                reason,
+            }),
+        },
     }
 }
 
 fn extract_entries<C>(
-    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    archive: &mut ZipArchive<impl Read + Seek>,
     plans: &[EntryPlan],
     root: &Path,
-    created_files: &mut Vec<PathBuf>,
+    root_snapshot: &DirectorySnapshot,
+    destination_snapshot: &[DirectorySnapshot],
+    created_files: &mut Vec<CreatedFile>,
     is_cancelled: &mut C,
 ) -> Result<(), PortableArchiveError>
 where
@@ -185,10 +266,10 @@ where
         if is_cancelled() {
             return Err(PortableArchiveError::Cancelled);
         }
-        if !is_real_directory(root) {
-            return Err(PortableArchiveError::ReparsePoint(
-                PORTABLE_DIRECTORY.to_owned(),
-            ));
+        verify_directories(destination_snapshot)
+            .map_err(PortableArchiveError::InvalidDestination)?;
+        if let Err(reason) = verify_directory(root_snapshot) {
+            return Err(PortableArchiveError::InvalidDestination(reason));
         }
         let mut entry = archive
             .by_index_with_options(
@@ -205,7 +286,15 @@ where
             }
             Err(error) => return Err(PortableArchiveError::Io(error)),
         };
-        created_files.push(path.clone());
+        let created_index = created_files.len();
+        created_files.push(CreatedFile {
+            name: plan.name,
+            path: path.clone(),
+            identity: None,
+        });
+        let identity = handle_identity(&target)
+            .ok_or_else(|| PortableArchiveError::Io(io::Error::other("无法确认已创建文件身份")))?;
+        created_files[created_index].identity = Some(identity);
         let mut written = 0u64;
         let mut header = Vec::new();
         loop {
@@ -231,14 +320,14 @@ where
             }
             target.write_all(&buffer[..read])?;
         }
-        if is_cancelled() {
-            return Err(PortableArchiveError::Cancelled);
-        }
         if written != plan.size {
             return Err(PortableArchiveError::TruncatedEntry(plan.name.to_owned()));
         }
         target.flush()?;
         drop(target);
+        if is_cancelled() {
+            return Err(PortableArchiveError::Cancelled);
+        }
         if plan.name == PORTABLE_MARKER && written != 0 {
             return Err(PortableArchiveError::NonEmptyMarker(plan.name.to_owned()));
         }
@@ -260,7 +349,30 @@ where
     Ok(())
 }
 
-fn validate_destination(destination: &Path) -> Result<(), PortableArchiveError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+#[derive(Clone)]
+struct DirectorySnapshot {
+    path: PathBuf,
+    identity: FileIdentity,
+    raw_is_dir: bool,
+    raw_is_symlink: bool,
+    raw_is_reparse: bool,
+}
+
+struct CreatedFile {
+    name: &'static str,
+    path: PathBuf,
+    identity: Option<FileIdentity>,
+}
+
+fn validate_destination(
+    destination: &Path,
+) -> Result<Vec<DirectorySnapshot>, PortableArchiveError> {
     let metadata = match fs::symlink_metadata(destination) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -275,7 +387,31 @@ fn validate_destination(destination: &Path) -> Result<(), PortableArchiveError> 
             "目标不是普通目录".to_owned(),
         ));
     }
-    Ok(())
+    let mut snapshots = vec![capture_real_directory(destination, "目标目录")
+        .map_err(PortableArchiveError::InvalidDestination)?];
+    for ancestor in destination.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        let raw = fs::symlink_metadata(ancestor)?;
+        let resolved = fs::metadata(ancestor)?;
+        if !resolved.is_dir() {
+            return Err(PortableArchiveError::InvalidDestination(
+                "目标父级不是目录".to_owned(),
+            ));
+        }
+        let identity = path_identity(ancestor).ok_or_else(|| {
+            PortableArchiveError::InvalidDestination("无法确认目标父级身份".to_owned())
+        })?;
+        snapshots.push(DirectorySnapshot {
+            path: ancestor.to_path_buf(),
+            identity,
+            raw_is_dir: raw.is_dir(),
+            raw_is_symlink: raw.file_type().is_symlink(),
+            raw_is_reparse: is_reparse_point(&raw),
+        });
+    }
+    Ok(snapshots)
 }
 
 fn check_new_root(root: &Path) -> Result<(), PortableArchiveError> {
@@ -295,27 +431,94 @@ fn check_new_root(root: &Path) -> Result<(), PortableArchiveError> {
     }
 }
 
-fn cleanup(created_files: &[PathBuf], root: &Path) {
-    if !is_real_directory(root) {
-        return;
+fn capture_real_directory(path: &Path, label: &str) -> Result<DirectorySnapshot, String> {
+    let raw = fs::symlink_metadata(path).map_err(|error| format!("{label}无法读取：{error}"))?;
+    if !raw.is_dir() || raw.file_type().is_symlink() || is_reparse_point(&raw) {
+        return Err(format!("{label}不是普通目录"));
     }
-    for path in created_files.iter().rev() {
-        if let Ok(metadata) = fs::symlink_metadata(path) {
-            if metadata.is_file()
-                && !metadata.file_type().is_symlink()
-                && !is_reparse_point(&metadata)
-            {
-                let _ = fs::remove_file(path);
-            }
-        }
+    let resolved = fs::metadata(path).map_err(|error| format!("{label}无法解析：{error}"))?;
+    if !resolved.is_dir() {
+        return Err(format!("{label}不是普通目录"));
     }
-    let _ = fs::remove_dir(root);
+    let identity = path_identity(path).ok_or_else(|| format!("{label}无法确认身份"))?;
+    Ok(DirectorySnapshot {
+        path: path.to_path_buf(),
+        identity,
+        raw_is_dir: raw.is_dir(),
+        raw_is_symlink: raw.file_type().is_symlink(),
+        raw_is_reparse: is_reparse_point(&raw),
+    })
 }
 
-fn is_real_directory(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| {
-        metadata.is_dir() && !metadata.file_type().is_symlink() && !is_reparse_point(&metadata)
-    })
+fn verify_directory(snapshot: &DirectorySnapshot) -> Result<(), String> {
+    let raw = fs::symlink_metadata(&snapshot.path)
+        .map_err(|error| format!("目录链已变化或无法访问：{error}"))?;
+    if raw.is_dir() != snapshot.raw_is_dir
+        || raw.file_type().is_symlink() != snapshot.raw_is_symlink
+        || is_reparse_point(&raw) != snapshot.raw_is_reparse
+    {
+        return Err("目录链身份已变化或为重解析点".to_owned());
+    }
+    let resolved =
+        fs::metadata(&snapshot.path).map_err(|error| format!("目录链无法解析：{error}"))?;
+    if !resolved.is_dir() || path_identity(&snapshot.path) != Some(snapshot.identity) {
+        return Err("目录链解析目标已变化".to_owned());
+    }
+    Ok(())
+}
+
+fn verify_directories(snapshots: &[DirectorySnapshot]) -> Result<(), String> {
+    for snapshot in snapshots {
+        verify_directory(snapshot)?;
+    }
+    Ok(())
+}
+
+fn cleanup(
+    created_files: &[CreatedFile],
+    root: &Path,
+    root_snapshot: &DirectorySnapshot,
+    destination_snapshot: &[DirectorySnapshot],
+) -> Result<(), String> {
+    verify_directories(destination_snapshot)?;
+    verify_directory(root_snapshot)?;
+    let mut failures = Vec::new();
+    for created in created_files.iter().rev() {
+        if let Err(reason) = remove_owned_file(created) {
+            failures.push(reason);
+        }
+    }
+    if let Err(reason) = verify_directory(root_snapshot) {
+        failures.push(reason);
+    } else if let Err(error) = fs::remove_dir(root) {
+        failures.push(format!("无法移除解压根目录：{error}"));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("；"))
+    }
+}
+
+fn remove_owned_file(created: &CreatedFile) -> Result<(), String> {
+    let expected = created
+        .identity
+        .ok_or_else(|| format!("无法确认已创建文件身份：{}", created.name))?;
+    match fs::symlink_metadata(&created.path) {
+        Ok(metadata) => {
+            if !metadata.is_file()
+                || metadata.file_type().is_symlink()
+                || is_reparse_point(&metadata)
+                || path_identity(&created.path) != Some(expected)
+            {
+                return Err(format!("已创建文件已被替换：{}", created.name));
+            }
+            fs::remove_file(&created.path)
+                .map_err(|error| format!("无法移除已创建文件 {}：{error}", created.name))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("无法核对已创建文件 {}：{error}", created.name)),
+    }
 }
 
 #[cfg(windows)]
@@ -329,6 +532,65 @@ fn is_reparse_point(_metadata: &fs::Metadata) -> bool {
     false
 }
 
+#[cfg(windows)]
+fn handle_identity(file: &File) -> Option<FileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut information) }.ok()?;
+    Some(FileIdentity {
+        device: u64::from(information.dwVolumeSerialNumber),
+        inode: (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow),
+    })
+}
+
+#[cfg(windows)]
+fn path_identity(path: &Path) -> Option<FileIdentity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+        .ok()?;
+    handle_identity(&file)
+}
+
+#[cfg(unix)]
+fn handle_identity(file: &File) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata().ok()?;
+    Some(FileIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
+}
+
+#[cfg(unix)]
+fn path_identity(path: &Path) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(path).ok()?;
+    Some(FileIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
+}
+
+#[cfg(not(any(windows, unix)))]
+fn handle_identity(_file: &File) -> Option<FileIdentity> {
+    None
+}
+
+#[cfg(not(any(windows, unix)))]
+fn path_identity(_path: &Path) -> Option<FileIdentity> {
+    None
+}
+
 struct EntryPlan {
     name: &'static str,
     index: usize,
@@ -336,7 +598,7 @@ struct EntryPlan {
 }
 
 fn validate_entries(
-    archive: &ZipArchive<Cursor<&[u8]>>,
+    archive: &ZipArchive<impl Read + Seek>,
     names: &[&'static str],
 ) -> Result<Vec<EntryPlan>, PortableArchiveError> {
     let mut plans = Vec::with_capacity(names.len());
@@ -443,7 +705,7 @@ fn map_read_error(name: &str, error: io::Error) -> PortableArchiveError {
 }
 
 fn validate_names(
-    archive: &ZipArchive<Cursor<&[u8]>>,
+    archive: &ZipArchive<impl Read + Seek>,
 ) -> Result<Vec<&'static str>, PortableArchiveError> {
     if archive.has_duplicate_names() {
         return Err(PortableArchiveError::DuplicateEntry);

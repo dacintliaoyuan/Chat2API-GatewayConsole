@@ -750,3 +750,328 @@ fn cancels_before_writing_anything() {
         b"keep"
     );
 }
+
+fn archive_with_stored_first_entry() -> Vec<u8> {
+    let mut entries = valid_entries();
+    entries[0].2 = CompressionMethod::Stored;
+    build_zip(&entries)
+}
+
+#[test]
+fn cleanup_preserves_replacement_file_and_reports_failure() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let root = destination.join("UM2API");
+    let first = root.join("UM2API.exe");
+    let second = root.join("um-gateway.exe");
+    let backup = root.join("UM2API.exe.created");
+    let archive_bytes = archive_with_stored_first_entry();
+    let mut calls = 0;
+
+    let error = archive::extract_portable_archive(&archive_bytes, &destination, || {
+        calls += 1;
+        if calls == 7 {
+            assert!(!second.exists(), "second entry must not have started");
+            fs::rename(&first, &backup).expect("move completed file");
+            fs::write(&first, b"user replacement").expect("create replacement file");
+            return true;
+        }
+        false
+    })
+    .expect_err("cancel extraction");
+
+    assert!(
+        matches!(
+            error,
+            PortableArchiveError::CleanupFailed { ref cause, .. }
+                if matches!(cause.as_ref(), PortableArchiveError::Cancelled)
+        ),
+        "cleanup failure must be distinct from cancellation: {error:?}"
+    );
+    assert_eq!(fs::read(&first).unwrap(), b"user replacement");
+    assert_eq!(fs::read(&backup).unwrap(), program_header(2));
+}
+
+#[test]
+fn cleanup_preserves_hard_link_replacement_and_reports_failure() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let outside = temp.path().join("user-owned.bin");
+    fs::write(&outside, b"user hard link target").expect("write user file");
+    let root = destination.join("UM2API");
+    let first = root.join("UM2API.exe");
+    let backup = root.join("UM2API.exe.created");
+    let archive_bytes = archive_with_stored_first_entry();
+    let mut calls = 0;
+
+    let error = archive::extract_portable_archive(&archive_bytes, &destination, || {
+        calls += 1;
+        if calls == 7 {
+            fs::rename(&first, &backup).expect("move completed file");
+            fs::hard_link(&outside, &first).expect("replace with hard link");
+            return true;
+        }
+        false
+    })
+    .expect_err("cancel extraction");
+
+    assert!(
+        matches!(
+            error,
+            PortableArchiveError::CleanupFailed { ref cause, .. }
+                if matches!(cause.as_ref(), PortableArchiveError::Cancelled)
+        ),
+        "cleanup failure must be distinct from cancellation: {error:?}"
+    );
+    assert_eq!(fs::read(&first).unwrap(), b"user hard link target");
+    assert_eq!(fs::read(&outside).unwrap(), b"user hard link target");
+    assert_eq!(fs::read(&backup).unwrap(), program_header(2));
+}
+
+#[test]
+fn cleanup_preserves_replacement_empty_root_and_reports_failure() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let root = destination.join("UM2API");
+    let moved = destination.join("UM2API.created");
+    let archive_bytes = archive_with_stored_first_entry();
+    let mut calls = 0;
+
+    let error = archive::extract_portable_archive(&archive_bytes, &destination, || {
+        calls += 1;
+        if calls == 7 {
+            fs::rename(&root, &moved).expect("move created root");
+            fs::create_dir(&root).expect("create replacement root");
+            return true;
+        }
+        false
+    })
+    .expect_err("cancel extraction");
+
+    assert!(
+        matches!(
+            error,
+            PortableArchiveError::CleanupFailed { ref cause, .. }
+                if matches!(cause.as_ref(), PortableArchiveError::Cancelled)
+        ),
+        "cleanup failure must be distinct from cancellation: {error:?}"
+    );
+    assert!(root.is_dir(), "replacement empty directory must remain");
+    assert_eq!(
+        fs::read_dir(&root).unwrap().count(),
+        0,
+        "replacement directory must not be modified"
+    );
+    assert_eq!(
+        fs::read(moved.join("UM2API.exe")).unwrap(),
+        program_header(2)
+    );
+}
+
+#[test]
+fn cleanup_refuses_changed_parent_chain() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let base = temp.path().join("base");
+    let destination = base.join("fresh");
+    fs::create_dir(&base).expect("create base");
+    fs::create_dir(&destination).expect("create destination");
+    let moved_base = temp.path().join("base.created");
+    let moved_destination = moved_base.join("fresh");
+    let archive_bytes = archive_with_stored_first_entry();
+    let mut calls = 0;
+
+    let error = archive::extract_portable_archive(&archive_bytes, &destination, || {
+        calls += 1;
+        if calls == 7 {
+            fs::rename(&base, &moved_base).expect("move parent chain");
+            create_reparse_point(&base, &moved_base);
+            return true;
+        }
+        false
+    })
+    .expect_err("cancel extraction");
+
+    assert!(
+        matches!(
+            error,
+            PortableArchiveError::CleanupFailed { ref cause, .. }
+                if matches!(cause.as_ref(), PortableArchiveError::Cancelled)
+        ),
+        "cleanup failure must be distinct from cancellation: {error:?}"
+    );
+    assert_eq!(
+        fs::read(moved_destination.join("UM2API/UM2API.exe")).unwrap(),
+        program_header(2)
+    );
+    assert!(fs::symlink_metadata(&base).is_ok());
+}
+
+#[test]
+fn rejects_destination_chain_swap_before_root_creation() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let base = temp.path().join("base");
+    let destination = base.join("fresh");
+    let moved_base = temp.path().join("base.created");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&destination).expect("create destination");
+    fs::create_dir_all(outside.join("fresh")).expect("create outside destination");
+    let archive_bytes = archive_with_stored_first_entry();
+    let mut calls = 0;
+
+    let error = archive::extract_portable_archive(&archive_bytes, &destination, || {
+        calls += 1;
+        if calls == 2 {
+            fs::rename(&base, &moved_base).expect("move parent chain");
+            create_reparse_point(&base, &outside);
+        }
+        false
+    })
+    .expect_err("reject changed destination chain before creating root");
+
+    assert!(matches!(error, PortableArchiveError::InvalidDestination(_)));
+    assert!(!outside.join("fresh/UM2API").exists());
+    assert!(!moved_base.join("fresh/UM2API").exists());
+}
+
+#[test]
+fn rejects_destination_chain_swap_during_extraction() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let base = temp.path().join("base");
+    let destination = base.join("fresh");
+    let moved_base = temp.path().join("base.created");
+    fs::create_dir_all(&destination).expect("create destination");
+    let archive_bytes = archive_with_stored_first_entry();
+    let mut calls = 0;
+
+    let error = archive::extract_portable_archive(&archive_bytes, &destination, || {
+        calls += 1;
+        if calls == 7 {
+            fs::rename(&base, &moved_base).expect("move parent chain");
+            create_reparse_point(&base, &moved_base);
+        }
+        false
+    })
+    .expect_err("reject changed destination chain during extraction");
+
+    assert!(
+        matches!(
+            error,
+            PortableArchiveError::CleanupFailed { ref cause, .. }
+                if matches!(cause.as_ref(), PortableArchiveError::InvalidDestination(_))
+        ),
+        "unexpected error: {error:?}"
+    );
+    let moved_root = moved_base.join("fresh/UM2API");
+    assert_eq!(
+        fs::read(moved_root.join("UM2API.exe")).unwrap(),
+        program_header(2)
+    );
+    assert!(!moved_root.join("um-gateway.exe").exists());
+}
+
+#[test]
+fn rejects_destination_chain_swap_after_last_entry_written() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let base = temp.path().join("base");
+    let destination = base.join("fresh");
+    let moved_base = temp.path().join("base.created");
+    fs::create_dir_all(&destination).expect("create destination");
+    let root = destination.join("UM2API");
+    let archive_bytes = archive_with_stored_first_entry();
+    let mut swapped = false;
+
+    let error = archive::extract_portable_archive(&archive_bytes, &destination, || {
+        if !swapped && root.join("portable.flag").exists() && fs::rename(&base, &moved_base).is_ok()
+        {
+            create_reparse_point(&base, &moved_base);
+            swapped = true;
+        }
+        false
+    })
+    .expect_err("reject changed destination chain after last entry");
+
+    assert!(swapped);
+    assert!(
+        matches!(
+            error,
+            PortableArchiveError::CleanupFailed { ref cause, .. }
+                if matches!(cause.as_ref(), PortableArchiveError::InvalidDestination(_))
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert!(moved_base.join("fresh/UM2API/portable.flag").exists());
+}
+
+#[test]
+fn extracts_portable_archive_from_open_file() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let source_path = temp.path().join("portable.zip");
+    fs::write(&source_path, build_zip(&valid_entries())).expect("write archive");
+    let source = fs::File::open(&source_path).expect("open archive");
+
+    let root = archive::extract_portable_archive_from_file(&source, &destination, || false)
+        .expect("extract from open file");
+
+    assert_eq!(root, destination.join("UM2API"));
+    assert_eq!(
+        fs::read(root.join("UM2API.exe")).unwrap(),
+        program_header(2)
+    );
+    assert_eq!(
+        fs::read(root.join("um-gateway.exe")).unwrap(),
+        program_header(3)
+    );
+    assert_eq!(
+        fs::read(root.join("ThirdParty.zip")).unwrap(),
+        third_party_zip()
+    );
+    assert_eq!(fs::read(root.join("Readme.txt")).unwrap(), README_BYTES);
+    assert!(fs::read(root.join("portable.flag")).unwrap().is_empty());
+}
+
+#[test]
+fn reader_entry_rejects_changed_revalidated_length() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let archive_bytes = build_zip(&valid_entries());
+    let expected_len = archive_bytes.len() as u64 - 1;
+
+    let error = archive::extract_portable_archive_reader(
+        Cursor::new(&archive_bytes),
+        expected_len,
+        &destination,
+        || false,
+    )
+    .expect_err("reject changed length");
+
+    assert!(matches!(error, PortableArchiveError::InvalidArchive(_)));
+    assert!(!destination.join("UM2API").exists());
+}
+
+#[test]
+fn reader_entry_rejects_oversized_length_without_buffering() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+
+    let error = archive::extract_portable_archive_reader(
+        Cursor::new(b"tiny synthetic source"),
+        archive::MAX_PORTABLE_ARCHIVE_BYTES + 1,
+        &destination,
+        || false,
+    )
+    .expect_err("reject oversized declared length");
+
+    assert!(matches!(
+        error,
+        PortableArchiveError::ArchiveTooLarge { actual, .. }
+            if actual == archive::MAX_PORTABLE_ARCHIVE_BYTES + 1
+    ));
+    assert!(!destination.join("UM2API").exists());
+}
