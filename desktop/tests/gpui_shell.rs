@@ -8,7 +8,7 @@ mod import_live;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -117,6 +117,7 @@ struct PollGateway {
     addr: SocketAddr,
     responded: Arc<AtomicBool>,
     restarted: Arc<AtomicBool>,
+    requests: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     accept: Option<std::thread::JoinHandle<()>>,
 }
@@ -127,17 +128,23 @@ impl PollGateway {
         auth_body: serde_json::Value,
         restart_same_port: bool,
     ) -> Self {
+        Self::start_sequence(services, vec![(auth_body, restart_same_port)])
+    }
+
+    fn start_sequence(services: Arc<Services>, responses: Vec<(serde_json::Value, bool)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind poll gateway");
         let addr = listener.local_addr().expect("poll gateway address");
         let port = addr.port();
         let responded = Arc::new(AtomicBool::new(false));
         let restarted = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
-        let auth_body = auth_body.to_string();
+        let responses = Arc::new(Mutex::new(responses));
         let accept = {
             let stop = Arc::clone(&stop);
             let responded = Arc::clone(&responded);
             let restarted = Arc::clone(&restarted);
+            let requests = Arc::clone(&requests);
             let services = Arc::clone(&services);
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
@@ -148,8 +155,9 @@ impl PollGateway {
                             }
                             let responded = Arc::clone(&responded);
                             let restarted = Arc::clone(&restarted);
+                            let requests = Arc::clone(&requests);
                             let services = Arc::clone(&services);
-                            let auth_body = auth_body.clone();
+                            let responses = Arc::clone(&responses);
                             std::thread::spawn(move || {
                                 let mut buffer = Vec::new();
                                 let mut chunk = [0u8; 1024];
@@ -162,14 +170,23 @@ impl PollGateway {
                                 let request = String::from_utf8_lossy(&buffer);
                                 let line = request.lines().next().unwrap_or_default();
                                 if line.starts_with("GET /admin/auth/status ") {
+                                    let (auth_body, restart_same_port) = {
+                                        let mut responses = responses.lock().unwrap();
+                                        if responses.len() > 1 {
+                                            responses.remove(0)
+                                        } else {
+                                            responses[0].clone()
+                                        }
+                                    };
                                     if restart_same_port {
                                         services.publish_gateway_status(running_status(
                                             &services, port,
                                         ));
                                         restarted.store(true, Ordering::SeqCst);
                                     }
-                                    respond_json(&mut stream, "200 OK", &auth_body);
+                                    respond_json(&mut stream, "200 OK", &auth_body.to_string());
                                     responded.store(true, Ordering::SeqCst);
+                                    requests.fetch_add(1, Ordering::SeqCst);
                                 } else if line.starts_with("GET /health ") {
                                     respond_json(
                                         &mut stream,
@@ -190,6 +207,7 @@ impl PollGateway {
             addr,
             responded,
             restarted,
+            requests,
             stop,
             accept: Some(accept),
         }
@@ -203,6 +221,10 @@ impl PollGateway {
         self.restarted.load(Ordering::SeqCst)
     }
 
+    fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+
     fn port(&self) -> u16 {
         self.addr.port()
     }
@@ -211,6 +233,113 @@ impl PollGateway {
 impl Drop for PollGateway {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(accept) = self.accept.take() {
+            let _ = accept.join();
+        }
+    }
+}
+
+struct DelayedPollGateway {
+    addr: SocketAddr,
+    seen: Arc<AtomicBool>,
+    responded: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    accept: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DelayedPollGateway {
+    fn start(services: Arc<Services>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind delayed poll gateway");
+        let addr = listener.local_addr().expect("delayed poll gateway address");
+        let seen = Arc::new(AtomicBool::new(false));
+        let responded = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accept = {
+            let seen = Arc::clone(&seen);
+            let responded = Arc::clone(&responded);
+            let release = Arc::clone(&release);
+            let stop = Arc::clone(&stop);
+            let services = Arc::clone(&services);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let seen = Arc::clone(&seen);
+                            let responded = Arc::clone(&responded);
+                            let release = Arc::clone(&release);
+                            let stop = Arc::clone(&stop);
+                            let services = Arc::clone(&services);
+                            std::thread::spawn(move || {
+                                let mut buffer = Vec::new();
+                                let mut chunk = [0u8; 1024];
+                                while !buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    match stream.read(&mut chunk) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                                    }
+                                }
+                                let request = String::from_utf8_lossy(&buffer);
+                                let line = request.lines().next().unwrap_or_default();
+                                if line.starts_with("GET /admin/auth/status ") {
+                                    seen.store(true, Ordering::SeqCst);
+                                    while !release.load(Ordering::SeqCst)
+                                        && !stop.load(Ordering::SeqCst)
+                                    {
+                                        std::thread::sleep(Duration::from_millis(1));
+                                    }
+                                    respond_json(&mut stream, "200 OK", r#"{"state":"valid"}"#);
+                                    responded.store(true, Ordering::SeqCst);
+                                } else if line.starts_with("GET /health ") {
+                                    respond_json(
+                                        &mut stream,
+                                        "200 OK",
+                                        r#"{"status":"ok","authentication":{"state":"valid"},"upstream_reachability":{"state":"ok","upstream_status":200},"activity":{"in_flight":0}}"#,
+                                    );
+                                } else {
+                                    respond_json(&mut stream, "404 Not Found", "{}");
+                                }
+                                let _ = services;
+                            });
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+        Self {
+            addr,
+            seen,
+            responded,
+            release,
+            stop,
+            accept: Some(accept),
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    fn seen(&self) -> bool {
+        self.seen.load(Ordering::SeqCst)
+    }
+
+    fn responded(&self) -> bool {
+        self.responded.load(Ordering::SeqCst)
+    }
+
+    fn release(&self) {
+        self.release.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for DelayedPollGateway {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.release.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(self.addr);
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
@@ -1745,6 +1874,194 @@ fn same_port_poll_drops_late_auth_and_manual_notifications(cx: &mut TestAppConte
         assert!(!manual, "{notices:?}");
         assert!(!notices.iter().any(|notice| notice.tag == "auth_restored"));
     }
+}
+
+#[gpui_kit::test]
+fn same_port_restart_never_turns_old_logging_in_into_auth_recovery(cx: &mut TestAppContext) {
+    for (restart_same_port, expected_restored) in [(true, false), (false, true)] {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| cx.set_app_identity("Chat2API.UmDesktop", "Chat2API 本机控制台"));
+        let dir = TempDir::new("poll-auth-recovery");
+        let services = services(&dir, LoadOutcome::Missing);
+        let mut config = services.config_snapshot();
+        config.settings.notifications.0 = [true; 10];
+        services.store_config(&config);
+        services.set_paused(true);
+        write_control_token(&services);
+        let server = PollGateway::start_sequence(
+            Arc::clone(&services),
+            vec![
+                (serde_json::json!({"state": "logging_in"}), false),
+                (serde_json::json!({"state": "valid"}), restart_same_port),
+            ],
+        );
+        let port = server.port();
+        let (window, _, _) = open_window(cx, Arc::clone(&services), size(px(1060.), px(720.)));
+        services.publish_gateway_status(running_status(&services, port));
+        window.cx.executor().advance_clock(Duration::from_secs(5));
+        for _ in 0..128 {
+            window.cx.executor().tick();
+            if server.requests() >= 1 {
+                break;
+            }
+        }
+        assert_eq!(server.requests(), 1);
+        window.cx.run_until_parked();
+        window.cx.executor().advance_clock(Duration::from_secs(5));
+        for _ in 0..128 {
+            window.cx.executor().tick();
+            if server.requests() >= 2 {
+                break;
+            }
+        }
+        assert_eq!(server.requests(), 2);
+        window.cx.run_until_parked();
+        let notices = window.cx.shown_system_notifications();
+        assert_eq!(
+            notices.iter().any(|notice| notice.tag == "auth_restored"),
+            expected_restored,
+            "{notices:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn same_port_restart_does_not_join_old_logging_in_with_new_valid(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_app_identity("Chat2API.UmDesktop", "Chat2API 本机控制台"));
+    let dir = TempDir::new("notice-same-port-restart");
+    let services = services(&dir, LoadOutcome::Missing);
+    let mut config = services.config_snapshot();
+    config.settings.notifications.0 = [true; 10];
+    services.store_config(&config);
+    let (window, app, _) = open_window(cx, Arc::clone(&services), size(px(1060.), px(720.)));
+    services.publish_gateway_status(running_status(&services, 7999));
+    let logging_in =
+        um_desktop::account::AuthStatus::parse(&serde_json::json!({"state": "logging_in"}))
+            .unwrap();
+    let valid =
+        um_desktop::account::AuthStatus::parse(&serde_json::json!({"state": "valid"})).unwrap();
+    app.update(cx, |app, cx| {
+        app.handle_auth_notification(&logging_in, true, cx);
+    });
+    services.publish_gateway_status(running_status(&services, 7999));
+    app.update(cx, |app, cx| {
+        assert!(app.handle_auth_notification(&valid, true, cx).is_none());
+    });
+    assert!(!window
+        .cx
+        .shown_system_notifications()
+        .iter()
+        .any(|notice| notice.tag == "auth_restored"));
+}
+
+#[gpui_kit::test]
+fn same_instance_logging_in_to_valid_still_posts_auth_restored(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_app_identity("Chat2API.UmDesktop", "Chat2API 本机控制台"));
+    let dir = TempDir::new("notice-same-instance");
+    let services = services(&dir, LoadOutcome::Missing);
+    let mut config = services.config_snapshot();
+    config.settings.notifications.0 = [true; 10];
+    services.store_config(&config);
+    let (window, app, _) = open_window(cx, Arc::clone(&services), size(px(1060.), px(720.)));
+    services.publish_gateway_status(running_status(&services, 7999));
+    let logging_in =
+        um_desktop::account::AuthStatus::parse(&serde_json::json!({"state": "logging_in"}))
+            .unwrap();
+    let valid =
+        um_desktop::account::AuthStatus::parse(&serde_json::json!({"state": "valid"})).unwrap();
+    app.update(cx, |app, cx| {
+        app.handle_auth_notification(&logging_in, true, cx);
+        app.handle_auth_notification(&valid, true, cx);
+    });
+    assert!(window
+        .cx
+        .shown_system_notifications()
+        .iter()
+        .any(|notice| notice.tag == "auth_restored"));
+}
+
+#[gpui_kit::test]
+fn auth_notification_deduplication_is_scoped_to_the_instance(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_app_identity("Chat2API.UmDesktop", "Chat2API 本机控制台"));
+    let dir = TempDir::new("notice-instance-dedupe");
+    let services = services(&dir, LoadOutcome::Missing);
+    let mut config = services.config_snapshot();
+    config.settings.notifications.0 = [true; 10];
+    services.store_config(&config);
+    let (window, app, _) = open_window(cx, Arc::clone(&services), size(px(1060.), px(720.)));
+    services.publish_gateway_status(running_status(&services, 7999));
+    let manual = um_desktop::account::AuthStatus::parse(&serde_json::json!({
+        "state": "needs_login",
+        "login": {"manual_reason": "umpass_prefill_missing"}
+    }))
+    .unwrap();
+    app.update(cx, |app, cx| {
+        app.handle_auth_notification(&manual, true, cx);
+        app.handle_auth_notification(&manual, true, cx);
+    });
+    services.publish_gateway_status(running_status(&services, 7999));
+    app.update(cx, |app, cx| {
+        app.handle_auth_notification(&manual, true, cx);
+    });
+    let count = window
+        .cx
+        .shown_system_notifications()
+        .iter()
+        .filter(|notice| notice.tag.starts_with("um-desktop-manual-takeover"))
+        .count();
+    assert_eq!(count, 2);
+}
+
+#[gpui_kit::test]
+fn an_old_poll_cannot_clear_new_instance_auth(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_app_identity("Chat2API.UmDesktop", "Chat2API 本机控制台"));
+    let dir = TempDir::new("poll-old-writeback");
+    let services = services(&dir, LoadOutcome::Missing);
+    let mut config = services.config_snapshot();
+    config.settings.notifications.0 = [true; 10];
+    services.store_config(&config);
+    services.set_paused(true);
+    write_control_token(&services);
+    let server = DelayedPollGateway::start(Arc::clone(&services));
+    let port = server.port();
+    let (mut window, app, _) = open_window(cx, Arc::clone(&services), size(px(1060.), px(720.)));
+    services.publish_gateway_status(running_status(&services, port));
+    window.cx.executor().advance_clock(Duration::from_secs(5));
+    for _ in 0..128 {
+        window.cx.executor().tick();
+        if server.seen() {
+            break;
+        }
+    }
+    assert!(server.seen());
+
+    services.publish_gateway_status(running_status(&services, port));
+    let failed = um_desktop::account::AuthStatus::parse(
+        &serde_json::json!({"state": "failed", "error": "fixture"}),
+    )
+    .unwrap();
+    app.update(cx, |app, cx| {
+        app.handle_auth_notification(&failed, true, cx);
+    });
+    server.release();
+    let started = Instant::now();
+    while !server.responded() && started.elapsed() < Duration::from_secs(2) {
+        window.cx.executor().tick();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(server.responded());
+    for _ in 0..128 {
+        window.cx.executor().tick();
+    }
+    window.cx.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("login-banner").is_some());
+    });
 }
 
 #[gpui_kit::test]

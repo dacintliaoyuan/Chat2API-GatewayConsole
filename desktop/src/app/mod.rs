@@ -583,7 +583,8 @@ impl ConsoleApp {
         paused: bool,
         cx: &mut Context<Self>,
     ) -> Option<notify::Notification> {
-        self.handle_auth_notification_for_instance(auth, None, paused, cx)
+        let instance = self.services.gateway_instance_identity();
+        self.handle_auth_notification_for_instance(auth, instance.as_ref(), paused, cx)
     }
 
     fn handle_auth_notification_for_instance(
@@ -595,24 +596,28 @@ impl ConsoleApp {
     ) -> Option<notify::Notification> {
         if let Some(instance) = instance {
             if self.services.gateway_instance_identity().as_ref() != Some(instance) {
-                self.auth_status = None;
-                self.auth_instance = None;
-                cx.notify();
+                self.clear_auth_if_from_instance(Some(instance), cx);
                 return None;
             }
         }
-        let recovered = self
-            .auth_status
-            .as_ref()
-            .is_some_and(|old| old.state == crate::account::AuthState::LoggingIn)
+        let current_instance = instance
+            .cloned()
+            .or_else(|| self.services.gateway_instance_identity());
+        let same_instance = match (self.auth_instance.as_ref(), current_instance.as_ref()) {
+            (Some(old), Some(current)) => old.same_instance(current),
+            (None, None) => true,
+            _ => false,
+        };
+        let recovered = same_instance
+            && self
+                .auth_status
+                .as_ref()
+                .is_some_and(|old| old.state == crate::account::AuthState::LoggingIn)
             && auth.state == crate::account::AuthState::Valid;
         if recovered && paused {
             self.post_notice("auth_restored", "UM 已自动恢复", "登录核验通过", cx);
         }
         self.auth_status = Some(auth.clone());
-        let current_instance = instance
-            .cloned()
-            .or_else(|| self.services.gateway_instance_identity());
         self.auth_instance = current_instance.clone();
         match auth.state {
             crate::account::AuthState::Valid => self.signed_in = true,
@@ -624,7 +629,13 @@ impl ConsoleApp {
                 .update(cx, |page, cx| page.accept_status(auth, instance, cx));
         }
         cx.notify();
-        let notification = self.notifications.update(auth, paused)?;
+        let notification = self.notifications.update_for_instance(
+            auth,
+            current_instance
+                .as_ref()
+                .map(GatewayInstanceIdentity::binding),
+            paused,
+        )?;
         let kind = match notification.tag {
             "um-desktop-duo-wait" => "duo",
             "um-password" => "password",
@@ -647,6 +658,23 @@ impl ConsoleApp {
         }
         cx.show_system_notification(system);
         Some(notification)
+    }
+
+    fn clear_auth_if_from_instance(
+        &mut self,
+        source: Option<&GatewayInstanceIdentity>,
+        cx: &mut Context<Self>,
+    ) {
+        let same_instance = match (self.auth_instance.as_ref(), source) {
+            (Some(current), Some(source)) => current.same_instance(source),
+            (None, None) => true,
+            _ => false,
+        };
+        if same_instance {
+            self.auth_status = None;
+            self.auth_instance = None;
+            cx.notify();
+        }
     }
 
     #[cfg(windows)]
@@ -740,9 +768,11 @@ impl ConsoleApp {
                         );
                     }
                     (None, _) | (_, Some(Err(_))) | (_, None) => {
-                        app.auth_status = None;
-                        app.auth_instance = None;
-                        cx.notify();
+                        let source = target
+                            .as_ref()
+                            .map(|target| target.identity().clone())
+                            .or_else(|| read.source.clone());
+                        app.clear_auth_if_from_instance(source.as_ref(), cx);
                     }
                 }
             });

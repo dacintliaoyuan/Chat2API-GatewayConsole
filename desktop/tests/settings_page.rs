@@ -33,7 +33,8 @@ use um_desktop::account::{
 };
 use um_desktop::app::components::access_modal::{ConnectivityProbe, ProbeReport};
 use um_desktop::app::pages::settings::{
-    progress_message, switch_message, PortSwitchBackend, SettingsPage, SettingsSources,
+    progress_message, switch_message, GatewayPublication, PortSwitchBackend, PortSwitchCompletion,
+    SettingsPage, SettingsSources,
 };
 use um_desktop::app::services::Services;
 use um_desktop::app::theme;
@@ -220,6 +221,7 @@ struct FakePortSwitch {
     outcome: Mutex<Option<PortSwitch>>,
     calls: AtomicUsize,
     on_switch: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    services: Mutex<Option<Arc<Services>>>,
 }
 
 impl FakePortSwitch {
@@ -228,7 +230,13 @@ impl FakePortSwitch {
             outcome: Mutex::new(Some(outcome)),
             calls: AtomicUsize::new(0),
             on_switch: Mutex::new(None),
+            services: Mutex::new(None),
         }
+    }
+
+    fn with_services(self, services: Arc<Services>) -> Self {
+        *self.services.lock().unwrap() = Some(services);
+        self
     }
 
     fn with_on_switch(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
@@ -242,18 +250,69 @@ impl FakePortSwitch {
 }
 
 impl PortSwitchBackend for FakePortSwitch {
-    fn switch_port(&self, _port: u16, progress: &mut dyn FnMut(PortSwitchProgress)) -> PortSwitch {
+    fn switch_port(&self, port: u16, progress: &mut dyn FnMut(PortSwitchProgress)) -> PortSwitch {
+        self.switch_port_observed(None, port, progress).outcome
+    }
+
+    fn switch_port_observed(
+        &self,
+        _source: Option<um_desktop::app::services::GatewayInstanceBinding>,
+        _port: u16,
+        progress: &mut dyn FnMut(PortSwitchProgress),
+    ) -> PortSwitchCompletion {
         self.calls.fetch_add(1, Ordering::SeqCst);
         progress(PortSwitchProgress::Waiting { in_flight: 2 });
         progress(PortSwitchProgress::Switching);
         if let Some(hook) = self.on_switch.lock().unwrap().take() {
             hook();
         }
-        self.outcome
+        let outcome = self
+            .outcome
             .lock()
             .unwrap()
             .take()
-            .expect("the fake port switch answers once")
+            .expect("the fake port switch answers once");
+        let publication = self.services.lock().unwrap().as_ref().map(|services| {
+            let binding = services.gateway_instance_binding();
+            GatewayPublication {
+                generation: binding.generation,
+                port: binding.port,
+            }
+        });
+        PortSwitchCompletion {
+            outcome,
+            publication,
+        }
+    }
+}
+
+struct PostSwitchRestart {
+    inner: Arc<dyn PortSwitchBackend>,
+    services: Arc<Services>,
+}
+
+impl PortSwitchBackend for PostSwitchRestart {
+    fn switch_port(&self, port: u16, progress: &mut dyn FnMut(PortSwitchProgress)) -> PortSwitch {
+        let outcome = self.inner.switch_port(port, progress);
+        if let PortSwitch::Switched { to, .. } = &outcome {
+            self.services
+                .publish_gateway_status(running_status(&self.services, *to));
+        }
+        outcome
+    }
+
+    fn switch_port_observed(
+        &self,
+        source: Option<um_desktop::app::services::GatewayInstanceBinding>,
+        port: u16,
+        progress: &mut dyn FnMut(PortSwitchProgress),
+    ) -> PortSwitchCompletion {
+        let completion = self.inner.switch_port_observed(source, port, progress);
+        if let PortSwitch::Switched { to, .. } = &completion.outcome {
+            self.services
+                .publish_gateway_status(running_status(&self.services, *to));
+        }
+        completion
     }
 }
 
@@ -1919,6 +1978,7 @@ fn restored_and_restore_failed_follow_the_published_actual_port(cx: &mut TestApp
             to: free,
             reason: "fixture: 新端口不可用".to_string(),
         })
+        .with_services(Arc::clone(&switch_services))
         .with_on_switch(move || {
             switch_services.publish_gateway_status(running_status(&switch_services, 7999));
         }),
@@ -1982,6 +2042,7 @@ fn restored_and_restore_failed_follow_the_published_actual_port(cx: &mut TestApp
             reason: "fixture: 新端口启动失败".to_string(),
             restore_error: "fixture: 旧网关停止失败".to_string(),
         })
+        .with_services(Arc::clone(&switch_services))
         .with_on_switch(move || {
             switch_services.publish_gateway_status(GatewayStatus {
                 state: GatewayState::StopFailed {
@@ -2529,6 +2590,66 @@ fn port_switch_callback_cannot_overwrite_a_newer_port(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn port_switch_keeps_the_published_generation_when_a_same_port_restart_follows(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-port-switch-generation");
+    let free = free_port();
+    write_control_token(&dir);
+    let services = services(
+        &dir,
+        Some(dir.path().join("desktop.json")),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    services.publish_gateway_status(running_status(&services, 7999));
+    let switch_services = Arc::clone(&services);
+    let inner = Arc::new(
+        FakePortSwitch::new(PortSwitch::Switched {
+            from: 7999,
+            to: free,
+        })
+        .with_services(Arc::clone(&switch_services))
+        .with_on_switch(move || {
+            switch_services.publish_gateway_status(running_status(&switch_services, free));
+        }),
+    );
+    let switch = Arc::new(PostSwitchRestart {
+        inner,
+        services: Arc::clone(&services),
+    });
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(
+            Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report()))),
+            Arc::new(EchoAccess),
+            switch,
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    click(&mut window, "settings-nav-gateway");
+    render(&mut window);
+    click(&mut window, "settings-port-input");
+    window.update(|window, cx| window.press("ctrl-a", cx));
+    window.update(|window, cx| window.input(&free.to_string(), cx));
+    click(&mut window, "settings-port-switch");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(services.port.load(Ordering::SeqCst), free);
+    assert_eq!(services.gateway_instance_generation(), 3);
+    assert!(port_status(&mut window, &page).contains("网关状态已变化"));
+    assert!(!port_status(&mut window, &page).contains("已从 7999 切换到"));
+}
+
+#[gpui_kit::test]
 fn superseded_port_switch_callback_preserves_refreshed_access_and_copy(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(true));
@@ -2650,6 +2771,7 @@ fn check_port_switch(cx: &mut TestAppContext, switch_again_before_callback: bool
             from: 7999,
             to: free,
         })
+        .with_services(Arc::clone(&switch_services))
         .with_on_switch(move || {
             switch_services.publish_gateway_status(running_status(&switch_services, free));
         }),
@@ -2870,6 +2992,69 @@ fn importing_a_port_disables_copy_until_the_original_instance_is_confirmed(
     );
 }
 
+#[gpui_kit::test]
+fn migration_port_switch_rejects_a_same_port_replacement_before_switching(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-import-same-port-replacement");
+    write_control_token(&dir);
+    let (original_port, next_port) = distinct_free_ports();
+    let path = dir.path().join("desktop.json");
+    let original = DesktopConfig {
+        model_api_port: original_port,
+        ..Default::default()
+    };
+    config::save_to(&path, &original).unwrap();
+    let (svc, state) = supervised_services(&dir, original.clone(), Some(path.clone()));
+    svc.publish_gateway_status(running_status(&svc, original_port));
+    let port_switch = SettingsSources::production(Arc::clone(&svc)).port_switch;
+    let next = DesktopConfig {
+        model_api_port: next_port,
+        ..original.clone()
+    };
+    let auth = Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report())));
+    let access = Arc::new(CountingEchoAccess {
+        read_calls: AtomicUsize::new(0),
+    });
+    let (mut window, _page) = open_page(
+        cx,
+        svc.clone(),
+        sources(
+            auth,
+            access,
+            port_switch,
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    preview_imported_port_config(&mut window, &dir, &next);
+
+    svc.publish_gateway_status(running_status(&svc, original_port));
+    let spawns_before = state.spawns.lock().unwrap().len();
+    click(&mut window, "migration-apply");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(state.spawns.lock().unwrap().len(), spawns_before);
+    assert_eq!(svc.config_snapshot(), original);
+    assert_eq!(
+        load_config(&path),
+        ConfigLoadOutcome::Loaded(original.clone())
+    );
+    let status = label(&mut window, "migration-status").expect("migration status");
+    assert!(status.contains("请重新预览"), "{status}");
+    assert!(!status.contains("设置已导入"), "{status}");
+
+    click(&mut window, "migration-preview");
+    window.cx.run_until_parked();
+    render(&mut window);
+    let status = label(&mut window, "migration-status").expect("migration status");
+    assert!(status.contains("将更改"), "{status}");
+}
+
 #[derive(Clone, Copy)]
 enum ImportedPortResult {
     Restored,
@@ -3002,9 +3187,13 @@ fn check_imported_port_result(cx: &mut TestAppContext, expected: ImportedPortRes
     };
     let switch_services = Arc::clone(&svc);
     let hook_status = actual_status;
-    let switch = Arc::new(FakePortSwitch::new(outcome).with_on_switch(move || {
-        switch_services.publish_gateway_status(hook_status);
-    }));
+    let switch = Arc::new(
+        FakePortSwitch::new(outcome)
+            .with_services(Arc::clone(&switch_services))
+            .with_on_switch(move || {
+                switch_services.publish_gateway_status(hook_status);
+            }),
+    );
     let auth = Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report())));
     let access = Arc::new(CountingEchoAccess {
         read_calls: AtomicUsize::new(0),
@@ -3269,6 +3458,7 @@ fn port_switch_click_disables_copy_before_and_after_publish(cx: &mut TestAppCont
             from: 7999,
             to: free,
         })
+        .with_services(Arc::clone(&switch_services))
         .with_on_switch(move || {
             switch_services.publish_gateway_status(running_status(&switch_services, free));
         }),
@@ -3607,6 +3797,7 @@ fn the_inline_access_modal_follows_a_switched_port(cx: &mut TestAppContext) {
             from: 7999,
             to: free,
         })
+        .with_services(Arc::clone(&switch_services))
         .with_on_switch(move || {
             switch_services.publish_gateway_status(running_status(&switch_services, free));
         }),

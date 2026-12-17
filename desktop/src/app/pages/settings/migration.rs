@@ -1,5 +1,6 @@
 //! 只预览一次读取并校验过的快照，确认时不会重新打开可能已被替换的文件。
 use super::*;
+use crate::app::services::GatewayInstanceBinding;
 use crate::config::DesktopConfig;
 use crate::config_migration::{self as migration, Preview};
 
@@ -7,6 +8,7 @@ use crate::config_migration::{self as migration, Preview};
 pub(super) struct Panel {
     file: Option<Entity<InputState>>,
     preview: Option<Preview>,
+    preview_binding: Option<GatewayInstanceBinding>,
     busy: bool,
     exporting: Option<usage::ExportCancel>,
     status: Option<(String, Tone)>,
@@ -29,6 +31,7 @@ impl SettingsPage {
             |page, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) && !page.migration.busy {
                     page.migration.preview = None;
+                    page.migration.preview_binding = None;
                     page.migration.status = None;
                     cx.notify();
                 }
@@ -56,6 +59,7 @@ impl SettingsPage {
                     match result {
                         Ok(Ok(Some(paths))) if paths.len() == 1 => {
                             panel.preview = None;
+                            panel.preview_binding = None;
                             panel.status = None;
                             if let Some(input) = &panel.file {
                                 input.update(cx, |input, cx| {
@@ -122,12 +126,14 @@ impl SettingsPage {
         };
         let path = PathBuf::from(input.read(cx).value().trim().trim_matches('"'));
         self.migration.preview = None;
+        self.migration.preview_binding = None;
         if path.as_os_str().is_empty() {
             self.migration.finish("请先选择设置文件".into(), Tone::Warn);
             cx.notify();
             return;
         }
         let config = self.services.config_snapshot();
+        let source = self.services.gateway_instance_binding();
         self.migration.busy = true;
         self.migration.status = Some(("正在读取设置…".into(), Tone::Neutral));
         cx.notify();
@@ -147,6 +153,7 @@ impl SettingsPage {
                             Tone::Neutral,
                         );
                         panel.preview = Some(preview);
+                        panel.preview_binding = Some(source);
                     }
                     Err(reason) => panel.finish(format!("预览失败：{reason}"), Tone::Bad),
                 }
@@ -163,6 +170,7 @@ impl SettingsPage {
         let Some(preview) = self.migration.preview.take() else {
             return;
         };
+        let source = self.migration.preview_binding.take();
         let switching = preview.base.model_api_port != preview.candidate.model_api_port;
         let from = &preview.base.settings;
         let to = &preview.candidate.settings;
@@ -188,9 +196,15 @@ impl SettingsPage {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    import(&services, backend.as_ref(), &preview, &mut |step| {
-                        *progress.lock().unwrap_or_else(|e| e.into_inner()) = Some(step);
-                    })
+                    import(
+                        &services,
+                        backend.as_ref(),
+                        source,
+                        &preview,
+                        &mut |step| {
+                            *progress.lock().unwrap_or_else(|e| e.into_inner()) = Some(step);
+                        },
+                    )
                 })
                 .await;
             let _ = handle.update(cx, |_, window, cx| {
@@ -202,7 +216,13 @@ impl SettingsPage {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                     match result {
-                        Ok((config, sync_error)) => {
+                        Ok((config, sync_error, publication)) => {
+                            let replaced = switching
+                                && publication.is_some_and(|publication| {
+                                    let current = page.services.gateway_instance_binding();
+                                    current.generation != publication.generation
+                                        || current.port != publication.port
+                                });
                             page.cancel_purge();
                             page.limits = Default::default();
                             if !switching {
@@ -213,7 +233,12 @@ impl SettingsPage {
                             page.services.bump_refresh();
                             cx.emit(SettingsEvent::SidebarMode(config.settings.sidebar));
                             cx.emit(imported);
-                            if let Some(reason) = sync_error {
+                            if replaced {
+                                page.migration.finish(
+                                    "网关端口已变化，请重新预览".into(),
+                                    Tone::Warn,
+                                );
+                            } else if let Some(reason) = sync_error {
                                 page.migration.finish(
                                     format!("设置已保存，当前网关未确认正文保留期限。请重启网关。{reason}"),
                                     Tone::Warn,
@@ -379,6 +404,7 @@ impl SettingsPage {
                             .disabled(busy)
                             .on_click(cx.listener(|page, _, _, cx| {
                                 page.migration.preview = None;
+                                page.migration.preview_binding = None;
                                 page.migration
                                     .finish("已取消，未更改设置".into(), Tone::Neutral);
                                 cx.notify();
@@ -403,11 +429,17 @@ impl SettingsPage {
 fn import(
     services: &Services,
     backend: &dyn PortSwitchBackend,
+    source: Option<GatewayInstanceBinding>,
     preview: &Preview,
     progress: &mut dyn FnMut(PortSwitchProgress),
-) -> Result<(DesktopConfig, Option<String>), String> {
+) -> Result<(DesktopConfig, Option<String>, Option<GatewayPublication>), String> {
+    if source.is_some_and(|source| services.gateway_instance_binding() != source) {
+        return Err("网关端口已变化，请重新预览".into());
+    }
     let current = services.config_snapshot();
     let path = services.config_path.as_deref().ok_or("无法定位配置文件")?;
+    let mut publication = None;
+    let mut expected_source = source;
     let result = migration::apply(
         preview,
         &current,
@@ -430,16 +462,29 @@ fn import(
                 return Err("网关端口已变化，请重新预览".into());
             }
             gateway::port_available(to)?;
-            let outcome = backend.switch_port(to, progress);
-            match outcome {
+            let completion = backend.switch_port_observed(expected_source, to, progress);
+            match &completion.outcome {
                 PortSwitch::Switched { to: actual, .. }
                 | PortSwitch::Unchanged { port: actual }
-                    if actual == to =>
+                    if *actual == to =>
                 {
+                    if let Some(published) = completion.publication {
+                        let current = services.gateway_instance_binding();
+                        if current.generation != published.generation
+                            || current.port != published.port
+                        {
+                            return Err("网关端口已变化，请重新预览".into());
+                        }
+                        publication = Some(published);
+                        expected_source = Some(GatewayInstanceBinding {
+                            generation: published.generation,
+                            port: published.port,
+                        });
+                    }
                     services.set_port(to);
                     Ok(())
                 }
-                _ => Err(switch_message(&outcome).0),
+                _ => Err(switch_message(&completion.outcome).0),
             }
         },
     );
@@ -460,7 +505,7 @@ fn import(
             } else {
                 None
             };
-            Ok((applied.current, sync_error))
+            Ok((applied.current, sync_error, publication))
         }
         Err(mut error) => {
             if !error.rollback_errors.is_empty() {

@@ -48,11 +48,24 @@ pub(crate) struct GatewayInstanceIdentity {
     credentials_generation: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatewayInstanceBinding {
+    pub generation: u64,
+    pub port: u16,
+}
+
 impl GatewayInstanceIdentity {
     pub(crate) fn same_instance(&self, other: &Self) -> bool {
         self.port == other.port
             && self.base_url == other.base_url
             && self.instance_generation == other.instance_generation
+    }
+
+    pub(crate) fn binding(&self) -> GatewayInstanceBinding {
+        GatewayInstanceBinding {
+            generation: self.instance_generation,
+            port: self.port,
+        }
     }
 }
 
@@ -238,6 +251,14 @@ impl Services {
 
     pub fn gateway_instance_generation(&self) -> u64 {
         self.gateway_instance_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn gateway_instance_binding(&self) -> GatewayInstanceBinding {
+        let (status, generation, _) = self.gateway_snapshot();
+        GatewayInstanceBinding {
+            generation,
+            port: status.port,
+        }
     }
 
     pub(crate) fn gateway_instance_identity(&self) -> Option<GatewayInstanceIdentity> {
