@@ -11,12 +11,14 @@ function Assert-Equal {
 class PreviewWindow {
     static [int]$AppId
     static [IntPtr]$Handle = [IntPtr]1
+    static [IntPtr]$Owner = [IntPtr]2
     static [int]$Current = 1
     static [int]$Posts = 0
     static [int]$Highlights = 0
     static [int]$MoveAfterPosts = 0
     static [int]$MovedTo = 0
     static [bool]$FindMatches = $true
+    static [bool]$Owned = $true
     static [string[]]$Events = @()
 
     static [void] Reset() {
@@ -26,6 +28,7 @@ class PreviewWindow {
         [PreviewWindow]::MoveAfterPosts = 0
         [PreviewWindow]::MovedTo = 0
         [PreviewWindow]::FindMatches = $true
+        [PreviewWindow]::Owned = $true
         [PreviewWindow]::Events = @()
     }
 
@@ -38,8 +41,8 @@ class PreviewWindow {
     }
 
     static [void] Post([int]$ProcessId, [IntPtr]$Handle, [uint]$Message, [long]$WParam, [long]$LParam) {
-        if ($ProcessId -ne [PreviewWindow]::AppId -or $Handle -ne [PreviewWindow]::Handle) {
-            throw '测试替身收到了错误进程或菜单'
+        if ($ProcessId -ne [PreviewWindow]::AppId -or $Handle -ne [PreviewWindow]::Owner) {
+            throw '测试替身收到了错误进程或窗口，方向键必须发给托盘所有者'
         }
         [PreviewWindow]::Posts++
         [PreviewWindow]::Events += ('{0}:{1}' -f $Message, $WParam)
@@ -50,11 +53,23 @@ class PreviewWindow {
     }
 
     static [IntPtr] Find([int]$ProcessId, [string]$ClassName) {
-        if ($ProcessId -eq [PreviewWindow]::AppId -and $ClassName -eq '#32768' -and
-            [PreviewWindow]::FindMatches) {
+        if ($ProcessId -ne [PreviewWindow]::AppId) {
+            return [IntPtr]::Zero
+        }
+        if ($ClassName -eq '#32768' -and [PreviewWindow]::FindMatches) {
             return [PreviewWindow]::Handle
         }
+        if ($ClassName -eq 'UmDesktopTrayWnd') {
+            return [PreviewWindow]::Owner
+        }
         return [IntPtr]::Zero
+    }
+
+    static [bool] OwnsMenu([int]$ProcessId, [IntPtr]$Menu, [IntPtr]$Owner) {
+        return [PreviewWindow]::Owned -and $ProcessId -eq [PreviewWindow]::AppId -and
+            $Menu -eq [PreviewWindow]::Handle -and $Owner -eq [PreviewWindow]::Owner -and
+            [PreviewWindow]::Find($ProcessId, '#32768') -eq $Menu -and
+            [PreviewWindow]::Find($ProcessId, 'UmDesktopTrayWnd') -eq $Owner
     }
 }
 
@@ -94,8 +109,10 @@ function Reset-MenuFixture {
 }
 
 function Invoke-MenuStep {
+    param([IntPtr]$Owner)
+    if ($null -eq $Owner) { $Owner = [PreviewWindow]::Owner }
     try {
-        Step-PreviewMenu -Handle ([PreviewWindow]::Handle) -Key 38
+        Step-PreviewMenu -Handle ([PreviewWindow]::Handle) -Key 38 -Owner $Owner
     } catch {
         $script:stepError = $_
     }
@@ -197,3 +214,21 @@ Assert-Equal ([PreviewWindow]::Posts) 2 '退出命令状态无效后不再补发
 Assert-Equal ($script:waits) 1 '退出命令状态无效只等待首对方向键'
 Assert-DirectionMessages 1 '退出命令状态无效只发送首对方向键'
 Assert-WaitBudget '退出命令状态无效'
+
+Reset-MenuFixture
+[PreviewWindow]::AppId = $AppId
+Invoke-MenuStep -Owner ([IntPtr]99)
+if ($script:stepError) { throw "所有者错误不应失败：$($script:stepError.Exception.Message)" }
+Assert-Equal ([PreviewWindow]::Posts) 0 '所有者错误时不发送方向键'
+Assert-Equal ($script:waits) 0 '所有者错误时不再等待'
+Assert-WaitBudget '所有者错误'
+
+Reset-MenuFixture
+[PreviewWindow]::AppId = $AppId
+$script:onTimeout = { [PreviewWindow]::Owned = $false }
+Invoke-MenuStep
+if ($script:stepError) { throw "等待期间所有者变化不应误报超时：$($script:stepError.Exception.Message)" }
+Assert-Equal ([PreviewWindow]::Posts) 2 '所有者变化后不再补发方向键'
+Assert-Equal ($script:waits) 1 '所有者变化只等待首对方向键'
+Assert-DirectionMessages 1 '所有者变化只发送首对方向键'
+Assert-WaitBudget '所有者变化'

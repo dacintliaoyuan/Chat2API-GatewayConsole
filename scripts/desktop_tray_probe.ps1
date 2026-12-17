@@ -101,10 +101,16 @@ public static class PreviewWindow {
     [DllImport("user32.dll")] static extern uint GetMenuState(IntPtr menu, uint pos, uint flags);
     [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr menu);
     [DllImport("user32.dll")] static extern uint GetMenuItemID(IntPtr menu, int pos);
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
     [DllImport("shell32.dll")] static extern int Shell_NotifyIconGetRect(ref IconKey key, out RECT rect);
     [DllImport("shell32.dll")] static extern bool Shell_NotifyIconW(uint cmd, ref IconData data);
 
     struct RECT { public int Left, Top, Right, Bottom; }
+    struct GUITHREADINFO {
+        public uint cbSize, flags;
+        public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret;
+        public RECT rcCaret;
+    }
     struct IconKey { public uint cb; public IntPtr owner; public uint id; public Guid guid; }
     [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
     struct IconData {
@@ -130,6 +136,15 @@ public static class PreviewWindow {
     public static void Post(int pid, IntPtr h, uint msg, long w, long l) {
         if (!Owns(h, pid) || !PostMessageW(h, msg, (IntPtr)w, (IntPtr)l))
             throw new InvalidOperationException("窗口已变化或拒绝消息");
+    }
+    public static bool OwnsMenu(int pid, IntPtr menu, IntPtr owner) {
+        if (!Owns(menu, pid) || !Owns(owner, pid) || !IsWindowVisible(menu)) return false;
+        if (menu != Find(pid, "#32768") || owner != Find(pid, "UmDesktopTrayWnd")) return false;
+        uint thread = GetWindowThreadProcessId(menu, out int menuPid);
+        if (thread == 0 || menuPid != pid) return false;
+        var info = new GUITHREADINFO{ cbSize = (uint)Marshal.SizeOf<GUITHREADINFO>() };
+        return GetGUIThreadInfo(thread, ref info) &&
+            info.hwndMenuOwner == owner && (info.flags & 0x10) != 0;
     }
     public static bool Registered(IntPtr tray) {
         var key = new IconKey{cb=(uint)Marshal.SizeOf<IconKey>(), owner=tray, id=1};
@@ -190,7 +205,8 @@ Wait-DesktopCondition '本轮控制台窗口和托盘' {
 }
 $window = [PreviewWindow]::Find($AppId, 'Zed::Window')
 $tray = [PreviewWindow]::Find($AppId, 'UmDesktopTrayWnd')
-function Step-PreviewMenu([IntPtr]$Handle, [int]$Key) {
+function Step-PreviewMenu([IntPtr]$Handle, [int]$Key, [IntPtr]$Owner) {
+    if (![PreviewWindow]::OwnsMenu($AppId, $Handle, $Owner)) { return }
     $previous = [PreviewWindow]::Highlighted($AppId, $Handle)
     if ($previous -lt 0) { return }
     $deadline = [DateTime]::UtcNow.AddSeconds(2)
@@ -198,9 +214,10 @@ function Step-PreviewMenu([IntPtr]$Handle, [int]$Key) {
         $current = [PreviewWindow]::Highlighted($AppId, $Handle)
         if ($current -ne $previous -or
             [PreviewWindow]::Find($AppId, '#32768') -ne $Handle -or
+            ![PreviewWindow]::OwnsMenu($AppId, $Handle, $Owner) -or
             [DateTime]::UtcNow -ge $deadline) { break }
-        [PreviewWindow]::Post($AppId, $Handle, 256, $Key, 1)
-        [PreviewWindow]::Post($AppId, $Handle, 257, $Key, 0xc0000001L)
+        [PreviewWindow]::Post($AppId, $Owner, 256, $Key, 1)
+        [PreviewWindow]::Post($AppId, $Owner, 257, $Key, 0xc0000001L)
         $remaining = ($deadline - [DateTime]::UtcNow).TotalSeconds
         if ($remaining -le 0) { break }
         try {
@@ -210,8 +227,10 @@ function Step-PreviewMenu([IntPtr]$Handle, [int]$Key) {
             return
         } catch [TimeoutException] {}
     }
+    if ([PreviewWindow]::Find($AppId, '#32768') -ne $Handle -or
+        ![PreviewWindow]::OwnsMenu($AppId, $Handle, $Owner)) { return }
     $current = [PreviewWindow]::Highlighted($AppId, $Handle)
-    if ($current -ne $previous -or [PreviewWindow]::Find($AppId, '#32768') -ne $Handle) { return }
+    if ($current -ne $previous) { return }
     throw [TimeoutException]::new("超时未满足条件 菜单离开位置 $previous")
 }
 
@@ -228,7 +247,7 @@ if ($Action -eq 'Quit') {
         $menu = [PreviewWindow]::Find($AppId, '#32768')
         # 故障副本同时覆盖菜单已有选中项的情形，只移动高亮，不触发命令。
         if ($FaultCopy) {
-            foreach ($step in 1..3) { Step-PreviewMenu $menu 40 }
+            foreach ($step in 1..3) { Step-PreviewMenu $menu 40 -Owner $tray }
         }
         # 鼠标所在位置可能已让某行高亮。从实际位置向上走，最多走到首项再回到末项。
         $position = [PreviewWindow]::Highlighted($AppId, $menu)
@@ -236,7 +255,7 @@ if ($Action -eq 'Quit') {
         for ($left = $position + 1; $left -gt 0; $left--) {
             $state = [PreviewWindow]::QuitState($menu, $AppId)
             if ($state -lt 0 -or ($state -band 0x83) -eq 0x80) { break }
-            Step-PreviewMenu $menu 38
+            Step-PreviewMenu $menu 38 -Owner $tray
             $position = [PreviewWindow]::Highlighted($AppId, $menu)
             $visited += $position
             if ($position -lt 0) { break }
