@@ -601,7 +601,14 @@ fn later_round_success_never_saves_the_previous_form(cx: &mut TestAppContext) {
     let control = um_desktop::gateway::ensure_control_token(&svc.paths.control_token).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    svc.set_port(address.port());
+    svc.publish_gateway_status(um_desktop::gateway::GatewayStatus {
+        state: um_desktop::gateway::GatewayState::Running {
+            ownership: um_desktop::gateway::Ownership::Managed,
+        },
+        port: address.port(),
+        base_url: svc.paths.base_url(address.port()),
+        supervision_log: svc.paths.supervision_log.clone(),
+    });
     let server = std::thread::spawn(move || {
         let mut submitted = false;
         for socket in listener.incoming() {

@@ -482,6 +482,131 @@ fn services_with_missing_binary_supervisor(dir: &TempDir) -> Arc<Services> {
     ))
 }
 
+struct InstantExitChild;
+
+impl ChildProcess for InstantExitChild {
+    fn id(&self) -> u32 {
+        1
+    }
+
+    fn try_wait(&mut self) -> Result<Option<ProcessExit>, String> {
+        Ok(Some(ProcessExit { code: Some(0) }))
+    }
+
+    fn kill(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct InstantExitLauncher {
+    alive: Arc<AtomicUsize>,
+    spawned: Arc<AtomicUsize>,
+}
+
+impl ProcessLauncher for InstantExitLauncher {
+    fn spawn(
+        &self,
+        _program: &GatewayProgram,
+        _args: &[OsString],
+        _envs: &[(OsString, OsString)],
+        _stderr_log: &Path,
+    ) -> Result<Box<dyn ChildProcess>, String> {
+        self.spawned.fetch_add(1, Ordering::SeqCst);
+        self.alive.store(1, Ordering::SeqCst);
+        Ok(Box::new(InstantExitChild))
+    }
+}
+
+struct InstantGatewayHttp {
+    alive: Arc<AtomicUsize>,
+    drain: usize,
+}
+
+impl GatewayHttp for InstantGatewayHttp {
+    fn instance_health(&self, base_url: &str, _token: &ControlToken) -> Result<(), String> {
+        self.health(base_url)
+    }
+
+    fn health(&self, _base_url: &str) -> Result<(), String> {
+        if self.alive.load(Ordering::SeqCst) > 0 {
+            Ok(())
+        } else {
+            Err("fixture: no listener".into())
+        }
+    }
+
+    fn shutdown(&self, _base_url: &str, _token: &ControlToken) -> Result<(), String> {
+        self.alive.store(0, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn port_switch_drain(
+        &self,
+        _base_url: &str,
+        _token: &ControlToken,
+        _lease: &str,
+        action: DrainAction,
+    ) -> Result<usize, String> {
+        if action == DrainAction::Commit {
+            self.alive.store(0, Ordering::SeqCst);
+        }
+        Ok(self.drain)
+    }
+
+    fn listener_down(&self, _base_url: &str) -> bool {
+        true
+    }
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("ephemeral fixture port");
+    listener.local_addr().expect("fixture address").port()
+}
+
+fn services_with_instant_supervisor(
+    dir: &TempDir,
+    drain: usize,
+) -> (Arc<Services>, Arc<AtomicUsize>) {
+    let paths = InstancePaths::under(dir.path());
+    let app_dir = dir.path().join("app");
+    std::fs::create_dir_all(&app_dir).expect("app directory");
+    let alive = Arc::new(AtomicUsize::new(0));
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let port = free_port();
+    let mut supervisor = GatewaySupervisor::new(
+        port,
+        paths.clone(),
+        Ok::<GatewayProgram, BinaryError>(GatewayProgram::plain(
+            app_dir.join("fixture-gateway.exe"),
+        )),
+        Arc::new(InstantGatewayHttp {
+            alive: Arc::clone(&alive),
+            drain,
+        }),
+        Box::new(InstantExitLauncher {
+            alive,
+            spawned: Arc::clone(&spawned),
+        }),
+        Box::new(ThreadSleeper),
+    );
+    let status = supervisor.start_or_attach();
+    assert!(matches!(status.state, GatewayState::Running { .. }));
+    let services = Arc::new(Services::new(
+        paths,
+        None,
+        DesktopConfig {
+            intro_dismissed: true,
+            model_api_port: port,
+            ..Default::default()
+        },
+        LoadOutcome::Missing,
+        Arc::new(Mutex::new(status.clone())),
+        Arc::new(Mutex::new(Some(supervisor))),
+    ));
+    services.publish_gateway_status(status);
+    (services, spawned)
+}
+
 fn open_page(
     cx: &mut TestAppContext,
     services: Arc<Services>,
@@ -1287,6 +1412,7 @@ fn start_action_publishes_safe_failure_and_refreshes_with_auto_refresh_off(
     render(&mut window);
     let epoch_before = services.refresh_epoch();
     let revision_before = status_revision("http://127.0.0.1:7996");
+    let generation_before = services.gateway_instance_generation();
 
     click(&mut window, "overview-maintenance-toggle-button");
     render(&mut window);
@@ -1294,8 +1420,9 @@ fn start_action_publishes_safe_failure_and_refreshes_with_auto_refresh_off(
     window.cx.run_until_parked();
     render(&mut window);
 
-    assert!(services.refresh_epoch() > epoch_before);
+    assert_eq!(services.refresh_epoch(), epoch_before + 1);
     assert!(status_revision("http://127.0.0.1:7996") > revision_before);
+    assert!(services.gateway_instance_generation() > generation_before);
     assert_eq!(
         label(&mut window, "overview-status-gateway-value").as_deref(),
         Some("缺少网关程序")
@@ -1327,6 +1454,71 @@ fn start_action_publishes_safe_failure_and_refreshes_with_auto_refresh_off(
     assert_eq!(result, "启动已完成：运行中");
     assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
     assert_eq!(login_calls.load(Ordering::SeqCst), 1);
+}
+
+#[gpui_kit::test]
+fn protection_restart_publishes_once_and_check_only_keeps_the_instance(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-protection-restart");
+    let (services, spawned) = services_with_instant_supervisor(&dir, 0);
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+    let generation_before = services.gateway_instance_generation();
+    let epoch_before = services.refresh_epoch();
+
+    click(&mut window, "overview-maintenance-toggle-button");
+    render(&mut window);
+    click(&mut window, "overview-maintenance-action-4-button");
+    render(&mut window);
+    assert!(visible(&mut window, "overview-maintenance-confirm-4"));
+    click(&mut window, "overview-maintenance-confirm-4-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
+    assert!(services.gateway_running());
+    assert!(services.gateway_instance_generation() > generation_before);
+    assert_eq!(services.refresh_epoch(), epoch_before + 1);
+    assert!(label(&mut window, "overview-status-gateway-value")
+        .as_deref()
+        .is_some_and(|value| value == "运行中"));
+
+    let (draining, _) = services_with_instant_supervisor(&dir, 1);
+    let (mut window, page) = open_page(
+        cx,
+        draining.clone(),
+        sources(Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+    let generation_before = draining.gateway_instance_generation();
+    let epoch_before = draining.refresh_epoch();
+
+    click(&mut window, "overview-maintenance-toggle-button");
+    render(&mut window);
+    click(&mut window, "overview-maintenance-action-3-button");
+    render(&mut window);
+    click(&mut window, "overview-maintenance-confirm-3-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert!(visible(&mut window, "maintenance-choice"));
+    assert_eq!(draining.gateway_instance_generation(), generation_before);
+    assert_eq!(draining.refresh_epoch(), epoch_before);
+    assert!(draining.gateway_running());
 }
 
 #[gpui_kit::test]

@@ -1,4 +1,5 @@
 //! 账号入口和登录窗口由壳层持有，跨页使用同一轮登录。
+use super::services::{GatewayInstanceIdentity, GatewayReadTarget};
 use super::{ConsoleApp, Page};
 use crate::account::{self, AuthAdmin as _, AuthState, Credentials, HttpAuthAdmin};
 use crate::account::{AccountForm, FormError, LoadOutcome};
@@ -166,6 +167,8 @@ impl ConsoleApp {
         }
         let resume = self.auth_status.as_ref().is_some_and(|auth| {
             account::manual_takeover_status(auth) && !auth.needs_credential_update()
+        }) && self.auth_instance.as_ref().is_some_and(|instance| {
+            self.services.gateway_instance_identity().as_ref() == Some(instance)
         });
         self.open_login(false, window, cx);
         if let Some(dialog) = self.login.as_mut() {
@@ -327,12 +330,17 @@ impl ConsoleApp {
             return;
         }
         dialog.limit = None;
-        let Ok(token) = self.services.control_token() else {
-            dialog.error = Some("本机网关尚未就绪，请启动网关后重试".into());
-            cx.notify();
-            return;
+        let target = match self.services.gateway_read_target() {
+            Ok(target) => target,
+            Err(error) => {
+                dialog.error = Some(format!("本机网关尚未就绪：{}", error.reason("登录")));
+                cx.notify();
+                return;
+            }
         };
-        let base = self.services.base_url();
+        let token = target.token().clone();
+        let base = target.base_url().to_string();
+        let services = Arc::clone(&self.services);
         let remember = dialog.remember;
         dialog.cancel = Arc::new(AtomicBool::new(false));
         let cancel = dialog.cancel.clone();
@@ -350,26 +358,35 @@ impl ConsoleApp {
             let mut round = None;
             let mut first = true;
             loop {
-                let (a, b, t, input, stop) = (
+                let (a, b, t, input, stop, read_services, read_target) = (
                     admin.clone(),
                     base.clone(),
                     token.clone(),
                     if first { pair.clone() } else { None },
                     cancel.clone(),
+                    Arc::clone(&services),
+                    target.clone(),
                 );
                 let result = cx
                     .background_spawn(async move {
+                        if !read_services.gateway_read_target_is_current(&read_target) {
+                            return Err("本机网关实例已变化，请重新确认登录状态".to_string());
+                        }
                         if stop.load(Ordering::Acquire) {
                             if let Some(expected) = round {
                                 a.cancel_round(&b, &t, expected)?;
                             }
                             return Err("登录已取消".to_string());
                         }
-                        if first {
+                        let result = if first {
                             a.submit(&b, &t, input.as_ref())
                         } else {
                             a.read_status(&b, &t)
+                        };
+                        if !read_services.gateway_read_target_is_current(&read_target) {
+                            return Err("本机网关实例已变化，请重新确认登录状态".to_string());
                         }
+                        result
                     })
                     .await;
                 if first {
@@ -393,7 +410,8 @@ impl ConsoleApp {
                                 return false;
                             }
                             Ok(status)
-                                if app.services.base_url() != base || status.round != round =>
+                                if !app.services.gateway_read_target_is_current(&target)
+                                    || status.round != round =>
                             {
                                 d.progress = None;
                                 d.error = Some("网关或登录轮次已变化，未保存本次输入".into());
@@ -425,11 +443,17 @@ impl ConsoleApp {
                                         remember.then(|| pair.clone()),
                                         token.clone(),
                                         cancel.clone(),
+                                        target.clone(),
                                         cx,
                                     );
                                 } else {
                                     app.services.set_session_name(None);
-                                    app.login_completed(status, "已通过浏览器登录".into(), cx);
+                                    app.login_completed(
+                                        status,
+                                        "已通过浏览器登录".into(),
+                                        target.identity(),
+                                        cx,
+                                    );
                                 }
                                 false
                             }
@@ -469,13 +493,15 @@ impl ConsoleApp {
         credentials: Option<Credentials>,
         token: Arc<crate::gateway::ControlToken>,
         cancel: Arc<AtomicBool>,
+        target: GatewayReadTarget,
         cx: &mut Context<Self>,
     ) {
         let services = self.services.clone();
-        let base = services.base_url();
+        let base = target.base_url().to_string();
         let round = status.round.expect("提交表单前已经核对轮次");
         cx.spawn(async move |this, cx| {
-            let address = base.clone();
+            let identity = target.identity().clone();
+            let read_target = target.clone();
             let result = cx
                 .background_spawn(async move {
                     use account::LoginCredentialSyncError as Error;
@@ -484,17 +510,20 @@ impl ConsoleApp {
                         .supervisor
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if services.base_url() != address {
+                    if !services.gateway_read_target_is_current(&read_target) {
                         return Err("网关已切换，未保存本次输入".to_string());
                     }
                     let outcome = account::sync_verified_login_credentials(
                         &HttpAuthAdmin::new(),
-                        &address,
+                        &base,
                         &token,
                         round,
                         &path,
                         credentials.as_ref(),
                     );
+                    if !services.gateway_read_target_is_current(&read_target) {
+                        return Err("本机网关实例已变化，未保存本次输入".to_string());
+                    }
                     let (next, state, message) = match outcome {
                         Ok(_) => {
                             let state = credentials
@@ -538,11 +567,11 @@ impl ConsoleApp {
                 };
                 dialog.saving = false;
                 dialog.progress = None;
-                if app.services.base_url() != base {
-                    dialog.error = Some("网关已切换，请重新确认登录状态".into());
+                if !app.services.gateway_read_target_same_instance(&target) {
+                    dialog.error = Some("网关实例已切换，请重新确认登录状态".into());
                 } else {
                     match result {
-                        Ok(message) => app.login_completed(status, message, cx),
+                        Ok(message) => app.login_completed(status, message, &identity, cx),
                         Err(reason) => dialog.error = Some(reason),
                     }
                 }
@@ -556,13 +585,30 @@ impl ConsoleApp {
         &mut self,
         status: account::AuthStatus,
         message: String,
+        instance: &GatewayInstanceIdentity,
         cx: &mut Context<Self>,
     ) {
+        let current_instance = self
+            .services
+            .gateway_instance_identity()
+            .filter(|current| current.same_instance(instance));
+        let Some(current_instance) = current_instance else {
+            if let Some(dialog) = self.login.as_mut() {
+                dialog.progress = None;
+                dialog.error = Some("本机网关实例已变化，请重新确认登录状态".into());
+            }
+            cx.notify();
+            return;
+        };
         self.login_generation = self.login_generation.wrapping_add(1);
         self.dismissed_login_round = None;
         self.login_result = Some(message);
-        self.auth_status = Some(status);
+        self.auth_status = Some(status.clone());
+        self.auth_instance = Some(current_instance.clone());
         self.account_state = Some(AuthState::Valid);
+        self.settings.update(cx, |page, cx| {
+            page.accept_status(&status, &current_instance, cx)
+        });
         let recovering = self.login.as_ref().is_some_and(|dialog| dialog.recovering);
         self.dismiss_login(cx);
         // Navigation advances the read epoch. In-place recovery must

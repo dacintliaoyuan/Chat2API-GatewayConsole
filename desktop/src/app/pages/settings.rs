@@ -45,7 +45,9 @@ use crate::app::components::{
     selectable::SelectableNotice,
 };
 use crate::app::notify;
-use crate::app::services::{GatewayInstanceIdentity, GatewayReadTargetError, Services};
+use crate::app::services::{
+    GatewayInstanceBinding, GatewayInstanceIdentity, GatewayReadTargetError, Services,
+};
 use crate::app::theme;
 use crate::app::SettingsEvent;
 use crate::config::{self, AccentMode, AutoRefresh, SidebarMode, ThemeMode};
@@ -59,6 +61,30 @@ use crate::usage;
 /// [`crate::gateway::GatewaySupervisor`]; the window tests inject a fake.
 pub trait PortSwitchBackend: Send + Sync {
     fn switch_port(&self, port: u16, progress: &mut dyn FnMut(PortSwitchProgress)) -> PortSwitch;
+
+    fn switch_port_observed(
+        &self,
+        _source: Option<GatewayInstanceBinding>,
+        port: u16,
+        progress: &mut dyn FnMut(PortSwitchProgress),
+    ) -> PortSwitchCompletion {
+        PortSwitchCompletion {
+            outcome: self.switch_port(port, progress),
+            publication: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatewayPublication {
+    pub generation: u64,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortSwitchCompletion {
+    pub outcome: PortSwitch,
+    pub publication: Option<GatewayPublication>,
 }
 
 /// The production port switch: the app's own supervisor plus the saved config.
@@ -72,17 +98,46 @@ impl PortSwitchBackend for SupervisorPortSwitch {
         new_port: u16,
         progress: &mut dyn FnMut(PortSwitchProgress),
     ) -> PortSwitch {
+        self.switch_port_observed(None, new_port, progress).outcome
+    }
+
+    fn switch_port_observed(
+        &self,
+        source: Option<GatewayInstanceBinding>,
+        new_port: u16,
+        progress: &mut dyn FnMut(PortSwitchProgress),
+    ) -> PortSwitchCompletion {
         let mut guard = self
             .services
             .supervisor
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current_binding = self.services.gateway_instance_binding();
+        if source.is_some_and(|source| source != current_binding) {
+            return PortSwitchCompletion {
+                outcome: PortSwitch::Rejected {
+                    from: current_binding.port,
+                    to: new_port,
+                    reason: "网关端口已变化，请重新预览".to_string(),
+                },
+                publication: Some(GatewayPublication {
+                    generation: current_binding.generation,
+                    port: current_binding.port,
+                }),
+            };
+        }
         let current = self.services.port.load(Ordering::SeqCst);
         let Some(supervisor) = guard.as_mut() else {
-            return PortSwitch::Rejected {
-                from: current,
-                to: new_port,
-                reason: "本机网关监督不可用，无法切换端口".to_string(),
+            return PortSwitchCompletion {
+                outcome: PortSwitch::Rejected {
+                    from: current,
+                    to: new_port,
+                    reason: "本机网关监督不可用，无法切换端口".to_string(),
+                },
+                publication: Some(GatewayPublication {
+                    generation: current_binding.generation,
+                    port: current_binding.port,
+                }),
             };
         };
         let services = Arc::clone(&self.services);
@@ -108,10 +163,18 @@ impl PortSwitchBackend for SupervisorPortSwitch {
         );
         let changed = self.services.gateway_status() != status
             || self.services.port.load(Ordering::SeqCst) != status.port;
-        if transition || changed {
-            self.services.publish_gateway_status(status);
+        let generation = if transition || changed {
+            self.services.publish_gateway_status(status.clone())
+        } else {
+            self.services.gateway_instance_generation()
+        };
+        PortSwitchCompletion {
+            outcome,
+            publication: Some(GatewayPublication {
+                generation,
+                port: status.port,
+            }),
         }
-        outcome
     }
 }
 
@@ -437,13 +500,16 @@ impl SettingsPage {
     pub(crate) fn accept_status(
         &mut self,
         status: &crate::account::AuthStatus,
+        instance: &GatewayInstanceIdentity,
         cx: &mut Context<Self>,
     ) {
-        if self.services.gateway_instance_running()
-            && self.account_busy.is_none()
-            && self.auth_read.is_none()
-        {
+        let snapshot = self.gateway_snapshot_key();
+        if snapshot.identity.as_ref() != Some(instance) {
+            return;
+        }
+        if self.account_busy.is_none() && self.auth_read.is_none() {
             self.auth = Some(AuthRead::Status(status.clone()));
+            self.auth_synced_snapshot = Some(snapshot);
             if status.state == crate::account::AuthState::Valid {
                 self.account_message = None;
             }
@@ -777,8 +843,13 @@ impl SettingsPage {
             }
         };
         let token = target.token().clone();
+        let snapshot = self.gateway_snapshot_key();
         let status = match &self.auth {
-            Some(AuthRead::Status(status)) => Some(status.clone()),
+            Some(AuthRead::Status(status))
+                if self.auth_synced_snapshot.as_ref() == Some(&snapshot) =>
+            {
+                Some(status.clone())
+            }
             _ => None,
         };
         let base = target.base_url().to_string();
@@ -944,22 +1015,20 @@ impl SettingsPage {
 
         let backend = Arc::clone(&self.sources.port_switch);
         let progress = Arc::clone(&self.port_progress);
-        let services = Arc::clone(&self.services);
         let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let (outcome, generation) = cx
+            let completion = cx
                 .background_spawn(async move {
                     let slot = Arc::clone(&progress);
                     let mut callback = move |step| {
                         *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(step);
                     };
-                    let result = backend.switch_port(port, &mut callback);
-                    (result, services.gateway_instance_generation())
+                    backend.switch_port_observed(None, port, &mut callback)
                 })
                 .await;
             let _ = handle.update(cx, |_, window, cx| {
                 this.update(cx, |page, cx| {
-                    page.finish_port_switch(outcome, generation, window, cx)
+                    page.finish_port_switch(completion, window, cx)
                 })
                 .ok();
             });
@@ -1013,11 +1082,14 @@ impl SettingsPage {
 
     fn finish_port_switch(
         &mut self,
-        outcome: PortSwitch,
-        generation: u64,
+        completion: PortSwitchCompletion,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let PortSwitchCompletion {
+            outcome,
+            publication,
+        } = completion;
         self.switching_port = false;
         self.port_progress_text = None;
         *self
@@ -1030,7 +1102,8 @@ impl SettingsPage {
             generation: current,
         };
         let actual = status.port;
-        let superseded = current != generation
+        let superseded = publication
+            .is_some_and(|published| current != published.generation || actual != published.port)
             || match &outcome {
                 PortSwitch::Switched { to, .. } => actual != *to,
                 PortSwitch::Restored { from, .. } | PortSwitch::Rejected { from, .. } => {
@@ -2324,7 +2397,17 @@ mod port_callback_tests {
                         assert_eq!(p.copy_address.read(cx).text(), "");
                         assert_eq!(p.access.as_ref(), (!access_pending).then_some(&view));
                         let before = (p.auth_generation, p.access_generation);
-                        p.finish_port_switch(outcome.clone(), generation, w, cx);
+                        p.finish_port_switch(
+                            PortSwitchCompletion {
+                                outcome: outcome.clone(),
+                                publication: Some(GatewayPublication {
+                                    generation,
+                                    port: to,
+                                }),
+                            },
+                            w,
+                            cx,
+                        );
                         assert_eq!(
                             (p.auth_generation, p.access_generation),
                             before,
@@ -2358,7 +2441,17 @@ mod port_callback_tests {
                 p.show_access(view, cx);
                 let current = services.publish_gateway_status(status);
                 let before = (p.auth_generation, p.access_generation);
-                p.finish_port_switch(PortSwitch::Switched { from, to }, current, w, cx);
+                p.finish_port_switch(
+                    PortSwitchCompletion {
+                        outcome: PortSwitch::Switched { from, to },
+                        publication: Some(GatewayPublication {
+                            generation: current,
+                            port: to,
+                        }),
+                    },
+                    w,
+                    cx,
+                );
                 assert_ne!(p.auth_generation, before.0);
                 assert_ne!(p.access_generation, before.1);
                 assert!(!p

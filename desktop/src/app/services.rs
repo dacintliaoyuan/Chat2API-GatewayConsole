@@ -48,6 +48,27 @@ pub(crate) struct GatewayInstanceIdentity {
     credentials_generation: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatewayInstanceBinding {
+    pub generation: u64,
+    pub port: u16,
+}
+
+impl GatewayInstanceIdentity {
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        self.port == other.port
+            && self.base_url == other.base_url
+            && self.instance_generation == other.instance_generation
+    }
+
+    pub(crate) fn binding(&self) -> GatewayInstanceBinding {
+        GatewayInstanceBinding {
+            generation: self.instance_generation,
+            port: self.port,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GatewayReadTargetError {
     NotRunning {
@@ -211,6 +232,7 @@ impl Services {
     /// Publish a supervisor transition before releasing the supervisor lock.
     /// Ordinary page refreshes must only bump the refresh epoch.
     pub fn publish_gateway_status(&self, status: GatewayStatus) -> u64 {
+        let base_url = status.base_url.clone();
         let port = status.port;
         let mut gateway = self
             .gateway
@@ -222,12 +244,21 @@ impl Services {
             .gateway_instance_generation
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1);
+        crate::gateway::bump_status_revision(&base_url);
         self.bump_refresh();
         generation
     }
 
     pub fn gateway_instance_generation(&self) -> u64 {
         self.gateway_instance_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn gateway_instance_binding(&self) -> GatewayInstanceBinding {
+        let (status, generation, _) = self.gateway_snapshot();
+        GatewayInstanceBinding {
+            generation,
+            port: status.port,
+        }
     }
 
     pub(crate) fn gateway_instance_identity(&self) -> Option<GatewayInstanceIdentity> {
@@ -280,6 +311,11 @@ impl Services {
 
     pub(crate) fn gateway_read_target_is_current(&self, target: &GatewayReadTarget) -> bool {
         self.gateway_instance_identity().as_ref() == Some(target.identity())
+    }
+
+    pub(crate) fn gateway_read_target_same_instance(&self, target: &GatewayReadTarget) -> bool {
+        self.gateway_instance_identity()
+            .is_some_and(|identity| identity.same_instance(target.identity()))
     }
 
     pub(super) fn gateway_snapshot(&self) -> (GatewayStatus, u64, u64) {
