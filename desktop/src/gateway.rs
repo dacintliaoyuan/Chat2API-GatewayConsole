@@ -484,6 +484,8 @@ pub enum DrainAction {
 /// The HTTP edge of the gateway's health and authenticated lifecycle routes.
 pub trait GatewayHttp: Send + Sync {
     fn health(&self, base_url: &str) -> Result<(), String>;
+    /// In addition to health, prove possession of this instance's control token.
+    fn instance_health(&self, base_url: &str, token: &ControlToken) -> Result<(), String>;
     fn shutdown(&self, base_url: &str, token: &ControlToken) -> Result<(), String>;
     fn port_switch_drain(
         &self,
@@ -517,6 +519,24 @@ impl Default for HttpGateway {
     }
 }
 
+fn check_health_body(response: ureq::Response, url: &str) -> Result<(), String> {
+    let body: serde_json::Value = response
+        .into_json()
+        .map_err(|error| format!("{url}: {error}"))?;
+    if body.get("chat2api_version").is_none() {
+        return Err(format!("{url}: 不是本机网关"));
+    }
+    let status = body
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    if status == "ok" {
+        Ok(())
+    } else {
+        Err(format!("{url}: status={status}"))
+    }
+}
+
 impl GatewayHttp for HttpGateway {
     fn health(&self, base_url: &str) -> Result<(), String> {
         let url = format!("{}/health", base_url.trim_end_matches('/'));
@@ -525,21 +545,14 @@ impl GatewayHttp for HttpGateway {
             .get(&url)
             .call()
             .map_err(|error| crate::local_http::request_error(&url, error))?;
-        let body: serde_json::Value = response
-            .into_json()
-            .map_err(|error| format!("{url}: {error}"))?;
-        if body.get("chat2api_version").is_none() {
-            return Err(format!("{url}: 不是本机网关"));
-        }
-        let status = body
-            .get("status")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown");
-        if status == "ok" {
-            Ok(())
-        } else {
-            Err(format!("{url}: status={status}"))
-        }
+        check_health_body(response, &url)
+    }
+
+    fn instance_health(&self, base_url: &str, token: &ControlToken) -> Result<(), String> {
+        let url = format!("{}/health", base_url.trim_end_matches('/'));
+        let response = crate::local_http::verified_health(&self.agent, base_url, token.expose())
+            .map_err(|error| crate::local_http::request_error(&url, error))?;
+        check_health_body(response, &url)
     }
 
     fn shutdown(&self, base_url: &str, token: &ControlToken) -> Result<(), String> {
@@ -1081,8 +1094,50 @@ impl GatewaySupervisor {
         self.capture_retention_hours = hours;
     }
 
+    fn instance_health(&self) -> Result<(), String> {
+        let token = self
+            .token
+            .as_ref()
+            .ok_or_else(|| "控制令牌不可用".to_string())?;
+        self.http.instance_health(&self.base_url(), token)
+    }
+
+    // An attached process has no child handle. Losing proof must not turn a
+    // possibly live listener into a free slot, or authorize a replacement.
+    fn has_attachment(&self) -> bool {
+        self.child.is_none()
+            && self.token.is_some()
+            && matches!(
+                self.state,
+                GatewayState::Running {
+                    ownership: Ownership::Attached
+                } | GatewayState::HealthTimeout { .. }
+            )
+    }
+
+    fn unconfirmed_attachment(&mut self) {
+        self.state = GatewayState::HealthTimeout {
+            reason: "无法确认已连接的本机网关归属".to_string(),
+        };
+    }
+
     /// Only a confirmed exit of our managed child permits one recovery attempt.
     pub fn monitor_exit(&mut self, enabled: bool) -> Option<GatewayStatus> {
+        if self.has_attachment() {
+            let confirmed = self.instance_health().is_ok();
+            if confirmed == matches!(self.state, GatewayState::Running { .. }) {
+                return None;
+            }
+            if confirmed {
+                self.state = GatewayState::Running {
+                    ownership: Ownership::Attached,
+                };
+            } else {
+                self.unconfirmed_attachment();
+            }
+            bump_status_revision(&self.base_url());
+            return Some(self.status());
+        }
         if !matches!(
             self.state,
             GatewayState::Running {
@@ -1198,7 +1253,9 @@ impl GatewaySupervisor {
             }
             self.child = None;
         }
-        if self.http.health(&self.base_url()).is_ok() {
+        // Never create a token to claim an already occupied port.
+        self.token = load_control_token(&self.paths.control_token).ok();
+        if self.instance_health().is_ok() {
             self.state = GatewayState::Running {
                 ownership: Ownership::Attached,
             };
@@ -1338,7 +1395,7 @@ impl GatewaySupervisor {
                 );
             }
             HealthWait::Timeout => {
-                let reason = format!("20 秒内 127.0.0.1:{} 的 /health 未返回 200", self.port);
+                let reason = format!("20 秒内 127.0.0.1:{}  未通过健康与实例归属校验", self.port);
                 self.state = GatewayState::HealthTimeout {
                     reason: reason.clone(),
                 };
@@ -1366,13 +1423,13 @@ impl GatewaySupervisor {
     }
 
     fn probe_managed(&mut self) -> GatewayStatus {
-        if self.http.health(&self.base_url()).is_ok() {
+        if self.instance_health().is_ok() {
             self.state = GatewayState::Running {
                 ownership: Ownership::Managed,
             };
         } else {
             self.state = GatewayState::HealthTimeout {
-                reason: format!("127.0.0.1:{} 的 /health 未返回 200", self.port),
+                reason: format!("127.0.0.1:{}  未通过健康与实例归属校验", self.port),
             };
         }
         self.status()
@@ -1381,7 +1438,7 @@ impl GatewaySupervisor {
     fn wait_for_health(&mut self, timeout: Duration) -> HealthWait {
         let mut waited = Duration::ZERO;
         loop {
-            if self.http.health(&self.base_url()).is_ok() {
+            if self.instance_health().is_ok() {
                 return HealthWait::Healthy;
             }
             if let Some(child) = self.child.as_mut() {
@@ -1403,19 +1460,15 @@ impl GatewaySupervisor {
     pub fn stop(&mut self, reason: StopReason) -> GatewayStatus {
         bump_status_revision(&self.base_url());
         let managed = self.child.is_some();
-        let attached = matches!(
-            self.state,
-            GatewayState::Running {
-                ownership: Ownership::Attached
-            }
-        );
+        let attached = self.has_attachment();
         if !managed && !attached {
             return self.status();
         }
-        let token = self
-            .token
-            .clone()
-            .or_else(|| ensure_control_token(&self.paths.control_token).ok());
+        if attached && self.http.listener_down(&self.base_url()) {
+            self.state = GatewayState::Stopped;
+            return self.status();
+        }
+        let token = self.token.clone();
         let Some(token) = token else {
             let reason = "控制令牌不可用，无法停止网关".to_string();
             self.state = GatewayState::StopFailed {
@@ -1427,7 +1480,15 @@ impl GatewaySupervisor {
             );
             return self.status();
         };
-        let shutdown_error = self.http.shutdown(&self.base_url(), &token).err();
+        let shutdown_error = match self.instance_health() {
+            Ok(()) => self.http.shutdown(&self.base_url(), &token).err(),
+            Err(_) if attached => {
+                self.unconfirmed_attachment();
+                return self.status();
+            }
+            // A managed child can still be reaped through its own OS handle.
+            Err(error) => Some(error),
+        };
         self.wait_until_stopped(reason, shutdown_error, true)
     }
 
@@ -1638,6 +1699,7 @@ impl GatewaySupervisor {
             return reject("已取消端口切换".to_string());
         }
         let has_listener = self.child.is_some()
+            || self.has_attachment()
             || matches!(
                 self.state,
                 GatewayState::Running { .. } | GatewayState::StopFailed { .. }
@@ -1695,6 +1757,16 @@ impl GatewaySupervisor {
         self.restore_port(from, new_port, reason, config_restore, progress)
     }
 
+    // Port ownership can change while requests drain, even at the same URL.
+    fn confirm_drain_owner(&mut self) -> Result<(), String> {
+        self.instance_health().map_err(|error| {
+            if self.has_attachment() {
+                self.unconfirmed_attachment();
+            }
+            format!("无法确认当前请求已经结束：旧端口未通过本机网关校验（{error}）")
+        })
+    }
+
     fn drain_before_switch(
         &mut self,
         new_port: u16,
@@ -1719,8 +1791,7 @@ impl GatewaySupervisor {
         let token = self
             .token
             .clone()
-            .map(Ok)
-            .unwrap_or_else(|| load_control_token(&self.paths.control_token))?;
+            .ok_or_else(|| "控制令牌不可用".to_string())?;
         let mut entropy = [0u8; 16];
         getrandom::getrandom(&mut entropy)
             .map_err(|error| format!("创建端口切换租约失败：{error}"))?;
@@ -1737,6 +1808,10 @@ impl GatewaySupervisor {
             if started.elapsed() >= DRAIN_TIMEOUT {
                 break Err("等候当前模型请求结束超时，旧端口继续服务".to_string());
             }
+            self.confirm_drain_owner()?;
+            if cancelled() {
+                break Err("已取消端口切换".to_string());
+            }
             match self
                 .http
                 .port_switch_drain(&base, &token, &lease, DrainAction::Wait)
@@ -1752,23 +1827,36 @@ impl GatewaySupervisor {
                 Err(error) => break Err(format!("无法确认当前请求已经结束：{error}")),
             }
         };
+        if result.is_ok() && !cancelled() {
+            progress(PortSwitchProgress::Switching);
+        }
+        // Recheck after the progress callback and immediately before sending
+        // either action. Even cancelling a lease sends the control token.
+        self.confirm_drain_owner()?;
         if result.is_err() || cancelled() {
             let _ = self
                 .http
                 .port_switch_drain(&base, &token, &lease, DrainAction::Cancel);
             return Err(result.err().unwrap_or_else(|| "已取消端口切换".to_string()));
         }
-        progress(PortSwitchProgress::Switching);
         let commit = self
             .http
             .port_switch_drain(&base, &token, &lease, DrainAction::Commit);
         if commit.is_err() {
-            // The server might have committed before the reply was lost. A
-            // committed lease cannot be cancelled. Check actual termination
-            // and never force-kill after an ambiguous response.
-            let _ = self
-                .http
-                .port_switch_drain(&base, &token, &lease, DrainAction::Cancel);
+            // A lost reply can mean that the previous listener already stopped.
+            // Never send cleanup to a replacement, or force-kill on ambiguity.
+            match self.confirm_drain_owner() {
+                Ok(()) => {
+                    let _ = self
+                        .http
+                        .port_switch_drain(&base, &token, &lease, DrainAction::Cancel);
+                }
+                Err(reason) if self.has_attachment() && !self.http.listener_down(&base) => {
+                    return Err(reason);
+                }
+                // Observe actual termination via the child handle or free port.
+                Err(_) => {}
+            }
         }
         let committed = commit.is_ok();
         let stopped = self.wait_until_stopped(StopReason::PortSwitch, commit.err(), committed);
