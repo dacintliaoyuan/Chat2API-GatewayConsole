@@ -1,4 +1,4 @@
-UM2API 本地预览 @BUILD@　·　Windows x64
+UM2API @RELEASE_TITLE@　·　Windows x64
 
 安装版在开始菜单或所选安装目录打开 UM2API。便携版请完整解压到可写目录，双击 UM2API.exe。两种版本任选其一，同时只能打开一个实例。
 
@@ -9,5 +9,5 @@ UM2API 本地预览 @BUILD@　·　Windows x64
 便携版的 portable.flag 标记必须与 UM2API.exe 同目录。用户数据在同级 data 文件夹，请勿将已使用的目录打包发给他人。更换 Windows 用户或设备后可能需要重新登录。
 本版本不会迁移旧版 Chat2API 数据。
 
-仅供本机试用。安装程序和应用没有 Windows 代码签名。尚未完成更新机制、干净系统验收和发布许可核查，请勿分发。
-第三方说明和字体许可证见 ThirdParty.zip。清单保留了 @ISSUES@ 项待核对记录，详见 manifest.json。
+@DISTRIBUTION_NOTICE@
+第三方说明和字体许可证见 ThirdParty.zip。@LICENSE_STATUS@

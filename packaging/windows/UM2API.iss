@@ -1,15 +1,22 @@
-; UM2API 本地试用。由 build_release.py 准备四个明确列出的文件。
-#ifndef PreviewBuild
-  #error PreviewBuild is required
+; UM2API Windows 安装程序。由 build_release.py 准备四个明确列出的文件。
+#ifndef ReleaseVersion
+  #error ReleaseVersion is required
+#endif
+#ifndef VersionInfoVersion
+  #error VersionInfoVersion is required
 #endif
 
 [Setup]
 AppId={{049CAC46-17DB-44B8-B241-1BDD26BFFDD6}
 AppName=UM2API
-AppVersion=1.0.0-preview.{#PreviewBuild}
-AppVerName=UM2API 1.0.0-preview.{#PreviewBuild}
-VersionInfoVersion=1.0.0.{#PreviewBuild}
+AppVersion={#ReleaseVersion}
+AppVerName=UM2API {#ReleaseVersion}
+VersionInfoVersion={#VersionInfoVersion}
+#ifdef PreviewBuild
 VersionInfoDescription=UM2API 本地预览安装程序
+#else
+VersionInfoDescription=UM2API Windows 安装程序
+#endif
 VersionInfoCompany=UM2API
 AppPublisher=UM2API
 SetupArchitecture=x64
@@ -28,7 +35,7 @@ SetupMutex=Local\UM2API-Setup
 CloseApplications=no
 RestartApplications=no
 UninstallDisplayIcon={app}\UM2API.exe
-UninstallDisplayName=UM2API 1.0.0-preview.{#PreviewBuild}
+UninstallDisplayName=UM2API {#ReleaseVersion}
 ShowLanguageDialog=no
 #ifdef IsolatedVerification
 ; 验证副本只在临时目录内落盘，不创建用户卸载项、快捷方式或修改自启。

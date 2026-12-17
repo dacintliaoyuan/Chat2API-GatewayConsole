@@ -1,36 +1,45 @@
-# 在 Windows x64 构建本机预览
+# 在 Windows x64 构建与离线核对发行包
 
 两个包使用同一份桌面程序和网关。安装版默认放在 `%LOCALAPPDATA%\Programs\UM2API`，数据放在 `%LOCALAPPDATA%\UM2API`。便携版要把整个 `UM2API` 文件夹解压到可写位置，保留 `portable.flag`，数据在同级的 `data` 中。安装目录不能位于便携版目录或其子目录。两种版本共用一个运行实例。切换版本前，从托盘退出并等待网关停止。
 
-这是给维护者的构建流程。预览程序未签名，不会自动发布。它使用真实网关，登录后发起模型调用会产生实际用量。已有的旧程序目录、用户数据和登录材料不要放进打包目录。
+这是给维护者的离线构建流程。安装器、便携包和校验清单名称、现有 `AppId`、安装数据隔离以及应用和配置保存策略均保持不变，不增加第三个产品程序。程序未签名，不会自动发布。它使用真实网关，登录后发起模型调用会产生实际用量。已有的旧程序目录、用户数据和登录材料不要放进打包目录。
 
-## 构建与复核
+## 两个入口
 
-在检出目标提交的仓库根使用 PowerShell。需要 Windows x64 Rust MSVC 工具链、已缓存的锁定依赖、Python 3.14（与仓库的 CI 版本一致）和带简体中文语言文件的 Inno Setup 7。把 `$env:ISCC` 设为本机 `ISCC.exe` 的绝对路径。当前脚本仅接受预览 5，构建编号应与 `desktop/Cargo.toml` 中的预览版本一致。选择未占用的输出目录。
+- `--build 5` 保留本机预览 5 的旧流程，仍允许 `--inventory` 生成的显式盘点清单，并沿用对应预览编号的随包说明；其他构建号直接拒绝。
+- `--version <版本>` 用于后续预览、RC 和正式候选。版本必须是不带 `v` 前缀、无构建元数据的 `MAJOR.MINOR.PATCH`，可附加 `-preview.N` 或 `-rc.N`。数字不能有多余前导零，出现的各数字段都必须先满足 `0..2147483647`，并额外满足 Windows 版本资源的 `0..65535` 限制。
+- 显式版本必须与目标 `desktop/Cargo.toml` 的 `[package].version` 完全一致，目标包名必须为 `um-desktop`。候选提交应先锁定该版本，再运行构建；本票不改 `desktop/`。
+- 显式版本只接受严格许可清单：`mode="strict"`、顶层和汇总 `complete=true`、`issues` 为空且 `issue_count=0`，并且每种依赖至少有一份真实许可原文。任何缺口、空依赖、摘要不符或清单与文件不一致都会在生成成品前失败。
+
+在检出候选提交的仓库根使用 PowerShell。需要 Windows x64 Rust MSVC 工具链、已缓存的锁定依赖、Python 3.14（与仓库的 CI 版本一致）和带简体中文语言文件的 Inno Setup 7。把 `$env:ISCC` 设为本机 `ISCC.exe` 的绝对路径。选择未占用的输出目录，且不要放在许可清单目录内或其子目录中。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
 $env:CARGO_INCREMENTAL = '0'
-$env:CARGO_TARGET_DIR = Join-Path $PWD 'tmp/windows-x64-preview-05'
+$env:CARGO_TARGET_DIR = Join-Path $PWD 'tmp/windows-x64-candidate'
 python -B -m unittest discover -s packaging/windows -p "test_*.py"
 if ($LASTEXITCODE) { throw '打包测试失败' }
 cargo build --manifest-path desktop/Cargo.toml --offline --locked --release --bin um-desktop -j 2
 if ($LASTEXITCODE) { throw '桌面构建失败' }
 cargo build --manifest-path rust/Cargo.toml --offline --locked --release --bin um-gateway-candidate -j 2
 if ($LASTEXITCODE) { throw '网关构建失败' }
-python tools/collect_rust_notices.py --inventory --output tmp/windows-notices-05
-if ($LASTEXITCODE) { throw '声明清单生成失败' }
+python tools/collect_rust_notices.py --output tmp/windows-notices
+if ($LASTEXITCODE) { throw '严格许可清单生成失败' }
 python -B packaging/windows/build_release.py `
   --desktop "$env:CARGO_TARGET_DIR/release/um-desktop.exe" `
   --gateway "$env:CARGO_TARGET_DIR/release/um-gateway-candidate.exe" `
-  --inventory tmp/windows-notices-05 --compiler "$env:ISCC" `
-  --build 5 --output output/UM2API-Windows-preview-05
+  --inventory tmp/windows-notices --compiler "$env:ISCC" `
+  --version 1.0.0-rc.1 --output output/UM2API-Windows-1.0.0-rc.1
 if ($LASTEXITCODE) { throw '组包失败' }
-python -B packaging/windows/verify_release.py output/UM2API-Windows-preview-05
+python -B packaging/windows/verify_release.py output/UM2API-Windows-1.0.0-rc.1 `
+  --version 1.0.0-rc.1 `
+  --update-manifest <UM2API-update.json路径>
 if ($LASTEXITCODE) { throw '成品校验失败' }
 ```
 
-构建器使用临时目录，仅在两种成品均通过校验后才移到目标目录。已有的输出目录会被拒绝。最终放入以下三个文件。
+旧本机预览 4 或 5 仍可把 `tools/collect_rust_notices.py --inventory` 的输出交给 `build_release.py --build 4` 或 `--build 5`，并用不带 `--version` 的 `verify_release.py` 核对。显式 `--version` 不会走这条盘点边界，即使版本是 `1.0.0-preview.4` 或 `1.0.0-preview.5` 也要求完整严格清单，并给安装器传入显式预览描述标记。
+
+构建器使用临时目录，仅在两种成品均通过校验后才移到目标目录。已有的输出目录会被拒绝；输出目录与许可清单目录重叠或相互嵌套时也会在编译前拒绝。最终仍只放入以下三个文件。
 
 | 文件 | 用途 |
 | --- | --- |
@@ -40,6 +49,12 @@ if ($LASTEXITCODE) { throw '成品校验失败' }
 
 ## 校验边界
 
-`verify_release.py` 只读检查文件清单、摘要、程序架构与子系统、便携标记、压缩包完整性和第三方清单。它不能验证发布者身份，也不会执行安装器。脚本会核实随包说明里的预览编号、未签名提示和待核对事项数量。第三方文件只能来自清单指定的许可文档，支持 `LICENCE` 及 `legal/TERMS.txt` 这类子目录路径。正式分发前还要独立执行[严格许可核查](../../docs/um2api-v1/rust-notices.md)，确认签名、更新、安装与卸载行为。
+`verify_release.py` 只读检查文件清单、摘要、程序架构与子系统、便携标记、压缩包完整性和第三方清单。它不能验证发布者身份，也不会执行安装器。带 `--version` 时会核实随包说明的显式版本、严格许可清单和原文数量；不带 `--version` 时按旧预览 5 规则核对。第三方文件只能来自清单指定的许可文档，支持 `LICENCE` 及 `legal/TERMS.txt` 这类子目录路径。
+
+传入 `--update-manifest` 时，`verify_release.py` 还会只读核对 `UM2API-update.json` 的固定字段、版本、两个附件名称、大小和 SHA-256，确认清单载荷与成品一致。该检查不验证 Ed25519 签名、公钥、私钥或 GitHub Release；签名生成与独立验签仍由 `tools/sign_update.py` 完成。
+
+Inno Setup 的显示版本和安装器数字版本分别来自已校验的 `--version`。例如 `1.2.3-rc.7` 的显示版本是 `1.2.3-rc.7`，数字资源是 `1.2.3.7`；正式版 `1.2.3` 的数字资源是 `1.2.3.0`。这些元数据只代表构建输入，不代表已读取或证明编译进桌面程序的版本资源。当前 `desktop/assets/app.rc` 只嵌入图标，没有版本信息资源；验包工具仍只检查真实 PE 的 x64 与子系统头、安装器和便携包中的文件及文本，不把文件名、标签或随包说明当作编译后版本证明。
+
+当前离线打包流程没有实际构建安装器、执行 EXE、使用真实 ISCC 编译、读取真实预览 4/5 或 RC 成品、联网、签名或发布。测试只用合成 PE、JSON、ZIP 和假编译器调用边界。正式分发前还要独立执行[严格许可核查](../../docs/um2api-v1/rust-notices.md)，确认真实 ISCC 隔离编译、签名、更新、安装与卸载行为；候选版本仍需在候选提交锁定 `desktop/Cargo.toml` 版本，并在完成发布授权后再发布。
 
 实机检查应使用隔离的用户环境、合成数据和独立回环端口。逐个打开安装版和便携版，分别确认实际数据根、托盘退出、网关进程终止、端口可重新绑定，核对启动项和计划任务。确认升级不覆盖数据，卸载只清理安装内容。安装脚本的 `IsolatedVerification` 分支跳过卸载项注册、快捷方式及自启清理，仅用于测试文件布局，不能代替干净 Windows 用户下对普通安装程序的完整验收。
