@@ -446,10 +446,15 @@ fn banner_recovery_saves_the_verified_update_and_returns_to_the_original_page(
     until(&mut window, |w| {
         w.find("login-progress").label().unwrap().contains("Duo")
     });
+    let before_recovery = window.update(|_, cx| app.read(cx).services().refresh_epoch());
     edge.allow_session.store(true, SeqCst);
     until(&mut window, |w| w.try_find("login-dialog").is_none());
     window.update(|w, cx| {
         assert!(w.try_find("login-banner").is_none());
+        assert!(
+            app.read(cx).services().refresh_epoch() > before_recovery,
+            "原地恢复后，先前的总览读取必须失效"
+        );
         assert!(w.find("login-result").label().unwrap().contains("已保存"));
         assert_eq!(app.read(cx).page(), Page::Help);
     });

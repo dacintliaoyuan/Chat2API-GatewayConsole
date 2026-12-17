@@ -707,6 +707,20 @@ fn auth_card_only_offers_login_when_needed_and_keeps_saved_errors_private(cx: &m
     for (saved, auth, expected, detail, action) in [
         (
             LoadOutcome::Unusable("TEST-PRIVATE-PATH".into()),
+            json!({"state": "missing"}),
+            "需要重新登录",
+            "保存的登录信息不可用，请重新登录",
+            true,
+        ),
+        (
+            LoadOutcome::Unusable("TEST-PRIVATE-PATH".into()),
+            json!({"state": "unconfigured"}),
+            "需要重新登录",
+            "保存的登录信息不可用，请重新登录",
+            true,
+        ),
+        (
+            LoadOutcome::Unusable("TEST-PRIVATE-PATH".into()),
             json!({"state": "needs_login"}),
             "需要登录",
             "保存的登录信息不可用，请重新登录",

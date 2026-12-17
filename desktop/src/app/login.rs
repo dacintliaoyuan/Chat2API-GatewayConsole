@@ -532,10 +532,14 @@ impl ConsoleApp {
         self.signed_in = true;
         let recovering = self.login.as_ref().is_some_and(|dialog| dialog.recovering);
         self.dismiss_login(cx);
-        self._overview.update(cx, |page, cx| page.refresh_now(cx));
-        if !recovering {
+        // Navigation advances the read epoch. In-place recovery must
+        // invalidate pre-login snapshots too, before the new read starts.
+        if recovering {
+            self.services.bump_refresh();
+        } else {
             self.set_page_inner(Page::Overview, cx);
         }
+        self._overview.update(cx, |page, cx| page.refresh_now(cx));
     }
 
     pub(super) fn login_banner(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {

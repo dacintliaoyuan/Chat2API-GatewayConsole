@@ -155,11 +155,64 @@ pub struct Overview {
     pub gateway: Card,
     pub supervision: Card,
     pub auth: Card,
+    login_action: Option<LoginAction>,
     pub upstream: Card,
     pub account_label: String,
     pub account_detail: String,
     pub account_tone: Tone,
     pub failures: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginAction {
+    Configure,
+    Login,
+    Retry,
+}
+
+pub(crate) fn account_display(
+    overview: Option<&Overview>,
+    saved: &crate::account::LoadOutcome,
+) -> (Card, Option<&'static str>) {
+    use crate::account::LoadOutcome;
+
+    let Some(overview) = overview else {
+        return (
+            Card {
+                label: "UM 认证",
+                value: "未知".into(),
+                detail: "尚未读取认证状态".into(),
+                tone: Tone::Warn,
+            },
+            matches!(saved, LoadOutcome::Missing).then_some("配置账号"),
+        );
+    };
+    let mut card = overview.auth.clone();
+    let Some(action) = overview.login_action else {
+        return (card, None);
+    };
+    let button = match saved {
+        LoadOutcome::Unusable(_) => {
+            if action == LoginAction::Configure {
+                card.value = "需要重新登录".into();
+            }
+            card.detail = "保存的登录信息不可用，请重新登录".into();
+            Some("重新登录")
+        }
+        LoadOutcome::Loaded(_) => {
+            if action == LoginAction::Configure {
+                card.value = "需要登录".into();
+                card.detail = "尚未确认保存的账号有可用会话".into();
+            }
+            None
+        }
+        LoadOutcome::Missing => Some(match action {
+            LoginAction::Configure => "配置账号",
+            LoginAction::Login => "登录 UM 账号",
+            LoginAction::Retry => "重新登录",
+        }),
+    };
+    (card, button)
 }
 
 pub fn read_overview(probe: &dyn Probe, gateway_base: &str, supervision: Card) -> Overview {
@@ -220,7 +273,7 @@ fn read_overview_from_result(
     let state = authentication
         .and_then(|auth| auth.get("state"))
         .and_then(Value::as_str);
-    let (value, detail, tone) = match state {
+    let (value, detail, tone, login_action) = match state {
         Some("valid") => (
             "已登录",
             authentication
@@ -229,15 +282,41 @@ fn read_overview_from_result(
                 .filter(|label| !label.trim().is_empty())
                 .unwrap_or("UM 凭据有效"),
             Tone::Good,
+            None,
         ),
-        Some("expired") => ("登录已过期", "需要重新登录", Tone::Warn),
-        Some("missing" | "unconfigured") => ("尚未登录", "可从左下角「UM 账号」登录", Tone::Warn),
-        Some("needs_login") => ("需要登录", "调用模型前，请先登录 UM 账号", Tone::Warn),
-        Some("logging_in") => ("登录中", "正在等待 UM 验证结果", Tone::Neutral),
-        Some("cancelled") => ("已取消登录", "可从左下角「UM 账号」重新登录", Tone::Neutral),
-        Some("failed") => ("认证失败", "请在运行日志中查看 UM 登录记录", Tone::Bad),
-        Some(_) => ("未知", "暂时无法确认登录状态，请稍后刷新", Tone::Warn),
-        None => ("未知", "本机网关未返回认证状态", Tone::Warn),
+        Some("expired") => (
+            "登录已过期",
+            "需要重新登录",
+            Tone::Warn,
+            Some(LoginAction::Retry),
+        ),
+        Some("missing" | "unconfigured") => (
+            "尚未登录",
+            "可从左下角「UM 账号」登录",
+            Tone::Warn,
+            Some(LoginAction::Configure),
+        ),
+        Some("needs_login") => (
+            "需要登录",
+            "调用模型前，请先登录 UM 账号",
+            Tone::Warn,
+            Some(LoginAction::Login),
+        ),
+        Some("logging_in") => ("登录中", "正在等待 UM 验证结果", Tone::Neutral, None),
+        Some("cancelled") => (
+            "已取消登录",
+            "可从左下角「UM 账号」重新登录",
+            Tone::Neutral,
+            Some(LoginAction::Retry),
+        ),
+        Some("failed") => (
+            "认证失败",
+            "请在运行日志中查看 UM 登录记录",
+            Tone::Bad,
+            Some(LoginAction::Retry),
+        ),
+        Some(_) => ("未知", "暂时无法确认登录状态，请稍后刷新", Tone::Warn, None),
+        None => ("未知", "本机网关未返回认证状态", Tone::Warn, None),
     };
     let auth = Card {
         label: "UM 认证",
@@ -304,6 +383,7 @@ fn read_overview_from_result(
         gateway,
         supervision,
         auth,
+        login_action,
         upstream,
         account_label,
         account_detail,
@@ -381,6 +461,7 @@ fn read_overview_without_probe(status: &GatewayStatus, gateway_base: &str) -> Ov
     Overview {
         gateway: gateway.clone(),
         supervision,
+        login_action: None,
         auth: unknown("UM 认证", "本机网关未确认运行，未读取认证状态"),
         upstream: unknown("上游", "本机网关未确认运行，未读取上游状态"),
         account_label: "未知".to_string(),

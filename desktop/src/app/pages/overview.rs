@@ -1527,16 +1527,15 @@ impl OverviewPage {
     ) -> impl IntoElement {
         let narrow = window.viewport_size().width < crate::app::theme::metric(cx, 800., 800.);
         let loading = !self.loaded_once;
-        let (missing, unusable) = match &*self
-            .services
-            .credentials
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-        {
-            LoadOutcome::Missing => (true, false),
-            LoadOutcome::Unusable(_) => (false, true),
-            LoadOutcome::Loaded(_) => (false, false),
-        };
+        let (auth_card, login_action) = crate::overview::account_display(
+            self.overview.as_ref(),
+            &self
+                .services
+                .credentials
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let pulse_auth = auth_card.value.clone();
         let (gateway_value, gateway_detail, gateway_tone) = match &self.overview {
             Some(overview) => (
                 overview.gateway.value.clone(),
@@ -1545,39 +1544,6 @@ impl OverviewPage {
             ),
             None => (String::new(), String::new(), Tone::Neutral),
         };
-
-        let auth_state = health_field(self.health.as_ref(), &["authentication", "state"])
-            .and_then(Value::as_str);
-        let can_login = matches!(
-            auth_state,
-            Some("missing" | "unconfigured" | "needs_login" | "cancelled" | "expired" | "failed")
-        );
-        let auth_card = match &self.overview {
-            Some(overview) => {
-                let detail = if can_login && unusable {
-                    "保存的登录信息不可用，请重新登录".to_string()
-                } else {
-                    overview.auth.detail.clone()
-                };
-                (overview.auth.value.clone(), detail, overview.auth.tone)
-            }
-            None => (
-                "未知".to_string(),
-                "尚未读取认证状态".to_string(),
-                Tone::Warn,
-            ),
-        };
-        let pulse_auth = auth_card.0.clone();
-        let login_action =
-            if unusable || matches!(auth_state, Some("expired" | "failed" | "cancelled")) {
-                "重新登录"
-            } else if auth_state == Some("needs_login") {
-                "登录 UM 账号"
-            } else {
-                "配置账号"
-            };
-        let show_configure =
-            (missing && self.overview.is_none()) || ((missing || unusable) && can_login);
 
         let (upstream_value, upstream_detail, upstream_tone) = match &self.overview {
             Some(overview) => (
@@ -1812,13 +1778,13 @@ impl OverviewPage {
                                     StatusCard::new(
                                         "overview-status-auth",
                                         "上游认证状态",
-                                        StatusTone::from(auth_card.2),
+                                        StatusTone::from(auth_card.tone),
                                     )
                                     .dot_id("overview-login-dot")
-                                    .value(auth_card.0)
-                                    .detail(auth_card.1)
+                                    .value(auth_card.value)
+                                    .detail(auth_card.detail)
                                     .loading(loading)
-                                    .when(show_configure, |this| {
+                                    .when_some(login_action, |this, login_action| {
                                         this.actions(
                                             div()
                                                 .id("overview-configure-account")
