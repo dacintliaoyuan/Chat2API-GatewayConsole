@@ -429,6 +429,49 @@ fn unremembered_login_and_browser_do_not_persist_a_password(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn reopening_a_saved_form_observes_the_current_shared_login_limit(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("login-resume-limit");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let (mut window, app, _) = open_window(cx, svc.clone(), size(px(1060.), px(720.)));
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        w.click("login-close", cx);
+        let blocked = account::AuthStatus::parse(&serde_json::json!({
+            "state":"needs_login", "error":"reauth_refused:global_attempt_cap",
+            "recovery":{"next_attempt_epoch":chrono::Local::now().timestamp()+180}
+        }))
+        .unwrap();
+        app.update(cx, |app, cx| {
+            app.handle_auth_notification(&blocked, false, cx);
+        });
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        w.render_frame(cx);
+        assert!(w.find("login-error").label().unwrap().contains("共用次数"));
+        for id in ["login-submit", "login-browser"] {
+            assert_eq!(w.find(id).disabled(), Some(true), "{id}");
+        }
+        w.click("login-close", cx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        svc.set_port(listener.local_addr().unwrap().port());
+        let ready =
+            account::AuthStatus::parse(&serde_json::json!({"state":"needs_login"})).unwrap();
+        app.update(cx, |app, cx| {
+            app.handle_auth_notification(&ready, false, cx);
+        });
+        w.render_frame(cx);
+        w.click("sidebar-account", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("login-error").is_none());
+        for id in ["login-submit", "login-browser"] {
+            assert_ne!(w.find(id).disabled(), Some(true), "{id}");
+        }
+    });
+}
+
+#[gpui_kit::test]
 fn both_login_entries_explain_the_shared_limit_before_any_more_launches(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     for browser in [true, false] {

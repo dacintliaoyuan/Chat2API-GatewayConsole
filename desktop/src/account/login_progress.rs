@@ -3,6 +3,8 @@ use super::{AuthState, AuthStatus};
 use chrono::{DateTime, Local};
 use serde_json::Value;
 
+pub(super) const NOTICE_TITLE: &str = "UMPASS 页面有提示";
+pub(super) const NOTICE_ACTION: &str = "请使用浏览器登录查看并处理";
 const ATTEMPT_LIMIT: &str = "reauth_refused:global_attempt_cap";
 
 /// 向上取整，避免在服务器仍限制的最后一秒引导用户再次提交。
@@ -53,6 +55,10 @@ impl AuthStatus {
                 "正在核验登录结果",
                 "已收到登录信息，正在确认能否访问 UM 服务。",
             ),
+            (_, Some("umpass_mfa_required")) => ("需要额外验证", "请按 UM 页面上的提示完成验证。"),
+            (Some("umpass_form_notice"), _) | (_, Some("umpass_form_notice")) => {
+                (NOTICE_TITLE, NOTICE_ACTION)
+            }
             (Some("browser_input"), _) => (
                 "请在浏览器中登录",
                 "在打开的 Edge 窗口中填写并提交，完成后会自动返回。",
@@ -61,7 +67,6 @@ impl AuthStatus {
                 "请查看浏览器中的登录提示",
                 "请在同一个 Edge 窗口中检查并更正，随后继续登录。",
             ),
-            (_, Some("umpass_mfa_required")) => ("需要额外验证", "请按 UM 页面上的提示完成验证。"),
             (Some("umpass_submitted"), _) => {
                 ("正在等待 UMPASS 返回结果", "登录表单已提交，请勿重复提交。")
             }
@@ -103,6 +108,13 @@ mod tests {
             ("openwebui_clicked", None, "转到 UMPASS", "账号登录页"),
             ("umpass_form", None, "填写 UMPASS", "核对"),
             ("umpass_submitted", None, "等待 UMPASS", "已提交"),
+            ("umpass_form_notice", None, "UMPASS", "浏览器"),
+            (
+                "umpass_submitted",
+                Some("umpass_form_notice"),
+                "UMPASS",
+                "浏览器",
+            ),
             ("awaiting_duo", None, "检查 Duo", "自动通过"),
             (
                 "awaiting_duo",
@@ -112,6 +124,12 @@ mod tests {
             ),
             ("verifying_login", None, "核验登录结果", "访问"),
             ("browser_input", None, "浏览器中登录", "Edge"),
+            (
+                "browser_input",
+                Some("umpass_mfa_required"),
+                "额外验证",
+                "验证",
+            ),
             ("browser_correction", None, "浏览器中的登录提示", "更正"),
             ("untrusted_field", None, "准备 UM 登录", "本机网关"),
         ] {
@@ -131,6 +149,22 @@ mod tests {
                 assert!(!title.contains("Duo") && !hint.contains("Duo"));
             }
         }
+    }
+
+    #[test]
+    fn umpass_form_notice_has_one_safe_explanation_for_each_wire_format() {
+        for body in [
+            json!({"state":"failed","error":"umpass_form_notice"}),
+            json!({"state":"failed","error":"manual_takeover_required:umpass_form_notice"}),
+            json!({"state":"failed","login":{"manual_reason":"umpass_form_notice"}}),
+        ] {
+            let status = AuthStatus::parse(&body).unwrap();
+            let text = status.manual_reason_label().expect("应提示用浏览器处理");
+            assert!(text.contains("浏览器") && !text.contains("密码"));
+            assert!(!status.credentials_rejected());
+        }
+        let other = AuthStatus::parse(&json!({"state":"failed","error":"TEST-PRIVATE"})).unwrap();
+        assert!(other.manual_reason_label().is_none());
     }
 
     #[test]

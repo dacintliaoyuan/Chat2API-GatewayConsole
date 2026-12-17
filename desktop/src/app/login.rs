@@ -33,9 +33,6 @@ fn login_failure_text(status: &account::AuthStatus) -> String {
             return format!("{short}，请查看登录记录");
         }
     }
-    if status.error.as_deref() == Some("umpass_form_notice") {
-        return "UMPASS 页面有提示，请使用浏览器登录查看并处理".into();
-    }
     status.label.clone()
 }
 
@@ -53,6 +50,7 @@ pub(super) struct Dialog {
     password: Entity<InputState>,
     masked: bool,
     owner: Option<String>,
+    gateway_url: String,
     remember: bool,
     field: Option<FormError>,
     error: Option<String>,
@@ -72,18 +70,18 @@ impl ConsoleApp {
         self.account_menu = false;
         self.login_result = None;
         let owner = self.account_name();
+        let gateway_url = self.services.base_url();
         if let Some(mut dialog) = self
             .paused_login
             .take()
-            .filter(|d| d.owner == owner && !d.changing)
+            .filter(|d| d.owner == owner && d.gateway_url == gateway_url && !d.changing)
         {
             dialog.opened = std::time::Instant::now();
             dialog.first = first;
             dialog
                 .account
                 .update(cx, |input, cx| input.focus(window, cx));
-            self.login = Some(dialog);
-            cx.notify();
+            self.show_login_dialog(dialog, cx);
             return;
         }
         let saved = owner.clone().unwrap_or_default();
@@ -122,7 +120,7 @@ impl ConsoleApp {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
             LoadOutcome::Unusable(_)
         );
-        self.login = Some(Dialog {
+        let dialog = Dialog {
             opened: std::time::Instant::now(),
             first,
             recovering: false,
@@ -136,16 +134,26 @@ impl ConsoleApp {
             password,
             masked: true,
             owner,
+            gateway_url,
             remember: true,
             field: None,
             error: saved_unusable.then(|| "保存的登录信息不可用，请重新输入账号和密码".into()),
             _subscriptions: subscriptions,
-        });
-        if let (Some(dialog), Some(auth)) = (&mut self.login, &self.auth_status) {
-            if auth.limit_message().is_some() {
+        };
+        self.show_login_dialog(dialog, cx);
+    }
+
+    fn show_login_dialog(&mut self, mut dialog: Dialog, cx: &mut Context<Self>) {
+        if let Some(auth) = self
+            .auth_status
+            .as_ref()
+            .filter(|s| s.limit_message().is_some())
+        {
+            if dialog.limit.as_ref() != Some(auth) {
                 dialog.set_limit(auth.clone(), cx);
             }
         }
+        self.login = Some(dialog);
         cx.notify();
     }
 
