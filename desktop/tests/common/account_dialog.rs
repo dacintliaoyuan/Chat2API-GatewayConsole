@@ -155,6 +155,36 @@ fn submit(window: &mut VisualTestContext, remember: bool) {
 }
 
 #[gpui_kit::test]
+fn auth_card_login_dialog_explains_an_unusable_local_record_until_edit(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("login-unusable");
+    let path = account::credentials_path(&InstancePaths::under(dir.path()).app_data);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"{TEST-PRIVATE-PATH").unwrap();
+    let saved = account::load_from(&path);
+    assert!(matches!(saved, LoadOutcome::Unusable(_)));
+    let svc = services(&dir, saved);
+    let (mut window, _, _) = open_window(cx, svc, size(px(1060.), px(720.)));
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("nav-help", cx);
+        w.click("sidebar-account", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("login-error").is_some(), "缺少本机凭据提示");
+        let hint = w.find("login-error").label().unwrap().to_owned();
+        assert!(hint.contains("保存的登录信息不可用"));
+        assert!(!hint.contains("TEST-"));
+        w.click("login-account", cx);
+        w.input(ACCOUNT, cx);
+    });
+    window.cx.run_until_parked();
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("login-error").is_none());
+    });
+}
+
+#[gpui_kit::test]
 fn account_dialog_waits_for_verified_session_before_saving(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("login-real");

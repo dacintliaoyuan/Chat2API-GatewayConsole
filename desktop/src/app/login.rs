@@ -109,6 +109,14 @@ impl ConsoleApp {
             })
             .collect();
         account.update(cx, |input, cx| input.focus(window, cx));
+        let saved_unusable = matches!(
+            &*self
+                .services
+                .credentials
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            LoadOutcome::Unusable(_)
+        );
         self.login = Some(Dialog {
             opened: std::time::Instant::now(),
             first,
@@ -123,7 +131,7 @@ impl ConsoleApp {
             owner,
             remember: true,
             field: None,
-            error: None,
+            error: saved_unusable.then(|| "保存的登录信息不可用，请重新输入账号和密码".into()),
             _subscriptions: subscriptions,
         });
         cx.notify();

@@ -701,6 +701,92 @@ fn write_ledger(dir: &TempDir, rows: &[Value]) -> std::path::PathBuf {
 }
 
 #[gpui_kit::test]
+fn auth_card_only_offers_login_when_needed_and_keeps_saved_errors_private(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-auth-card");
+    for (saved, auth, expected, detail, action) in [
+        (
+            LoadOutcome::Unusable("TEST-PRIVATE-PATH".into()),
+            json!({"state": "needs_login"}),
+            "需要登录",
+            "保存的登录信息不可用，请重新登录",
+            true,
+        ),
+        (
+            LoadOutcome::Missing,
+            json!({"state": "needs_login"}),
+            "需要登录",
+            "UM 账号",
+            true,
+        ),
+        (
+            LoadOutcome::Missing,
+            json!({"state": "logging_in"}),
+            "登录中",
+            "等待",
+            false,
+        ),
+        (
+            LoadOutcome::Missing,
+            json!({"state": "cancelled"}),
+            "已取消登录",
+            "UM 账号",
+            true,
+        ),
+        (
+            LoadOutcome::Missing,
+            json!({"state": "TEST-UNKNOWN"}),
+            "未知",
+            "暂时无法确认",
+            false,
+        ),
+        (LoadOutcome::Missing, json!({}), "未知", "未返回", false),
+        (
+            LoadOutcome::Unusable("TEST-PRIVATE-PATH".into()),
+            json!({"state": "valid", "label": "UM 会话有效"}),
+            "已登录",
+            "UM 会话有效",
+            false,
+        ),
+    ] {
+        let response = health(auth, json!({"state": "idle"}), json!({"rounds": 0}));
+        let (mut window, page) = open_page(cx, services(&dir, saved), sources(Ok(response)));
+        read(cx, &page);
+        render(&mut window);
+        assert_eq!(
+            label(&mut window, "overview-status-auth-value").as_deref(),
+            Some(expected)
+        );
+        if expected == "已登录" {
+            assert!(
+                window.update(|window, _| window.try_find("overview-status-auth-detail").is_none())
+            );
+        } else {
+            let message = label(&mut window, "overview-status-auth-detail").unwrap();
+            assert!(message.contains(detail), "{message}");
+            assert!(!message.contains("TEST-"));
+        }
+        assert_eq!(
+            window.update(|window, _| window
+                .try_find("overview-configure-account")
+                .is_some_and(|button| button.visible())),
+            action
+        );
+        if expected == "需要登录" {
+            let button = if detail.contains("不可用") {
+                "重新登录"
+            } else {
+                "登录 UM 账号"
+            };
+            assert_eq!(
+                label(&mut window, "overview-configure-account").as_deref(),
+                Some(button)
+            );
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-cards");
@@ -751,8 +837,9 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
     );
     assert_eq!(
         label(&mut window, "overview-status-auth-value").as_deref(),
-        Some("尚未登录")
+        Some("未知")
     );
+    assert!(window.update(|window, _| window.try_find("overview-configure-account").is_none()));
     assert_eq!(
         label(&mut window, "overview-status-upstream-value").as_deref(),
         Some("未知")

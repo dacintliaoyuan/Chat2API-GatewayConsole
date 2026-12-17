@@ -98,6 +98,30 @@ fn first_open_without_credentials_shows_not_logged_in() {
 }
 
 #[test]
+fn auth_card_uses_human_readable_states_and_never_echoes_unknown_values() {
+    for (state, label, tone) in [
+        ("needs_login", "需要登录", Tone::Warn),
+        ("logging_in", "登录中", Tone::Neutral),
+        ("cancelled", "已取消登录", Tone::Neutral),
+        ("unknown", "未知", Tone::Warn),
+        ("TEST-UNEXPECTED-STATE", "未知", Tone::Warn),
+    ] {
+        let overview = read(Ok(gateway_health(
+            json!({"state": state, "label": "TEST-PRIVATE-LABEL"}),
+            json!({"state": "ok"}),
+        )));
+        assert_eq!(overview.auth.value, label, "{state}");
+        assert_eq!(overview.auth.tone, tone, "{state}");
+        assert_eq!(overview.auth.value, overview.account_label);
+        assert_eq!(overview.auth.detail, overview.account_detail);
+        assert_eq!(overview.auth.tone, overview.account_tone);
+        assert!(!overview.auth.detail.is_empty());
+        assert!(!overview.auth.detail.contains(state), "{state}");
+        assert!(!overview.auth.detail.contains("TEST-"));
+    }
+}
+
+#[test]
 fn valid_credentials_show_logged_in_with_the_label() {
     let overview = read(Ok(gateway_health(
         json!({"state": "valid", "label": "someone@um.edu.mo"}),

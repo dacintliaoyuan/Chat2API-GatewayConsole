@@ -60,7 +60,7 @@ use crate::usage::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageEvent {
-    /// The first-open 「配置账号」 entry asks the shell for the settings page.
+    /// Ask the shell to open the UM sign-in dialog.
     ConfigureAccount,
     SignedOut,
     AccountChanged,
@@ -1172,18 +1172,6 @@ fn recovery_label(state: Option<&str>) -> String {
     }
 }
 
-fn auth_label(state: Option<&str>) -> String {
-    match state {
-        None => "暂无".to_string(),
-        Some("valid") => "已登录".to_string(),
-        Some("expired") | Some("needs_login") => "需要登录".to_string(),
-        Some("missing") | Some("unconfigured") => "尚未登录".to_string(),
-        Some("logging_in") => "登录中".to_string(),
-        Some("failed") => "登录失败".to_string(),
-        Some(other) => other.to_string(),
-    }
-}
-
 fn health_field<'a>(health: Option<&'a Value>, path: &[&str]) -> Option<&'a Value> {
     let mut value = health?;
     for key in path {
@@ -1539,18 +1527,16 @@ impl OverviewPage {
     ) -> impl IntoElement {
         let narrow = window.viewport_size().width < crate::app::theme::metric(cx, 800., 800.);
         let loading = !self.loaded_once;
-        let credentials = self
+        let (missing, unusable) = match &*self
             .services
             .credentials
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let gateway_confirmed = self
-            .services
-            .gateway
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .confirms_running_at(&self.services.base_url());
+        {
+            LoadOutcome::Missing => (true, false),
+            LoadOutcome::Unusable(_) => (false, true),
+            LoadOutcome::Loaded(_) => (false, false),
+        };
         let (gateway_value, gateway_detail, gateway_tone) = match &self.overview {
             Some(overview) => (
                 overview.gateway.value.clone(),
@@ -1560,16 +1546,20 @@ impl OverviewPage {
             None => (String::new(), String::new(), Tone::Neutral),
         };
 
+        let auth_state = health_field(self.health.as_ref(), &["authentication", "state"])
+            .and_then(Value::as_str);
+        let can_login = matches!(
+            auth_state,
+            Some("missing" | "unconfigured" | "needs_login" | "cancelled" | "expired" | "failed")
+        );
         let auth_card = match &self.overview {
             Some(overview) => {
-                let mut value = overview.auth.value.clone();
-                if gateway_confirmed
-                    && matches!(credentials, LoadOutcome::Missing)
-                    && value == "未知"
-                {
-                    value = "尚未登录".to_string();
-                }
-                (value, overview.auth.detail.clone(), overview.auth.tone)
+                let detail = if can_login && unusable {
+                    "保存的登录信息不可用，请重新登录".to_string()
+                } else {
+                    overview.auth.detail.clone()
+                };
+                (overview.auth.value.clone(), detail, overview.auth.tone)
             }
             None => (
                 "未知".to_string(),
@@ -1577,6 +1567,17 @@ impl OverviewPage {
                 Tone::Warn,
             ),
         };
+        let pulse_auth = auth_card.0.clone();
+        let login_action =
+            if unusable || matches!(auth_state, Some("expired" | "failed" | "cancelled")) {
+                "重新登录"
+            } else if auth_state == Some("needs_login") {
+                "登录 UM 账号"
+            } else {
+                "配置账号"
+            };
+        let show_configure =
+            (missing && self.overview.is_none()) || ((missing || unusable) && can_login);
 
         let (upstream_value, upstream_detail, upstream_tone) = match &self.overview {
             Some(overview) => (
@@ -1586,9 +1587,6 @@ impl OverviewPage {
             ),
             None => (String::new(), String::new(), Tone::Neutral),
         };
-
-        let show_configure = matches!(credentials, LoadOutcome::Missing)
-            && (self.overview.is_none() || auth_card.0 == "尚未登录");
 
         let refresh_failure = self
             .overview
@@ -1625,10 +1623,6 @@ impl OverviewPage {
         let watch = rounds
             .map(|rounds| format!("{rounds} 轮"))
             .unwrap_or_else(|| "暂无".to_string());
-        let auth_state = health_field(self.health.as_ref(), &["authentication", "state"])
-            .and_then(Value::as_str);
-        let pulse_auth = auth_label(auth_state);
-
         let usage_buckets = self
             .usage
             .as_ref()
@@ -1829,11 +1823,11 @@ impl OverviewPage {
                                             div()
                                                 .id("overview-configure-account")
                                                 .test_support()
-                                                .aria_label("配置账号")
+                                                .aria_label(login_action)
                                                 .child(
                                                     Button::new("overview-configure-account-button")
                                                         .primary()
-                                                        .label("配置账号")
+                                                        .label(login_action)
                                                         .on_click(cx.listener(|_, _, _, cx| {
                                                             cx.emit(PageEvent::ConfigureAccount);
                                                         })),
