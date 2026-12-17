@@ -10,7 +10,7 @@ import re
 import struct
 from zipfile import ZipFile
 
-PREVIEW_BUILD = 4
+PREVIEW_BUILD = 5
 SETUP = "UM2API-Setup-x64.exe"
 ARCHIVE = "UM2API-Windows-x64.zip"
 CHECKSUMS = "SHA256SUMS.txt"
