@@ -1288,6 +1288,15 @@ fn explicit_sidebar_mode_change_cancels_the_transition(cx: &mut TestAppContext) 
             app.read(cx).services().config_snapshot().settings.sidebar,
             um_desktop::config::SidebarMode::Expanded
         );
+        let um_desktop::config::LoadOutcome::Loaded(saved) =
+            um_desktop::config::load_from(&dir.path().join("desktop.json"))
+        else {
+            panic!("切换侧栏后应能从磁盘重新读取设置");
+        };
+        assert_eq!(
+            saved.settings.sidebar,
+            um_desktop::config::SidebarMode::Expanded
+        );
         view.click("settings-sidebar-icons-button", cx);
     });
     window.update(|view, cx| {
@@ -1300,6 +1309,15 @@ fn explicit_sidebar_mode_change_cancels_the_transition(cx: &mut TestAppContext) 
         assert!(app.read(cx).sidebar_collapsed());
         assert_eq!(
             app.read(cx).services().config_snapshot().settings.sidebar,
+            um_desktop::config::SidebarMode::IconsOnly
+        );
+        let um_desktop::config::LoadOutcome::Loaded(saved) =
+            um_desktop::config::load_from(&dir.path().join("desktop.json"))
+        else {
+            panic!("切换侧栏后应能从磁盘重新读取设置");
+        };
+        assert_eq!(
+            saved.settings.sidebar,
             um_desktop::config::SidebarMode::IconsOnly
         );
         view.render_frame(cx);
