@@ -43,6 +43,7 @@ use crate::app::components::{
     export_button, export_job, icon_button, info_button,
     page_header::PageHeader,
     refresh_button,
+    selectable::SelectableNotice,
 };
 use crate::app::notify;
 use crate::app::services::Services;
@@ -1522,6 +1523,7 @@ impl SettingsPage {
 
     fn paths_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
         let mono = cx.theme().mono_font_family.clone();
         let instance_dir = self.services.paths.instance_dir.display().to_string();
         let config_path = self
@@ -1544,30 +1546,18 @@ impl SettingsPage {
                     .w_full()
                     .min_w_0()
                     .gap_2()
-                    .child(
-                        div()
-                            .id("settings-data-instance-dir")
-                            .w_full()
-                            .whitespace_normal()
-                            .test_support()
-                            .aria_label(instance_dir.clone())
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child(instance_dir),
-                    )
-                    .child(
-                        div()
-                            .id("settings-data-config-path")
-                            .w_full()
-                            .whitespace_normal()
-                            .test_support()
-                            .aria_label(config_path.clone())
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(muted)
-                            .child(config_path),
-                    ),
+                    .font_family(mono)
+                    .whitespace_normal()
+                    .child(SelectableNotice::new(
+                        "settings-data-instance-dir",
+                        instance_dir,
+                        foreground,
+                    ))
+                    .child(SelectableNotice::new(
+                        "settings-data-config-path",
+                        config_path,
+                        muted,
+                    )),
                 cx,
             ))
     }

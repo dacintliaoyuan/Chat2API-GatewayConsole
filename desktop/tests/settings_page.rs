@@ -257,7 +257,20 @@ fn services(
     config: DesktopConfig,
     credentials: LoadOutcome,
 ) -> Arc<Services> {
-    let paths = InstancePaths::under(dir.path());
+    services_with_paths(
+        InstancePaths::under(dir.path()),
+        config_path,
+        config,
+        credentials,
+    )
+}
+
+fn services_with_paths(
+    paths: InstancePaths,
+    config_path: Option<PathBuf>,
+    config: DesktopConfig,
+    credentials: LoadOutcome,
+) -> Arc<Services> {
     let status = GatewayStatus {
         state: GatewayState::Stopped,
         port: config.model_api_port,
@@ -339,6 +352,19 @@ fn shown(window: &mut VisualTestContext, id: &'static str) -> bool {
 
 fn label(window: &mut VisualTestContext, id: &'static str) -> Option<String> {
     window.update(|window, _| window.find(id).label().map(str::to_string))
+}
+
+fn select_and_copy(window: &mut VisualTestContext, id: &'static str) -> (String, Option<String>) {
+    let bounds = window.update(|window, _| window.find(id).bounds());
+    window.update(|window, cx| {
+        let start = gpui_kit::point(bounds.left() + px(1.), bounds.top() + px(4.));
+        let end = gpui_kit::point(bounds.right() - px(1.), bounds.bottom() - px(4.));
+        window.drag(start, end, cx);
+        let selected = gpui_kit::base::TextSelection::selected_text(window, cx);
+        window.press("ctrl-c", cx);
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        (selected, copied)
+    })
 }
 
 fn port_status(window: &mut VisualTestContext, page: &Entity<SettingsPage>) -> String {
@@ -1988,6 +2014,165 @@ fn narrow_settings_show_category_destinations_and_wrap_the_full_config_path(
         assert!(config.bounds().right() <= area.right());
         assert!(config.bounds().size.height > px(28.));
     });
+}
+
+#[gpui_kit::test]
+fn advanced_paths_are_selectable_and_copy_with_ctrl_c(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-paths-copy");
+    let base = dir
+        .path()
+        .join("实例 数据 [一](1)")
+        .join("很长的实例目录名称用于验证软换行 和 精确复制包含中文 空格 方括号 圆括号");
+    let config_path = dir
+        .path()
+        .join("配置 路径 [二](2)")
+        .join("很长的配置文件名称用于验证软换行 和 精确复制包含中文 空格 方括号 圆括号")
+        .join("desktop.json");
+    let paths = InstancePaths::under(&base);
+    let instance_dir = paths.instance_dir.display().to_string();
+    let config_path_text = config_path.display().to_string();
+    let svc = services_with_paths(
+        paths,
+        Some(config_path),
+        DesktopConfig::default(),
+        LoadOutcome::Missing,
+    );
+    let (mut window, _) = open_page(cx, svc, isolated_sources());
+    render(&mut window);
+    click(&mut window, "settings-nav-advanced");
+    render(&mut window);
+
+    assert_eq!(
+        window.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        None,
+        "路径不能自动复制"
+    );
+    for (id, expected) in [
+        ("settings-data-instance-dir", instance_dir.as_str()),
+        ("settings-data-config-path", config_path_text.as_str()),
+    ] {
+        window.update(|window, _| {
+            let node = window.find(id);
+            assert!(node.visible(), "{id}");
+            assert_eq!(node.label(), Some(expected), "{id}");
+            assert!(node.value().is_none(), "{id} 不能变成输入框");
+            assert!(
+                node.bounds().size.height > px(28.),
+                "{id} 长路径应保持软换行"
+            );
+        });
+        let (selected, copied) = select_and_copy(&mut window, id);
+        assert_eq!(selected, expected, "{id}");
+        assert_eq!(copied.as_deref(), Some(expected), "{id}");
+    }
+
+    window.update(|window, cx| window.input("不可编辑", cx));
+    render(&mut window);
+    assert_eq!(
+        label(&mut window, "settings-data-config-path").as_deref(),
+        Some(config_path_text.as_str())
+    );
+    assert_eq!(
+        window.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some(config_path_text)
+    );
+}
+
+#[gpui_kit::test]
+fn advanced_paths_keep_empty_state_and_wrap_at_narrow_150_percent_zoom(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-paths-empty-zoom");
+    let base = dir.path().join("实例目录").join(
+        "很长的实例目录名称用于验证窄屏缩放 和 精确复制包含中文 空格 方括号 圆括号".repeat(2),
+    );
+    let paths = InstancePaths::under(&base);
+    let instance_dir = paths.instance_dir.display().to_string();
+    let mut config = DesktopConfig::default();
+    config.settings.zoom = config::Zoom::new(150).unwrap();
+    let svc = services_with_paths(paths, None, config.clone(), LoadOutcome::Missing);
+    let (mut window, _) = open_sized_page(cx, svc, isolated_sources(), 540., 1600.);
+    let normal_rem = window.update(|window, _| window.rem_size());
+    window.update(|window, cx| theme::apply_metrics(&config, window, cx));
+    render(&mut window);
+    assert!(window.update(|window, _| window.rem_size()) > normal_rem);
+    click(&mut window, "settings-nav-advanced");
+    render(&mut window);
+
+    window.update(|window, _| {
+        let area = window.find("settings-data-paths-row").bounds();
+        let instance = window.find("settings-data-instance-dir");
+        let empty = window.find("settings-data-config-path");
+        assert_eq!(instance.label(), Some(instance_dir.as_str()));
+        assert_eq!(empty.label(), Some("不可用（无法定位配置文件）"));
+        assert!(instance.value().is_none());
+        assert!(empty.value().is_none());
+        for node in [&instance, &empty] {
+            assert!(node.bounds().left() >= area.left());
+            assert!(node.bounds().right() <= area.right());
+        }
+        assert!(
+            instance.bounds().size.height > px(28.),
+            "150% 缩放下长路径仍应软换行"
+        );
+    });
+    let (selected, copied) = select_and_copy(&mut window, "settings-data-instance-dir");
+    assert_eq!(selected, instance_dir);
+    assert_eq!(copied.as_deref(), Some(instance_dir.as_str()));
+}
+
+#[gpui_kit::test]
+fn settings_export_success_notice_is_selectable_and_copyable(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-export-notice-copy");
+    let base = dir
+        .path()
+        .join("设置 导出 [一](1)")
+        .join("很长的设置导出目录名称用于验证软换行 和 精确复制包含中文 空格 方括号 圆括号");
+    let paths = InstancePaths::under(&base);
+    let config_path = dir.path().join("desktop.json");
+    let config = DesktopConfig {
+        intro_dismissed: true,
+        ..Default::default()
+    };
+    config::save_to(&config_path, &config).unwrap();
+    let svc = services_with_paths(paths, Some(config_path), config, LoadOutcome::Missing);
+    let (mut window, _) = open_sized_page(cx, svc.clone(), isolated_sources(), 540., 1600.);
+    render(&mut window);
+    click(&mut window, "settings-nav-advanced");
+    render(&mut window);
+    click(&mut window, "migration-export");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    let expected_path = svc
+        .paths
+        .instance_dir
+        .join("exports")
+        .join("desktop-settings.json")
+        .display()
+        .to_string();
+    let expected = format!("已导出 1 份普通设置至 {expected_path}");
+    assert_eq!(
+        label(&mut window, "migration-status").as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        window.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        None,
+        "导出成功提示不能自动复制"
+    );
+    window.update(|window, _| {
+        let node = window.find("migration-status");
+        assert!(node.value().is_none(), "提示不能变成输入框");
+        assert!(node.bounds().size.height > px(28.), "长路径应软换行");
+    });
+    let (selected, copied) = select_and_copy(&mut window, "migration-status");
+    assert_eq!(selected, expected);
+    assert_eq!(copied, Some(expected));
 }
 
 #[gpui_kit::test]

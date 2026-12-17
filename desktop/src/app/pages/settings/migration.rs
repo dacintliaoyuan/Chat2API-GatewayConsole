@@ -313,15 +313,24 @@ impl SettingsPage {
             } else {
                 message.clone()
             };
-            card = card.child(
+            let status = if *tone == Tone::Good {
+                SelectableNotice::new(
+                    "migration-status",
+                    text,
+                    theme::tone_color(*tone, cx.theme()),
+                )
+                .into_any_element()
+            } else {
                 div()
                     .id("migration-status")
                     .test_support()
                     .aria_label(text.clone())
                     .text_xs()
                     .text_color(theme::tone_color(*tone, cx.theme()))
-                    .child(text),
-            );
+                    .child(text)
+                    .into_any_element()
+            };
+            card = card.child(status);
         }
         if let Some(preview) = &panel.preview {
             for (index, change) in preview.changes.iter().enumerate() {
