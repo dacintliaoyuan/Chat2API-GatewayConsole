@@ -2819,6 +2819,385 @@ fn importing_a_port_disables_copy_until_the_original_instance_is_confirmed(
     );
 }
 
+#[derive(Clone, Copy)]
+enum ImportedPortResult {
+    Restored,
+    RestoreFailed,
+    Switched,
+}
+
+fn distinct_free_ports() -> (u16, u16) {
+    let (first, held) = occupied_port();
+    let second = free_port();
+    drop(held);
+    (first, second)
+}
+
+fn preview_imported_port_config(
+    window: &mut VisualTestContext,
+    dir: &TempDir,
+    next: &DesktopConfig,
+) {
+    click(window, "settings-nav-advanced");
+    window.cx.run_until_parked();
+    render(window);
+    let file = dir.path().join("new.json");
+    um_desktop::config_migration::export_to(&file, next).unwrap();
+    click(window, "migration-file");
+    window.update(|w, cx| w.input(&file.display().to_string(), cx));
+    window.cx.run_until_parked();
+    render(window);
+    click(window, "migration-preview");
+    window.cx.run_until_parked();
+    render(window);
+}
+
+fn check_imported_port_result(cx: &mut TestAppContext, expected: ImportedPortResult) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = TempDir::new("settings-import-port-result");
+    write_control_token(&dir);
+    let (original_port, next_port) = distinct_free_ports();
+    let path = dir.path().join("desktop.json");
+    let original = DesktopConfig {
+        model_api_port: original_port,
+        ..Default::default()
+    };
+    config::save_to(&path, &original).unwrap();
+    let svc = services(
+        &dir,
+        Some(path.clone()),
+        original.clone(),
+        LoadOutcome::Missing,
+    );
+    svc.publish_gateway_status(running_status(&svc, original_port));
+    let next = DesktopConfig {
+        model_api_port: next_port,
+        ..original.clone()
+    };
+    let (
+        outcome,
+        actual_status,
+        expected_port,
+        expected_address,
+        expected_reads,
+        auth_available,
+        expected_note,
+        required_status,
+        forbidden_status,
+    ): (
+        PortSwitch,
+        GatewayStatus,
+        u16,
+        String,
+        usize,
+        bool,
+        Option<&str>,
+        &[&str],
+        &[&str],
+    ) = match expected {
+        ImportedPortResult::Restored => (
+            PortSwitch::Restored {
+                from: original_port,
+                to: next_port,
+                reason: "fixture: 新端口不可用".into(),
+            },
+            running_status(&svc, original_port),
+            original_port,
+            format!("http://127.0.0.1:{original_port}"),
+            2,
+            true,
+            None,
+            &["导入失败", "已恢复"],
+            &["设置已导入"],
+        ),
+        ImportedPortResult::RestoreFailed => (
+            PortSwitch::RestoreFailed {
+                from: original_port,
+                to: next_port,
+                reason: "fixture: 新端口启动失败".into(),
+                restore_error: "fixture: 旧网关停止失败".into(),
+            },
+            GatewayStatus {
+                state: GatewayState::StopFailed {
+                    reason: "fixture: 旧网关停止失败".into(),
+                },
+                port: next_port,
+                base_url: svc.paths.base_url(next_port),
+                supervision_log: svc.paths.supervision_log.clone(),
+            },
+            next_port,
+            format!("http://127.0.0.1:{next_port}"),
+            1,
+            false,
+            Some("旧网关停止失败"),
+            &["导入失败", "恢复", "失败"],
+            &["设置已导入"],
+        ),
+        ImportedPortResult::Switched => (
+            PortSwitch::Switched {
+                from: original_port,
+                to: next_port,
+            },
+            running_status(&svc, next_port),
+            next_port,
+            format!("http://127.0.0.1:{next_port}"),
+            2,
+            true,
+            None,
+            &["设置已导入"],
+            &["导入失败"],
+        ),
+    };
+    let switch_services = Arc::clone(&svc);
+    let hook_status = actual_status;
+    let switch = Arc::new(FakePortSwitch::new(outcome).with_on_switch(move || {
+        switch_services.publish_gateway_status(hook_status);
+    }));
+    let auth = Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report())));
+    let access = Arc::new(CountingEchoAccess {
+        read_calls: AtomicUsize::new(0),
+    });
+    let (mut window, page) = open_page(
+        cx,
+        svc.clone(),
+        sources(
+            auth.clone(),
+            access.clone(),
+            switch.clone(),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    assert_eq!(auth.read_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(access.read_calls.load(Ordering::SeqCst), 1);
+    preview_imported_port_config(&mut window, &dir, &next);
+    click(&mut window, "migration-apply");
+    click(&mut window, "settings-nav-gateway");
+    render(&mut window);
+    assert!(window.cx.update(|cx| page.read(cx).switching_port()));
+    assert_eq!(
+        label(&mut window, "settings-gateway-address").as_deref(),
+        Some("切换中…")
+    );
+    assert_eq!(
+        window.update(|w, _| w.find("settings-gateway-copy-button").disabled()),
+        Some(true)
+    );
+    click_without_render(&mut window, "settings-gateway-copy");
+    assert_eq!(
+        window.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())),
+        None
+    );
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(switch.calls(), 1);
+    assert!(!window.cx.update(|cx| page.read(cx).switching_port()));
+    assert_eq!(auth.read_calls.load(Ordering::SeqCst), expected_reads);
+    assert_eq!(access.read_calls.load(Ordering::SeqCst), expected_reads);
+    assert_eq!(
+        label(&mut window, "settings-gateway-address").as_deref(),
+        Some(expected_address.as_str())
+    );
+    assert_eq!(
+        window
+            .cx
+            .update(|cx| page.read(cx).port_input().to_string()),
+        expected_port.to_string()
+    );
+    assert_eq!(
+        window.update(|w, _| w.find("settings-gateway-copy-button").disabled()),
+        None
+    );
+    let access_view = window
+        .cx
+        .update(|cx| page.read(cx).access().cloned())
+        .expect("actual access view");
+    assert!(access_view.address_available);
+    assert_eq!(access_view.address, expected_address);
+    if let Some(note) = expected_note {
+        assert!(
+            access_view.address_note.contains(note),
+            "{}",
+            access_view.address_note
+        );
+    } else {
+        assert!(
+            access_view.address_note.is_empty(),
+            "{}",
+            access_view.address_note
+        );
+    }
+    let auth_view = window
+        .cx
+        .update(|cx| page.read(cx).auth().cloned())
+        .expect("actual auth view");
+    if auth_available {
+        assert!(matches!(auth_view, AuthRead::Status(_)));
+    } else {
+        assert!(matches!(auth_view, AuthRead::Unavailable(_)));
+    }
+    if matches!(expected, ImportedPortResult::Switched) {
+        assert_eq!(svc.config_snapshot(), next);
+        assert_eq!(load_config(&path), ConfigLoadOutcome::Loaded(next));
+    } else {
+        assert_eq!(svc.config_snapshot(), original);
+        assert_eq!(load_config(&path), ConfigLoadOutcome::Loaded(original));
+    }
+    click(&mut window, "settings-gateway-copy");
+    render(&mut window);
+    assert_eq!(
+        window.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())),
+        Some(expected_address)
+    );
+    click(&mut window, "settings-nav-advanced");
+    render(&mut window);
+    let status = label(&mut window, "migration-status").expect("migration status");
+    for needle in required_status {
+        assert!(status.contains(needle), "{status}");
+    }
+    for needle in forbidden_status {
+        assert!(!status.contains(needle), "{status}");
+    }
+}
+
+#[gpui_kit::test]
+fn importing_a_port_after_restart_refreshes_reads_and_copy(cx: &mut TestAppContext) {
+    check_imported_port_result(cx, ImportedPortResult::Restored);
+}
+
+#[gpui_kit::test]
+fn importing_a_port_when_restore_fails_refreshes_actual_instance(cx: &mut TestAppContext) {
+    check_imported_port_result(cx, ImportedPortResult::RestoreFailed);
+}
+
+#[gpui_kit::test]
+fn importing_a_switched_port_refreshes_reads_and_copy(cx: &mut TestAppContext) {
+    check_imported_port_result(cx, ImportedPortResult::Switched);
+}
+
+fn check_same_generation_import_reads(
+    cx: &mut TestAppContext,
+    unchanged: bool,
+    refresh_during_switch: bool,
+) {
+    let dir = TempDir::new("settings-import-same-generation");
+    write_control_token(&dir);
+    let (original_port, next_port) = distinct_free_ports();
+    let path = dir.path().join("desktop.json");
+    let original = DesktopConfig {
+        model_api_port: original_port,
+        ..Default::default()
+    };
+    config::save_to(&path, &original).unwrap();
+    let svc = services(&dir, Some(path), original.clone(), LoadOutcome::Missing);
+    svc.publish_gateway_status(running_status(&svc, original_port));
+    let next = DesktopConfig {
+        model_api_port: next_port,
+        ..original.clone()
+    };
+    let outcome = if unchanged {
+        PortSwitch::Unchanged {
+            port: original_port,
+        }
+    } else {
+        PortSwitch::Rejected {
+            from: original_port,
+            to: next_port,
+            reason: "fixture: 端口冲突".into(),
+        }
+    };
+    let switch = Arc::new(FakePortSwitch::new(outcome));
+    let auth = Arc::new(FakeAuth::new(Ok(plain_status()), Ok(valid_report())));
+    let access = Arc::new(CountingEchoAccess {
+        read_calls: AtomicUsize::new(0),
+    });
+    let (mut window, page) = open_page(
+        cx,
+        svc.clone(),
+        sources(
+            auth.clone(),
+            access.clone(),
+            switch.clone(),
+            Arc::new(FakePortProbe {
+                occupied: HashSet::new(),
+            }),
+            Arc::new(FakeLoginLaunch::new(false)),
+        ),
+    );
+    render(&mut window);
+    assert_eq!(auth.read_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(access.read_calls.load(Ordering::SeqCst), 1);
+    preview_imported_port_config(&mut window, &dir, &next);
+    click(&mut window, "migration-apply");
+    click(&mut window, "settings-nav-gateway");
+    render(&mut window);
+    assert!(window.cx.update(|cx| page.read(cx).switching_port()));
+    assert_eq!(
+        label(&mut window, "settings-gateway-address").as_deref(),
+        Some("切换中…")
+    );
+    assert_eq!(
+        window.update(|w, _| w.find("settings-gateway-copy-button").disabled()),
+        Some(true)
+    );
+    if refresh_during_switch {
+        window
+            .cx
+            .update(|cx| page.update(cx, |page, cx| page.refresh_now(cx)));
+    }
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(switch.calls(), 1);
+    assert!(!window.cx.update(|cx| page.read(cx).switching_port()));
+    let expected_reads = 1 + usize::from(refresh_during_switch);
+    assert_eq!(
+        auth.read_calls.load(Ordering::SeqCst),
+        expected_reads,
+        "同代端口切换不得替换已完成或在途的认证读取"
+    );
+    assert_eq!(
+        access.read_calls.load(Ordering::SeqCst),
+        expected_reads,
+        "同代端口切换不得替换已完成或在途的接入读取"
+    );
+    let old = format!("http://127.0.0.1:{original_port}");
+    assert_eq!(
+        label(&mut window, "settings-gateway-address").as_deref(),
+        Some(old.as_str())
+    );
+    assert_eq!(
+        window.update(|w, _| w.find("settings-gateway-copy-button").disabled()),
+        None
+    );
+    assert_eq!(svc.config_snapshot(), original);
+    click(&mut window, "settings-gateway-copy");
+    render(&mut window);
+    assert_eq!(
+        window.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())),
+        Some(old)
+    );
+    click(&mut window, "settings-nav-advanced");
+    render(&mut window);
+    assert!(label(&mut window, "migration-status")
+        .expect("migration status")
+        .contains("导入失败"));
+}
+
+#[gpui_kit::test]
+fn importing_a_same_generation_port_keeps_completed_and_in_flight_reads(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    for unchanged in [false, true] {
+        for refresh_during_switch in [false, true] {
+            check_same_generation_import_reads(cx, unchanged, refresh_during_switch);
+        }
+    }
+}
+
 #[gpui_kit::test]
 fn port_switch_click_disables_copy_before_and_after_publish(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
