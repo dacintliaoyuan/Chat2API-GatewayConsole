@@ -635,18 +635,25 @@ enum InstallError {
 impl Replacement {
     /// 确认新文件仍归属本次替换后清理旧备份；清理失败会保留备份。
     pub fn commit(&mut self) -> CommitOutcome {
-        match self.phase {
+        // 清理重试也必须重新核对并持有整套新文件，直到最后一份旧备份处理完。
+        let _installed = match self.phase {
             Phase::RolledBack => {
                 return CommitOutcome::StateChanged("事务已回滚，不能提交".into());
             }
             Phase::Pending => {
-                if let Err(reason) = self.guard_all().and_then(|_guard| self.verify_installed()) {
-                    return CommitOutcome::StateChanged(reason);
-                }
+                let installed = match self.guard_all().and_then(|_guard| self.verify_installed()) {
+                    Ok(installed) => installed,
+                    Err(reason) => return CommitOutcome::StateChanged(reason),
+                };
                 self.phase = Phase::Committed;
+                installed
             }
-            Phase::Committed => {}
-        }
+            Phase::Committed if self.backup_dir.is_none() => return CommitOutcome::Success,
+            Phase::Committed => match self.pin_installed() {
+                Ok(installed) => installed,
+                Err(reason) => return CommitOutcome::CleanupFailed(reason),
+            },
+        };
         match self.cleanup_backup() {
             Ok(()) => {
                 self.release_lock();
@@ -843,7 +850,14 @@ impl Replacement {
             } else {
                 &staged_path
             };
-            verify_proof(path, entry.new)?;
+            // 新文件消失时原件仍可恢复。现存的未知文件和缺失的原件均不能略过。
+            match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    entry.new_in_root = false;
+                }
+                Err(error) => return Err(io_reason("检查新文件", error)),
+                Ok(_) => verify_proof(path, entry.new)?,
+            }
             entry.new_unverified = false;
         }
         if entry.old_unverified {
@@ -925,12 +939,31 @@ impl Replacement {
         verify_proof(&self.portable_root.join(PORTABLE_FLAG), self.flag)
     }
 
-    fn verify_installed(&self) -> Result<(), String> {
+    fn pin_installed(&self) -> Result<(DirectoryGuard, Vec<File>), String> {
+        let root = DirectoryGuard::open(&[DirectoryPin {
+            path: &self.portable_root,
+            identity: self.portable_root_id,
+            deletable: false,
+        }])?;
+        let mut files = Vec::with_capacity(self.entries.len() + 1);
+        files.push(pin_verified_file(
+            &self.portable_root.join(PORTABLE_FLAG),
+            self.flag,
+        )?);
+        for entry in &self.entries {
+            files.push(pin_verified_file(
+                &self.portable_root.join(entry.name),
+                entry.new,
+            )?);
+        }
+        Ok((root, files))
+    }
+
+    fn verify_installed(&self) -> Result<(DirectoryGuard, Vec<File>), String> {
         self.verify_roots()?;
-        self.verify_flag()?;
+        let installed = self.pin_installed()?;
         self.verify_backup_dir()?;
         for entry in &self.entries {
-            verify_proof(&self.portable_root.join(entry.name), entry.new)?;
             if !entry.old_in_backup {
                 return Err("旧文件备份不完整".into());
             }
@@ -941,7 +974,7 @@ impl Replacement {
                 .join(entry.name);
             verify_proof(&backup_path, entry.old)?;
         }
-        Ok(())
+        Ok(installed)
     }
 
     fn cleanup_after_restore(&mut self) -> RollbackOutcome {
@@ -1186,6 +1219,26 @@ fn file_proof(path: &Path) -> Result<FileProof, String> {
         len,
         digest,
     })
+}
+
+#[cfg(windows)]
+fn pin_verified_file(path: &Path, expected: FileProof) -> Result<File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+    let mut file = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .map_err(|error| io_reason("锁定新文件", error))?;
+    verify_open_file(&mut file, expected)?;
+    Ok(file)
+}
+
+#[cfg(not(windows))]
+fn pin_verified_file(path: &Path, expected: FileProof) -> Result<File, String> {
+    verify_proof(path, expected)?;
+    File::open(path).map_err(|error| io_reason("打开新文件", error))
 }
 
 fn verify_proof(path: &Path, expected: FileProof) -> Result<(), String> {

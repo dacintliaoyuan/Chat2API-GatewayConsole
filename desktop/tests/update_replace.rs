@@ -995,6 +995,106 @@ fn rollback_reports_cleanup_failure_separately_and_preserves_unknown_backup_file
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn commit_protects_the_installed_set_until_the_last_backup_deletion() {
+    let (_temp, portable, staged) = fixture("replace-installed-pins");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    let mut transaction = replace::begin(&portable, &staged, || false).unwrap();
+    let count = Rc::new(Cell::new(0));
+    let seen = count.clone();
+    let root = portable.clone();
+    let _hook = replace::set_before_delete_hook(move |_| {
+        for name in PAYLOAD
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(["portable.flag"])
+        {
+            let path = root.join(name);
+            assert!(
+                fs::OpenOptions::new().write(true).open(&path).is_err(),
+                "{name} writable"
+            );
+            assert!(
+                fs::rename(&path, root.join("moved")).is_err(),
+                "{name} movable"
+            );
+        }
+        seen.set(seen.get() + 1);
+    });
+    assert_eq!(transaction.commit(), replace::CommitOutcome::Success);
+    assert_eq!(count.get(), PAYLOAD.len());
+    assert_payload(&portable, b"new:");
+}
+
+#[test]
+fn commit_cleanup_retry_does_not_destroy_backups_when_the_installed_set_changed() {
+    let (_temp, portable, staged) = fixture("replace-cleanup-recheck");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    let mut transaction = replace::begin(&portable, &staged, || false).unwrap();
+    let backup = backup_dirs(&portable).pop().unwrap();
+    let extra = backup.join("extra");
+    fs::write(&extra, b"keep").unwrap();
+    assert!(matches!(
+        transaction.commit(),
+        replace::CommitOutcome::CleanupFailed(_)
+    ));
+    fs::remove_file(extra).unwrap();
+    fs::write(portable.join("Readme.txt"), b"changed after commit").unwrap();
+    assert!(matches!(
+        transaction.commit(),
+        replace::CommitOutcome::CleanupFailed(_)
+    ));
+    assert_payload(&backup, b"old:");
+}
+
+#[test]
+fn missing_unverified_new_file_allows_the_original_to_be_restored() {
+    let (_temp, portable, staged) = fixture("replace-vanished-install");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    let source = staged.join("UM2API.exe");
+    let target = portable.join("UM2API.exe");
+    let _hook = replace::set_after_move_hooks(
+        move |from, to| from == source && to == target,
+        |path| fs::remove_file(path).unwrap(),
+    );
+    let failure = replace::begin(&portable, &staged, || false).err().unwrap();
+    assert!(matches!(
+        failure,
+        replace::BeginError::InstallFailed {
+            rollback: replace::RollbackOutcome::Success,
+            ..
+        }
+    ));
+    assert_payload(&portable, b"old:");
+    assert!(backup_dirs(&portable).is_empty());
+}
+
+#[test]
+fn missing_unverified_old_file_cannot_be_reported_as_restored() {
+    let (_temp, portable, staged) = fixture("replace-vanished-backup");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    let source = portable.join("UM2API.exe");
+    let _hook = replace::set_after_move_hooks(
+        move |from, _| from == source,
+        |path| fs::remove_file(path).unwrap(),
+    );
+    let failure = replace::begin(&portable, &staged, || false).err().unwrap();
+    assert!(matches!(
+        failure,
+        replace::BeginError::InstallFailed {
+            rollback: replace::RollbackOutcome::RestoreFailed(_),
+            ..
+        }
+    ));
+    assert!(!portable.join("UM2API.exe").exists());
+    assert_eq!(backup_dirs(&portable).len(), 1);
+}
+
 #[test]
 fn commit_cleanup_failure_preserves_backup_and_allows_retry() {
     let (_temp, portable, staged) = fixture("replace-commit-cleanup");
