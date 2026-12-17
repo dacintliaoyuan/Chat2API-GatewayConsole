@@ -1739,6 +1739,12 @@ fn desktop_interactive_session_survives_a_fill_failure_and_verified_close_timeou
         assert_eq!(started.status, 202);
         let status = wait_for_status(&server, |s| s["state"] != "logging_in" ||
             s["login"]["phase"] == "browser_input" || s["login"]["manual_reason"] == "duo_prompt_waiting");
+        if mode == "fill" {
+            assert_eq!(page.reveals.load(Ordering::SeqCst), 0, "填写失败不得弹出 UMPASS");
+            assert_eq!(page.submit_clicks(), 0);
+            assert_eq!(status["login"]["manual_reason"], "umpass_prefill_missing");
+            continue;
+        }
         assert_eq!(status["state"], "logging_in", "{mode}");
         assert!(factory.requests()[0].headful);
         assert_eq!(factory.requests()[0].start_minimized, mode != "timeout");
@@ -2113,15 +2119,9 @@ fn a_desktop_form_notice_yields_to_real_mfa() {
         status["login"]["manual_reason"] == "umpass_mfa_required"
     });
     assert_eq!(status["login"]["manual_reason"], json!("umpass_mfa_required"));
-    if cfg!(windows) || std::env::var_os("DISPLAY").is_some() {
-        assert_eq!(status["state"], "logging_in");
-        assert!(status["error"].is_null());
-        page.set_token(Some("fixture-approved"));
-        wait_for_status(&server, |s| s["state"] == "valid");
-    } else {
-        let status = wait_for_status(&server, |s| s["state"] != "logging_in");
-        assert_eq!(status["error"], json!("manual_takeover_required:umpass_mfa_required"));
-    }
+    let status = wait_for_status(&server, |s| s["state"] != "logging_in");
+    assert_eq!(status["error"], json!("manual_takeover_required:umpass_mfa_required"));
+    assert_eq!(page.reveals.load(Ordering::SeqCst), 0);
     assert_eq!(page.submit_clicks(), 1);
 }
 

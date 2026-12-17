@@ -2374,6 +2374,13 @@ fn drive_login(
             && inner.config.role == Role::Local
             && inner.state.lock().expect("login state poisoned").recovery.visible
         {
+            if request.start_minimized {
+                let page = browser.as_ref().expect("active login browser").page();
+                if page.reveal_for_confirmation().is_err() {
+                    return stop_for_manual(inner, round, page, "visible_login_unavailable");
+                }
+                manual_input = true;
+            }
             visible = true;
             if !request.headful {
                 if let Err(outcome) = reopen_visible_browser(inner, session, browser, request) {
@@ -2772,13 +2779,6 @@ fn drive_login(
             }) {
                 saw_umpass_form = true;
             }
-            if request.start_minimized && !visible && page.any_visible(&UMPASS_MFA_SELECTORS) {
-                if page.reveal_for_confirmation().is_err() {
-                    return stop_for_manual(inner, round, page, "umpass_mfa_required");
-                }
-                visible = true;
-                manual_input = true;
-            }
             if manual_input {
                 let fields_trusted = !fields.iter().any(|field| {
                     matches!(
@@ -3042,11 +3042,6 @@ fn drive_login(
                             failure.unwrap_or("fill_calls_succeeded"),
                         );
                         if failure.is_some() {
-                            if request.start_minimized && page.reveal_for_confirmation().is_ok() {
-                                visible = true;
-                                manual_input = true;
-                                continue;
-                            }
                             return stop_for_manual(inner, round, page, "umpass_prefill_missing");
                         }
                     }

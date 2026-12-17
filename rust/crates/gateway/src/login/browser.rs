@@ -331,7 +331,9 @@ fn launch_real_browser(request: &LaunchRequest) -> Result<Box<dyn LoginBrowser>,
         .filter(|directory| directory.is_dir())
         .unwrap_or(&request.profile_dir);
     command.env("HOME", home);
-    command.arg(&request.initial_url);
+    // 先在空白页确认窗口已收起，避免启动时直接显示 UMPASS。
+    let initial = if request.start_minimized { "about:blank" } else { &request.initial_url };
+    command.arg(initial);
     command.stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
     if request
@@ -368,7 +370,7 @@ fn launch_real_browser(request: &LaunchRequest) -> Result<Box<dyn LoginBrowser>,
             return Err(error);
         }
     };
-    let page_url = match discover_page_target(port, &request.initial_url) {
+    let page_url = match discover_page_target(port, initial) {
         Ok(url) => url,
         Err(error) => {
             eprintln!(
@@ -393,7 +395,15 @@ fn launch_real_browser(request: &LaunchRequest) -> Result<Box<dyn LoginBrowser>,
         child: Arc::clone(&child),
         closed: AtomicBool::new(false),
     };
-    Ok(Box::new(RealBrowser { page, child }))
+    let mut browser = RealBrowser { page, child };
+    if request.start_minimized && browser.page.set_window_state("minimized").is_err() {
+        let _ = browser.close();
+        return Err(LoginFailure::unavailable(
+            "browser_launch_failed",
+            "cannot confirm minimized login window".to_string(),
+        ));
+    }
+    Ok(Box::new(browser))
 }
 
 fn wait_devtools_port(child: &mut Child, profile_dir: &Path) -> Result<u16, LoginFailure> {
@@ -672,13 +682,7 @@ impl LoginPage for RealPage {
     }
 
     fn reveal_for_confirmation(&self) -> Result<(), String> {
-        if let Ok(window) = self.call("Browser.getWindowForTarget", json!({})) {
-            if let Some(id) = window["windowId"].as_i64() {
-                self.call("Browser.setWindowBounds", json!({
-                    "windowId": id, "bounds": {"windowState": "normal"}
-                }))?;
-            }
-        }
+        self.set_window_state("normal")?;
         self.bring_to_front()
     }
 
@@ -847,6 +851,29 @@ impl ClickFailure {
 }
 
 impl RealPage {
+    fn set_window_state(&self, state: &str) -> Result<(), String> {
+        let window = self.call("Browser.getWindowForTarget", json!({}))?;
+        let id = window["windowId"].as_i64().ok_or("missing browser window")?;
+        if window["bounds"]["windowState"] == state {
+            return Ok(());
+        }
+        self.call("Browser.setWindowBounds", json!({
+            "windowId": id, "bounds": {"windowState": state}
+        }))?;
+        // Windows 异步应用窗口状态，收到命令响应不代表已完成最小化。
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let current = self.call("Browser.getWindowBounds", json!({"windowId": id}))?;
+            if current["bounds"]["windowState"] == state {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("browser window state unchanged".into());
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
     fn click_once(&self, selector: &str) -> Result<(), ClickFailure> {
         let scrolled = self
             .evaluate(&click_scroll_expression(selector))

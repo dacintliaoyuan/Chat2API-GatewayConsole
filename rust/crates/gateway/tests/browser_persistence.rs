@@ -270,3 +270,43 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
     assert!(!page.any_visible(&["#accepted"]));
     browser.close().expect("close isolated browser");
 }
+
+#[test]
+#[ignore = "isolated real Edge with an interactive window"]
+fn real_edge_hides_login_form_until_confirmation() {
+    let temp = support::TempDir::new("um-quiet-form-");
+    let factory = SystemBrowserFactory;
+    let mut browser = factory.launch(&LaunchRequest {
+        executable: factory.resolve_browser().unwrap(),
+        profile_dir: temp.path().join("profile"),
+        headful: true,
+        start_minimized: true,
+        display: None,
+        initial_url: "about:blank".into(),
+    }).unwrap();
+    let page = browser.page();
+    let html = r#"<input id="user"><input type="password" id="pass"><div id="prompt" hidden>Confirm</div>
+        <script>
+        let early = !document.hidden;
+        document.onvisibilitychange = () => {
+            if (!document.hidden && !window.ready) early = true;
+            if (!document.hidden && window.ready && !early) document.querySelector('#prompt').hidden = false;
+        };
+        document.querySelector('#pass').oninput = () => {
+            window.ready = document.hidden && !early;
+            document.body.id = window.ready ? 'quiet' : 'early';
+        };
+        </script>"#;
+    let encoded = html.bytes().map(|byte| format!("%{byte:02X}")).collect::<String>();
+    page.goto(&format!("data:text/html,{encoded}")).unwrap();
+    page.fill(&["#user"], "fixture").unwrap();
+    page.fill(&["#pass"], "fixture").unwrap();
+    assert!(page.any_visible(&["body#quiet"]), "form surfaced before confirmation");
+    page.reveal_for_confirmation().unwrap();
+    for _ in 0..40 {
+        if page.any_visible(&["#prompt"]) { break; }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(page.any_visible(&["#prompt"]));
+    browser.close().unwrap();
+}
