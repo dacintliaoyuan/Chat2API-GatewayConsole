@@ -3,7 +3,8 @@
 //! This is the Rust port of `chat2api/chat2api.py::classify_credential`: one
 //! `GET /api/models` probe, never a retry, never a state write. `needs_login`
 //! is local (no bearer leaves the box), `valid` requires an upstream 200 with a
-//! usable catalog, `rejected` is an upstream 401/403, and everything else is
+//! usable catalog, `rejected` requires a 401 or an authentication-specific 403.
+//! A permission denial and everything else are
 //! `unknown` so a network failure is never reported as an expired credential.
 
 use std::time::Duration;
@@ -87,15 +88,21 @@ impl CredentialProbe for HttpCredentialProbe {
         if budget.is_zero() {
             return CredentialVerdict::unknown("Timeout", None);
         }
-        match self.client.get_json_probe_with_timeout(
+        match self.client.request(
+            "GET",
             "/api/models",
             Some(bearer),
+            None,
             budget.min(PROBE_TIMEOUT),
         ) {
             Err(failure) => CredentialVerdict::unknown(failure.name(), None),
-            Ok((status, payload)) => {
-                if status == 401 || status == 403 {
+            Ok(response) => {
+                let status = response.status;
+                if response.rejects_credentials() {
                     return CredentialVerdict::rejected(status);
+                }
+                if status == 403 {
+                    return CredentialVerdict::unknown("upstream_forbidden", Some(status));
                 }
                 if (500..=599).contains(&status) {
                     return CredentialVerdict::unknown("upstream_5xx", Some(status));
@@ -103,7 +110,7 @@ impl CredentialProbe for HttpCredentialProbe {
                 if status != 200 {
                     return CredentialVerdict::unknown("unexpected_status", Some(status));
                 }
-                let payload: Value = match payload {
+                let payload: Value = match serde_json::from_slice(&response.body).ok() {
                     Some(payload) => payload,
                     None => return CredentialVerdict::unknown("non_json_response", Some(status)),
                 };

@@ -22,6 +22,7 @@ use crate::event_log::EventLog;
 use crate::http::Response;
 use crate::login::{CredentialEvidence, CredentialSink, VerifiedLogin};
 use crate::tls::{self, UpstreamStream};
+use crate::upstream::MAX_UPSTREAM_ERROR_TEXT;
 use crate::upstream_fault::{
     fault_class_of_status, summarize_error_text, FaultClass, FaultObservation, FaultSource,
     UpstreamFaultLog, NO_HEALTHY_UPSTREAM,
@@ -60,6 +61,22 @@ pub struct UpstreamResponse {
     pub status: u16,
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
+}
+
+impl UpstreamResponse {
+    pub(crate) fn rejects_credentials(&self) -> bool {
+        match self.status {
+            401 => true,
+            403 => {
+                let text: String = String::from_utf8_lossy(&self.body)
+                    .chars()
+                    .take(MAX_UPSTREAM_ERROR_TEXT)
+                    .collect();
+                crate::retry::is_reauthentication_text(&text)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Why an upstream request could not produce an HTTP response.
@@ -415,6 +432,41 @@ struct BearerRejection {
     before_expiry: bool,
 }
 
+/// One current catalog rejection that the login surface may reflect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CatalogRejection {
+    revision: u64,
+    pub(crate) status: u16,
+    pub(crate) summary: Option<String>,
+}
+
+/// The single pending catalog wait. Dropping an unstarted job also releases its slot.
+pub(crate) struct CatalogRecovery {
+    proxy: Arc<ProxyState>,
+    revision: u64,
+}
+
+impl CatalogRecovery {
+    pub(crate) fn is_current(&self) -> bool {
+        *self
+            .proxy
+            .credential_revision
+            .lock()
+            .expect("credential revision")
+            == self.revision
+    }
+}
+
+impl Drop for CatalogRecovery {
+    fn drop(&mut self) {
+        self.proxy
+            .background_reauth_active
+            .store(false, Ordering::Release);
+    }
+}
+
+type CatalogRejectionHook = Arc<dyn Fn(&CatalogRejection) + Send + Sync>;
+
 /// The read-only proxy state shared by every request.
 pub struct ProxyState {
     pub base_url: String,
@@ -428,6 +480,8 @@ pub struct ProxyState {
     pub(crate) event_log: Arc<EventLog>,
     api_key: Mutex<Option<String>>,
     api_key_rejected: AtomicBool,
+    background_reauth_active: AtomicBool,
+    catalog_rejection_hook: Mutex<Option<CatalogRejectionHook>>,
     credential_observation: Mutex<Option<StoredCredentialObservation>>,
     last_valid_epoch: Mutex<Option<f64>>,
     last_auth_rejection_summary: Mutex<Option<String>>,
@@ -480,6 +534,8 @@ impl ProxyState {
             )),
             api_key: Mutex::new(None),
             api_key_rejected: AtomicBool::new(false),
+            background_reauth_active: AtomicBool::new(false),
+            catalog_rejection_hook: Mutex::new(None),
             credential_observation: Mutex::new(None),
             last_valid_epoch: Mutex::new(None),
             last_auth_rejection_summary: Mutex::new(None),
@@ -516,6 +572,34 @@ impl ProxyState {
     /// Publish the actually bound loopback address once the listener exists.
     pub fn set_bound_addr(&self, addr: SocketAddr) {
         self.admin.set_bound_addr(addr);
+    }
+
+    /// Install the single login-surface sink for current catalog rejections.
+    pub(crate) fn set_catalog_rejection_hook(&self, hook: CatalogRejectionHook) {
+        *self
+            .catalog_rejection_hook
+            .lock()
+            .expect("catalog rejection hook poisoned") = Some(hook);
+    }
+
+    /// Claim one background waiter, only for the credential that was rejected.
+    pub(crate) fn try_begin_background_reauth(
+        self: &Arc<Self>,
+        rejection: &CatalogRejection,
+    ) -> Option<CatalogRecovery> {
+        let revision = self
+            .credential_revision
+            .lock()
+            .expect("credential revision");
+        if *revision != rejection.revision
+            || self.background_reauth_active.swap(true, Ordering::AcqRel)
+        {
+            return None;
+        }
+        Some(CatalogRecovery {
+            proxy: Arc::clone(self),
+            revision: *revision,
+        })
     }
 
     /// One public `/api/config` observation, without the user's bearer.
@@ -615,11 +699,27 @@ impl ProxyState {
     }
 
     fn auth_state(&self) -> &'static str {
-        if self.upstream_credential().value.is_empty() {
+        let credential = self.upstream_credential();
+        if credential.value.is_empty() || self.current_credential_rejected(&credential) {
             "needs_login"
         } else {
             "valid"
         }
+    }
+
+    fn current_credential_rejected(&self, credential: &UpstreamCredential) -> bool {
+        if credential.value.is_empty() {
+            return false;
+        }
+        if credential.api_key {
+            return self.api_key_rejected.load(Ordering::SeqCst);
+        }
+        let fingerprint: [u8; 32] = Sha256::digest(credential.value.as_bytes()).into();
+        self.bearer_rejection
+            .lock()
+            .expect("bearer rejection poisoned")
+            .as_ref()
+            .is_some_and(|rejection| rejection.fingerprint == fingerprint)
     }
 
     fn auth_label(&self) -> &'static str {
@@ -815,8 +915,7 @@ impl ProxyState {
             }
         }
         let current = self.credential_revision.lock().expect("credential revision");
-        let stale = self.local_recovery
-            && (*current != revision || self.upstream_credential() != credential);
+        let stale = *current != revision || self.upstream_credential() != credential;
         if !credential.api_key && observation.verdict == "rejected" {
             if let Some(status) = observation.upstream_status {
                 // Keep the old bearer's lifecycle log even when its result
@@ -868,10 +967,17 @@ impl ProxyState {
             Ok(response) => {
                 let status = response.status;
                 let payload = serde_json::from_slice(&response.body).ok();
-                if status == 401 || status == 403 {
+                if response.rejects_credentials() {
                     CredentialObservation {
                         verdict: "rejected",
                         reason: Some("upstream_rejected"),
+                        upstream_status: Some(status),
+                        summary: summarize_payload(&payload),
+                    }
+                } else if status == 403 {
+                    CredentialObservation {
+                        verdict: "unknown",
+                        reason: Some("upstream_forbidden"),
                         upstream_status: Some(status),
                         summary: summarize_payload(&payload),
                     }
@@ -972,84 +1078,157 @@ impl ProxyState {
 
     /// The model catalog; `raw_fresh` is the share entry's strict refresh.
     pub fn models(&self, raw_fresh: bool) -> Result<(Value, bool), GatewayError> {
-        let credential = self.upstream_credential();
-        let mut bearer_used = (!credential.api_key).then_some(credential.value.clone());
-        let observed = self
-            .upstream
-            .get_json("/api/models", Some(&credential.value));
-        let observed = match observed {
-            Ok((status, payload)) if credential.api_key && matches!(status, 401 | 403) => {
-                self.mark_api_key_rejected();
-                self.record_auth_rejection(status, summarize_payload(&payload));
-                let bearer = self.bearer();
-                if bearer.is_empty() {
-                    Ok((status, payload))
-                } else {
-                    let observed = self.upstream.get_json("/api/models", Some(&bearer));
-                    bearer_used = Some(bearer);
-                    observed
+        self.models_with_rejection(raw_fresh).0
+    }
+
+    /// The model catalog plus the current-credential rejection, when observed.
+    pub(crate) fn models_with_rejection(
+        &self,
+        raw_fresh: bool,
+    ) -> (
+        Result<(Value, bool), GatewayError>,
+        Option<CatalogRejection>,
+    ) {
+        let mut stale_retry_used = false;
+        let mut attempts = 0usize;
+        loop {
+            attempts += 1;
+            if attempts > 4 {
+                return (
+                    Err(GatewayError::reauthentication_required(Some(
+                        "upstream_rejected",
+                    ))),
+                    None,
+                );
+            }
+            let (revision, credential) = {
+                let revision = self
+                    .credential_revision
+                    .lock()
+                    .expect("credential revision");
+                (*revision, self.upstream_credential())
+            };
+            let response = match self.upstream.get("/api/models", Some(&credential.value)) {
+                Ok(response) => response,
+                Err(failure) => {
+                    let class = match failure {
+                        UpstreamFailure::Timeout => FaultClass::Timeout,
+                        UpstreamFailure::ConnectionError => FaultClass::NetworkError,
+                    };
+                    self.faults.record_failure(FaultObservation {
+                        class,
+                        upstream_status: None,
+                        summary: None,
+                        source: FaultSource::BusinessRequest,
+                    });
+                    return (self.models_fallback(raw_fresh), None);
+                }
+            };
+            let status = response.status;
+            let retry_after = response.headers.get("retry-after").map(String::as_str);
+            let body_text = String::from_utf8_lossy(&response.body);
+            let bounded_text: String = body_text.chars().take(MAX_UPSTREAM_ERROR_TEXT).collect();
+            let summary = summarize_error_text(&bounded_text);
+            let payload: Option<Value> = serde_json::from_slice(&response.body).ok();
+
+            let rejected = response.rejects_credentials();
+            if credential.api_key && rejected {
+                match self.commit_catalog_api_key_rejection(revision, &credential, status, summary)
+                {
+                    CatalogApiKeyCommit::Stale => {
+                        if stale_retry_used {
+                            return (
+                                Err(GatewayError::reauthentication_required(Some(
+                                    "upstream_rejected",
+                                ))),
+                                None,
+                            );
+                        }
+                        stale_retry_used = true;
+                        continue;
+                    }
+                    CatalogApiKeyCommit::Fallback => {
+                        continue;
+                    }
+                    CatalogApiKeyCommit::NoCredential(rejection) => {
+                        return (
+                            Err(GatewayError::reauthentication_required(Some(
+                                "upstream_rejected",
+                            ))),
+                            Some(rejection),
+                        );
+                    }
                 }
             }
-            other => other,
-        };
-        let fetched = match observed {
-            Ok((200, payload)) => {
+
+            if rejected {
+                if let Some(rejection) =
+                    self.commit_catalog_rejection(revision, &credential, status, summary)
+                {
+                    return (
+                        Err(GatewayError::reauthentication_required(Some(
+                            "upstream_rejected",
+                        ))),
+                        Some(rejection),
+                    );
+                }
+                if stale_retry_used {
+                    return (
+                        Err(GatewayError::reauthentication_required(Some(
+                            "upstream_rejected",
+                        ))),
+                        None,
+                    );
+                }
+                stale_retry_used = true;
+                continue;
+            }
+
+            if status == 403 {
+                return (
+                    Err(GatewayError::upstream_status_error(
+                        403,
+                        summary.as_deref(),
+                        retry_after,
+                    )),
+                    None,
+                );
+            }
+
+            if status == 200 {
                 let valid = payload.as_ref().is_some_and(|payload| {
                     payload.is_object() && payload.get("data").and_then(Value::as_array).is_some()
                 });
                 if valid {
-                    self.faults.record_recovery(
-                        FaultSource::BusinessRequest,
-                        Some(200),
-                        "model_catalog",
+                    let payload = payload.expect("validated catalog payload");
+                    if self.commit_models_cache_if_current(revision, &credential, &payload) {
+                        self.faults.record_recovery(
+                            FaultSource::BusinessRequest,
+                            Some(200),
+                            "model_catalog",
+                        );
+                    }
+                    if raw_fresh {
+                        return (Ok((payload, true)), None);
+                    }
+                    return (
+                        Ok((append_effort_models(&payload, &self.effort_models), false)),
+                        None,
                     );
                 }
-                payload.filter(|payload| {
-                    payload.is_object() && payload.get("data").and_then(Value::as_array).is_some()
-                })
-            }
-            Ok((status, payload)) if matches!(status, 401 | 403) => {
-                if let Some(bearer) = bearer_used {
-                    self.record_bearer_rejection(&bearer, status);
-                }
-                self.record_auth_rejection(status, summarize_payload(&payload));
-                return Err(GatewayError::reauthentication_required(Some(
-                    "upstream_rejected",
-                )));
-            }
-            Ok((status, payload)) => {
-                if let Some(class) = fault_class_of_status(status) {
-                    self.faults.record_failure(FaultObservation {
-                        class,
-                        upstream_status: Some(status),
-                        summary: summarize_payload(&payload),
-                        source: FaultSource::BusinessRequest,
-                    });
-                }
-                None
-            }
-            Err(failure) => {
-                let class = match failure {
-                    UpstreamFailure::Timeout => FaultClass::Timeout,
-                    UpstreamFailure::ConnectionError => FaultClass::NetworkError,
-                };
+            } else if let Some(class) = fault_class_of_status(status) {
                 self.faults.record_failure(FaultObservation {
                     class,
-                    upstream_status: None,
-                    summary: None,
+                    upstream_status: Some(status),
+                    summary,
                     source: FaultSource::BusinessRequest,
                 });
-                None
             }
-        };
-        if let Some(payload) = fetched {
-            *self.models_cache.lock().expect("models cache poisoned") =
-                Some((Instant::now(), payload.clone()));
-            if raw_fresh {
-                return Ok((payload, true));
-            }
-            return Ok((append_effort_models(&payload, &self.effort_models), false));
+            return (self.models_fallback(raw_fresh), None);
         }
+    }
+
+    fn models_fallback(&self, raw_fresh: bool) -> Result<(Value, bool), GatewayError> {
         if raw_fresh {
             return Err(GatewayError::models_unavailable());
         }
@@ -1061,6 +1240,100 @@ impl ProxyState {
         match cached {
             Some((_, payload)) => Ok((append_effort_models(&payload, &self.effort_models), false)),
             None => Err(GatewayError::models_unavailable()),
+        }
+    }
+
+    fn commit_models_cache_if_current(
+        &self,
+        revision: u64,
+        credential: &UpstreamCredential,
+        payload: &Value,
+    ) -> bool {
+        let current = self
+            .credential_revision
+            .lock()
+            .expect("credential revision");
+        if *current != revision || self.upstream_credential() != credential.clone() {
+            return false;
+        }
+        *self.models_cache.lock().expect("models cache poisoned") =
+            Some((Instant::now(), payload.clone()));
+        true
+    }
+
+    fn commit_catalog_api_key_rejection(
+        &self,
+        revision: u64,
+        credential: &UpstreamCredential,
+        status: u16,
+        summary: Option<String>,
+    ) -> CatalogApiKeyCommit {
+        let mut current = self
+            .credential_revision
+            .lock()
+            .expect("credential revision");
+        if *current != revision || self.upstream_credential() != credential.clone() {
+            return CatalogApiKeyCommit::Stale;
+        }
+        if let Some(summary) = summary.clone() {
+            self.record_auth_rejection(status, Some(summary));
+        }
+        self.reject_api_key(&mut current);
+        if self.upstream_credential().value.is_empty() {
+            let rejection = CatalogRejection {
+                revision: *current,
+                status,
+                summary,
+            };
+            self.record_catalog_rejection(&rejection);
+            return CatalogApiKeyCommit::NoCredential(rejection);
+        }
+        CatalogApiKeyCommit::Fallback
+    }
+
+    fn commit_catalog_rejection(
+        &self,
+        revision: u64,
+        credential: &UpstreamCredential,
+        status: u16,
+        summary: Option<String>,
+    ) -> Option<CatalogRejection> {
+        let _revision = self
+            .credential_revision
+            .lock()
+            .expect("credential revision");
+        if *_revision != revision || self.upstream_credential() != credential.clone() {
+            return None;
+        }
+        if !credential.api_key && !self.observe_bearer_rejection(&credential.value, status, true) {
+            return None;
+        }
+        let rejection = CatalogRejection {
+            revision,
+            status,
+            summary,
+        };
+        self.record_catalog_rejection(&rejection);
+        Some(rejection)
+    }
+
+    fn record_catalog_rejection(&self, rejection: &CatalogRejection) {
+        if let Some(summary) = rejection.summary.clone() {
+            self.record_auth_rejection(rejection.status, Some(summary));
+        }
+        self.record_credential_observation(&CredentialObservation {
+            verdict: "rejected",
+            reason: Some("upstream_rejected"),
+            upstream_status: Some(rejection.status),
+            summary: rejection.summary.clone(),
+        });
+        let hook = self
+            .catalog_rejection_hook
+            .lock()
+            .expect("catalog rejection hook poisoned")
+            .clone();
+        if let Some(hook) = hook {
+            hook(rejection);
         }
     }
 
@@ -1526,6 +1799,12 @@ fn explicit_outage_summary(text: &str) -> Option<String> {
     summarize_error_text(text).filter(|summary| summary == NO_HEALTHY_UPSTREAM)
 }
 
+enum CatalogApiKeyCommit {
+    Stale,
+    Fallback,
+    NoCredential(CatalogRejection),
+}
+
 impl CredentialSink for ProxyState {
     fn publish_credential(&self, token: &str, api_key: Option<&str>) {
         let mut revision = self.credential_revision.lock().expect("credential revision");
@@ -1671,6 +1950,7 @@ fn epoch_now() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::login::CredentialProbe;
 
     #[test]
     fn a_chunked_response_stops_at_the_terminator() {
@@ -1706,8 +1986,6 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(payload.expect("payload")["data"][0]["id"], json!("fixture-model"));
     }
-
-    use super::*;
 
     fn proxy() -> ProxyState {
         let config = GatewayConfig {
@@ -1768,5 +2046,67 @@ mod tests {
                 api_key: true,
             }
         );
+    }
+
+    #[test]
+    fn pending_catalog_recovery_cannot_restart_login_after_credentials_change() {
+        let proxy = Arc::new(proxy());
+        proxy.publish_credential("first", None);
+        let revision = *proxy.credential_revision.lock().unwrap();
+        let rejected = proxy
+            .commit_catalog_rejection(revision, &proxy.upstream_credential(), 401, None)
+            .expect("current rejection");
+        let recovery = proxy
+            .try_begin_background_reauth(&rejected)
+            .expect("single recovery");
+        assert!(recovery.is_current());
+        assert!(proxy.try_begin_background_reauth(&rejected).is_none());
+        drop(recovery);
+        let queued = proxy
+            .try_begin_background_reauth(&rejected)
+            .expect("released on drop");
+        proxy.publish_credential("replacement", None);
+        assert!(!queued.is_current());
+        drop(queued);
+        assert!(proxy.try_begin_background_reauth(&rejected).is_none());
+    }
+
+    #[test]
+    fn the_default_credential_probe_only_rejects_authentication_403() {
+        for (status, body, expected_verdict, expected_reason) in [
+            (
+                403,
+                r#"{"detail":"forbidden"}"#,
+                "unknown",
+                Some("upstream_forbidden"),
+            ),
+            (
+                403,
+                r#"{"detail":"Not authenticated"}"#,
+                "rejected",
+                Some("upstream_rejected"),
+            ),
+            (
+                401,
+                r#"{"detail":"401 Unauthorized"}"#,
+                "rejected",
+                Some("upstream_rejected"),
+            ),
+        ] {
+            let server = um_test_harness::TestServer::start(move |request| {
+                assert_eq!(request.path, "/api/models");
+                um_test_harness::HttpResponse::json(status, body)
+            })
+            .expect("upstream server");
+            let config = GatewayConfig {
+                upstream_base_url: format!("http://127.0.0.1:{}", server.port()),
+                ..GatewayConfig::default()
+            };
+            let probe = crate::login::HttpCredentialProbe::from_config(&config).expect("probe");
+            let verdict = probe.classify("fixture-token");
+            assert_eq!(verdict.verdict, expected_verdict);
+            assert_eq!(verdict.reason, expected_reason);
+            assert_eq!(verdict.upstream_status, Some(status));
+        }
     }
 }

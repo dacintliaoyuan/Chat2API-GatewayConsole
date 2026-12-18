@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use support::{client_request, ClientRequest, StubBehaviour, StubUpstream, STUB_TOKEN};
+use support::{
+    client_request, ClientRequest, StubBehaviour, StubUpstream, TempDir, CONTROL_TOKEN, STUB_TOKEN,
+};
 use um_gateway::config::GatewayConfig;
 use um_gateway::reauth::{ReauthProviderResult, ReauthenticationProvider};
 use um_gateway::{GatewayServer, ServerHandle};
@@ -303,4 +305,84 @@ fn wait_for_watch_outcome(
         );
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn health_ready_and_model_auto_refresh_never_start_login() {
+    let temp = TempDir::new("um-rust-watch-no-login-");
+    let stub = StubUpstream::start();
+    stub.set(StubBehaviour {
+        models_status: 401,
+        models_body: Some(json!({"detail": "401 Unauthorized"})),
+        ..StubBehaviour::default()
+    });
+    let provider = Arc::new(CountingLogin::default());
+    let config = GatewayConfig {
+        upstream_base_url: stub.url(),
+        upstream_token: "saved-token".to_string(),
+        control_token_file: Some(temp.write("control.token", CONTROL_TOKEN)),
+        auth_watch_interval: Some(Duration::from_secs(300)),
+        ..GatewayConfig::default()
+    };
+    let mut server =
+        GatewayServer::start_with_reauth(config, Some(provider.clone())).expect("gateway");
+
+    for _ in 0..2 {
+        let health = client_request(server.addr(), &ClientRequest::get("/health")).expect("health");
+        assert_eq!(health.status, 200);
+    }
+    let ready = client_request(server.addr(), &ClientRequest::get("/ready")).expect("ready");
+    assert_eq!(ready.status, 503);
+    let admin = client_request(
+        server.addr(),
+        &ClientRequest::get("/admin/models?fresh=1").header("X-Admin-Control", CONTROL_TOKEN),
+    )
+    .expect("admin models");
+    assert_eq!(admin.status, 503);
+    assert_eq!(
+        provider.0.load(Ordering::SeqCst),
+        0,
+        "健康、就绪和自动刷新都不能启动登录"
+    );
+
+    let models = client_request(server.addr(), &ClientRequest::get("/v1/models")).expect("models");
+    assert_eq!(models.status, 503);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while provider.0.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "模型目录拒绝必须启动恢复");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+    server.shutdown();
+}
+
+#[test]
+fn a_403_permission_watch_probe_does_not_start_login() {
+    let stub = StubUpstream::start();
+    stub.set(StubBehaviour {
+        models_status: 403,
+        models_body: Some(json!({"detail": "forbidden"})),
+        ..StubBehaviour::default()
+    });
+    let provider = Arc::new(CountingLogin::default());
+    let config = GatewayConfig {
+        upstream_base_url: stub.url(),
+        upstream_token: STUB_TOKEN.to_string(),
+        auth_watch_interval: Some(Duration::from_secs(1)),
+        ..GatewayConfig::default()
+    };
+    let mut server =
+        GatewayServer::start_with_reauth(config, Some(provider.clone())).expect("gateway");
+    thread::sleep(Duration::from_millis(2400));
+    server.shutdown();
+    assert_eq!(
+        server.state().proxy.health_snapshot()["upstream_reachability"]["reason"],
+        json!("upstream_forbidden"),
+        "必须实际走到403权限分类"
+    );
+    assert_eq!(
+        provider.0.load(Ordering::SeqCst),
+        0,
+        "403权限不能当作凭据失效并启动登录"
+    );
 }

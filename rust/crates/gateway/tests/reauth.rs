@@ -817,3 +817,95 @@ fn an_embeddings_401_starts_one_session_and_resends_once() {
     assert_eq!(provider.calls(), 1);
     assert_eq!(stub.attempts(), 2);
 }
+
+fn wait_for_provider_calls(provider: &ScriptedProvider, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while provider.calls() < expected {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {expected} provider call(s)"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_models_401_starts_one_background_session_and_coalesces_repeated_checks() {
+    let temp = TempDir::new("um-rust-reauth-models-");
+    let stub = ChatStub::start();
+    let provider = ScriptedProvider::blocking();
+    let gateway = start_chat_gateway_with_reauth(
+        &stub,
+        &temp,
+        true,
+        Some(Arc::new(provider.clone())),
+        |config| {
+            config.upstream_token = "rejected-token".to_string();
+            retry_budget(config);
+        },
+    );
+
+    let models_request = ClientRequest::get("/v1/models").bearer(SHARE_SECRET);
+    let first = client_request(gateway.addr, &models_request).expect("models request");
+    assert_eq!(first.status, 503);
+    assert_eq!(
+        first.json()["error"]["code"],
+        json!("reauthentication_required")
+    );
+    wait_for_provider_calls(&provider, 1);
+
+    let second = client_request(gateway.addr, &models_request).expect("models again");
+    assert_eq!(second.status, 503);
+    assert_eq!(
+        second.json()["error"]["code"],
+        json!("reauthentication_required")
+    );
+    assert_eq!(
+        provider.calls(),
+        1,
+        "repeated model catalog checks must join the one background session"
+    );
+    provider.release();
+}
+
+#[test]
+fn a_models_503_does_not_prevent_a_later_business_401_from_starting_recovery() {
+    let temp = TempDir::new("um-rust-reauth-models-then-chat-");
+    let stub = ChatStub::start();
+    push_status(&stub, 401, "upstream rejected");
+    push_success(&stub);
+    let provider = ScriptedProvider::new(vec![
+        ReauthProviderResult::Unavailable {
+            reason: "BrowserDisabled".to_string(),
+            retry_after: None,
+        },
+        ReauthProviderResult::Restored,
+    ]);
+    let gateway = start_chat_gateway_with_reauth(
+        &stub,
+        &temp,
+        true,
+        Some(Arc::new(provider.clone())),
+        |config| {
+            config.upstream_token = "rejected-token".to_string();
+            retry_budget(config);
+        },
+    );
+
+    let models = client_request(
+        gateway.addr,
+        &ClientRequest::get("/v1/models").bearer(SHARE_SECRET),
+    )
+    .expect("models request");
+    assert_eq!(models.status, 503);
+    assert_eq!(
+        models.json()["error"]["code"],
+        json!("reauthentication_required")
+    );
+    wait_for_provider_calls(&provider, 1);
+
+    let chat = client_request(gateway.addr, &chat_request()).expect("chat request");
+    assert_eq!(chat.status, 200, "{}", String::from_utf8_lossy(&chat.body));
+    assert_eq!(provider.calls(), 2);
+    assert_eq!(stub.attempts(), 2);
+}
