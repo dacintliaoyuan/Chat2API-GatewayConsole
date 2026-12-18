@@ -71,7 +71,7 @@ if ($LASTEXITCODE) { throw '成品校验失败' }
 
 传入 `--update-manifest` 时，`verify_release.py` 还会只读核对 `UM2API-update.json` 的固定字段、版本、两个附件名称、大小和 SHA-256，确认清单载荷与成品一致。该检查不验证 Ed25519 签名、公钥、私钥或 GitHub Release；签名生成与独立验签仍由 `tools/sign_update.py` 完成。
 
-Inno Setup 的显示版本和安装器数字版本分别来自已校验的 `--version`。例如 `1.2.3-rc.7` 的显示版本是 `1.2.3-rc.7`，数字资源是 `1.2.3.7`；正式版 `1.2.3` 的数字资源是 `1.2.3.0`。这些元数据只代表构建输入，不代表已读取或证明编译进桌面程序的版本资源。当前 `desktop/assets/app.rc` 只嵌入图标，没有版本信息资源；验包工具仍只检查真实 PE 的 x64 与子系统头、安装器和便携包中的文件及文本，不把文件名、标签或随包说明当作编译后版本证明。
+Inno Setup 的显示版本和安装器数字版本分别来自已校验的 `--version`。例如 `1.2.3-rc.7` 的显示版本是 `1.2.3-rc.7`，数字资源是 `1.2.3.7`；正式版 `1.2.3` 的数字资源是 `1.2.3.0`。`desktop/build.rs` 根据 `desktop/Cargo.toml` 的版本编译 `desktop/assets/app.rc` 中的 `VERSIONINFO`，`desktop/tests/windows_version.rs` 核对真实 PE 的产品名、文本版本与固定版本号。安装程序在写入前检查内置 `UM2API.exe` 的产品名和版本，缺失或不匹配时停止。`verify_release.py` 仍只检查真实 PE 的 x64 与子系统头、安装器和便携包中的文件及文本，不读取版本资源，也不验证发布者身份或执行安装器。
 
 - 本地预览包保留试用提示。RC 和正式版的 `Readme.txt` 必须说明应用内更新、手工校验和 Windows 代码签名状态。离线打包测试使用合成文件，不能替代真实安装与回滚验收。
 - 发布包须完成[严格许可核查](../../docs/um2api-v1/rust-notices.md)。核对两个成品的 SHA-256 后，使用 `tools/sign_update.py` 签署清单并独立验签。将清单与签名和另外三个附件一起核对。保管私钥的位置必须在仓库和打包目录之外。
