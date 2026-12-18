@@ -1,8 +1,10 @@
-//! Saved desktop settings: `%LOCALAPPDATA%\Chat2API\desktop.json`.
+//! Saved desktop settings: `%LOCALAPPDATA%\UM2API\desktop.json` for installed
+//! builds, or `<exe_dir>/data/desktop.json` for portable builds.
 //!
 //! Stores the instance's model API port, whether first-run login was deferred,
 //! the theme and the page filters that must survive a restart.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -10,6 +12,7 @@ use serde_json::{json, Value};
 use crate::retention::RetentionConfig;
 
 mod appearance;
+pub mod update;
 
 pub(crate) use appearance::{format_rgb, is_local_absolute_path, parse_rgb};
 pub use appearance::{BackgroundTint, DarkStyle, Look, Material};
@@ -649,27 +652,135 @@ impl Default for DesktopConfig {
     }
 }
 
-/// `%LOCALAPPDATA%\Chat2API` on Windows. The caller supplies the root so tests
-/// never touch the real user profile.
+/// The installed data directory under the caller-supplied local app data root.
 pub fn config_dir(local_app_data: &Path) -> PathBuf {
-    local_app_data.join("Chat2API")
+    local_app_data.join(APP_DATA_DIR_NAME)
 }
 
 pub fn config_path(local_app_data: &Path) -> PathBuf {
-    config_dir(local_app_data).join("desktop.json")
+    config_dir(local_app_data).join(CONFIG_FILE_NAME)
 }
 
-/// `%LOCALAPPDATA%\Chat2API`.
+pub const APP_DATA_DIR_NAME: &str = "UM2API";
+pub const PORTABLE_FLAG_FILE: &str = "portable.flag";
+pub const CONFIG_FILE_NAME: &str = "desktop.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataRootMode {
+    Installed,
+    Portable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataLocation {
+    pub mode: DataRootMode,
+    pub app_data_root: PathBuf,
+    pub config_path: PathBuf,
+}
+
+fn executable_dir(exe: &Path) -> Result<&Path, String> {
+    if !exe.is_absolute() || exe.file_name().is_none() {
+        return Err("当前程序路径不是有效的绝对文件路径，无法定位应用数据目录".to_string());
+    }
+    exe.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| "当前程序路径缺少所在目录，无法定位应用数据目录".to_string())
+}
+
+/// Resolves the one data location used by both installed and portable builds.
+///
+/// Installed builds use `%LOCALAPPDATA%\UM2API`. Portable builds are selected
+/// only by a regular `portable.flag` beside the current executable and use
+/// `<exe_dir>/data` without requiring `LOCALAPPDATA`. The legacy `Chat2API`
+/// directory is never probed or used.
+pub fn resolve_data_location(
+    exe: &Path,
+    local_app_data: Option<&OsStr>,
+) -> Result<DataLocation, String> {
+    let exe_dir = executable_dir(exe)?;
+    let portable_flag = exe_dir.join(PORTABLE_FLAG_FILE);
+    let mode = match std::fs::symlink_metadata(&portable_flag) {
+        Ok(metadata) => {
+            let file_type = metadata.file_type();
+            if file_type.is_symlink() {
+                return Err(format!(
+                    "便携标记 {PORTABLE_FLAG_FILE} 不能是文件链接，无法定位应用数据目录"
+                ));
+            }
+            if !file_type.is_file() {
+                return Err(format!(
+                    "便携标记 {PORTABLE_FLAG_FILE} 不是普通文件，无法定位应用数据目录"
+                ));
+            }
+            DataRootMode::Portable
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DataRootMode::Installed,
+        Err(error) => {
+            return Err(format!(
+                "无法读取便携标记 {PORTABLE_FLAG_FILE}，无法定位应用数据目录：{error}"
+            ));
+        }
+    };
+    let app_data_root = match mode {
+        DataRootMode::Portable => exe_dir.join("data"),
+        DataRootMode::Installed => {
+            let local = local_app_data
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "LOCALAPPDATA 未设置，无法定位 UM2API 应用数据目录".to_string())?;
+            let local_path = Path::new(local);
+            if !local_path.is_absolute() {
+                return Err("LOCALAPPDATA 不是绝对路径，无法定位 UM2API 应用数据目录".to_string());
+            }
+            config_dir(local_path)
+        }
+    };
+    Ok(DataLocation {
+        mode,
+        config_path: app_data_root.join(CONFIG_FILE_NAME),
+        app_data_root,
+    })
+}
+
+/// Resolves the data location and ensures its root directory exists before any
+/// config, credential or gateway side effects begin.
+pub fn prepare_data_location(
+    exe: &Path,
+    local_app_data: Option<&OsStr>,
+) -> Result<DataLocation, String> {
+    let location = resolve_data_location(exe, local_app_data)?;
+    std::fs::create_dir_all(&location.app_data_root)
+        .map_err(|error| format!("无法创建 UM2API 应用数据目录：{error}"))?;
+    let metadata = std::fs::symlink_metadata(&location.app_data_root)
+        .map_err(|error| format!("无法确认 UM2API 应用数据目录：{error}"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err("UM2API 数据目录不能是链接。请使用独立的本地文件夹。".into());
+        }
+    }
+    if !metadata.is_dir() {
+        return Err("UM2API 应用数据目录不是目录".to_string());
+    }
+    Ok(location)
+}
+
+fn current_data_location() -> Result<DataLocation, String> {
+    let exe = std::env::current_exe().map_err(|error| format!("无法定位当前程序：{error}"))?;
+    let local = std::env::var_os("LOCALAPPDATA");
+    resolve_data_location(&exe, local.as_deref())
+}
+
+/// The unified data root of the current executable.
 pub fn app_data_root() -> Result<PathBuf, String> {
-    let local = std::env::var_os("LOCALAPPDATA")
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "LOCALAPPDATA 未设置，无法定位应用数据目录".to_string())?;
-    Ok(config_dir(Path::new(&local)))
+    current_data_location().map(|location| location.app_data_root)
 }
 
-/// `%LOCALAPPDATA%\Chat2API\desktop.json`.
+/// The settings file under the unified data root.
 pub fn default_config_path() -> Result<PathBuf, String> {
-    Ok(app_data_root()?.join("desktop.json"))
+    current_data_location().map(|location| location.config_path)
 }
 
 pub fn model_api_bind(config: &DesktopConfig) -> String {

@@ -17,6 +17,7 @@ pub const TOKEN: &str = "fixture-session";
 pub struct Edge {
     pub launches: AtomicUsize,
     pub headful: AtomicBool,
+    pub minimized: AtomicBool,
     pub submitted: AtomicBool,
     pub allow_session: AtomicBool,
 }
@@ -33,6 +34,7 @@ impl LoginBrowserFactory for Factory {
     fn launch(&self, r: &LaunchRequest) -> Result<Box<dyn LoginBrowser>, LoginFailure> {
         self.0.launches.fetch_add(1, SeqCst);
         self.0.headful.store(r.headful, SeqCst);
+        self.0.minimized.store(r.start_minimized, SeqCst);
         Ok(Box::new(Form {
             edge: self.0.clone(),
             account: false.into(),
@@ -62,7 +64,8 @@ impl LoginPage for Form {
     }
     fn read_token(&self) -> Option<String> {
         (self.edge.allow_session.load(SeqCst)
-            && (self.edge.submitted.load(SeqCst) || self.edge.headful.load(SeqCst)))
+            && (self.edge.submitted.load(SeqCst)
+                || (self.edge.headful.load(SeqCst) && !self.edge.minimized.load(SeqCst))))
         .then(|| TOKEN.into())
     }
     fn drop_token(&self) -> Result<(), String> {

@@ -97,6 +97,7 @@ class Fixture:
         version: str,
         *,
         source: str | None = CRATES_IO,
+        checksum: str | None = None,
         license_expr: str | None = "MIT",
         repository: str | None = None,
         license_file: str | None = None,
@@ -139,6 +140,8 @@ class Fixture:
                 }
             ],
         }
+        if checksum is not None:
+            package["checksum"] = checksum
         self.packages.append(package)
         return package, root
 
@@ -231,6 +234,85 @@ class Fixture:
 
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def git_blob_text(data: bytes) -> str:
+    header = f"blob {len(data)}\0".encode("ascii")
+    return hashlib.sha1(header + data).hexdigest()
+
+
+def supplement_entry(
+    name: str,
+    version: str,
+    *,
+    checksum: str,
+    repository: str,
+    commit: str,
+    license_expr: str,
+    purposes: list[str],
+    documents: list[tuple[str, bytes]],
+) -> dict:
+    records = []
+    for document_name, data in documents:
+        records.append(
+            {
+                "name": document_name,
+                "path": f"licenses/{commit}/{document_name}",
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "length": len(data),
+                "git_blob": git_blob_text(data),
+                "_data": data,
+            }
+        )
+    return {
+        "name": name,
+        "version": version,
+        "source": CRATES_IO,
+        "checksum": checksum,
+        "license": license_expr,
+        "repository": repository,
+        "commit": commit,
+        "purposes": purposes,
+        "documents": records,
+    }
+
+
+def write_supplement(root: Path, entries: list[dict]) -> Path:
+    supplement = root / "tools" / "rust_notices"
+    manifest_entries = []
+    for entry in entries:
+        documents = []
+        for document in entry["documents"]:
+            target = supplement / document["path"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(document["_data"])
+            documents.append({key: value for key, value in document.items() if key != "_data"})
+        manifest_entries.append({**entry, "documents": documents})
+    supplement.mkdir(parents=True, exist_ok=True)
+    (supplement / "manifest.json").write_text(
+        json.dumps(
+            {"schema_version": 1, "entries": manifest_entries},
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return supplement
+
+
+def rewrite_supplement_manifest(root: Path, data: str | dict) -> None:
+    manifest_path = root / "tools" / "rust_notices" / "manifest.json"
+    if isinstance(data, str):
+        manifest_path.write_text(data, encoding="utf-8", newline="\n")
+    else:
+        manifest_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
 
 
 def make_directory_link(link: Path, target: Path) -> None:
@@ -451,6 +533,852 @@ class CollectRustNoticesTests(unittest.TestCase):
                 ("um-console", "rust/Cargo.toml", "x86_64-unknown-linux-gnu"),
             ],
         )
+
+    def test_supplement_fills_only_missing_license_and_repository(self) -> None:
+        fixture = self.fixture
+        target = tool.Target("app", "desktop/Cargo.toml", "x86_64-pc-windows-msvc")
+        (fixture.root / "desktop").mkdir()
+        (fixture.root / "desktop" / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
+
+        local, _ = fixture.add_package("app", "0.1.0", source=None)
+        local["manifest_path"] = str(fixture.root / "desktop" / "Cargo.toml")
+        filled_license_checksum = sha256_text("filled-license-1.0.0")
+        filled_license, _ = fixture.add_package(
+            "filled-license",
+            "1.0.0",
+            checksum=filled_license_checksum,
+            license_expr="MIT OR Apache-2.0",
+            repository="https://example.invalid/filled-license",
+            files={},
+        )
+        filled_repo_checksum = sha256_text("filled-repo-1.0.0")
+        filled_repo, _ = fixture.add_package(
+            "filled-repo",
+            "1.0.0",
+            checksum=filled_repo_checksum,
+            files={"LICENSE": "local repo license\n"},
+        )
+        filled_repo["repository"] = None
+        combined_checksum = sha256_text("combined-1.0.0")
+        combined, _ = fixture.add_package(
+            "combined",
+            "1.0.0",
+            checksum=combined_checksum,
+            license_expr="MIT OR Apache-2.0 OR Zlib",
+            repository="https://example.invalid/combined",
+            files={},
+        )
+        combined["repository"] = None
+        already_checksum = sha256_text("already-1.0.0")
+        already, _ = fixture.add_package(
+            "already",
+            "1.0.0",
+            checksum=already_checksum,
+            repository="https://example.invalid/already",
+            files={"LICENSE": "existing license must win\n"},
+        )
+
+        fixture.set_tree(
+            "app",
+            target.target,
+            [
+                tree_line("app", "0.1.0", local_path=fixture.root / "desktop"),
+                tree_line("filled-license", "1.0.0"),
+                tree_line("filled-repo", "1.0.0"),
+                tree_line("combined", "1.0.0"),
+                tree_line("already", "1.0.0"),
+            ],
+        )
+        fixture.set_metadata(
+            target.manifest,
+            target.target,
+            [local, filled_license, filled_repo, combined, already],
+        )
+        write_supplement(
+            fixture.root,
+            [
+                supplement_entry(
+                    "filled-license",
+                    "1.0.0",
+                    checksum=filled_license_checksum,
+                    repository="https://example.invalid/filled-license",
+                    commit="1" * 40,
+                    license_expr="MIT OR Apache-2.0",
+                    purposes=["license_text"],
+                    documents=[
+                        ("LICENSE-APACHE", b"synthetic Apache text\n"),
+                        ("LICENSE-MIT", b"synthetic MIT text\n"),
+                    ],
+                ),
+                supplement_entry(
+                    "filled-repo",
+                    "1.0.0",
+                    checksum=filled_repo_checksum,
+                    repository="https://example.invalid/filled-repo",
+                    commit="2" * 40,
+                    license_expr="MIT",
+                    purposes=["repository_evidence"],
+                    documents=[],
+                ),
+                supplement_entry(
+                    "combined",
+                    "1.0.0",
+                    checksum=combined_checksum,
+                    repository="https://example.invalid/combined",
+                    commit="3" * 40,
+                    license_expr="MIT OR Apache-2.0 OR Zlib",
+                    purposes=["license_text", "repository_evidence"],
+                    documents=[
+                        ("LICENSE-ZLIB", b"synthetic Zlib text\n"),
+                        ("LICENSE.md", b"synthetic combined declaration\n"),
+                    ],
+                ),
+                supplement_entry(
+                    "already",
+                    "1.0.0",
+                    checksum=already_checksum,
+                    repository="https://example.invalid/already",
+                    commit="4" * 40,
+                    license_expr="MIT",
+                    purposes=["license_text", "repository_evidence"],
+                    documents=[("LICENSE", b"replacement must not win\n")],
+                ),
+            ],
+        )
+        fixture.write()
+
+        result = tool.collect_notices(
+            fixture.root,
+            "tmp/out",
+            targets=[target],
+            cargo_prefix=fixture.cargo_prefix,
+        )
+
+        self.assertEqual(result.exit_code, 0, result.issues)
+        self.assertTrue(result.manifest is not None)
+        self.assertTrue(result.manifest["complete"])
+        self.assertEqual(result.manifest["issues"], [])
+        packages = {item["name"]: item for item in result.manifest["packages"]}
+        self.assertEqual(
+            packages["filled-license"]["repository"],
+            "https://example.invalid/filled-license",
+        )
+        self.assertEqual(
+            packages["filled-repo"]["repository"],
+            "https://example.invalid/filled-repo",
+        )
+        self.assertEqual(
+            packages["combined"]["repository"],
+            "https://example.invalid/combined",
+        )
+        self.assertEqual(packages["already"]["repository"], "https://example.invalid/already")
+        self.assertEqual(
+            [item["name"] for item in packages["filled-license"]["files"]],
+            ["LICENSE-APACHE", "LICENSE-MIT"],
+        )
+        self.assertEqual(
+            [item["name"] for item in packages["filled-repo"]["files"]],
+            ["LICENSE"],
+        )
+        self.assertEqual(
+            [item["name"] for item in packages["combined"]["files"]],
+            ["LICENSE-ZLIB", "LICENSE.md"],
+        )
+        self.assertEqual([item["name"] for item in packages["already"]["files"]], ["LICENSE"])
+        already_file = packages["already"]["files"][0]
+        self.assertEqual(
+            (fixture.tmp / "out" / already_file["path"]).read_bytes(),
+            b"existing license must win\n",
+        )
+        self.assertEqual(
+            packages["filled-license"]["supplement"],
+            {
+                "repository": "https://example.invalid/filled-license",
+                "commit": "1" * 40,
+                "purposes": ["license_text"],
+            },
+        )
+        self.assertEqual(
+            packages["filled-repo"]["supplement"]["purposes"],
+            ["repository_evidence"],
+        )
+        self.assertEqual(
+            packages["combined"]["supplement"]["purposes"],
+            ["license_text", "repository_evidence"],
+        )
+        self.assertNotIn("supplement", packages["already"])
+        summary = result.manifest["summary"]
+        self.assertEqual(summary["packages_without_license_files"], 0)
+        self.assertEqual(summary["packages_missing_repository"], 0)
+        self.assertEqual(summary["supplement_packages"], 3)
+        self.assertEqual(summary["supplement_license_files"], 4)
+        self.assertEqual(summary["supplement_repositories"], 2)
+        manifest_text = (fixture.tmp / "out" / "manifest.json").read_text(encoding="utf-8")
+        self.assertNotIn(str(fixture.root), manifest_text)
+        copied = fixture.tmp / "out" / packages["combined"]["files"][0]["path"]
+        self.assertEqual(copied.read_bytes(), b"synthetic Zlib text\n")
+
+    def test_supplement_requires_exact_identity_and_preserves_declarations(self) -> None:
+        fixture = self.fixture
+        target = tool.Target("app", "desktop/Cargo.toml", "x86_64-pc-windows-msvc")
+        (fixture.root / "desktop").mkdir()
+        (fixture.root / "desktop" / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
+        local, _ = fixture.add_package("app", "0.1.0", source=None)
+        local["manifest_path"] = str(fixture.root / "desktop" / "Cargo.toml")
+
+        license_mismatch_checksum = sha256_text("license-mismatch-1.0.0")
+        license_mismatch, _ = fixture.add_package(
+            "license-mismatch",
+            "1.0.0",
+            checksum=license_mismatch_checksum,
+            license_expr="Apache-2.0",
+            repository="https://example.invalid/license-mismatch",
+            files={},
+        )
+        repo_mismatch_checksum = sha256_text("repo-mismatch-1.0.0")
+        repo_mismatch, _ = fixture.add_package(
+            "repo-mismatch",
+            "1.0.0",
+            checksum=repo_mismatch_checksum,
+            repository="https://example.invalid/original-repo",
+            files={"LICENSE": "original local license\n"},
+        )
+        declared_file_checksum = sha256_text("declared-file-1.0.0")
+        declared_file, _ = fixture.add_package(
+            "declared-file",
+            "1.0.0",
+            checksum=declared_file_checksum,
+            license_file="MISSING.txt",
+            repository="https://example.invalid/declared-file",
+            files={"LICENSE": "root file must not be used\n"},
+        )
+        unsafe_repo_checksum = sha256_text("unsafe-repo-1.0.0")
+        unsafe_repo, _ = fixture.add_package(
+            "unsafe-repo",
+            "1.0.0",
+            checksum=unsafe_repo_checksum,
+            repository="file:///synthetic/unsafe-repo",
+            files={"LICENSE": "local license for unsafe repo\n"},
+        )
+        checksum_mismatch, _ = fixture.add_package(
+            "checksum-mismatch",
+            "1.0.0",
+            checksum="a" * 64,
+            repository="https://example.invalid/checksum-mismatch",
+            files={},
+        )
+        git_source = "git+https://example.invalid/git-source?rev=" + "a" * 40 + "#" + "b" * 40
+        source_mismatch_checksum = sha256_text("source-mismatch-1.0.0")
+        source_mismatch, _ = fixture.add_package(
+            "source-mismatch",
+            "1.0.0",
+            source=git_source,
+            checksum=source_mismatch_checksum,
+            repository="https://example.invalid/source-mismatch",
+            files={},
+        )
+        version_mismatch, _ = fixture.add_package(
+            "version-mismatch",
+            "1.0.0",
+            checksum=sha256_text("version-mismatch-1.0.0"),
+            repository="https://example.invalid/version-mismatch",
+            files={},
+        )
+        packages = [
+            local,
+            license_mismatch,
+            repo_mismatch,
+            declared_file,
+            unsafe_repo,
+            checksum_mismatch,
+            source_mismatch,
+            version_mismatch,
+        ]
+        fixture.set_tree(
+            "app",
+            target.target,
+            [
+                tree_line("app", "0.1.0", local_path=fixture.root / "desktop"),
+                *[tree_line(package["name"], package["version"]) for package in packages[1:]],
+            ],
+        )
+        fixture.set_metadata(target.manifest, target.target, packages)
+        write_supplement(
+            fixture.root,
+            [
+                supplement_entry(
+                    "license-mismatch",
+                    "1.0.0",
+                    checksum=license_mismatch_checksum,
+                    repository="https://example.invalid/license-mismatch",
+                    commit="1" * 40,
+                    license_expr="MIT",
+                    purposes=["license_text"],
+                    documents=[("LICENSE", b"must not replace declared expression\n")],
+                ),
+                supplement_entry(
+                    "repo-mismatch",
+                    "1.0.0",
+                    checksum=repo_mismatch_checksum,
+                    repository="https://example.invalid/replacement-repo",
+                    commit="2" * 40,
+                    license_expr="MIT",
+                    purposes=["repository_evidence"],
+                    documents=[],
+                ),
+                supplement_entry(
+                    "declared-file",
+                    "1.0.0",
+                    checksum=declared_file_checksum,
+                    repository="https://example.invalid/declared-file",
+                    commit="3" * 40,
+                    license_expr="MIT",
+                    purposes=["license_text"],
+                    documents=[("LICENSE", b"must not replace license_file\n")],
+                ),
+                supplement_entry(
+                    "unsafe-repo",
+                    "1.0.0",
+                    checksum=unsafe_repo_checksum,
+                    repository="https://example.invalid/safe-repo",
+                    commit="4" * 40,
+                    license_expr="MIT",
+                    purposes=["repository_evidence"],
+                    documents=[],
+                ),
+                supplement_entry(
+                    "checksum-mismatch",
+                    "1.0.0",
+                    checksum="b" * 64,
+                    repository="https://example.invalid/checksum-mismatch",
+                    commit="5" * 40,
+                    license_expr="MIT",
+                    purposes=["license_text"],
+                    documents=[("LICENSE", b"wrong checksum material\n")],
+                ),
+                supplement_entry(
+                    "source-mismatch",
+                    "1.0.0",
+                    checksum=source_mismatch_checksum,
+                    repository="https://example.invalid/source-mismatch",
+                    commit="6" * 40,
+                    license_expr="MIT",
+                    purposes=["license_text"],
+                    documents=[("LICENSE", b"wrong source material\n")],
+                ),
+                supplement_entry(
+                    "version-mismatch",
+                    "2.0.0",
+                    checksum=sha256_text("version-mismatch-1.0.0"),
+                    repository="https://example.invalid/version-mismatch",
+                    commit="7" * 40,
+                    license_expr="MIT",
+                    purposes=["license_text"],
+                    documents=[("LICENSE", b"wrong version material\n")],
+                ),
+            ],
+        )
+        fixture.write()
+
+        strict = tool.collect_notices(
+            fixture.root,
+            "tmp/strict",
+            targets=[target],
+            cargo_prefix=fixture.cargo_prefix,
+        )
+        self.assertNotEqual(strict.exit_code, 0)
+        self.assertFalse((fixture.tmp / "strict").exists())
+
+        inventory = tool.collect_notices(
+            fixture.root,
+            "tmp/inventory",
+            targets=[target],
+            inventory=True,
+            cargo_prefix=fixture.cargo_prefix,
+        )
+        self.assertEqual(inventory.exit_code, 0, inventory.issues)
+        self.assertTrue(inventory.manifest is not None)
+        self.assertFalse(inventory.manifest["complete"])
+        packages_by_name = {package["name"]: package for package in inventory.manifest["packages"]}
+        issue_pairs = {
+            (issue.get("package"), issue["code"]) for issue in inventory.manifest["issues"]
+        }
+
+        self.assertEqual(
+            packages_by_name["license-mismatch"]["repository"],
+            "https://example.invalid/license-mismatch",
+        )
+        self.assertEqual(packages_by_name["license-mismatch"]["files"], [])
+        self.assertNotIn("supplement", packages_by_name["license-mismatch"])
+        self.assertIn(("license-mismatch", "supplement_mismatch"), issue_pairs)
+        self.assertIn(("license-mismatch", "missing_license_file"), issue_pairs)
+
+        self.assertEqual(
+            packages_by_name["repo-mismatch"]["repository"],
+            "https://example.invalid/original-repo",
+        )
+        self.assertEqual(
+            packages_by_name["repo-mismatch"]["files"][0]["sha256"],
+            sha256_text("original local license\n"),
+        )
+        self.assertNotIn("supplement", packages_by_name["repo-mismatch"])
+        self.assertIn(("repo-mismatch", "supplement_mismatch"), issue_pairs)
+
+        self.assertEqual(packages_by_name["declared-file"]["files"], [])
+        self.assertNotIn("supplement", packages_by_name["declared-file"])
+        self.assertIn(("declared-file", "missing_license_file"), issue_pairs)
+
+        self.assertIsNone(packages_by_name["unsafe-repo"]["repository"])
+        self.assertNotIn("supplement", packages_by_name["unsafe-repo"])
+        self.assertIn(("unsafe-repo", "unsafe_repository"), issue_pairs)
+
+        for name in ("checksum-mismatch", "source-mismatch", "version-mismatch"):
+            self.assertEqual(packages_by_name[name]["files"], [])
+            self.assertNotIn("supplement", packages_by_name[name])
+            self.assertIn((name, "missing_license_file"), issue_pairs)
+            self.assertIn((name, "unused_supplement"), issue_pairs)
+
+        manifest_text = (fixture.tmp / "inventory" / "manifest.json").read_text(encoding="utf-8")
+        self.assertNotIn(str(fixture.root), manifest_text)
+        self.assertNotIn("file:///synthetic/unsafe-repo", manifest_text)
+        self.assertNotIn("must not replace", manifest_text)
+
+    def test_supplement_self_check_rejects_tampered_and_escaping_materials(self) -> None:
+        base_cases = (
+            "invalid_json",
+            "schema",
+            "missing_manifest",
+            "duplicate",
+            "traversal",
+            "absolute",
+            "linked_file",
+            "junction_dir",
+            "linked_manifest",
+            "directory",
+            "hash",
+            "length",
+            "git_blob",
+            "extra_file",
+        )
+        for case in base_cases:
+            with self.subTest(case=case):
+                case_fixture = Fixture(self.fixture.root / case)
+                target = tool.Target("app", "desktop/Cargo.toml", "x86_64-pc-windows-msvc")
+                (case_fixture.root / "desktop").mkdir()
+                (case_fixture.root / "desktop" / "Cargo.toml").write_text(
+                    "[package]\n", encoding="utf-8"
+                )
+                local, _ = case_fixture.add_package("app", "0.1.0", source=None)
+                local["manifest_path"] = str(case_fixture.root / "desktop" / "Cargo.toml")
+                checksum = sha256_text("tamper-case-1.0.0")
+                package, _ = case_fixture.add_package(
+                    "tamper-case",
+                    "1.0.0",
+                    checksum=checksum,
+                    repository="https://example.invalid/tamper-case",
+                    files={},
+                )
+                case_fixture.set_tree(
+                    "app",
+                    target.target,
+                    [
+                        tree_line(
+                            "app",
+                            "0.1.0",
+                            local_path=case_fixture.root / "desktop",
+                        ),
+                        tree_line("tamper-case", "1.0.0"),
+                    ],
+                )
+                case_fixture.set_metadata(target.manifest, target.target, [local, package])
+                data = b"verified synthetic license\n"
+                commit = "8" * 40
+                entry = supplement_entry(
+                    "tamper-case",
+                    "1.0.0",
+                    checksum=checksum,
+                    repository="https://example.invalid/tamper-case",
+                    commit=commit,
+                    license_expr="MIT",
+                    purposes=["license_text"],
+                    documents=[("LICENSE", data)],
+                )
+                supplement_dir = write_supplement(case_fixture.root, [entry])
+                manifest_path = supplement_dir / "manifest.json"
+                document_path = supplement_dir / "licenses" / commit / "LICENSE"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                marker = "synthetic-outside-secret"
+
+                if case == "invalid_json":
+                    rewrite_supplement_manifest(case_fixture.root, "{not-json")
+                elif case == "schema":
+                    manifest["schema_version"] = 2
+                    rewrite_supplement_manifest(case_fixture.root, manifest)
+                elif case == "missing_manifest":
+                    manifest_path.unlink()
+                elif case == "duplicate":
+                    manifest["entries"].append(manifest["entries"][0])
+                    rewrite_supplement_manifest(case_fixture.root, manifest)
+                elif case in {"traversal", "absolute"}:
+                    outside = case_fixture.root / "outside" / marker / "LICENSE"
+                    outside.parent.mkdir(parents=True, exist_ok=True)
+                    outside.write_bytes(data)
+                    if case == "traversal":
+                        document_path.unlink()
+                        manifest["entries"][0]["documents"][0]["path"] = (
+                            f"../outside/{marker}/LICENSE"
+                        )
+                    else:
+                        manifest["entries"][0]["documents"][0]["path"] = str(outside)
+                    rewrite_supplement_manifest(case_fixture.root, manifest)
+                elif case == "linked_file":
+                    outside = case_fixture.root / "outside-license.txt"
+                    outside.write_bytes(data)
+                    document_path.unlink()
+                    document_path.symlink_to(outside)
+                elif case == "junction_dir":
+                    outside_dir = case_fixture.root / "outside-licenses"
+                    outside_dir.mkdir()
+                    (outside_dir / "LICENSE").write_bytes(data)
+                    document_path.unlink()
+                    (supplement_dir / "licenses" / commit).rmdir()
+                    make_directory_link(supplement_dir / "licenses" / commit, outside_dir)
+                elif case == "linked_manifest":
+                    outside_manifest = case_fixture.root / "outside-manifest.json"
+                    outside_manifest.write_bytes(manifest_path.read_bytes())
+                    manifest_path.unlink()
+                    manifest_path.symlink_to(outside_manifest)
+                elif case == "directory":
+                    document_path.unlink()
+                    document_path.mkdir()
+                elif case == "hash":
+                    document_path.write_bytes(b"X" * len(data))
+                elif case == "length":
+                    manifest["entries"][0]["documents"][0]["length"] += 1
+                    rewrite_supplement_manifest(case_fixture.root, manifest)
+                elif case == "git_blob":
+                    manifest["entries"][0]["documents"][0]["git_blob"] = "0" * 40
+                    rewrite_supplement_manifest(case_fixture.root, manifest)
+                elif case == "extra_file":
+                    (supplement_dir / "licenses" / commit / "EXTRA.txt").write_bytes(
+                        b"unreviewed\n"
+                    )
+                case_fixture.write()
+
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    strict_code = tool.main(
+                        ["--output", "tmp/strict"],
+                        repo_root=case_fixture.root,
+                        cargo_prefix=case_fixture.cargo_prefix,
+                        targets=[target],
+                    )
+                self.assertNotEqual(strict_code, 0, case)
+                self.assertFalse((case_fixture.tmp / "strict").exists(), case)
+                self.assertNotIn(str(case_fixture.root), stdout.getvalue(), case)
+                self.assertNotIn(str(case_fixture.root), stderr.getvalue(), case)
+                self.assertNotIn(marker, stdout.getvalue(), case)
+                self.assertNotIn(marker, stderr.getvalue(), case)
+
+                inventory = tool.collect_notices(
+                    case_fixture.root,
+                    "tmp/inventory",
+                    targets=[target],
+                    inventory=True,
+                    cargo_prefix=case_fixture.cargo_prefix,
+                )
+                self.assertNotEqual(inventory.exit_code, 0, case)
+                self.assertTrue(inventory.manifest is not None, case)
+                self.assertIn(
+                    "invalid_supplement",
+                    {issue["code"] for issue in inventory.manifest["issues"]},
+                    case,
+                )
+                inventory_text = (case_fixture.tmp / "inventory" / "manifest.json").read_text(
+                    encoding="utf-8"
+                )
+                self.assertNotIn(str(case_fixture.root), inventory_text, case)
+                self.assertNotIn(marker, inventory_text, case)
+
+    def test_supplement_keeps_unresolved_license_gap_failing(self) -> None:
+        fixture = self.fixture
+        target = tool.Target("app", "desktop/Cargo.toml", "x86_64-pc-windows-msvc")
+        (fixture.root / "desktop").mkdir()
+        (fixture.root / "desktop" / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
+        local, _ = fixture.add_package("app", "0.1.0", source=None)
+        local["manifest_path"] = str(fixture.root / "desktop" / "Cargo.toml")
+        resolved_checksum = sha256_text("resolved-1.0.0")
+        resolved, _ = fixture.add_package(
+            "resolved",
+            "1.0.0",
+            checksum=resolved_checksum,
+            repository="https://example.invalid/resolved",
+            files={},
+        )
+        unresolved, _ = fixture.add_package(
+            "unresolved",
+            "1.0.0",
+            checksum=sha256_text("unresolved-1.0.0"),
+            repository="https://example.invalid/unresolved",
+            files={},
+        )
+        fixture.set_tree(
+            "app",
+            target.target,
+            [
+                tree_line("app", "0.1.0", local_path=fixture.root / "desktop"),
+                tree_line("resolved", "1.0.0"),
+                tree_line("unresolved", "1.0.0"),
+            ],
+        )
+        fixture.set_metadata(target.manifest, target.target, [local, resolved, unresolved])
+        write_supplement(
+            fixture.root,
+            [
+                supplement_entry(
+                    "resolved",
+                    "1.0.0",
+                    checksum=resolved_checksum,
+                    repository="https://example.invalid/resolved",
+                    commit="9" * 40,
+                    license_expr="MIT",
+                    purposes=["license_text"],
+                    documents=[("LICENSE", b"resolved synthetic license\n")],
+                )
+            ],
+        )
+        fixture.write()
+
+        strict = tool.collect_notices(
+            fixture.root,
+            "tmp/strict",
+            targets=[target],
+            cargo_prefix=fixture.cargo_prefix,
+        )
+        self.assertNotEqual(strict.exit_code, 0)
+        self.assertFalse((fixture.tmp / "strict").exists())
+
+        inventory = tool.collect_notices(
+            fixture.root,
+            "tmp/inventory",
+            targets=[target],
+            inventory=True,
+            cargo_prefix=fixture.cargo_prefix,
+        )
+        self.assertEqual(inventory.exit_code, 0, inventory.issues)
+        self.assertTrue(inventory.manifest is not None)
+        self.assertFalse(inventory.manifest["complete"])
+        self.assertEqual(
+            [(issue.get("package"), issue["code"]) for issue in inventory.manifest["issues"]],
+            [("unresolved", "missing_license_file")],
+        )
+        packages = {package["name"]: package for package in inventory.manifest["packages"]}
+        self.assertTrue(packages["resolved"]["complete"])
+        self.assertEqual(
+            packages["resolved"]["files"][0]["sha256"],
+            sha256_text("resolved synthetic license\n"),
+        )
+        self.assertFalse(packages["unresolved"]["complete"])
+        self.assertEqual(packages["unresolved"]["files"], [])
+        self.assertEqual(inventory.manifest["summary"]["supplement_packages"], 1)
+        self.assertEqual(inventory.manifest["summary"]["supplement_license_files"], 1)
+
+    def test_supplement_uses_checksum_from_locked_dependency(self) -> None:
+        fixture = self.fixture
+        target = tool.Target("app", "desktop/Cargo.toml", "x86_64-pc-windows-msvc")
+        (fixture.root / "desktop").mkdir()
+        (fixture.root / "desktop" / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
+        local, _ = fixture.add_package("app", "0.1.0", source=None)
+        local["manifest_path"] = str(fixture.root / "desktop" / "Cargo.toml")
+        checksum = sha256_text("locked-checksum-1.0.0")
+        package, _ = fixture.add_package(
+            "locked-checksum",
+            "1.0.0",
+            repository="https://example.invalid/locked-checksum",
+            files={},
+        )
+        (fixture.root / "desktop" / "Cargo.lock").write_text(
+            "\n".join(
+                [
+                    "version = 3",
+                    "",
+                    "[[package]]",
+                    'name = "locked-checksum"',
+                    'version = "1.0.0"',
+                    f'source = "{CRATES_IO}"',
+                    f'checksum = "{checksum}"',
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+        fixture.set_tree(
+            "app",
+            target.target,
+            [
+                tree_line("app", "0.1.0", local_path=fixture.root / "desktop"),
+                tree_line("locked-checksum", "1.0.0"),
+            ],
+        )
+        fixture.set_metadata(target.manifest, target.target, [local, package])
+        write_supplement(
+            fixture.root,
+            [
+                supplement_entry(
+                    "locked-checksum",
+                    "1.0.0",
+                    checksum=checksum,
+                    repository="https://example.invalid/locked-checksum",
+                    commit="a" * 40,
+                    license_expr="MIT",
+                    purposes=["license_text"],
+                    documents=[("LICENSE", b"locked checksum license\n")],
+                )
+            ],
+        )
+        fixture.write()
+
+        result = tool.collect_notices(
+            fixture.root,
+            "tmp/out",
+            targets=[target],
+            cargo_prefix=fixture.cargo_prefix,
+        )
+        self.assertEqual(result.exit_code, 0, result.issues)
+        self.assertTrue(result.manifest is not None)
+        self.assertTrue(result.manifest["complete"])
+        self.assertEqual(result.manifest["issues"], [])
+        packages = {item["name"]: item for item in result.manifest["packages"]}
+        self.assertEqual(packages["locked-checksum"]["files"][0]["name"], "LICENSE")
+        self.assertEqual(packages["locked-checksum"]["supplement"]["purposes"], ["license_text"])
+
+    def test_checked_in_supplement_resolves_seahash_and_preserves_mac_gap(self) -> None:
+        fixture = self.fixture
+        target = tool.Target("app", "desktop/Cargo.toml", "x86_64-pc-windows-msvc")
+        (fixture.root / "desktop").mkdir()
+        (fixture.root / "desktop" / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
+        local, _ = fixture.add_package("app", "0.1.0", source=None)
+        local["manifest_path"] = str(fixture.root / "desktop" / "Cargo.toml")
+        mac_checksum = "c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4"
+        seahash_checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
+        mac, _ = fixture.add_package(
+            "mac",
+            "0.1.1",
+            checksum=mac_checksum,
+            license_expr="MIT/Apache-2.0",
+            repository="https://github.com/reem/rust-mac.git",
+            files={},
+        )
+        seahash, _ = fixture.add_package(
+            "seahash",
+            "4.1.0",
+            checksum=seahash_checksum,
+            license_expr="MIT",
+            repository="https://gitlab.redox-os.org/redox-os/seahash",
+            files={},
+        )
+        fixture.set_tree(
+            "app",
+            target.target,
+            [
+                tree_line("app", "0.1.0", local_path=fixture.root / "desktop"),
+                tree_line("mac", "0.1.1"),
+                tree_line("seahash", "4.1.0"),
+            ],
+        )
+        fixture.set_metadata(target.manifest, target.target, [local, mac, seahash])
+
+        supplement_root = WORKTREE_ROOT / "tools" / "rust_notices"
+        source_manifest = json.loads(
+            (supplement_root / "manifest.json").read_text(encoding="utf-8")
+        )
+        seahash_entries = [
+            entry for entry in source_manifest["entries"] if entry["name"] == "seahash"
+        ]
+        self.assertEqual(len(seahash_entries), 1)
+        entry = seahash_entries[0]
+        self.assertEqual(entry["version"], "4.1.0")
+        self.assertEqual(entry["checksum"], seahash_checksum)
+        self.assertEqual(entry["license"], "MIT")
+        self.assertEqual(entry["repository"], "https://gitlab.redox-os.org/redox-os/seahash")
+        self.assertEqual(entry["commit"], "3088c5c912b70b586d27bf553fbe964e025a2c89")
+        self.assertEqual(entry["purposes"], ["license_text"])
+        self.assertEqual(len(entry["documents"]), 1)
+        document = entry["documents"][0]
+        self.assertEqual(document["name"], "LICENSE")
+        self.assertEqual(
+            document["path"], "licenses/3088c5c912b70b586d27bf553fbe964e025a2c89/LICENSE"
+        )
+        self.assertEqual(document["length"], 1023)
+        self.assertEqual(
+            document["sha256"],
+            "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        )
+        self.assertEqual(document["git_blob"], "31aa79387f27e730e33d871925e152e35e428031")
+        raw = (supplement_root / document["path"]).read_bytes()
+        self.assertEqual(len(raw), 1023)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), document["sha256"])
+        self.assertEqual(git_blob_text(raw), document["git_blob"])
+        write_supplement(
+            fixture.root,
+            [
+                {
+                    **entry,
+                    "documents": [
+                        {
+                            "name": document["name"],
+                            "path": document["path"],
+                            "sha256": document["sha256"],
+                            "length": document["length"],
+                            "git_blob": document["git_blob"],
+                            "_data": raw,
+                        }
+                    ],
+                }
+            ],
+        )
+        fixture.write()
+
+        strict = tool.collect_notices(
+            fixture.root,
+            "tmp/strict",
+            targets=[target],
+            cargo_prefix=fixture.cargo_prefix,
+        )
+        self.assertNotEqual(strict.exit_code, 0)
+        self.assertFalse((fixture.tmp / "strict").exists())
+
+        inventory = tool.collect_notices(
+            fixture.root,
+            "tmp/inventory",
+            targets=[target],
+            inventory=True,
+            cargo_prefix=fixture.cargo_prefix,
+        )
+        self.assertEqual(inventory.exit_code, 0, inventory.issues)
+        self.assertTrue(inventory.manifest is not None)
+        self.assertEqual(
+            [(issue.get("package"), issue["code"]) for issue in inventory.manifest["issues"]],
+            [("mac", "missing_license_file")],
+        )
+        packages = {package["name"]: package for package in inventory.manifest["packages"]}
+        self.assertTrue(packages["seahash"]["complete"])
+        self.assertEqual(
+            packages["seahash"]["supplement"]["commit"],
+            "3088c5c912b70b586d27bf553fbe964e025a2c89",
+        )
+        self.assertEqual(
+            packages["seahash"]["supplement"]["purposes"],
+            ["license_text"],
+        )
+        self.assertEqual(packages["seahash"]["files"][0]["name"], "LICENSE")
+        self.assertEqual(packages["seahash"]["files"][0]["sha256"], document["sha256"])
+        self.assertFalse(packages["mac"]["complete"])
+        self.assertEqual(packages["mac"]["files"], [])
+        self.assertEqual(inventory.manifest["summary"]["supplement_packages"], 1)
+        self.assertEqual(inventory.manifest["summary"]["supplement_license_files"], 1)
 
     def test_dedup_key_includes_source(self) -> None:
         fixture = self.fixture

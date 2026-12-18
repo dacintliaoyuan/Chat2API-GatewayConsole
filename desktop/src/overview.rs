@@ -155,11 +155,64 @@ pub struct Overview {
     pub gateway: Card,
     pub supervision: Card,
     pub auth: Card,
+    login_action: Option<LoginAction>,
     pub upstream: Card,
     pub account_label: String,
     pub account_detail: String,
     pub account_tone: Tone,
     pub failures: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginAction {
+    Configure,
+    Login,
+    Retry,
+}
+
+pub(crate) fn account_display(
+    overview: Option<&Overview>,
+    saved: &crate::account::LoadOutcome,
+) -> (Card, Option<&'static str>) {
+    use crate::account::LoadOutcome;
+
+    let Some(overview) = overview else {
+        return (
+            Card {
+                label: "UM 认证",
+                value: "未知".into(),
+                detail: "尚未读取认证状态".into(),
+                tone: Tone::Warn,
+            },
+            matches!(saved, LoadOutcome::Missing).then_some("配置账号"),
+        );
+    };
+    let mut card = overview.auth.clone();
+    let Some(action) = overview.login_action else {
+        return (card, None);
+    };
+    let button = match saved {
+        LoadOutcome::Unusable(_) => {
+            if action == LoginAction::Configure {
+                card.value = "需要重新登录".into();
+            }
+            card.detail = "保存的登录信息不可用，请重新登录".into();
+            Some("重新登录")
+        }
+        LoadOutcome::Loaded(_) => {
+            if action == LoginAction::Configure {
+                card.value = "需要登录".into();
+                card.detail = "尚未确认保存的账号有可用会话".into();
+            }
+            None
+        }
+        LoadOutcome::Missing => Some(match action {
+            LoginAction::Configure => "配置账号",
+            LoginAction::Login => "登录 UM 账号",
+            LoginAction::Retry => "重新登录",
+        }),
+    };
+    (card, button)
 }
 
 pub fn read_overview(probe: &dyn Probe, gateway_base: &str, supervision: Card) -> Overview {
@@ -213,97 +266,67 @@ fn read_overview_from_result(
         }
     };
 
-    let (auth, account_label, account_detail, account_tone) = match &gateway_body {
-        Ok(body) => match body
-            .get("authentication")
-            .and_then(|authentication| authentication.get("state"))
-            .and_then(Value::as_str)
-        {
-            Some("valid") => {
-                let detail = body["authentication"]["label"]
-                    .as_str()
-                    .unwrap_or("UM 凭据有效")
-                    .to_string();
-                (
-                    Card {
-                        label: "UM 认证",
-                        value: "已登录".to_string(),
-                        detail: detail.clone(),
-                        tone: Tone::Good,
-                    },
-                    "已登录".to_string(),
-                    detail,
-                    Tone::Good,
-                )
-            }
-            Some("expired") => (
-                Card {
-                    label: "UM 认证",
-                    value: "登录已过期".to_string(),
-                    detail: "需要重新登录".to_string(),
-                    tone: Tone::Warn,
-                },
-                "登录已过期".to_string(),
-                "需要重新登录".to_string(),
-                Tone::Warn,
-            ),
-            Some("missing") | Some("unconfigured") => (
-                Card {
-                    label: "UM 认证",
-                    value: "尚未登录".to_string(),
-                    detail: "未配置 UM 账号，可从「配置账号」登录".to_string(),
-                    tone: Tone::Warn,
-                },
-                "尚未登录".to_string(),
-                "未配置 UM 账号，可从「配置账号」登录".to_string(),
-                Tone::Warn,
-            ),
-            Some("failed") => (
-                Card {
-                    label: "UM 认证",
-                    value: "认证失败".to_string(),
-                    detail: "请在运行日志中查看 UM 登录记录".to_string(),
-                    tone: Tone::Bad,
-                },
-                "认证失败".to_string(),
-                "请在运行日志中查看 UM 登录记录".to_string(),
-                Tone::Bad,
-            ),
-            Some(other) => (
-                Card {
-                    label: "UM 认证",
-                    value: other.to_string(),
-                    detail: format!("认证状态 {other}"),
-                    tone: Tone::Bad,
-                },
-                other.to_string(),
-                format!("认证状态 {other}"),
-                Tone::Bad,
-            ),
-            None => (
-                Card {
-                    label: "UM 认证",
-                    value: "未知".to_string(),
-                    detail: "本机网关未返回认证状态".to_string(),
-                    tone: Tone::Warn,
-                },
-                "未知".to_string(),
-                "本机网关未返回认证状态".to_string(),
-                Tone::Warn,
-            ),
-        },
-        Err(_) => (
-            Card {
-                label: "UM 认证",
-                value: "未知".to_string(),
-                detail: "本机网关未返回认证状态".to_string(),
-                tone: Tone::Warn,
-            },
-            "未知".to_string(),
-            "本机网关未返回认证状态".to_string(),
-            Tone::Warn,
+    let authentication = gateway_body
+        .as_ref()
+        .ok()
+        .and_then(|body| body.get("authentication"));
+    let state = authentication
+        .and_then(|auth| auth.get("state"))
+        .and_then(Value::as_str);
+    let (value, detail, tone, login_action) = match state {
+        Some("valid") => (
+            "已登录",
+            authentication
+                .and_then(|auth| auth.get("label"))
+                .and_then(Value::as_str)
+                .filter(|label| !label.trim().is_empty())
+                .unwrap_or("UM 凭据有效"),
+            Tone::Good,
+            None,
         ),
+        Some("expired") => (
+            "登录已过期",
+            "需要重新登录",
+            Tone::Warn,
+            Some(LoginAction::Retry),
+        ),
+        Some("missing" | "unconfigured") => (
+            "尚未登录",
+            "可从左下角「UM 账号」登录",
+            Tone::Warn,
+            Some(LoginAction::Configure),
+        ),
+        Some("needs_login") => (
+            "需要登录",
+            "调用模型前，请先登录 UM 账号",
+            Tone::Warn,
+            Some(LoginAction::Login),
+        ),
+        Some("logging_in") => ("登录中", "正在等待 UM 验证结果", Tone::Neutral, None),
+        Some("cancelled") => (
+            "已取消登录",
+            "可从左下角「UM 账号」重新登录",
+            Tone::Neutral,
+            Some(LoginAction::Retry),
+        ),
+        Some("failed") => (
+            "认证失败",
+            "请在运行日志中查看 UM 登录记录",
+            Tone::Bad,
+            Some(LoginAction::Retry),
+        ),
+        Some(_) => ("未知", "暂时无法确认登录状态，请稍后刷新", Tone::Warn, None),
+        None => ("未知", "本机网关未返回认证状态", Tone::Warn, None),
     };
+    let auth = Card {
+        label: "UM 认证",
+        value: value.to_string(),
+        detail: detail.to_string(),
+        tone,
+    };
+    let account_label = auth.value.clone();
+    let account_detail = auth.detail.clone();
+    let account_tone = auth.tone;
 
     let upstream = match &gateway_body {
         Ok(body) => {
@@ -317,6 +340,12 @@ fn read_overview_from_result(
                 .map(|status| format!(" · HTTP {status}"))
                 .unwrap_or_default();
             match state {
+                _ if matches!(reachability["upstream_status"].as_u64(), Some(500..=599)) => Card {
+                    label: "上游",
+                    value: "服务异常".into(),
+                    detail: format!("{name}{status}"),
+                    tone: Tone::Bad,
+                },
                 Some("ok") => Card {
                     label: "上游",
                     value: "可达".to_string(),
@@ -326,7 +355,11 @@ fn read_overview_from_result(
                 Some("unknown") => Card {
                     label: "上游",
                     value: "未知".to_string(),
-                    detail: reason.unwrap_or("探测未定").to_string(),
+                    detail: match reason {
+                        Some("no_local_credential") => "上次检查时尚无凭据，等待重新核验",
+                        other => other.unwrap_or("探测未定"),
+                    }
+                    .to_string(),
                     tone: Tone::Warn,
                 },
                 Some(other) => Card {
@@ -360,6 +393,7 @@ fn read_overview_from_result(
         gateway,
         supervision,
         auth,
+        login_action,
         upstream,
         account_label,
         account_detail,
@@ -437,6 +471,7 @@ fn read_overview_without_probe(status: &GatewayStatus, gateway_base: &str) -> Ov
     Overview {
         gateway: gateway.clone(),
         supervision,
+        login_action: None,
         auth: unknown("UM 认证", "本机网关未确认运行，未读取认证状态"),
         upstream: unknown("上游", "本机网关未确认运行，未读取上游状态"),
         account_label: "未知".to_string(),
@@ -504,16 +539,44 @@ pub struct FaultHistory {
     pub tone: Tone,
     pub check: String,
     pub active: Option<FaultRow>,
+    active_card: Option<Card>,
+    recovered_ms: Option<u64>,
     pub history: Vec<FaultRow>,
 }
 
 impl FaultHistory {
+    /// 当前故障优先于单次连通探测。恢复记录只覆盖更早的探测结果。
+    pub fn apply_to(&self, overview: &mut Overview, health: &Value) {
+        if health["status"] != "ok" {
+            return;
+        }
+        if let Some(card) = &self.active_card {
+            overview.upstream = card.clone();
+            return;
+        }
+        let checked = health["upstream_reachability"]["checked_epoch"].as_f64();
+        if let (Some(ms), Some(checked)) = (self.recovered_ms, checked) {
+            if ms as f64 > checked * 1000.0 {
+                let when = fault_time(ms as f64 / 1000.0);
+                let time = when.split_whitespace().last().unwrap_or(&when);
+                overview.upstream = Card {
+                    label: "上游",
+                    value: format!("已恢复 {time}"),
+                    detail: format!("上游于 {when} 恢复"),
+                    tone: Tone::Good,
+                };
+            }
+        }
+    }
+
     fn empty() -> Self {
         Self {
             status: "当前无上游故障".to_string(),
             tone: Tone::Good,
             check: "尚无上游核验".to_string(),
             active: None,
+            active_card: None,
+            recovered_ms: None,
             history: Vec::new(),
         }
     }
@@ -524,6 +587,8 @@ impl FaultHistory {
             tone: Tone::Bad,
             check: String::new(),
             active: None,
+            active_card: None,
+            recovered_ms: None,
             history: Vec::new(),
         }
     }
@@ -581,6 +646,36 @@ pub fn read_fault_history(path: &Path) -> FaultHistory {
             Tone::Good
         },
         check,
+        active_card: active.as_ref().map(|_| {
+            let fault = &object["active"];
+            let message = match fault["classification"].as_str() {
+                Some("timeout") => "请求超时",
+                Some("network_error") => "网络异常",
+                Some("stream_error") => "响应中断",
+                _ => "服务异常",
+            };
+            let code = fault["upstream_status"]
+                .as_u64()
+                .filter(|n| (400..=599).contains(n))
+                .map(|n| format!("HTTP {n} · "))
+                .unwrap_or_default();
+            let count = fault["failures"].as_u64().unwrap_or_default();
+            Card {
+                label: "上游",
+                value: message.to_string(),
+                detail: format!("{code}失败 {count} 次"),
+                tone: Tone::Bad,
+            }
+        }),
+        recovered_ms: object
+            .get("history")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|row| matches!(row["recovery_status"].as_u64(), Some(200..=299)))
+            .filter_map(|row| row["recovered_epoch"].as_f64())
+            .map(|epoch| (epoch * 1000.0) as u64)
+            .max(),
         active,
         history,
     }

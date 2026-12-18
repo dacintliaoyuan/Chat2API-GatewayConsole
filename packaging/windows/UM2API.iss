@@ -1,15 +1,31 @@
-; UM2API 本地试用。由 build_release.py 准备四个明确列出的文件。
-#ifndef PreviewBuild
-  #error PreviewBuild is required
+; UM2API Windows 安装程序。由 build_release.py 准备四个明确列出的文件。
+#ifndef ReleaseVersion
+  #error ReleaseVersion is required
+#endif
+#ifndef VersionInfoVersion
+  #error VersionInfoVersion is required
+#endif
+
+#define PayloadPath AddBackslash(SourcePath) + "payload\UM2API.exe"
+#define PayloadProductName Trim(GetStringFileInfo(PayloadPath, "ProductName"))
+#define PayloadProductVersion Trim(GetStringFileInfo(PayloadPath, "ProductVersion"))
+#if (PayloadProductName == "UM2API") && (PayloadProductVersion == ReleaseVersion)
+  #define PayloadVersionMatches 1
+#else
+  #define PayloadVersionMatches 0
 #endif
 
 [Setup]
 AppId={{049CAC46-17DB-44B8-B241-1BDD26BFFDD6}
 AppName=UM2API
-AppVersion=1.0.0-preview.{#PreviewBuild}
-AppVerName=UM2API 1.0.0-preview.{#PreviewBuild}
-VersionInfoVersion=1.0.0.{#PreviewBuild}
+AppVersion={#ReleaseVersion}
+AppVerName=UM2API {#ReleaseVersion}
+VersionInfoVersion={#VersionInfoVersion}
+#ifdef PreviewBuild
 VersionInfoDescription=UM2API 本地预览安装程序
+#else
+VersionInfoDescription=UM2API Windows 安装程序
+#endif
 VersionInfoCompany=UM2API
 AppPublisher=UM2API
 SetupArchitecture=x64
@@ -28,7 +44,7 @@ SetupMutex=Local\UM2API-Setup
 CloseApplications=no
 RestartApplications=no
 UninstallDisplayIcon={app}\UM2API.exe
-UninstallDisplayName=UM2API 1.0.0-preview.{#PreviewBuild}
+UninstallDisplayName=UM2API {#ReleaseVersion}
 ShowLanguageDialog=no
 #ifdef IsolatedVerification
 ; 验证副本只在临时目录内落盘，不创建用户卸载项、快捷方式或修改自启。
@@ -45,6 +61,8 @@ zhcn.StartMenuShortcut=创建开始菜单快捷方式
 en.StartMenuShortcut=Create a Start menu shortcut
 zhcn.ChooseSeparateFolder=请选择空目录或原 UM2API 安装目录。不能安装到便携版或用户数据目录。
 en.ChooseSeparateFolder=Select an empty folder or the existing UM2API installation. Keep the portable copy and user data separate.
+zhcn.PayloadVersionMismatch=内置主程序 UM2API.exe 的产品名称或版本与安装包不一致，或缺少版本资源。安装已停止，未覆盖文件或用户数据。
+en.PayloadVersionMismatch=The bundled UM2API.exe has a different product name or version than this installer, or its version resource is missing. Setup stopped before overwriting files or user data.
 
 #ifndef IsolatedVerification
 [Tasks]
@@ -63,6 +81,9 @@ Source: "payload\ThirdParty.zip"; DestDir: "{app}"; Flags: ignoreversion
 Source: "payload\Readme.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Code]
+const
+  PayloadVersionMatches = {#PayloadVersionMatches};
+
 function DirectoryInUse(const Folder: String): Boolean;
 var
   Item: TFindRec;
@@ -105,6 +126,11 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Folder, DataDir: String;
 begin
+  if PayloadVersionMatches = 0 then
+  begin
+    Result := CustomMessage('PayloadVersionMismatch');
+    exit;
+  end;
   Folder := AddBackslash(ExpandFileName(ExpandConstant('{app}')));
   DataDir := AddBackslash(ExpandConstant('{localappdata}\UM2API'));
   Result := CustomMessage('ChooseSeparateFolder');

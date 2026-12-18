@@ -239,43 +239,90 @@ impl AccessInfoReader for HttpAccessInfoReader {
             .set("X-Admin-Control", token.expose())
             .call()
             .map_err(|error| connection_error(&url, error))?;
-        response
-            .into_json::<Value>()
-            .map_err(|error| format!("{url}: 接入信息不是有效 JSON：{error}"))
+        crate::local_http::read_json::<Value>(response)
+            .map_err(|error| error.message("接入信息不是有效 JSON"))
     }
 }
 
-fn connection_error(url: &str, error: ureq::Error) -> String {
-    match error {
-        ureq::Error::Status(code, response) => {
-            if (300..400).contains(&code) {
-                return crate::local_http::redirect_error(code);
-            }
-            let detail = response
-                .into_json::<Value>()
-                .ok()
-                .and_then(|body| {
-                    body.get("error")
-                        .and_then(|error| {
-                            error
-                                .get("code")
-                                .and_then(Value::as_str)
-                                .or_else(|| error.get("message").and_then(Value::as_str))
-                                .or_else(|| error.as_str())
-                        })
-                        .map(str::to_string)
-                })
-                .filter(|detail| !detail.is_empty() && detail.len() <= 120);
-            match detail {
-                Some(detail) => format!("{url}: 本机网关返回 HTTP {code}（{detail}）"),
-                None => format!("{url}: 本机网关返回 HTTP {code}"),
+fn connection_error(_url: &str, error: ureq::Error) -> String {
+    crate::local_http::request_error(_url, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unconfirmed_instance_marker_is_not_reported_as_connection_failure() {
+        let url = "http://127.0.0.1:0/admin/connection?proof=fixture-proof-secret";
+        let error: ureq::Error = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            crate::local_http::UnconfirmedInstance,
+        )
+        .into();
+        let reason = connection_error(url, error);
+        assert_eq!(reason, crate::local_http::UnconfirmedInstance.to_string());
+        for leaked in [
+            "127.0.0.1",
+            "/admin/connection",
+            "proof",
+            "fixture-proof-secret",
+            "无法连接",
+            "连接被拒绝",
+            "超时",
+            "PermissionDenied",
+            "Network Error",
+        ] {
+            assert!(!reason.contains(leaked), "{leaked} leaked in {reason}");
+        }
+    }
+
+    #[test]
+    fn transport_and_http_errors_keep_distinct_short_reasons() {
+        let url = "http://127.0.0.1:0/admin/connection?proof=fixture-proof-secret";
+        for (kind, expected) in [
+            (std::io::ErrorKind::TimedOut, "连接本机网关超时"),
+            (std::io::ErrorKind::WouldBlock, "连接本机网关超时"),
+            (
+                std::io::ErrorKind::ConnectionRefused,
+                "无法连接本机网关（连接被拒绝）",
+            ),
+            (std::io::ErrorKind::ConnectionReset, "本机网关连接中断"),
+            (std::io::ErrorKind::ConnectionAborted, "本机网关连接中断"),
+            (std::io::ErrorKind::UnexpectedEof, "本机网关连接中断"),
+            (std::io::ErrorKind::PermissionDenied, "无法连接本机网关"),
+        ] {
+            let error: ureq::Error =
+                std::io::Error::new(kind, "fixture-raw-transport-secret").into();
+            let reason = connection_error(url, error);
+            assert_eq!(reason, expected, "{kind:?}");
+            for leaked in [
+                "127.0.0.1",
+                "/admin/connection",
+                "proof",
+                "fixture-proof-secret",
+                "fixture-raw-transport-secret",
+                "未能确认本机网关归属",
+                "PermissionDenied",
+                "Network Error",
+            ] {
+                assert!(!reason.contains(leaked), "{leaked} leaked in {reason}");
             }
         }
-        ureq::Error::Transport(error) => match error.kind() {
-            ureq::ErrorKind::ConnectionFailed => {
-                format!("{url}: 无法连接本机网关（连接被拒绝）")
-            }
-            _ => format!("{url}: 无法连接本机网关"),
-        },
+
+        let response = ureq::Response::new(302, "Found", "").unwrap();
+        let reason = connection_error(url, ureq::Error::Status(302, response));
+        assert_eq!(reason, "已拒绝重定向（HTTP 302）");
+        let response = ureq::Response::new(503, "Service Unavailable", "").unwrap();
+        let reason = connection_error(url, ureq::Error::Status(503, response));
+        assert_eq!(reason, "本机网关返回 HTTP 503");
+        for leaked in [
+            "127.0.0.1",
+            "/admin/connection",
+            "proof",
+            "fixture-proof-secret",
+        ] {
+            assert!(!reason.contains(leaked), "{leaked} leaked in {reason}");
+        }
     }
 }

@@ -39,6 +39,7 @@ mod imp {
     const ID_SHOW: usize = 1001;
     const ID_QUIT: usize = 1002;
     const CLASS_NAME: windows::core::PCWSTR = windows::core::w!("UmDesktopTrayWnd");
+    const INITIAL_TOOLTIP: &str = "UM2API";
 
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
@@ -151,7 +152,7 @@ mod imp {
                 hIcon: icon,
                 ..Default::default()
             };
-            let tip = wide("本机控制台");
+            let tip = wide(INITIAL_TOOLTIP);
             let length = tip.len().min(data.szTip.len());
             data.szTip[..length].copy_from_slice(&tip[..length]);
             let tray = Tray {
@@ -271,15 +272,7 @@ mod imp {
         ) {
             let health = health.filter(|h| h["status"] == "ok");
             self.status = TrayStatus::new(running, auth, health.is_some());
-            let count = health
-                .filter(|_| running)
-                .and_then(|v| v["activity"]["in_flight"].as_u64())
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "未知".into());
-            let text = format!(
-                "AI 网关控制台 · {port} · {} · 并发 {count}{capture}",
-                self.status.login
-            );
+            let text = refreshed_tooltip(port, running, &self.status, health, capture);
             self.data.hIcon = if self.status.warning {
                 self.warning.as_ref().map_or(self.normal, |icon| icon.0)
             } else {
@@ -293,6 +286,40 @@ mod imp {
             // even when the gateway does not return a status.
             self.ensure();
         }
+    }
+
+    fn refreshed_tooltip(
+        port: u16,
+        running: bool,
+        status: &TrayStatus,
+        health: Option<&serde_json::Value>,
+        capture: &str,
+    ) -> String {
+        let count = health
+            .filter(|_| running)
+            .and_then(|v| v["activity"]["in_flight"].as_u64())
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "未知".into());
+        format!("UM2API · {port} · {} · 并发 {count}{capture}", status.login)
+    }
+
+    #[test]
+    fn tray_tooltips_use_um2api_brand_and_preserve_status_details() {
+        use crate::account::AuthStatus;
+
+        assert_eq!(INITIAL_TOOLTIP, "UM2API");
+        let ok = AuthStatus::parse(&serde_json::json!({"state":"valid"})).unwrap();
+        let health = serde_json::json!({"status":"ok","activity":{"in_flight":3}});
+        let running = TrayStatus::new(true, Some(&ok), true);
+        assert_eq!(
+            refreshed_tooltip(7999, true, &running, Some(&health), " · 正在记录正文"),
+            "UM2API · 7999 · 认证有效 · 并发 3 · 正在记录正文"
+        );
+        let stopped = TrayStatus::new(false, Some(&ok), true);
+        assert_eq!(
+            refreshed_tooltip(7999, false, &stopped, Some(&health), ""),
+            "UM2API · 7999 · 登录状态未知 · 并发 未知"
+        );
     }
 
     #[test]

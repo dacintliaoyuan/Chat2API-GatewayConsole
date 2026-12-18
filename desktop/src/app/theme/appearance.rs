@@ -1,6 +1,6 @@
 //! Apply preferences to fresh theme tokens. Repeated changes never mix in
 //! a tint that was computed for the preceding palette.
-use super::{default_muted_ink, hex, palette, system_accent_color, wallpaper_ink};
+use super::{hex, palette, system_accent_color};
 use crate::config::{AccentMode, DesktopConfig, Material};
 use gpui_kit::component::Theme;
 use gpui_kit::{App, Hsla, Window};
@@ -11,26 +11,6 @@ struct Applied {
 }
 impl gpui_kit::Global for Applied {}
 
-// Foreground contrast changes only once when an actual decoded
-// image appears or disappears, not on every slider frame.
-struct Wallpaper(bool);
-impl gpui_kit::Global for Wallpaper {}
-fn has_wallpaper(cx: &App) -> bool {
-    cx.try_global::<Wallpaper>().is_some_and(|v| v.0)
-}
-pub(crate) fn set_wallpaper(visible: bool, cx: &mut App) {
-    if visible == has_wallpaper(cx) {
-        return;
-    }
-    cx.set_global(Wallpaper(visible));
-    Theme::update(cx, |theme| {
-        theme.muted_foreground = if visible {
-            wallpaper_ink(theme.is_dark())
-        } else {
-            default_muted_ink(theme.is_dark())
-        };
-    });
-}
 pub(crate) fn panel_surface(cx: &App) -> Hsla {
     Theme::global(cx).secondary
 }
@@ -41,13 +21,7 @@ pub(super) fn apply(config: &DesktopConfig, window: &mut Window, cx: &mut App) {
         AccentMode::System => system_accent_color(),
         AccentMode::Unified => s.look.accent_rgb.map(hex),
     };
-    let paper = has_wallpaper(cx) && !s.reduce_transparency;
-    Theme::update(cx, |theme| {
-        palette(theme, config, custom);
-        if paper {
-            theme.muted_foreground = wallpaper_ink(theme.is_dark());
-        }
-    });
+    Theme::update(cx, |theme| palette(theme, config, custom));
     let material = if s.reduce_transparency {
         Material::Solid
     } else {
@@ -71,6 +45,22 @@ pub(super) fn effective(config: &DesktopConfig, cx: &App) -> Material {
         .map(|v| v.material)
         .filter(|&v| v == config.settings.look.material)
         .unwrap_or(Material::Solid)
+}
+
+pub(crate) fn material_description(config: &DesktopConfig, cx: &App) -> &'static str {
+    let requested = config.settings.look.material;
+    if config.settings.reduce_transparency && requested != Material::Solid {
+        return "已开启降低透明度，当前使用纯色。关闭后恢复所选材质。";
+    }
+    if effective(config, cx) != requested {
+        return "系统未启用所选材质，当前使用纯色。";
+    }
+    match requested {
+        Material::Mica => "云母轻透桌面色彩。",
+        Material::MicaAlt => "云母 Alt 的层次更深。",
+        Material::Acrylic => "亚克力模糊窗口背后的内容。",
+        Material::Solid => "纯色背景不透出窗口后的内容。",
+    }
 }
 
 #[cfg(windows)]
@@ -133,15 +123,30 @@ mod tests {
     use gpui_kit::TestAppContext;
 
     #[gpui_kit::test]
-    fn wallpaper_never_makes_the_card_surface_translucent(cx: &mut TestAppContext) {
+    fn confirmed_materials_have_distinct_surfaces_and_opaque_cards(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         cx.update(|cx| {
-            let initial = panel_surface(cx);
-            set_wallpaper(true, cx);
-            assert_eq!(panel_surface(cx), initial);
-            assert_eq!(panel_surface(cx).a, 1.);
-            set_wallpaper(false, cx);
-            assert_eq!(panel_surface(cx), initial);
+            let mut cfg = DesktopConfig::default();
+            let mut alphas = Vec::new();
+            for material in [
+                Material::Solid,
+                Material::Mica,
+                Material::MicaAlt,
+                Material::Acrylic,
+            ] {
+                cfg.settings.look.material = material;
+                cx.set_global(Applied { material });
+                let surface = super::super::shell_surface(&cfg, cx);
+                assert_eq!(panel_surface(cx).a, 1.);
+                assert!(surface.a > 0. && surface.a <= 1.);
+                assert!(
+                    !alphas.contains(&surface.a),
+                    "{material:?} 没有改变材质遮罩"
+                );
+                alphas.push(surface.a);
+            }
+            cfg.settings.reduce_transparency = true;
+            assert_eq!(super::super::shell_surface(&cfg, cx).a, 1.);
         });
     }
 
@@ -155,6 +160,7 @@ mod tests {
             for material in [Material::Mica, Material::MicaAlt, Material::Acrylic] {
                 cfg.settings.look.material = material;
                 assert_eq!(effective(&cfg, cx), Material::Solid);
+                assert!(material_description(&cfg, cx).contains("当前使用纯色"));
                 assert_eq!(super::super::shell_surface(&cfg, cx).a, 1.);
             }
             cx.set_global(Applied {
@@ -165,6 +171,7 @@ mod tests {
             assert_eq!(effective(&cfg, cx), Material::Solid);
             cfg.settings.look.material = Material::Acrylic;
             cfg.settings.reduce_transparency = true;
+            assert!(material_description(&cfg, cx).contains("降低透明度"));
             assert_eq!(effective(&cfg, cx), Material::Solid);
             assert_eq!(super::super::shell_surface(&cfg, cx).a, 1.);
         });

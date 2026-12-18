@@ -87,6 +87,26 @@ fn status(state: GatewayState) -> GatewayStatus {
 }
 
 #[test]
+fn missing_probe_credentials_are_explained_without_exposing_internal_codes() {
+    let overview = read(Ok(gateway_health(
+        json!({"state":"valid"}),
+        json!({"state":"unknown","reason":"no_local_credential"}),
+    )));
+    assert_eq!(overview.upstream.detail, "上次检查时尚无凭据，等待重新核验");
+    assert_eq!(overview.upstream.value, "未知");
+}
+
+#[test]
+fn a_reachable_503_is_not_a_healthy_service() {
+    let overview = read(Ok(gateway_health(
+        json!({"state":"valid"}),
+        json!({"state":"ok","upstream_status":503,"reason":"upstream_5xx"}),
+    )));
+    assert_eq!(overview.upstream.value, "服务异常");
+    assert_eq!(overview.upstream.tone, Tone::Bad);
+}
+
+#[test]
 fn first_open_without_credentials_shows_not_logged_in() {
     let overview = read(Ok(gateway_health(
         json!({"state": "missing", "label": "未配置"}),
@@ -95,6 +115,30 @@ fn first_open_without_credentials_shows_not_logged_in() {
     assert_eq!(overview.account_label, "尚未登录");
     assert_eq!(overview.auth.value, "尚未登录");
     assert_eq!(overview.account_tone, Tone::Warn);
+}
+
+#[test]
+fn auth_card_uses_human_readable_states_and_never_echoes_unknown_values() {
+    for (state, label, tone) in [
+        ("needs_login", "需要登录", Tone::Warn),
+        ("logging_in", "登录中", Tone::Neutral),
+        ("cancelled", "已取消登录", Tone::Neutral),
+        ("unknown", "未知", Tone::Warn),
+        ("TEST-UNEXPECTED-STATE", "未知", Tone::Warn),
+    ] {
+        let overview = read(Ok(gateway_health(
+            json!({"state": state, "label": "TEST-PRIVATE-LABEL"}),
+            json!({"state": "ok"}),
+        )));
+        assert_eq!(overview.auth.value, label, "{state}");
+        assert_eq!(overview.auth.tone, tone, "{state}");
+        assert_eq!(overview.auth.value, overview.account_label);
+        assert_eq!(overview.auth.detail, overview.account_detail);
+        assert_eq!(overview.auth.tone, overview.account_tone);
+        assert!(!overview.auth.detail.is_empty());
+        assert!(!overview.auth.detail.contains(state), "{state}");
+        assert!(!overview.auth.detail.contains("TEST-"));
+    }
 }
 
 #[test]
@@ -538,6 +582,16 @@ fn an_active_fault_shows_the_reason_failure_count_and_next_check() {
     .expect("write record");
 
     let history = read_fault_history(&path);
+    let health = gateway_health(
+        json!({"state":"valid"}),
+        json!({"state":"ok","upstream_status":200}),
+    );
+    let mut overview = read(Ok(health.clone()));
+    history.apply_to(&mut overview, &health);
+    assert_eq!(overview.upstream.value, "服务异常");
+    assert_eq!(overview.upstream.tone, Tone::Bad);
+    assert_eq!(overview.upstream.detail, "HTTP 503 · 失败 2 次");
+    assert_eq!(overview.auth.value, "已登录");
     assert_eq!(history.status, "当前有上游故障");
     assert_eq!(history.tone, Tone::Bad);
     let active = history.active.expect("active fault");
@@ -594,6 +648,16 @@ fn recovered_fault_history_keeps_its_recovery_evidence() {
     let history = read_fault_history(&path);
     assert_eq!(history.status, "当前无上游故障");
     assert!(history.active.is_none());
+    for (epoch, recovered) in [(1_699_999_905, true), (1_699_999_920, false)] {
+        let health = gateway_health(
+            json!({"state":"valid"}),
+            json!({"state":"ok","upstream_status":503,"checked_epoch":epoch}),
+        );
+        let mut overview = read(Ok(health.clone()));
+        history.apply_to(&mut overview, &health);
+        assert_eq!(overview.upstream.value.starts_with("已恢复 "), recovered);
+        assert_eq!(overview.upstream.tone == Tone::Good, recovered);
+    }
     assert_eq!(history.history.len(), 1);
     let row = &history.history[0];
     assert!(row.title.contains("已恢复"), "{:?}", row.title);

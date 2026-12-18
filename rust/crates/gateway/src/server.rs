@@ -1404,6 +1404,31 @@ fn admit_share(
     })
 }
 
+// 登录前缺凭据的检查没有访问上游。仅用更晚的实际认证响应补齐它。
+fn reconcile_login_reachability(health: &mut Value, status: &Value) {
+    let evidence = &status["evidence"];
+    if health["state"] != "unknown" || health["reason"] != "no_local_credential"
+        || status["state"] != "valid" || evidence["verdict"] != "valid"
+        || !matches!(evidence["upstream_status"].as_u64(), Some(200..=299))
+    {
+        return;
+    }
+    let (Some(previous), Some(current)) =
+        (health["checked_epoch"].as_f64(), evidence["checked_epoch"].as_f64())
+    else {
+        return;
+    };
+    if current > previous {
+        health["state"] = json!("ok");
+        health["reason"] = Value::Null;
+        health["upstream_status"] = evidence["upstream_status"].clone();
+        for field in ["checked_epoch", "changed_epoch", "last_ok_epoch"] {
+            health[field] = evidence["checked_epoch"].clone();
+        }
+        health["outage_started_epoch"] = Value::Null;
+    }
+}
+
 fn health_snapshot(state: &AppState) -> Value {
     let mut snapshot = state.proxy.health_snapshot();
     if let Some(drain)=&state.desktop_drain {
@@ -1429,6 +1454,9 @@ fn health_snapshot(state: &AppState) -> Value {
         return snapshot;
     };
     let status = login.status();
+    if state.config.desktop_instance {
+        reconcile_login_reachability(&mut snapshot["upstream_reachability"], &status);
+    }
     let Some(object) = snapshot.as_object_mut() else {
         return snapshot;
     };
@@ -2441,6 +2469,21 @@ pub fn auth_mode(config: &GatewayConfig) -> AuthMode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fresh_login_replaces_only_older_missing_credential_probe() {
+        let mut health = json!({"state":"unknown","reason":"no_local_credential","checked_epoch":10});
+        let mut status = json!({"state":"valid","evidence":{"verdict":"valid","checked_epoch":9,"upstream_status":200}});
+        reconcile_login_reachability(&mut health, &status);
+        assert_eq!(health["state"], "unknown");
+        status["evidence"]["checked_epoch"] = json!(11);
+        reconcile_login_reachability(&mut health, &status);
+        assert_eq!(health["state"], "ok");
+        assert_eq!(health["upstream_status"], 200);
+        health = json!({"state":"unreachable","reason":"timeout","checked_epoch":10});
+        reconcile_login_reachability(&mut health, &status);
+        assert_eq!(health["state"], "unreachable");
+    }
+
     use super::*;
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, Shutdown};

@@ -1,7 +1,7 @@
 //! Theme previews and accent controls. Changes apply to the same snapshot
 //! as persisted preferences, without replacing unrelated gateway settings.
 use super::*;
-use crate::config::{BackgroundTint, DarkStyle, DesktopConfig, Look, Material};
+use crate::config::{DarkStyle, DesktopConfig, Look, Material};
 
 use gpui_kit::component::button::ButtonCustomVariant;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
@@ -25,12 +25,7 @@ fn changed_fields(cfg: &DesktopConfig) -> Vec<&'static str> {
             a.accent != b.accent || a.look.accent_rgb != b.look.accent_rgb,
         ),
         ("背景材质", a.look.material != b.look.material),
-        ("背景色调", a.look.tint != b.look.tint),
         ("降低透明度", a.reduce_transparency != b.reduce_transparency),
-        (
-            "背景图片",
-            a.look.image.is_some() || a.look.image_opacity != b.look.image_opacity,
-        ),
     ]
     .into_iter()
     .filter_map(|(field, changed)| changed.then_some(field))
@@ -174,13 +169,11 @@ impl SettingsPage {
             },
         ));
         self.appearance.picker = Some(picker);
-        self.init_picture(&config, window, cx);
     }
 
     pub(super) fn sync_look(
         &mut self,
         cfg: &DesktopConfig,
-        reset: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -193,7 +186,6 @@ impl SettingsPage {
         if let Some(picker) = &self.appearance.picker {
             picker.update(cx, |state, cx| state.set_value(color, window, cx));
         }
-        self.sync_picture(cfg, reset, window, cx);
     }
 
     pub(super) fn update_look(
@@ -204,10 +196,9 @@ impl SettingsPage {
         edit: impl FnOnce(&mut DesktopConfig),
     ) {
         let mut cfg = self.services.config_snapshot();
-        let was = cfg.settings.look.image.clone();
         edit(&mut cfg);
         self.apply_look(&cfg, message, window, cx);
-        self.sync_look(&cfg, was != cfg.settings.look.image, window, cx);
+        self.sync_look(&cfg, window, cx);
     }
 
     fn apply_look(
@@ -218,10 +209,6 @@ impl SettingsPage {
         cx: &mut Context<Self>,
     ) {
         let result = self.services.save_config(cfg);
-        if result.is_ok() {
-            // This saves the picture settings too, even when only the theme changed.
-            self.picture.clear_save_error();
-        }
         theme::apply_appearance(cfg, window, cx);
         self.preference_status = Some(save_message(message, result));
         cx.emit(SettingsEvent::AppearanceChanged);
@@ -306,21 +293,12 @@ impl SettingsPage {
         )
     }
 
-    fn swatches(
-        &self,
-        cfg: &DesktopConfig,
-        tint: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn swatches(&self, cfg: &DesktopConfig, cx: &mut Context<Self>) -> impl IntoElement {
         let s = &cfg.settings;
         let mut row = h_flex().min_w_0().max_w_full().flex_wrap().gap(px(4.));
         for (key, title, color) in theme::SWATCHES {
-            let chosen = if tint {
-                s.look.tint == BackgroundTint::Color(color)
-            } else {
-                s.accent == AccentMode::Unified && s.look.accent_rgb == Some(color)
-            };
-            let id = format!("look-{}-{key}", if tint { "tint" } else { "swatch" });
+            let chosen = s.accent == AccentMode::Unified && s.look.accent_rgb == Some(color);
+            let id = format!("look-swatch-{key}");
             let name = format!("{title} · #{color:06X}");
             let (hover, press) = theme::nav_interaction_surfaces(cx.theme(), false);
             row = row.child(
@@ -345,13 +323,7 @@ impl SettingsPage {
                             .bg(theme::accent_color_from_argb(color)),
                     )
                     .on_click(cx.listener(move |page, _, w, cx| {
-                        if tint {
-                            page.update_look("背景色调已切换", w, cx, |cfg| {
-                                cfg.settings.look.tint = BackgroundTint::Color(color)
-                            });
-                        } else {
-                            page.choose_accent(AccentMode::Unified, Some(color), w, cx);
-                        }
+                        page.choose_accent(AccentMode::Unified, Some(color), w, cx);
                     })),
             );
         }
@@ -420,7 +392,7 @@ impl SettingsPage {
                 .max_w_full()
                 .items_end()
                 .gap_1()
-                .child(self.swatches(cfg, false, cx))
+                .child(self.swatches(cfg, cx))
                 .child(controls),
             self.appearance.stack_colors,
             cx,
@@ -462,7 +434,6 @@ impl SettingsPage {
                         "{reset_name}。保留信息密度、缩放、侧栏和其他设置。"
                     ))
                     .on_click(cx.listener(|page, _, w, cx| {
-                        page.picture.invalidate();
                         page.update_look("已恢复默认外观", w, cx, |cfg| {
                             let d = DesktopConfig::default();
                             cfg.theme = d.theme;
@@ -507,78 +478,38 @@ impl SettingsPage {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let material = cfg.settings.look.material;
-        let tint = cfg.settings.look.tint;
-        let detail = if cfg.settings.reduce_transparency {
-            "已降低透明度。关闭后恢复所选材质。"
-        } else {
-            "系统不支持时自动使用纯色。"
-        };
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .gap(px(6.))
-            .child(choice_row(
-                "look-material",
-                IconName::WindowRestore,
-                "背景材质",
-                detail,
-                [
-                    ("look-material-mica", "云母", material == Material::Mica),
-                    (
-                        "look-material-alt",
-                        "云母 Alt",
-                        material == Material::MicaAlt,
-                    ),
-                    (
-                        "look-material-acrylic",
-                        "亚克力",
-                        material == Material::Acrylic,
-                    ),
-                    ("look-material-solid", "纯色", material == Material::Solid),
-                ],
-                cx,
-                |page, i, w, cx| {
-                    page.update_look("背景材质已更新", w, cx, |cfg| {
-                        cfg.settings.look.material = [
-                            Material::Mica,
-                            Material::MicaAlt,
-                            Material::Acrylic,
-                            Material::Solid,
-                        ][i]
-                    })
-                },
-            ))
-            .child(choice_row(
-                "look-tint",
-                IconName::Palette,
-                "背景色调",
-                "纯白仅在浅色主题下生效。",
-                [
-                    ("look-tint-default", "默认", tint == BackgroundTint::Default),
-                    ("look-tint-accent", "强调色", tint == BackgroundTint::Accent),
-                    ("look-tint-paper", "纸张", tint == BackgroundTint::Paper),
-                    ("look-tint-white", "纯白", tint == BackgroundTint::White),
-                ],
-                cx,
-                |page, i, w, cx| {
-                    page.update_look("背景色调已更新", w, cx, |cfg| {
-                        cfg.settings.look.tint = [
-                            BackgroundTint::Default,
-                            BackgroundTint::Accent,
-                            BackgroundTint::Paper,
-                            BackgroundTint::White,
-                        ][i]
-                    })
-                },
-            ))
-            .child(setting_row_card(
-                "look-tone-colors",
-                IconName::Palette,
-                "预设色调",
-                "选择一种背景底色。",
-                self.swatches(cfg, true, cx),
-                cx,
-            ))
+        let detail = theme::material_description(cfg, cx);
+        v_flex().w_full().min_w_0().gap(px(6.)).child(choice_row(
+            "look-material",
+            IconName::WindowRestore,
+            "背景材质",
+            detail,
+            [
+                ("look-material-mica", "云母", material == Material::Mica),
+                (
+                    "look-material-alt",
+                    "云母 Alt",
+                    material == Material::MicaAlt,
+                ),
+                (
+                    "look-material-acrylic",
+                    "亚克力",
+                    material == Material::Acrylic,
+                ),
+                ("look-material-solid", "纯色", material == Material::Solid),
+            ],
+            cx,
+            |page, i, w, cx| {
+                page.update_look("背景材质已更新", w, cx, |cfg| {
+                    cfg.settings.look.material = [
+                        Material::Mica,
+                        Material::MicaAlt,
+                        Material::Acrylic,
+                        Material::Solid,
+                    ][i]
+                })
+            },
+        ))
     }
 }
 

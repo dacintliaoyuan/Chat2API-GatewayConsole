@@ -208,13 +208,11 @@ impl HistoryClient for HttpHistoryClient {
             .map_err(history_error)?;
         // Keep the I/O cause separate from syntax errors. Neither the
         // upstream body nor the parser's excerpt belongs in a status label.
-        serde_json::from_reader(response.into_reader()).map_err(|error| {
-            let reason = match error.io_error_kind() {
-                Some(std::io::ErrorKind::TimedOut) => "读取响应超时",
-                Some(_) => "响应未完整接收",
-                None => "响应为无效 JSON",
-            };
-            format!("{HISTORY_REQUEST_FAILED}{reason}")
+        crate::local_http::read_json::<Value>(response).map_err(|error| {
+            format!(
+                "{HISTORY_REQUEST_FAILED}{}",
+                error.message("响应为无效 JSON")
+            )
         })
     }
 }
@@ -222,22 +220,10 @@ impl HistoryClient for HttpHistoryClient {
 const HISTORY_REQUEST_FAILED: &str = "历史日志请求失败：";
 
 fn history_error(error: ureq::Error) -> String {
-    use std::error::Error;
-    use std::io::ErrorKind;
     let reason = match error {
         ureq::Error::Status(code @ 300..=399, _) => crate::local_http::redirect_error(code),
         ureq::Error::Status(code, _) => format!("本机网关返回 HTTP {code}"),
-        // ureq groups multiple causes under ConnectionFailed, including
-        // timeouts. Only label a refusal when the OS actually reported one.
-        ureq::Error::Transport(error) => match error
-            .source()
-            .and_then(|cause| cause.downcast_ref::<std::io::Error>())
-            .map(std::io::Error::kind)
-        {
-            Some(ErrorKind::ConnectionRefused) => "无法连接本机网关（连接被拒绝）".to_string(),
-            Some(ErrorKind::TimedOut) => "连接本机网关超时".to_string(),
-            _ => "无法连接本机网关".to_string(),
-        },
+        ureq::Error::Transport(error) => crate::local_http::transport_error(&error).message(),
     };
     format!("{HISTORY_REQUEST_FAILED}{reason}")
 }
@@ -543,5 +529,99 @@ mod tests {
         }
         let status = history_failure(error.clone(), None).status;
         assert_eq!(status, error);
+
+        let (_, error) = history_transport_error(ErrorKind::WouldBlock);
+        assert!(error.contains("超时"), "{error}");
+        assert!(!error.contains("连接被拒绝"), "{error}");
+    }
+
+    #[test]
+    fn a_history_interruption_is_distinct_from_refusal_and_timeout() {
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::BrokenPipe,
+        ] {
+            let (base, error) = history_transport_error(kind);
+            assert!(error.contains("连接中断"), "{kind:?}: {error}");
+            for forbidden in [
+                "连接被拒绝",
+                "超时",
+                "JSON",
+                base.as_str(),
+                "127.0.0.1",
+                "/admin/um/logs",
+                "source=",
+                "fixture-",
+            ] {
+                assert!(
+                    !error.contains(forbidden),
+                    "{kind:?}: {forbidden} in {error}"
+                );
+            }
+        }
+    }
+
+    fn history_marker_error() -> (String, String) {
+        let base = "http://127.0.0.1:0".to_owned();
+        let token = ControlToken::parse(&"ef".repeat(32)).expect("token");
+        let query = HistoryQuery {
+            range: HistoryRange::All,
+            levels: LevelSelection::default(),
+            source: "api_key=fixture-marker-source-secret".into(),
+            keyword: "fixture-marker-keyword-secret".into(),
+            cursor: None,
+            limit: 100,
+        };
+        let agent = ureq::AgentBuilder::new()
+            .middleware(|req: ureq::Request, _: ureq::MiddlewareNext<'_>| {
+                assert!(req
+                    .url()
+                    .contains("source=api_key%3Dfixture-marker-source-secret"));
+                assert!(!req.url().contains("fixture-marker-keyword-secret"));
+                Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    crate::local_http::UnconfirmedInstance,
+                )
+                .into())
+            })
+            .build();
+        let error = HttpHistoryClient { agent }
+            .read_history(&base, &token, &query)
+            .expect_err("unconfirmed marker must fail");
+        (base, error)
+    }
+
+    #[test]
+    fn an_unconfirmed_instance_marker_is_not_reported_as_connection_failure() {
+        let (base, error) = history_marker_error();
+        let marker = crate::local_http::UnconfirmedInstance.to_string();
+        assert!(error.contains(&marker), "{error}");
+        for forbidden in [
+            "无法连接",
+            "连接被拒绝",
+            "超时",
+            "JSON",
+            "PermissionDenied",
+            "Network Error",
+            base.as_str(),
+            "127.0.0.1",
+            "/admin/um/logs",
+            "source=",
+            "api_key",
+            "fixture-marker-source-secret",
+            "fixture-marker-keyword-secret",
+        ] {
+            assert!(!error.contains(forbidden), "{forbidden} leaked in {error}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_permission_denied_keeps_connection_failure_semantics() {
+        let (_, error) = history_transport_error(ErrorKind::PermissionDenied);
+        assert!(error.contains("无法连接本机网关"), "{error}");
+        assert!(!error.contains("未能确认本机网关归属"), "{error}");
+        assert!(!error.contains("127.0.0.1"), "{error}");
     }
 }

@@ -97,3 +97,19 @@ cargo test --locked --offline -j 2 --manifest-path rust/Cargo.toml -p um-console
 | 10 万行 | 1,235.76 ms | 384.26 ms | 80.07 MiB | 77.71 MiB |
 
 详细记录为实验目录下的 `ovref61-build.log`、`ovcalc61-build.log` 和 `ovcalc61run.log`。结果仅涵盖本机合成数据与控制台库的计算，未计入桌面绘制、网关探测和登录状态请求。
+
+### 集成分支复测（2026-12-17）
+
+在集成工作树根对照旧调用路径 `b58f4a7` 和集成版本 `7f04dbff`。后者已在桌面总览使用 `desktop_overview`。用 `git diff --name-only a5ad7a68 7f04dbff -- rust/crates/console` 核对，控制台库与上轮候选一致。实验目录为主工作树的 `tmp/um2api-phase3/ledger35/`。两次运行使用的均为合成账本，未打开用户数据或预览窗口。
+
+1. 在集成工作树根用 `python -B -X utf8 <实验目录>/ovset61.py 7f04dbff3442d88999da3d489fc312b6fe2c882f ovint80 candidate` 导出该提交的 Rust 源码和临时样例。
+2. 从临时副本 `ovint80/` 根目录执行 `cargo build --offline --locked --release -j 2 --manifest-path rust/Cargo.toml -p um-console --example overview_check`。构建成功，样例 SHA-256 前缀为 `881cf1a266c3`。
+3. 在集成工作树根执行 `python -B -X utf8 <实验目录>/ov_compare61.py compare ovref61 ovint80`。校验两份可执行文件与各自的构建记录一致。对 48 组账本、3 种来源和 6 种时间条件逐项比较趋势、当日覆盖状态与说明、当日计数、汇总和模型速度。864 个组合共 5,184 项均一致，输出摘要前缀均为 `f0514e29299d`。
+
+| 合成账本 | 旧版 P50 | 集成版 P50 | 旧版耗时 / 集成版耗时 | 旧版最大值 | 集成版最大值 |
+|---|---:|---:|---:|---:|---:|
+| 600 行 | 9.25 ms | 2.63 ms | 3.51 倍 | 12.46 ms | 3.14 ms |
+| 1 万行 | 129.70 ms | 38.12 ms | 3.40 倍 | 172.63 ms | 44.20 ms |
+| 10 万行 | 1,395.08 ms | 419.01 ms | 3.33 倍 | 1,597.99 ms | 510.77 ms |
+
+每档每版 4 个进程各 3 次，交错执行。12 个样本不足以估计稳定的 P95 和 P99，表内同时给出最大值。10 万行时最高工作集分别为 80.06 和 77.72 MiB。仅测量本机读取和计算，未计入界面绘制、登录或网关请求。构建与样本见 `ovint80-build.log` 和 `ovint80run.log`。

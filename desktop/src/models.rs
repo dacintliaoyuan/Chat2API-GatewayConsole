@@ -144,9 +144,8 @@ impl CatalogReader for HttpCatalogReader {
             .set("X-Admin-Control", token.expose())
             .call()
             .map_err(|error| catalog_error(&url, error))?;
-        response
-            .into_json::<Value>()
-            .map_err(|error| format!("{url}: 模型目录不是有效 JSON：{error}"))
+        crate::local_http::read_json::<Value>(response)
+            .map_err(|error| error.message("模型目录不是有效 JSON"))
     }
 }
 
@@ -202,35 +201,8 @@ pub fn catalog_failure(reason: String, previous: Option<&CatalogView>) -> Catalo
     }
 }
 
-fn catalog_error(url: &str, error: ureq::Error) -> String {
-    match error {
-        ureq::Error::Status(code, response) => {
-            if (300..400).contains(&code) {
-                return crate::local_http::redirect_error(code);
-            }
-            let detail = response
-                .into_json::<Value>()
-                .ok()
-                .and_then(|body| {
-                    body.get("error")
-                        .and_then(|error| error.get("message"))
-                        .or_else(|| body.get("error"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .filter(|detail| !detail.is_empty() && detail.len() <= 120);
-            match detail {
-                Some(detail) => format!("{url}: 本机网关返回 HTTP {code}（{detail}）"),
-                None => format!("{url}: 本机网关返回 HTTP {code}"),
-            }
-        }
-        ureq::Error::Transport(error) => match error.kind() {
-            ureq::ErrorKind::ConnectionFailed => {
-                format!("{url}: 无法连接本机网关（连接被拒绝）")
-            }
-            _ => format!("{url}: 无法连接本机网关"),
-        },
-    }
+fn catalog_error(_url: &str, error: ureq::Error) -> String {
+    crate::local_http::request_error(_url, error)
 }
 
 fn clock_now() -> String {
@@ -501,9 +473,8 @@ impl ProbeClient for HttpProbeClient {
             .set("X-Admin-Control", token.expose())
             .call()
             .map_err(|error| catalog_error(&url, error))?;
-        response
-            .into_json::<Value>()
-            .map_err(|error| format!("{url}: 上下文探测快照不是有效 JSON：{error}"))
+        crate::local_http::read_json::<Value>(response)
+            .map_err(|error| error.message("上下文探测快照不是有效 JSON"))
     }
 
     fn start_probes(
@@ -522,9 +493,8 @@ impl ProbeClient for HttpProbeClient {
             .set("X-Admin-Control", token.expose())
             .send_json(serde_json::json!({ "models": models }))
             .map_err(|error| catalog_error(&url, error))?;
-        response
-            .into_json::<Value>()
-            .map_err(|error| format!("{url}: 上下文探测响应不是有效 JSON：{error}"))
+        crate::local_http::read_json::<Value>(response)
+            .map_err(|error| error.message("上下文探测响应不是有效 JSON"))
     }
 
     fn stop_probes(&self, base_url: &str, token: &ControlToken) -> Result<Value, String> {
@@ -538,9 +508,8 @@ impl ProbeClient for HttpProbeClient {
             .set("X-Admin-Control", token.expose())
             .call()
             .map_err(|error| catalog_error(&url, error))?;
-        response
-            .into_json::<Value>()
-            .map_err(|error| format!("{url}: 停止探测响应不是有效 JSON：{error}"))
+        crate::local_http::read_json::<Value>(response)
+            .map_err(|error| error.message("停止探测响应不是有效 JSON"))
     }
 }
 
@@ -1065,4 +1034,138 @@ fn probe_time_label(raw: &str) -> String {
                 .to_string()
         })
         .unwrap_or_else(|| "时间不可用".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unconfirmed_instance_marker_is_not_reported_as_connection_failure() {
+        let url = "http://127.0.0.1:0/admin/models?fresh=1&proof=fixture-proof-secret";
+        let marker = crate::local_http::UnconfirmedInstance.to_string();
+        let error: ureq::Error = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            crate::local_http::UnconfirmedInstance,
+        )
+        .into();
+        let reason = catalog_error(url, error);
+        assert_eq!(reason, marker);
+        for leaked in [
+            "127.0.0.1",
+            "/admin/models",
+            "proof",
+            "fixture-proof-secret",
+            "无法连接",
+            "连接被拒绝",
+            "超时",
+            "PermissionDenied",
+            "Network Error",
+        ] {
+            assert!(!reason.contains(leaked), "{leaked} leaked in {reason}");
+        }
+
+        let agent = ureq::AgentBuilder::new()
+            .middleware(|_: ureq::Request, _: ureq::MiddlewareNext<'_>| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    crate::local_http::UnconfirmedInstance,
+                )
+                .into())
+            })
+            .build();
+        let reader = HttpCatalogReader { agent };
+        let token = ControlToken::parse(&"ab".repeat(32)).unwrap();
+        let error = reader
+            .read_catalog("http://127.0.0.1:0", &token, true)
+            .expect_err("unconfirmed catalog read must fail");
+        assert_eq!(error, marker);
+    }
+
+    #[test]
+    fn transport_and_http_errors_keep_distinct_short_reasons() {
+        let url = "http://127.0.0.1:0/admin/models?fresh=1&proof=fixture-proof-secret";
+        for (kind, expected) in [
+            (std::io::ErrorKind::TimedOut, "连接本机网关超时"),
+            (std::io::ErrorKind::WouldBlock, "连接本机网关超时"),
+            (
+                std::io::ErrorKind::ConnectionRefused,
+                "无法连接本机网关（连接被拒绝）",
+            ),
+            (std::io::ErrorKind::ConnectionReset, "本机网关连接中断"),
+            (std::io::ErrorKind::ConnectionAborted, "本机网关连接中断"),
+            (std::io::ErrorKind::UnexpectedEof, "本机网关连接中断"),
+            (std::io::ErrorKind::PermissionDenied, "无法连接本机网关"),
+        ] {
+            let error: ureq::Error =
+                std::io::Error::new(kind, "fixture-raw-transport-secret").into();
+            let reason = catalog_error(url, error);
+            assert_eq!(reason, expected, "{kind:?}");
+            for leaked in [
+                "127.0.0.1",
+                "/admin/models",
+                "fresh=1",
+                "proof",
+                "fixture-proof-secret",
+                "fixture-raw-transport-secret",
+                "未能确认本机网关归属",
+                "PermissionDenied",
+                "Network Error",
+            ] {
+                assert!(!reason.contains(leaked), "{leaked} leaked in {reason}");
+            }
+        }
+
+        let response = ureq::Response::new(302, "Found", "").unwrap();
+        assert_eq!(
+            catalog_error(url, ureq::Error::Status(302, response)),
+            "已拒绝重定向（HTTP 302）"
+        );
+        let response = ureq::Response::new(503, "Service Unavailable", "").unwrap();
+        let reason = catalog_error(url, ureq::Error::Status(503, response));
+        assert_eq!(reason, "本机网关返回 HTTP 503");
+        for leaked in [
+            "127.0.0.1",
+            "/admin/models",
+            "fresh=1",
+            "proof",
+            "fixture-proof-secret",
+        ] {
+            assert!(!reason.contains(leaked), "{leaked} leaked in {reason}");
+        }
+    }
+
+    #[test]
+    fn http_errors_do_not_relay_unrecognized_response_fields() {
+        let url = "http://127.0.0.1:0/admin/models?fresh=1&proof=fixture-proof-secret";
+        let response = ureq::Response::new(
+            403,
+            "Forbidden",
+            r#"{
+                "error": {
+                    "code": "https://127.0.0.1:8000/?token=fixture-code-secret",
+                    "message": "203.0.113.7:443?key=fixture-message-secret",
+                    "detail": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "status": "alpha.beta.gamma"
+                },
+                "detail": "fixture-top-detail-secret",
+                "status": "fixture-top-status-secret"
+            }"#,
+        )
+        .unwrap();
+        let reason = catalog_error(url, ureq::Error::Status(403, response));
+        assert_eq!(reason, "本机网关返回 HTTP 403");
+        for leaked in [
+            "127.0.0.1",
+            "203.0.113.7",
+            "fixture-code-secret",
+            "fixture-message-secret",
+            "fixture-top-detail-secret",
+            "fixture-top-status-secret",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "alpha.beta.gamma",
+        ] {
+            assert!(!reason.contains(leaked), "{leaked} leaked in {reason}");
+        }
+    }
 }

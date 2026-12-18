@@ -127,6 +127,9 @@ pub trait LoginPage: Send {
     fn reload(&self) -> Result<(), String>;
     fn wait(&self, duration: Duration) -> Result<(), String>;
     fn bring_to_front(&self) -> Result<(), String>;
+    fn reveal_for_confirmation(&self) -> Result<(), String> {
+        self.bring_to_front()
+    }
     fn goto(&self, url: &str) -> Result<(), String>;
     fn any_visible(&self, selectors: &[&str]) -> bool;
     fn any_visible_text(&self, selectors: &[&str]) -> bool;
@@ -150,6 +153,12 @@ pub trait LoginPage: Send {
         self.observe_controls(selectors)?.target
     }
     fn click(&self, target: &VisibleTarget) -> Result<(), String>;
+    fn submit_background_form(&self, target: &VisibleTarget, _url: &str) -> Result<(), String> {
+        self.click(target)
+    }
+    fn activate_background_sso(&self, target: &VisibleTarget, _url: &str) -> Result<(), String> {
+        self.click(target)
+    }
     fn fill(&self, selectors: &[&str], value: &str) -> Result<(), String>;
     /// Positive page evidence that Duo waits for the account holder.
     ///
@@ -173,6 +182,7 @@ pub struct LaunchRequest {
     pub executable: PathBuf,
     pub profile_dir: PathBuf,
     pub headful: bool,
+    pub start_minimized: bool,
     pub display: Option<DisplayEnvironment>,
     pub initial_url: String,
 }
@@ -291,22 +301,19 @@ fn launch_real_browser(request: &LaunchRequest) -> Result<Box<dyn LoginBrowser>,
     command
         .arg(format!("--user-data-dir={}", request.profile_dir.display()))
         .arg("--remote-debugging-port=0")
-        .arg("--remote-allow-origins=*")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--disable-background-networking")
         .arg("--disable-sync")
         .arg("--disable-extensions")
         .arg("--disable-features=Translate")
-        // Ubuntu 23.10+ disables unprivileged user namespaces, so the bundled
-        // Chromium refuses to start without --no-sandbox. Playwright's own default
-        // (chromiumSandbox=false) passes the same flag; the login browser is a
-        // short-lived, single-purpose process with an isolated profile.
-        .arg("--no-sandbox")
         .arg("--disable-dev-shm-usage")
         .arg("--window-size=1280,900");
+    // 仅 Linux 兼容原有禁用用户命名空间的部署。Windows Edge 使用默认沙箱。
+    #[cfg(target_os = "linux")]
+    command.arg("--no-sandbox");
     if request.headful {
-        command.arg("--start-maximized");
+        command.arg(if request.start_minimized { "--start-minimized" } else { "--start-maximized" });
     } else {
         command.arg("--headless=new");
         command.arg("--disable-gpu");
@@ -327,7 +334,13 @@ fn launch_real_browser(request: &LaunchRequest) -> Result<Box<dyn LoginBrowser>,
         .filter(|directory| directory.is_dir())
         .unwrap_or(&request.profile_dir);
     command.env("HOME", home);
-    command.arg(&request.initial_url);
+    // 先在空白页确认窗口已收起，避免启动时直接显示 UMPASS。
+    let initial = if request.start_minimized { "about:blank" } else { &request.initial_url };
+    if request.start_minimized {
+        command.arg("--no-startup-window");
+    } else {
+        command.arg(initial);
+    }
     command.stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
     if request
@@ -352,44 +365,45 @@ fn launch_real_browser(request: &LaunchRequest) -> Result<Box<dyn LoginBrowser>,
             format!("{:?}: {error}", error.kind()),
         )
     })?;
-    let port = match wait_devtools_port(&mut child, &request.profile_dir) {
-        Ok(port) => port,
+    let connection = match connect_login_page(&mut child, request, initial) {
+        Ok(connection) => connection,
         Err(error) => {
-            eprintln!(
-                "um-gateway: login browser failed: {}: {}",
-                error.reason, error.detail
-            );
-            let _ = child.kill();
-            let _ = child.wait();
+            eprintln!("um-gateway: login browser failed: {}", error.reason);
+            let _ = kill_child_tree(&Arc::new(Mutex::new(child)));
             return Err(error);
         }
     };
-    let page_url = match discover_page_target(port, &request.initial_url) {
-        Ok(url) => url,
-        Err(error) => {
-            eprintln!(
-                "um-gateway: login page target failed: {}: {}",
-                error.reason, error.detail
-            );
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
-    };
-    let connection = CdpConnection::connect(&page_url).map_err(|error| {
-        eprintln!("um-gateway: login devtools websocket failed: {error}");
-        LoginFailure::unavailable(
-            "browser_launch_failed",
-            format!("devtools websocket: {error}"),
-        )
-    })?;
     let child = Arc::new(Mutex::new(child));
     let page = RealPage {
         connection: Mutex::new(connection),
         child: Arc::clone(&child),
         closed: AtomicBool::new(false),
     };
-    Ok(Box::new(RealBrowser { page, child }))
+    let mut browser = RealBrowser { page, child };
+    if request.start_minimized && browser.page.set_window_state("minimized").is_err() {
+        let _ = browser.close();
+        return Err(LoginFailure::unavailable(
+            "browser_launch_failed",
+            "cannot confirm minimized login window".to_string(),
+        ));
+    }
+    Ok(Box::new(browser))
+}
+
+fn connect_login_page(
+    child: &mut Child,
+    request: &LaunchRequest,
+    initial: &str,
+) -> Result<CdpConnection, LoginFailure> {
+    let port = wait_devtools_port(child, &request.profile_dir)?;
+    let page_url = if request.start_minimized {
+        create_minimized_target(port)?
+    } else {
+        discover_page_target(port, initial)?
+    };
+    CdpConnection::connect(&page_url, port).map_err(|_| {
+        LoginFailure::unavailable("browser_launch_failed", "cannot connect to the login page")
+    })
 }
 
 fn wait_devtools_port(child: &mut Child, profile_dir: &Path) -> Result<u16, LoginFailure> {
@@ -423,6 +437,24 @@ fn wait_devtools_port(child: &mut Child, profile_dir: &Path) -> Result<u16, Logi
     }
 }
 
+fn create_minimized_target(port: u16) -> Result<String, LoginFailure> {
+    let failure = || {
+        LoginFailure::unavailable("browser_launch_failed", "cannot create minimized login page")
+    };
+    let info = http_get_json(port, "/json/version").map_err(|_| failure())?;
+    let endpoint = info["webSocketDebuggerUrl"].as_str().ok_or_else(failure)?;
+    let mut browser = CdpConnection::connect(endpoint, port).map_err(|_| failure())?;
+    let page = browser.call(
+        "Target.createTarget",
+        json!({"url":"about:blank","newWindow":true,"background":true,"windowState":"minimized"}),
+    ).map_err(|_| failure())?;
+    let id = page["targetId"].as_str().ok_or_else(failure)?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(failure());
+    }
+    Ok(format!("ws://127.0.0.1:{port}/devtools/page/{id}"))
+}
+
 fn discover_page_target(port: u16, initial_url: &str) -> Result<String, LoginFailure> {
     let deadline = Instant::now() + BROWSER_DISCOVERY_BUDGET;
     loop {
@@ -438,7 +470,7 @@ fn discover_page_target(port: u16, initial_url: &str) -> Result<String, LoginFai
     }
     if let Ok(value) = http_get_json(port, "/json/version") {
         if let Some(browser_url) = value.get("webSocketDebuggerUrl").and_then(Value::as_str) {
-            if let Ok(mut browser) = CdpConnection::connect(browser_url) {
+            if let Ok(mut browser) = CdpConnection::connect(browser_url, port) {
                 let _ = browser.call("Target.createTarget", json!({"url": initial_url}));
                 let deadline = Instant::now() + BROWSER_DISCOVERY_BUDGET;
                 while Instant::now() < deadline {
@@ -568,8 +600,12 @@ impl LoginBrowser for RealBrowser {
             std::thread::sleep(Duration::from_millis(50));
         }
         // Only compensate for a broken/unresponsive DevTools close. Forced
-        // cleanup cannot certify a flushed profile and must not commit a token.
+        // cleanup cannot certify a flushed profile. Report timeout only after
+        // confirming that the owned browser has exited.
         kill_child_tree(&self.child)?;
+        if !browser_exited(&self.child)? {
+            return Err("browser_still_running".into());
+        }
         Err(if requested.is_err() {
             "browser_graceful_close_failed"
         } else {
@@ -663,6 +699,11 @@ impl LoginPage for RealPage {
         Ok(())
     }
 
+    fn reveal_for_confirmation(&self) -> Result<(), String> {
+        self.set_window_state("normal")?;
+        self.bring_to_front()
+    }
+
     fn bring_to_front(&self) -> Result<(), String> {
         self.call("Page.bringToFront", json!({})).map(|_| ())
     }
@@ -740,6 +781,14 @@ impl LoginPage for RealPage {
                 index: 0,
             }),
         })
+    }
+
+    fn activate_background_sso(&self, target: &VisibleTarget, url: &str) -> Result<(), String> {
+        self.activate_background_control(target, url, BackgroundControl::SsoEntry)
+    }
+
+    fn submit_background_form(&self, target: &VisibleTarget, url: &str) -> Result<(), String> {
+        self.activate_background_control(target, url, BackgroundControl::UmpassSubmit)
     }
 
     fn click(&self, target: &VisibleTarget) -> Result<(), String> {
@@ -827,7 +876,71 @@ impl ClickFailure {
     }
 }
 
+enum BackgroundControl {
+    SsoEntry,
+    UmpassSubmit,
+}
+
 impl RealPage {
+    fn activate_background_control(
+        &self,
+        target: &VisibleTarget,
+        url: &str,
+        control: BackgroundControl,
+    ) -> Result<(), String> {
+        // Edge 在最小化时可能吞掉坐标点击。保留原页面、唯一目标和命中检查，
+        // 只直接激活 WebUI 入口和 ADFS 的自定义按钮，不重放密码提交。
+        let selector = serde_json::to_string(&target.selector).map_err(|e| e.to_string())?;
+        let expected = serde_json::to_string(url).map_err(|e| e.to_string())?;
+        let predicate = match control {
+            BackgroundControl::SsoEntry => "el.tagName === 'BUTTON' && el.innerText.includes('UMPASS')",
+            BackgroundControl::UmpassSubmit => r#"el.matches('span#submitButton[role="button"]')"#,
+        };
+        if self.evaluate(&click_scroll_expression(&selector))? != Value::Bool(true) {
+            return Err("login control disappeared".into());
+        }
+        self.wait_for_click_actionable(&selector).map_err(ClickFailure::message)?;
+        let actionable = click_actionability_expression(&selector);
+        let activate = format!(
+            r#"(() => {{
+                if (location.href !== {expected} || !({actionable}).ok) return 'changed';
+                const el = document.querySelector({selector});
+                if (!el) return 'changed';
+                if (!({predicate})) return 'native';
+                el.click();
+                return 'activated';
+            }})()"#
+        );
+        match self.evaluate(&activate)?.as_str() {
+            Some("activated") => Ok(()),
+            // Keycloak 的原生提交按钮依赖真实输入，继续使用浏览器鼠标事件。
+            Some("native") if matches!(control, BackgroundControl::UmpassSubmit) => self.click(target),
+            _ => Err("login control changed".into()),
+        }
+    }
+    fn set_window_state(&self, state: &str) -> Result<(), String> {
+        let window = self.call("Browser.getWindowForTarget", json!({}))?;
+        let id = window["windowId"].as_i64().ok_or("missing browser window")?;
+        if window["bounds"]["windowState"] == state {
+            return Ok(());
+        }
+        self.call("Browser.setWindowBounds", json!({
+            "windowId": id, "bounds": {"windowState": state}
+        }))?;
+        // Windows 异步应用窗口状态，收到命令响应不代表已完成最小化。
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let current = self.call("Browser.getWindowBounds", json!({"windowId": id}))?;
+            if current["bounds"]["windowState"] == state {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("browser window state unchanged".into());
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
     fn click_once(&self, selector: &str) -> Result<(), ClickFailure> {
         let scrolled = self
             .evaluate(&click_scroll_expression(selector))
@@ -1002,7 +1115,11 @@ fn credential_field_expression(selectors: &[&str]) -> String {
          var items=matches(selectors[i]);for(var j=0;j<items.length;j++){{\
          if(found.indexOf(items[j])<0)found.push(items[j]);}}}}if(!found.length)return 'missing';\
          if(found.length>1)return 'ambiguous';\
-         var field=found[0];if((field.value||'').trim().length>0)return 'filled';\
+         var field=found[0];\
+         if(!(field instanceof HTMLInputElement)||field.readOnly||field.matches(':disabled')||\
+         field.closest('[aria-disabled=\"true\"]')||!field.getBoundingClientRect().width||\
+         !field.getBoundingClientRect().height)return 'missing';\
+         if((field.value||'').trim().length>0)return 'filled';\
          return field.matches(':-webkit-autofill')?'protected':'empty';}})({selectors})"
     )
 }
@@ -1189,11 +1306,14 @@ fn kill_child_tree(child: &Arc<Mutex<Child>>) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let tree = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        if !matches!(tree, Ok(status) if status.success()) {
+            child.kill().map_err(|_| "cannot stop login browser".to_string())?;
+        }
         let _ = child.wait();
     }
     #[cfg(not(any(unix, windows)))]
@@ -1211,9 +1331,9 @@ struct CdpConnection {
 }
 
 impl CdpConnection {
-    fn connect(url: &str) -> Result<Self, String> {
+    fn connect(url: &str, port: u16) -> Result<Self, String> {
         Ok(Self {
-            websocket: WebSocket::connect(url)?,
+            websocket: WebSocket::connect(url, port)?,
             next_id: 1,
         })
     }
@@ -1267,8 +1387,11 @@ struct WebSocket {
 }
 
 impl WebSocket {
-    fn connect(url: &str) -> Result<Self, String> {
+    fn connect(url: &str, discovered_port: u16) -> Result<Self, String> {
         let (host, port, path) = parse_websocket_url(url)?;
+        if port != discovered_port {
+            return Err("browser websocket port changed".into());
+        }
         let address = format!("{host}:{port}")
             .to_socket_addrs()
             .map_err(|error| format!("websocket address: {error}"))?
@@ -1434,22 +1557,21 @@ impl WebSocket {
 }
 
 fn parse_websocket_url(url: &str) -> Result<(String, u16, String), String> {
-    let rest = url
-        .strip_prefix("ws://")
-        .ok_or_else(|| format!("unsupported websocket url: {url}"))?;
-    let (authority, path) = match rest.split_once('/') {
-        Some((authority, path)) => (authority, format!("/{path}")),
-        None => (rest, "/".to_string()),
-    };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => (
-            host.to_string(),
-            port.parse::<u16>()
-                .map_err(|_| format!("invalid websocket port: {authority}"))?,
-        ),
-        None => (authority.to_string(), 80),
-    };
-    Ok((host, port, path))
+    let invalid = || "invalid local browser websocket endpoint".to_string();
+    let (authority, path) = url
+        .strip_prefix("ws://127.0.0.1:")
+        .or_else(|| url.strip_prefix("ws://localhost:"))
+        .and_then(|s| s.split_once('/'))
+        .ok_or_else(invalid)?;
+    let port = authority.parse::<u16>().map_err(|_| invalid())?;
+    let id = path
+        .strip_prefix("devtools/browser/")
+        .or_else(|| path.strip_prefix("devtools/page/"))
+        .ok_or_else(invalid)?;
+    if port == 0 || id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(invalid());
+    }
+    Ok(("127.0.0.1".to_string(), port, format!("/{path}")))
 }
 
 fn websocket_key() -> String {
@@ -1525,6 +1647,25 @@ mod tests {
             )
         );
         assert!(parse_websocket_url("wss://example.test/devtools").is_err());
+        assert_eq!(
+            parse_websocket_url("ws://localhost:9222/devtools/page/ABC").expect("localhost"),
+            parse_websocket_url("ws://127.0.0.1:9222/devtools/page/ABC").unwrap(),
+        );
+    }
+
+    #[test]
+    fn browser_discovery_rejects_nonlocal_or_malformed_websocket_targets() {
+        assert!(WebSocket::connect("ws://127.0.0.1:9222/devtools/page/ABC", 9223).is_err());
+        assert!(parse_websocket_url("ws://127.0.0.1:9222/devtools/browser/aa-bb").is_ok());
+        for url in [
+            "ws://example.test:9222/devtools/page/ABC",
+            "ws://localhost.example.test:9222/devtools/page/ABC",
+            "ws://localhost:9222@example.test:9222/devtools/page/ABC",
+            "ws://127.0.0.1:9222/devtools/page/ABC\r\nInjected: value",
+            "ws://127.0.0.1:9222/not-a-browser",
+        ] {
+            assert!(parse_websocket_url(url).is_err(), "{url:?}");
+        }
     }
 
     #[test]

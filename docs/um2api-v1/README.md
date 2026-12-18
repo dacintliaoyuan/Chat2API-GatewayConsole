@@ -16,6 +16,7 @@ UM2API 面向 UM 用户，提供 Windows 本机模型网关与桌面管理工具
 | 哪些桌面交互和图表行为有实机或历史证据？ | [总览与侧栏](desktop-study.md) · [图表历史回归](chart-regression.md) |
 | 六页在不同宽度、缩放和密度下有什么差异？ | [六页实机对照与布局试验](stage5-layout.md) |
 | 首次试用后要调整哪些交互，怎么验收？ | [16 项桌面体验反馈](stage5-feedback.md) |
+| 怎样核对预览 04 的试用包和未通过的发布条件？ | [预览 04 验收记录](stage6-preview-04.md) |
 | 本机页面能否退役，发行包还有哪些缺口？ | [本机 Web 对等性](web-retirement.md) · [首次运行与退出](runtime-study.md) |
 | 接下来先保护什么行为，哪些改动需要分开验证？ | [阶段 3 实施候选](implementation-candidates.md) |
 | 哪些历史修复还缺直接测试？ | [历史缺陷与回归缺口](stage3-history.md) |

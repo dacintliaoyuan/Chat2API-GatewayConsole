@@ -240,6 +240,10 @@ impl ChildProcess for RecoverableChild {
 }
 
 impl GatewayHttp for RecoverableGatewayHttp {
+    fn instance_health(&self, base_url: &str, _token: &ControlToken) -> Result<(), String> {
+        self.health(base_url)
+    }
+
     fn health(&self, _base_url: &str) -> Result<(), String> {
         if self.spawned.load(Ordering::SeqCst) > 0 {
             Ok(())
@@ -478,6 +482,131 @@ fn services_with_missing_binary_supervisor(dir: &TempDir) -> Arc<Services> {
     ))
 }
 
+struct InstantExitChild;
+
+impl ChildProcess for InstantExitChild {
+    fn id(&self) -> u32 {
+        1
+    }
+
+    fn try_wait(&mut self) -> Result<Option<ProcessExit>, String> {
+        Ok(Some(ProcessExit { code: Some(0) }))
+    }
+
+    fn kill(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct InstantExitLauncher {
+    alive: Arc<AtomicUsize>,
+    spawned: Arc<AtomicUsize>,
+}
+
+impl ProcessLauncher for InstantExitLauncher {
+    fn spawn(
+        &self,
+        _program: &GatewayProgram,
+        _args: &[OsString],
+        _envs: &[(OsString, OsString)],
+        _stderr_log: &Path,
+    ) -> Result<Box<dyn ChildProcess>, String> {
+        self.spawned.fetch_add(1, Ordering::SeqCst);
+        self.alive.store(1, Ordering::SeqCst);
+        Ok(Box::new(InstantExitChild))
+    }
+}
+
+struct InstantGatewayHttp {
+    alive: Arc<AtomicUsize>,
+    drain: usize,
+}
+
+impl GatewayHttp for InstantGatewayHttp {
+    fn instance_health(&self, base_url: &str, _token: &ControlToken) -> Result<(), String> {
+        self.health(base_url)
+    }
+
+    fn health(&self, _base_url: &str) -> Result<(), String> {
+        if self.alive.load(Ordering::SeqCst) > 0 {
+            Ok(())
+        } else {
+            Err("fixture: no listener".into())
+        }
+    }
+
+    fn shutdown(&self, _base_url: &str, _token: &ControlToken) -> Result<(), String> {
+        self.alive.store(0, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn port_switch_drain(
+        &self,
+        _base_url: &str,
+        _token: &ControlToken,
+        _lease: &str,
+        action: DrainAction,
+    ) -> Result<usize, String> {
+        if action == DrainAction::Commit {
+            self.alive.store(0, Ordering::SeqCst);
+        }
+        Ok(self.drain)
+    }
+
+    fn listener_down(&self, _base_url: &str) -> bool {
+        true
+    }
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("ephemeral fixture port");
+    listener.local_addr().expect("fixture address").port()
+}
+
+fn services_with_instant_supervisor(
+    dir: &TempDir,
+    drain: usize,
+) -> (Arc<Services>, Arc<AtomicUsize>) {
+    let paths = InstancePaths::under(dir.path());
+    let app_dir = dir.path().join("app");
+    std::fs::create_dir_all(&app_dir).expect("app directory");
+    let alive = Arc::new(AtomicUsize::new(0));
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let port = free_port();
+    let mut supervisor = GatewaySupervisor::new(
+        port,
+        paths.clone(),
+        Ok::<GatewayProgram, BinaryError>(GatewayProgram::plain(
+            app_dir.join("fixture-gateway.exe"),
+        )),
+        Arc::new(InstantGatewayHttp {
+            alive: Arc::clone(&alive),
+            drain,
+        }),
+        Box::new(InstantExitLauncher {
+            alive,
+            spawned: Arc::clone(&spawned),
+        }),
+        Box::new(ThreadSleeper),
+    );
+    let status = supervisor.start_or_attach();
+    assert!(matches!(status.state, GatewayState::Running { .. }));
+    let services = Arc::new(Services::new(
+        paths,
+        None,
+        DesktopConfig {
+            intro_dismissed: true,
+            model_api_port: port,
+            ..Default::default()
+        },
+        LoadOutcome::Missing,
+        Arc::new(Mutex::new(status.clone())),
+        Arc::new(Mutex::new(Some(supervisor))),
+    ));
+    services.publish_gateway_status(status);
+    (services, spawned)
+}
+
 fn open_page(
     cx: &mut TestAppContext,
     services: Arc<Services>,
@@ -701,6 +830,106 @@ fn write_ledger(dir: &TempDir, rows: &[Value]) -> std::path::PathBuf {
 }
 
 #[gpui_kit::test]
+fn auth_card_only_offers_login_when_needed_and_keeps_saved_errors_private(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-auth-card");
+    for (saved, auth, expected, detail, action) in [
+        (
+            LoadOutcome::Unusable("TEST-PRIVATE-PATH".into()),
+            json!({"state": "missing"}),
+            "需要重新登录",
+            "保存的登录信息不可用，请重新登录",
+            true,
+        ),
+        (
+            LoadOutcome::Unusable("TEST-PRIVATE-PATH".into()),
+            json!({"state": "unconfigured"}),
+            "需要重新登录",
+            "保存的登录信息不可用，请重新登录",
+            true,
+        ),
+        (
+            LoadOutcome::Unusable("TEST-PRIVATE-PATH".into()),
+            json!({"state": "needs_login"}),
+            "需要登录",
+            "保存的登录信息不可用，请重新登录",
+            true,
+        ),
+        (
+            LoadOutcome::Missing,
+            json!({"state": "needs_login"}),
+            "需要登录",
+            "UM 账号",
+            true,
+        ),
+        (
+            LoadOutcome::Missing,
+            json!({"state": "logging_in"}),
+            "登录中",
+            "等待",
+            false,
+        ),
+        (
+            LoadOutcome::Missing,
+            json!({"state": "cancelled"}),
+            "已取消登录",
+            "UM 账号",
+            true,
+        ),
+        (
+            LoadOutcome::Missing,
+            json!({"state": "TEST-UNKNOWN"}),
+            "未知",
+            "暂时无法确认",
+            false,
+        ),
+        (LoadOutcome::Missing, json!({}), "未知", "未返回", false),
+        (
+            LoadOutcome::Unusable("TEST-PRIVATE-PATH".into()),
+            json!({"state": "valid", "label": "UM 会话有效"}),
+            "已登录",
+            "UM 会话有效",
+            false,
+        ),
+    ] {
+        let response = health(auth, json!({"state": "idle"}), json!({"rounds": 0}));
+        let (mut window, page) = open_page(cx, services(&dir, saved), sources(Ok(response)));
+        read(cx, &page);
+        render(&mut window);
+        assert_eq!(
+            label(&mut window, "overview-status-auth-value").as_deref(),
+            Some(expected)
+        );
+        if expected == "已登录" {
+            assert!(
+                window.update(|window, _| window.try_find("overview-status-auth-detail").is_none())
+            );
+        } else {
+            let message = label(&mut window, "overview-status-auth-detail").unwrap();
+            assert!(message.contains(detail), "{message}");
+            assert!(!message.contains("TEST-"));
+        }
+        assert_eq!(
+            window.update(|window, _| window
+                .try_find("overview-configure-account")
+                .is_some_and(|button| button.visible())),
+            action
+        );
+        if expected == "需要登录" {
+            let button = if detail.contains("不可用") {
+                "重新登录"
+            } else {
+                "登录 UM 账号"
+            };
+            assert_eq!(
+                label(&mut window, "overview-configure-account").as_deref(),
+                Some(button)
+            );
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("overview-cards");
@@ -751,8 +980,9 @@ fn three_status_cards_show_success_failure_and_not_logged_in(cx: &mut TestAppCon
     );
     assert_eq!(
         label(&mut window, "overview-status-auth-value").as_deref(),
-        Some("尚未登录")
+        Some("未知")
     );
+    assert!(window.update(|window, _| window.try_find("overview-configure-account").is_none()));
     assert_eq!(
         label(&mut window, "overview-status-upstream-value").as_deref(),
         Some("未知")
@@ -1182,6 +1412,7 @@ fn start_action_publishes_safe_failure_and_refreshes_with_auto_refresh_off(
     render(&mut window);
     let epoch_before = services.refresh_epoch();
     let revision_before = status_revision("http://127.0.0.1:7996");
+    let generation_before = services.gateway_instance_generation();
 
     click(&mut window, "overview-maintenance-toggle-button");
     render(&mut window);
@@ -1189,8 +1420,9 @@ fn start_action_publishes_safe_failure_and_refreshes_with_auto_refresh_off(
     window.cx.run_until_parked();
     render(&mut window);
 
-    assert!(services.refresh_epoch() > epoch_before);
+    assert_eq!(services.refresh_epoch(), epoch_before + 1);
     assert!(status_revision("http://127.0.0.1:7996") > revision_before);
+    assert!(services.gateway_instance_generation() > generation_before);
     assert_eq!(
         label(&mut window, "overview-status-gateway-value").as_deref(),
         Some("缺少网关程序")
@@ -1222,6 +1454,71 @@ fn start_action_publishes_safe_failure_and_refreshes_with_auto_refresh_off(
     assert_eq!(result, "启动已完成：运行中");
     assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
     assert_eq!(login_calls.load(Ordering::SeqCst), 1);
+}
+
+#[gpui_kit::test]
+fn protection_restart_publishes_once_and_check_only_keeps_the_instance(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-protection-restart");
+    let (services, spawned) = services_with_instant_supervisor(&dir, 0);
+    let (mut window, page) = open_page(
+        cx,
+        services.clone(),
+        sources(Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+    let generation_before = services.gateway_instance_generation();
+    let epoch_before = services.refresh_epoch();
+
+    click(&mut window, "overview-maintenance-toggle-button");
+    render(&mut window);
+    click(&mut window, "overview-maintenance-action-4-button");
+    render(&mut window);
+    assert!(visible(&mut window, "overview-maintenance-confirm-4"));
+    click(&mut window, "overview-maintenance-confirm-4-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert_eq!(spawned.load(Ordering::SeqCst), 2);
+    assert!(services.gateway_running());
+    assert!(services.gateway_instance_generation() > generation_before);
+    assert_eq!(services.refresh_epoch(), epoch_before + 1);
+    assert!(label(&mut window, "overview-status-gateway-value")
+        .as_deref()
+        .is_some_and(|value| value == "运行中"));
+
+    let (draining, _) = services_with_instant_supervisor(&dir, 1);
+    let (mut window, page) = open_page(
+        cx,
+        draining.clone(),
+        sources(Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))),
+    );
+    read(cx, &page);
+    render(&mut window);
+    let generation_before = draining.gateway_instance_generation();
+    let epoch_before = draining.refresh_epoch();
+
+    click(&mut window, "overview-maintenance-toggle-button");
+    render(&mut window);
+    click(&mut window, "overview-maintenance-action-3-button");
+    render(&mut window);
+    click(&mut window, "overview-maintenance-confirm-3-button");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    assert!(visible(&mut window, "maintenance-choice"));
+    assert_eq!(draining.gateway_instance_generation(), generation_before);
+    assert_eq!(draining.refresh_epoch(), epoch_before);
+    assert!(draining.gateway_running());
 }
 
 #[gpui_kit::test]
@@ -2662,6 +2959,11 @@ fn the_usage_chart_switches_metric_and_mode_and_pins_a_bucket(cx: &mut TestAppCo
 
     assert!(visible(&mut window, "overview-chart-line-point-0"));
     window.update(|w, _| {
+        assert!(
+            w.find("usage-performance").bounds().bottom()
+                <= w.find("overview-chart").bounds().top(),
+            "宽窗先显示用量分析，再显示用量趋势"
+        );
         let chart = w.find("overview-chart").bounds();
         let first = w.find("overview-chart-line-point-0").bounds();
         let last = w.find("overview-chart-line-point-23").bounds();
@@ -2913,6 +3215,11 @@ fn usage_metrics_stack_without_success_in_a_narrow_window(cx: &mut TestAppContex
         let output = w.find("usage-output").bounds();
         assert!(input.top() >= requests.bottom());
         assert!(output.top() >= input.bottom());
+        assert!(
+            w.find("usage-performance").bounds().bottom()
+                <= w.find("overview-chart").bounds().top(),
+            "窄窗的用量分析也应完整排在用量趋势之前"
+        );
     });
 }
 
@@ -3079,6 +3386,78 @@ fn test_usage_filters_summary_and_model_legend(cx: &mut TestAppContext) {
     }
     fn window_missing(w: &mut VisualTestContext, count: &str) -> bool {
         w.update(|window, _| window.try_find(format!("usage-share-{count}")).is_none())
+    }
+}
+
+#[gpui_kit::test]
+fn overview_issues_stay_on_today_all_sources_across_range_and_source_filters(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("overview-issues-today");
+    let svc = services(&dir, LoadOutcome::Missing);
+    let now = noon_ms();
+    let yesterday = now - 86_400_000;
+    let rows = [
+        (
+            yesterday,
+            "upstream_unavailable",
+            "yesterday-failed",
+            "daily",
+        ),
+        (now, "ok", "today-daily", "daily"),
+        (now, "upstream_unavailable", "today-daily-failed", "daily"),
+        (
+            now,
+            "upstream_unavailable",
+            "today-test-failed",
+            "speed_test",
+        ),
+        (
+            now,
+            "upstream_missing_finish_reason",
+            "today-test-truncated",
+            "speed_test",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (at, status, model, source))| {
+        let mut row = ledger_row(&beijing(at), status, model, &format!("{:032x}", index + 1));
+        row["request_source"] = json!(source);
+        row
+    })
+    .collect::<Vec<_>>();
+    write_ledger(&dir, &rows);
+
+    let (mut window, page) = open_page(
+        cx,
+        svc,
+        sources(Ok(health(
+            json!({"state":"valid"}),
+            json!({"state":"idle"}),
+            json!({"rounds":0}),
+        ))),
+    );
+    read(cx, &page);
+    for (filter, expected_requests) in [
+        (None, "4"),
+        (Some("usage-range-yesterday"), "1"),
+        (Some("usage-source-test"), "0"),
+        (Some("usage-range-today"), "2"),
+    ] {
+        if let Some(filter) = filter {
+            click(&mut window, filter);
+            window.cx.run_until_parked();
+        }
+        render(&mut window);
+        assert_eq!(
+            label(&mut window, "usage-requests").as_deref(),
+            Some(expected_requests)
+        );
+        let status = label(&mut window, "overview-issues-status").unwrap();
+        assert!(status.starts_with("近期问题 3 项"), "{filter:?}: {status}");
+        assert!(!status.contains("4 项"), "{filter:?}: {status}");
     }
 }
 

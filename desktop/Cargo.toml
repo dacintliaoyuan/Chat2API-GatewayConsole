@@ -1,6 +1,6 @@
 [package]
 name = "um-desktop"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -8,6 +8,7 @@ publish = false
 # Standalone crate: deliberately outside the rust/ workspace so the GPUI Kit
 # toolchain does not raise the main workspace's rust-version (issue #123).
 [workspace]
+members = ["compat/mac"]
 
 [[bin]]
 name = "um-desktop"
@@ -23,20 +24,24 @@ tempfile = "3"
 chrono = "0.4"
 getrandom = "0.2"
 gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+ring = "0.17.14"
+webpki-roots = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+zip = { version = "=9.5.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 um-console = { path = "../rust/crates/console" }
 ureq = { version = "2.12", features = ["json"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
+zeroize = { version = "1.9.2", features = ["serde"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
     "Win32_System_DataExchange",
@@ -44,6 +49,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Ole",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
@@ -51,6 +57,10 @@ windows = { version = "0.62", features = [
 
 [dev-dependencies]
 gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support"] }
+mac = "0.1"
 
 [build-dependencies]
 embed-resource = "3"
+
+[patch.crates-io]
+mac = { path = "compat/mac" }

@@ -1,0 +1,11 @@
+[package]
+name = "mac"
+version = "0.1.1"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Private minimal macro compatibility crate for html5ever, xml5ever, tendril and futf"
+readme = "README.md"
+
+[lib]
+path = "src/lib.rs"

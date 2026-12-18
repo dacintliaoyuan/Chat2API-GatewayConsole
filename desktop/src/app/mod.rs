@@ -3,6 +3,7 @@
 
 pub mod components;
 mod evidence;
+mod gateway_poll;
 mod login;
 pub mod notify;
 pub mod pages;
@@ -22,11 +23,11 @@ use gpui_kit::{
     Subscription, Window,
 };
 
-use crate::account::{AuthAdmin as _, AuthStatus, HttpAuthAdmin};
+use crate::account::{AuthState, AuthStatus};
 use crate::config::{self, RequestResult, SidebarMode, TimeRange};
 use crate::shell::{ShellAction, ShellEvent, ShellState};
 use pages::{HelpPage, LogsPage, ModelsPage, OverviewPage, Page, RequestsPage, SettingsPage};
-use services::Services;
+use services::{GatewayInstanceIdentity, Services};
 use shell::{RailMotion, Sidebar};
 
 /// A request-page preset used by the overview failure signal.
@@ -43,7 +44,6 @@ pub enum SettingsEvent {
     SidebarMode(SidebarMode),
     /// A theme, accent or transparency change needs a shell re-render.
     AppearanceChanged,
-    BackgroundChanged,
     Imported {
         requests: bool,
         history: bool,
@@ -57,8 +57,13 @@ pub struct ConsoleApp {
     login: Option<login::Dialog>,
     paused_login: Option<login::Dialog>,
     login_result: Option<String>,
-    signed_in: bool,
+    // None only while the initial local session is being checked.
+    account_state: Option<AuthState>,
+    // Once a private status read has settled, public health can no longer
+    // replace it, even if the private read could not confirm a session.
+    auth_polled: bool,
     pub(super) auth_status: Option<AuthStatus>,
+    auth_instance: Option<GatewayInstanceIdentity>,
     login_generation: u64,
     account_menu: bool,
     account_focus: gpui_kit::FocusHandle,
@@ -95,6 +100,16 @@ impl ConsoleApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, services: Arc<Services>) -> Self {
         let config = services.config_snapshot();
         theme::apply_appearance(&config, window, cx);
+        // GPUI Kit 在应用视图构造完成后才挂载 Root。清除组件默认的不透明底色，
+        // 由 console-root 单独绘制一层材质，浮窗、卡片和对话框保留各自背景。
+        window.defer(cx, |window, cx| {
+            if let Some(root) = window.root::<gpui_kit::base::Root>().flatten() {
+                root.update(cx, |root, cx| {
+                    root.style().background = Some(gpui_kit::transparent_black().into());
+                    cx.notify();
+                });
+            }
+        });
 
         let overview = cx.new(|cx| OverviewPage::new(cx, services.clone()));
         let requests = cx.new(|cx| RequestsPage::new(cx, services.clone()));
@@ -114,12 +129,25 @@ impl ConsoleApp {
         ];
 
         let sidebar_collapsed = config.settings.sidebar == crate::config::SidebarMode::IconsOnly;
+        let account_state = match services
+            .gateway
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
+        {
+            crate::gateway::GatewayState::Starting
+            | crate::gateway::GatewayState::Running { .. } => None,
+            crate::gateway::GatewayState::Stopped => Some(AuthState::NeedsLogin),
+            _ => Some(AuthState::Unknown),
+        };
         let mut app = Self {
             login: None,
             paused_login: None,
             login_result: None,
-            signed_in: false,
+            account_state,
+            auth_polled: false,
             auth_status: None,
+            auth_instance: None,
             login_generation: 0,
             account_menu: false,
             account_focus: cx.focus_handle(),
@@ -166,12 +194,28 @@ impl ConsoleApp {
             &overview,
             window,
             |this, _, event: &pages::overview::PageEvent, window, cx| match event {
+                pages::overview::PageEvent::InitialAuth(state) => {
+                    // The first current overview can settle the sidebar before the
+                    // notification poll. A foreground login or later poll owns it after that.
+                    // An untouched first-run prompt can be skipped at any time.
+                    // Its presence alone does not make the health answer stale.
+                    if this.login.as_ref().is_none_or(login::Dialog::is_idle_intro)
+                        && !this.auth_polled
+                        && this.auth_status.is_none()
+                        && matches!(this.account_state, None | Some(AuthState::Unknown))
+                    {
+                        this.account_state = Some(*state);
+                        this.auth_instance = this.services.gateway_instance_identity();
+                        cx.notify();
+                    }
+                }
                 pages::overview::PageEvent::AccountChanged => {
                     this.paused_login = None;
                     this.dismissed_login_round = None;
                     this.login_generation = this.login_generation.wrapping_add(1);
                     this.auth_status = None;
-                    this.signed_in = true;
+                    this.auth_instance = None;
+                    this.account_state = Some(AuthState::Valid);
                     this.login_result = Some("已切换到核验通过的新账号".into());
                     this.settings.update(cx, |page, cx| page.refresh_now(cx));
                     cx.notify();
@@ -181,7 +225,9 @@ impl ConsoleApp {
                     this.dismissed_login_round = None;
                     this.login_generation = this.login_generation.wrapping_add(1);
                     this.auth_status = None;
-                    this.signed_in = false;
+                    this.auth_instance = None;
+                    this.account_state = Some(AuthState::NeedsLogin);
+                    this.account_menu = false;
                     this.login_result = Some("已退出本实例的 UM 登录".into());
                     this.settings.update(cx, |page, cx| page.refresh_now(cx));
                     cx.notify();
@@ -224,12 +270,6 @@ impl ConsoleApp {
             &settings_page,
             window,
             |this, _, event: &SettingsEvent, window, cx| {
-                let config = this.services.config_snapshot();
-                theme::set_wallpaper(this.settings.read(cx).picture_visible(&config), cx);
-                if matches!(event, SettingsEvent::BackgroundChanged) {
-                    cx.notify();
-                    return;
-                }
                 if let SettingsEvent::Imported { requests, history } = *event {
                     this.requests
                         .update(cx, |page, cx| page.apply_import(requests, cx));
@@ -580,20 +620,59 @@ impl ConsoleApp {
         paused: bool,
         cx: &mut Context<Self>,
     ) -> Option<notify::Notification> {
-        let recovered = self
-            .auth_status
-            .as_ref()
-            .is_some_and(|old| old.state == crate::account::AuthState::LoggingIn)
+        let instance = self.services.gateway_instance_identity();
+        self.handle_auth_notification_for_instance(auth, instance.as_ref(), paused, cx)
+    }
+
+    fn handle_auth_notification_for_instance(
+        &mut self,
+        auth: &AuthStatus,
+        instance: Option<&GatewayInstanceIdentity>,
+        paused: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<notify::Notification> {
+        if let Some(instance) = instance {
+            if self.services.gateway_instance_identity().as_ref() != Some(instance) {
+                self.clear_auth_if_from_instance(Some(instance), cx);
+                return None;
+            }
+        }
+        let current_instance = instance
+            .cloned()
+            .or_else(|| self.services.gateway_instance_identity());
+        let same_instance = match (self.auth_instance.as_ref(), current_instance.as_ref()) {
+            (Some(old), Some(current)) => old.same_instance(current),
+            (None, None) => true,
+            _ => false,
+        };
+        let recovered = same_instance
+            && self
+                .auth_status
+                .as_ref()
+                .is_some_and(|old| old.state == crate::account::AuthState::LoggingIn)
             && auth.state == crate::account::AuthState::Valid;
         if recovered && paused {
             self.post_notice("auth_restored", "UM 已自动恢复", "登录核验通过", cx);
         }
+        self.auth_polled = true;
         self.auth_status = Some(auth.clone());
-        self.signed_in = auth.state == crate::account::AuthState::Valid;
-        self.settings
-            .update(cx, |page, cx| page.accept_status(auth, cx));
+        self.auth_instance = current_instance.clone();
+        self.account_state = Some(auth.state);
+        if auth.state != AuthState::Valid {
+            self.account_menu = false;
+        }
+        if let Some(instance) = current_instance.as_ref() {
+            self.settings
+                .update(cx, |page, cx| page.accept_status(auth, instance, cx));
+        }
         cx.notify();
-        let notification = self.notifications.update(auth, paused)?;
+        let notification = self.notifications.update_for_instance(
+            auth,
+            current_instance
+                .as_ref()
+                .map(GatewayInstanceIdentity::binding),
+            paused,
+        )?;
         let kind = match notification.tag {
             "um-desktop-duo-wait" => "duo",
             "um-password" => "password",
@@ -616,6 +695,34 @@ impl ConsoleApp {
         }
         cx.show_system_notification(system);
         Some(notification)
+    }
+
+    fn clear_auth_if_from_instance(
+        &mut self,
+        source: Option<&GatewayInstanceIdentity>,
+        cx: &mut Context<Self>,
+    ) {
+        let current_instance = self.services.gateway_instance_identity();
+        let current_target_failed = match (source, current_instance.as_ref()) {
+            (Some(source), Some(current)) => source.same_instance(current),
+            _ => false,
+        };
+        let same_instance = match (self.auth_instance.as_ref(), source) {
+            (Some(current), Some(source)) => current.same_instance(source),
+            // 初次启动时网关尚未运行，保留引导状态。只有确实存在先前
+            // 的认证信息时，失败才会将它变成未知。
+            (None, None) => self.auth_status.is_some(),
+            (Some(_), None) => current_instance.is_none(),
+            _ => false,
+        };
+        if same_instance || current_target_failed {
+            self.auth_status = None;
+            self.auth_polled = true;
+            self.account_state = Some(AuthState::Unknown);
+            self.account_menu = false;
+            self.auth_instance = None;
+            cx.notify();
+        }
     }
 
     #[cfg(windows)]
@@ -663,8 +770,7 @@ impl ConsoleApp {
                     if let Some(status) = guard.as_mut().and_then(|sup| sup.monitor_exit(enabled)) {
                         let restored =
                             matches!(status.state, crate::gateway::GatewayState::Running { .. });
-                        *owned.gateway.lock().unwrap_or_else(|e| e.into_inner()) = status;
-                        owned.bump_refresh();
+                        owned.publish_gateway_status(status);
                         return restored;
                     }
                     false
@@ -676,60 +782,45 @@ impl ConsoleApp {
                 });
             }
             let generation = entity.update(cx, |app, _| app.login_generation);
-            let token = match services.control_token() {
-                Ok(token) => token,
-                Err(_) => {
-                    #[cfg(windows)]
-                    entity.update(cx, |app, cx| app.update_tray_status(None, None, cx));
-                    continue;
-                }
-            };
-            let base = services.base_url();
-            let base_at_read = base.clone();
-            let auth = HttpAuthAdmin::new();
             let check_failures = services
                 .config_snapshot()
                 .settings
                 .notifications
                 .allows("request_failed");
-            let ledger = services.paths.usage_log.clone();
-            let (read, health, failure) = cx
-                .background_spawn(async move {
-                    use crate::overview::Probe as _;
-                    let auth = auth.read_status(&base, &token);
-                    let health = crate::overview::HttpProbe::new()
-                        .get_json(&format!("{base}/health"))
-                        .ok();
-                    let failure = if check_failures {
-                        crate::tail::read_tail(&ledger, 65536)
-                            .ok()
-                            .and_then(|lines| lines.lines().rev().find_map(notify::failed_request))
-                    } else {
-                        None
-                    };
-                    (auth, health, failure)
-                })
+            let read_services = Arc::clone(&services);
+            let read = cx
+                .background_spawn(async move { gateway_poll::read(&read_services, check_failures) })
                 .await;
             let _ = entity.update(cx, |app, cx| {
-                if app.login_generation != generation || services.base_url() != base_at_read {
+                if app.login_generation != generation {
                     return;
                 }
+                let target = gateway_poll::current_target(&services, &read).cloned();
+                let auth = target.as_ref().and_then(|_| read.auth.as_ref());
+                let health = target.as_ref().and_then(|_| read.health.as_ref());
                 // A foreground login owns its own form and messages. The tray
                 // still needs current status when that form is hidden.
                 #[cfg(windows)]
-                app.update_tray_status(read.as_ref().ok(), health.as_ref(), cx);
+                app.update_tray_status(auth.and_then(|read| read.as_ref().ok()), health, cx);
                 if app.login.is_some() {
                     return;
                 }
-                app.observe_service(health.as_ref(), failure, cx);
-                match read {
-                    Ok(status) => {
-                        app.handle_auth_notification(&status, services.paused(), cx);
+                app.observe_service(health, read.failure, cx);
+                match (target.as_ref(), auth) {
+                    (Some(target), Some(Ok(status))) => {
+                        app.handle_auth_notification_for_instance(
+                            status,
+                            Some(target.identity()),
+                            services.paused(),
+                            cx,
+                        );
                     }
-                    Err(_) => {
-                        app.auth_status = None;
-                        app.signed_in = false;
-                        cx.notify();
+                    (None, _) | (_, Some(Err(_))) | (_, None) => {
+                        let source = target
+                            .as_ref()
+                            .map(|target| target.identity().clone())
+                            .or_else(|| read.source.clone());
+                        app.clear_auth_if_from_instance(source.as_ref(), cx);
                     }
                 }
             });
@@ -977,7 +1068,7 @@ impl Render for ConsoleApp {
                 root.cursor(gpui_kit::CursorStyle::ResizeLeftRight)
             })
             .child(shell::render_title_bar(
-                surface,
+                gpui_kit::transparent_black(),
                 window.is_maximized(),
                 on_close,
                 cx,
@@ -1034,7 +1125,7 @@ impl Render for ConsoleApp {
                             .items_stretch()
                             .relative()
                             .child(
-                                Sidebar::new(self.page, collapsed, surface)
+                                Sidebar::new(self.page, collapsed, gpui_kit::transparent_black())
                                     .expansion(rail)
                                     .expanded_width(rail_width)
                                     .when(!forced, |sidebar| sidebar.on_toggle(on_toggle))
@@ -1046,17 +1137,8 @@ impl Render for ConsoleApp {
                                     .flex_1()
                                     .min_w_0()
                                     .min_h_0()
-                                    .bg(if self.settings.read(cx).picture_visible(&config) {
-                                        gpui_kit::component::Theme::global(cx).background
-                                    } else {
-                                        surface
-                                    })
                                     .relative()
                                     .opacity(opacity)
-                                    .when_some(
-                                        self.settings.read(cx).wallpaper(&config, cx),
-                                        |layer, paper| layer.child(paper),
-                                    )
                                     .child(
                                         self.trail.last().map(|v| v.view.clone()).unwrap_or_else(
                                             || self.pages[self.page.index()].clone(),
