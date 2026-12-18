@@ -13,6 +13,7 @@ mod limits;
 mod migration;
 mod navigation;
 mod retention;
+mod updates;
 
 use navigation::Navigation;
 use std::path::PathBuf;
@@ -306,6 +307,7 @@ pub struct SettingsPage {
     limits: limits::Editor,
     migration: migration::Panel,
     capture: capture::Panel,
+    updates: updates::Panel,
     started: bool,
     saved: LoadOutcome,
     auth: Option<AuthRead>,
@@ -369,6 +371,7 @@ impl SettingsPage {
             limits: Default::default(),
             migration: Default::default(),
             capture: Default::default(),
+            updates: Default::default(),
             started: false,
             saved,
             auth: None,
@@ -452,6 +455,7 @@ impl SettingsPage {
             return;
         }
         self.started = true;
+        self.start_updates(cx);
         self.observe_cleanup(cx);
         self.schedule_retention(cx);
         self.check_config(cx);

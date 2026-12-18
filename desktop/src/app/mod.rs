@@ -40,6 +40,7 @@ pub struct RequestPreset {
 /// One appearance change the settings page made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsEvent {
+    ViewUpdate,
     /// The saved default rail mode changed.
     SidebarMode(SidebarMode),
     /// A theme, accent or transparency change needs a shell re-render.
@@ -278,6 +279,10 @@ impl ConsoleApp {
             &settings_page,
             window,
             |this, _, event: &SettingsEvent, window, cx| {
+                if matches!(event, SettingsEvent::ViewUpdate) {
+                    this.set_page_inner(Page::Settings, cx);
+                    return;
+                }
                 if let SettingsEvent::Imported { requests, history } = *event {
                     this.requests
                         .update(cx, |page, cx| page.apply_import(requests, cx));
@@ -609,6 +614,11 @@ impl ConsoleApp {
     }
 
     fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.read(cx).installation_pending() {
+            self.handle_shell_event(ShellEvent::TrayShow, window, cx);
+            window.activate_window();
+            return;
+        }
         if self.shell.quitting() {
             return;
         }
@@ -945,6 +955,9 @@ impl ConsoleApp {
                         use crate::maintenance::Action;
                         app.handle_shell_event(ShellEvent::TrayShow, window, cx);
                         window.activate_window();
+                        if app.settings.read(cx).installation_pending() {
+                            return;
+                        }
                         match flag {
                             crate::tray::SETTINGS => app.set_page_inner(Page::Settings, cx),
                             crate::tray::LOGIN => app.open_recovery(window, cx),
@@ -1112,6 +1125,11 @@ impl Render for ConsoleApp {
                     .w_full()
                     .flex_1()
                     .min_h_0()
+                    .children(pages::SettingsPage::update_banner(
+                        &self.settings,
+                        self.page == Page::Settings,
+                        cx,
+                    ))
                     .when_some(self.update_notice, |root, message| {
                         root.child(
                             h_flex()
@@ -1245,7 +1263,11 @@ impl Render for ConsoleApp {
                     })
                     .when_some(self.login.as_ref(), |root, dialog| {
                         root.child(dialog.render(window, cx))
-                    }),
+                    })
+                    .children(pages::SettingsPage::installation_overlay(
+                        &self.settings,
+                        cx,
+                    )),
             )
     }
 }

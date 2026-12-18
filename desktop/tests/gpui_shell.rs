@@ -2582,3 +2582,26 @@ fn failed_update_keeps_the_restored_shell_interactive_until_the_notice_is_dismis
         assert!(w.find("settings-nav-about").visible());
     });
 }
+
+#[gpui_kit::test]
+fn about_update_controls_do_not_reach_github_from_an_unpacked_test_window(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("about-offline");
+    let services = services(&dir, LoadOutcome::Missing);
+    let settings = services.config_path.clone();
+    let (mut window, _, _) = open_window(cx, services, size(px(1060.), px(720.)));
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("nav-settings", cx);
+        w.click("settings-nav-about", cx);
+        w.render_frame(cx);
+        assert!(w.find("updates-check").visible());
+        assert!(w.find("updates-channel").visible());
+        assert!(w.find("updates-automatic").visible());
+        assert!(w.try_find("updates-install").is_none());
+        assert!(w.try_find("updates-banner").is_none());
+    });
+    if let Some(path) = settings {
+        assert!(!path.with_file_name("updates.json").exists());
+    }
+}
