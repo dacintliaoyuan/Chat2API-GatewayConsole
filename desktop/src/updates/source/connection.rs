@@ -8,13 +8,15 @@ use std::time::{Duration, Instant};
 use ureq::{ReadWrite, TlsConnector};
 
 #[derive(Default)]
-pub(super) struct Sockets(Mutex<Vec<Weak<TcpStream>>>);
+pub(super) struct Sockets(Mutex<Vec<Weak<dyn ReadWrite>>>);
 
 impl Sockets {
     pub(super) fn interrupt(&self) {
         let mut sockets = self.0.lock().unwrap_or_else(|err| err.into_inner());
-        for socket in sockets.drain(..).filter_map(|s| s.upgrade()) {
-            let _ = socket.shutdown(Shutdown::Both);
+        for stream in sockets.drain(..).filter_map(|s| s.upgrade()) {
+            if let Some(socket) = stream.socket() {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
         }
     }
 }
@@ -31,10 +33,10 @@ impl TlsConnector for Connector {
         dns_name: &str,
         io: Box<dyn ReadWrite>,
     ) -> Result<Box<dyn ReadWrite>, ureq::Error> {
-        let socket = io
-            .socket()
-            .ok_or_else(|| io::Error::other("更新连接缺少套接字"))?;
-        let handle = Arc::new(socket.try_clone()?);
+        let io: Arc<dyn ReadWrite> = io.into();
+        if io.socket().is_none() {
+            return Err(io::Error::other("更新连接缺少套接字").into());
+        }
         {
             let mut sockets = self
                 .cancel
@@ -46,42 +48,52 @@ impl TlsConnector for Connector {
                 return Err(io::Error::other("已取消更新请求").into());
             }
             sockets.retain(|socket| socket.strong_count() > 0);
-            sockets.push(Arc::downgrade(&handle));
+            sockets.push(Arc::downgrade(&io));
         }
         // 在握手之前注册，TLS 正文读取结束时随流一起释放。
-        self.tls.connect(dns_name, Box::new(Active { io, handle }))
+        self.tls.connect(dns_name, Box::new(Active { io }))
     }
 }
 
 #[derive(Debug)]
 struct Active {
-    io: Box<dyn ReadWrite>,
-    handle: Arc<TcpStream>,
+    // ureq 交给 TLS 连接器的是明文 TCP 流。Windows 上复制的套接字可能
+    // 在原连接读取期间返回 WSAENOTCONN，必须在同一套接字上读写、限时和取消。
+    io: Arc<dyn ReadWrite>,
+}
+
+impl Active {
+    fn stream(&self) -> io::Result<&TcpStream> {
+        self.io
+            .socket()
+            .ok_or_else(|| io::Error::other("更新连接缺少套接字"))
+    }
 }
 
 impl ReadWrite for Active {
     fn socket(&self) -> Option<&TcpStream> {
-        Some(&self.handle)
+        self.io.socket()
     }
 }
 
 impl Read for Active {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         // ureq 的整次请求期限可能覆盖空闲读超时；保留两种限制中较短的。
-        if self.handle.read_timeout()?.is_none_or(|t| t > IO_TIMEOUT) {
-            self.handle.set_read_timeout(Some(IO_TIMEOUT))?;
+        let mut socket = self.stream()?;
+        if socket.read_timeout()?.is_none_or(|t| t > IO_TIMEOUT) {
+            socket.set_read_timeout(Some(IO_TIMEOUT))?;
         }
-        self.io.read(bytes)
+        socket.read(bytes)
     }
 }
 
 impl Write for Active {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.io.write(bytes)
+        self.stream()?.write(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.io.flush()
+        self.stream()?.flush()
     }
 }
 
