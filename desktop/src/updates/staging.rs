@@ -247,12 +247,32 @@ impl StagedDownload {
                     if let Err(reason) = location.verify_parent_chain() {
                         return Err(creation_failure(&mut location, &mut None, reason));
                     }
-                    let mut file = match create_file(&file_path) {
+                    #[cfg(target_os = "linux")]
+                    let create_path = match location.creation_path(kind.file_name()) {
+                        Ok(path) => path,
+                        Err(reason) => {
+                            return Err(creation_failure(&mut location, &mut None, reason));
+                        }
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let create_path = file_path.clone();
+                    let mut file = match create_file(&create_path) {
                         Ok(file) => Some(file),
                         Err(reason) => {
                             return Err(creation_failure(&mut location, &mut None, reason));
                         }
                     };
+                    #[cfg(target_os = "linux")]
+                    {
+                        location.file_path = file_path.clone();
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Err(reason) = location.verify_created_file(
+                        &file_path,
+                        file.as_ref().expect("刚创建的暂存文件仍然有效"),
+                    ) {
+                        return Err(creation_failure(&mut location, &mut file, reason));
+                    }
                     if let Err(reason) = location.prepare_file(
                         file_path,
                         file.as_ref().expect("刚创建的暂存文件仍然有效"),
@@ -1573,6 +1593,69 @@ mod platform {
             self.directory_path.join(file_name)
         }
 
+        #[cfg(target_os = "linux")]
+        fn held_directory(&self) -> Result<&File, StagingError> {
+            self.chain
+                .last()
+                .and_then(|entry| entry.handle.as_ref())
+                .ok_or(StagingError::IdentityChanged)
+        }
+
+        #[cfg(target_os = "linux")]
+        fn verify_held_directory(&self) -> Result<(), StagingError> {
+            let entry = self.chain.last().ok_or(StagingError::IdentityChanged)?;
+            let directory = entry.handle.as_ref().ok_or(StagingError::IdentityChanged)?;
+            let metadata = directory.metadata().map_err(StagingError::Io)?;
+            if !metadata.is_dir() {
+                return Err(StagingError::UnsafeDirectory);
+            }
+            if Identity::from_metadata(&metadata) != entry.identity {
+                return Err(StagingError::IdentityChanged);
+            }
+            Ok(())
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(super) fn creation_path(&self, file_name: &str) -> Result<PathBuf, StagingError> {
+            use std::os::unix::io::AsRawFd;
+
+            validate_leaf_name(file_name)?;
+            self.verify_held_directory()?;
+            let directory = self.held_directory()?;
+            Ok(PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd())).join(file_name))
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(super) fn verify_created_file(
+            &self,
+            path: &Path,
+            file: &File,
+        ) -> Result<(), StagingError> {
+            self.verify_parent_chain()?;
+            self.verify_held_directory()?;
+            let metadata = fs::symlink_metadata(path).map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    StagingError::IdentityChanged
+                } else {
+                    StagingError::Io(error)
+                }
+            })?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(StagingError::UnsafeDirectory);
+            }
+            let held = file.metadata().map_err(StagingError::Io)?;
+            if !held.is_file() {
+                return Err(StagingError::UnsafeDirectory);
+            }
+            if Identity::from_metadata(&metadata) != Identity::from_metadata(&held) {
+                return Err(StagingError::IdentityChanged);
+            }
+            if metadata.nlink() != 1 || held.nlink() != 1 {
+                return Err(StagingError::HardLink);
+            }
+            Ok(())
+        }
+
         pub(super) fn prepare_file<P>(
             &mut self,
             path: PathBuf,
@@ -1598,6 +1681,8 @@ mod platform {
 
         pub(super) fn verify_file(&self, file: &File) -> Result<u64, StagingError> {
             self.verify_parent_chain()?;
+            #[cfg(target_os = "linux")]
+            self.verify_held_directory()?;
             let metadata = fs::symlink_metadata(&self.file_path).map_err(|error| {
                 if error.kind() == io::ErrorKind::NotFound {
                     StagingError::IdentityChanged
@@ -1626,6 +1711,8 @@ mod platform {
 
         pub(super) fn cleanup(&mut self, file: &mut Option<File>) -> CleanupResult {
             self.verify_parent_chain().map_err(cleanup_error)?;
+            #[cfg(target_os = "linux")]
+            self.verify_held_directory().map_err(cleanup_error)?;
             if let Some(handle) = file.as_ref() {
                 let metadata =
                     fs::symlink_metadata(&self.file_path).map_err(cleanup_metadata_error)?;
@@ -1677,6 +1764,24 @@ mod platform {
             }
             Ok(())
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn validate_leaf_name(file_name: &str) -> Result<(), StagingError> {
+        if file_name.is_empty()
+            || file_name == "."
+            || file_name == ".."
+            || file_name
+                .chars()
+                .any(|character| matches!(character, '/' | '\\' | '\0'))
+        {
+            return Err(StagingError::UnsafeDirectory);
+        }
+        let mut components = Path::new(file_name).components();
+        if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+            return Err(StagingError::UnsafeDirectory);
+        }
+        Ok(())
     }
 
     fn cleanup_error(error: StagingError) -> CleanupError {

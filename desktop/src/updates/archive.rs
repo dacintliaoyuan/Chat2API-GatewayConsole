@@ -409,6 +409,9 @@ where
             .map_err(|error| PortableArchiveError::InvalidArchive(error.to_string()))?;
         let name = &plan.name[PORTABLE_DIRECTORY.len() + 1..];
         let path = root.join(name);
+        #[cfg(target_os = "linux")]
+        let mut target = root_guard.open_new_child(name)?;
+        #[cfg(not(target_os = "linux"))]
         let mut target = match open_new_output_file(&path) {
             Ok(target) => target,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -427,6 +430,8 @@ where
         let identity = handle_identity(&target)
             .ok_or_else(|| PortableArchiveError::Io(io::Error::other("无法确认已创建文件身份")))?;
         created_files[created_index].identity = Some(identity);
+        #[cfg(target_os = "linux")]
+        root_guard.verify_created_file(root_snapshot, &path, &target, name, identity)?;
         let mut written = 0u64;
         let mut header = Vec::new();
         loop {
@@ -1011,6 +1016,62 @@ impl DirectoryGuard {
         }
         verify_directory(snapshot)
     }
+
+    #[cfg(target_os = "linux")]
+    fn open_new_child(&self, file_name: &str) -> Result<File, PortableArchiveError> {
+        use std::os::unix::io::AsRawFd;
+
+        validate_leaf_name(file_name)?;
+        let anchored =
+            PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd())).join(file_name);
+        open_new_output_file(&anchored).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                PortableArchiveError::ExistingTarget(file_name.to_owned())
+            } else {
+                PortableArchiveError::Io(error)
+            }
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_created_file(
+        &self,
+        snapshot: &DirectorySnapshot,
+        path: &Path,
+        file: &File,
+        name: &str,
+        identity: FileIdentity,
+    ) -> Result<(), PortableArchiveError> {
+        self.verify(snapshot)
+            .map_err(PortableArchiveError::InvalidDestination)?;
+        verify_path_file(path, name, identity)?;
+        verify_open_file(file, name, identity, 0)?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn validate_leaf_name(file_name: &str) -> Result<(), PortableArchiveError> {
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name
+            .chars()
+            .any(|character| matches!(character, '/' | '\\' | '\0'))
+    {
+        return Err(PortableArchiveError::InvalidDestination(
+            "目标文件名无效".to_owned(),
+        ));
+    }
+    let mut components = Path::new(file_name).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Err(PortableArchiveError::InvalidDestination(
+            "目标文件名无效".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

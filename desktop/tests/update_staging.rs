@@ -384,6 +384,54 @@ fn stage_replaced_during_creation_never_receives_a_download_file() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_create_file_hook_swap_is_anchored_and_preserves_replacement() {
+    let test_dir = TestDir::new("linux-create-race");
+    let base = test_dir.path.join("base");
+    fs::create_dir(&base).expect("创建合成基础目录");
+    let token = [12u8; 16];
+    let stage = base.join(format!("um2api-update-{}", hex(&token)));
+    let moved = base.join("original");
+    let created = stage.join("UM2API-Setup-x64.exe");
+    let moved_created = moved.join("UM2API-Setup-x64.exe");
+    let mut swapped = false;
+
+    let error = StagedDownload::create_with_test_operation_hooks(
+        &base,
+        ArtifactKind::Installer,
+        16,
+        || Ok(token),
+        |_| {},
+        |path| {
+            fs::rename(&stage, &moved).expect("移动已校验的暂存目录");
+            fs::create_dir(&stage).expect("创建同名替换目录");
+            fs::write(stage.join("foreign.bin"), b"keep").expect("写入替身内的旁人文件");
+            swapped = true;
+            staging::create_platform_file(path)
+        },
+        || Ok(()),
+    )
+    .err()
+    .expect("替换目录后创建文件必须被拒绝");
+
+    assert!(swapped, "替换钩子必须执行");
+    assert!(
+        matches!(
+            error,
+            StagingError::CleanupFailed { ref reason, ref cleanup }
+                if matches!(reason.as_ref(), StagingError::IdentityChanged)
+                    && matches!(cleanup, CleanupError::IdentityChanged)
+        ),
+        "unexpected error: {error}"
+    );
+    assert!(!created.exists(), "替身目录不得收到暂存文件");
+    assert_eq!(fs::read(stage.join("foreign.bin")).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(&stage).unwrap().count(), 1);
+    assert!(moved.is_dir(), "原暂存目录必须保留现场");
+    assert!(moved_created.is_file(), "创建必须锚定到已持有的原目录");
+}
+
 #[cfg(not(windows))]
 #[test]
 fn directory_open_failure_reports_unconfirmed_cleanup_and_preserves_replacement() {

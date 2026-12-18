@@ -970,6 +970,90 @@ impl<R: Seek> Seek for VerificationCancellingReader<R> {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct RootSwappingReader<R> {
+    inner: R,
+    root: PathBuf,
+    moved: PathBuf,
+    swapped: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "linux")]
+impl<R> RootSwappingReader<R> {
+    fn swap_root_if_ready(&self) -> io::Result<()> {
+        if !self.swapped.load(Ordering::SeqCst) && self.root.is_dir() {
+            fs::rename(&self.root, &self.moved)?;
+            fs::create_dir(&self.root)?;
+            fs::write(self.root.join("foreign.bin"), b"keep")?;
+            self.swapped.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<R: Read> Read for RootSwappingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.swap_root_if_ready()?;
+        self.inner.read(buffer)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<R: Seek> Seek for RootSwappingReader<R> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.swap_root_if_ready()?;
+        self.inner.seek(position)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_extraction_anchors_output_file_to_verified_root_before_swap() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let root = destination.join("UM2API");
+    let moved = destination.join("UM2API.original");
+    let archive_bytes = archive_with_stored_first_entry();
+    let swapped = Arc::new(AtomicBool::new(false));
+    let reader = RootSwappingReader {
+        inner: Cursor::new(archive_bytes.clone()),
+        root: root.clone(),
+        moved: moved.clone(),
+        swapped: Arc::clone(&swapped),
+    };
+
+    let error = archive::extract_portable_archive_reader(
+        reader,
+        archive_bytes.len() as u64,
+        &destination,
+        || false,
+    )
+    .expect_err("replacement root must be rejected");
+
+    assert!(swapped.load(Ordering::SeqCst), "root swap hook must run");
+    assert!(
+        matches!(
+            error,
+            PortableArchiveError::CleanupFailed { ref cause, .. }
+                if matches!(cause.as_ref(), PortableArchiveError::InvalidDestination(_))
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(fs::read(root.join("foreign.bin")).unwrap(), b"keep");
+    assert_eq!(
+        fs::read_dir(&root).unwrap().count(),
+        1,
+        "replacement root must not receive extracted file"
+    );
+    assert!(moved.is_dir(), "original root must remain for inspection");
+    assert!(
+        moved.join("UM2API.exe").is_file(),
+        "output file must be anchored to the verified held root"
+    );
+}
+
 #[test]
 fn cleanup_preserves_replacement_file_and_reports_failure() {
     let temp = tempfile::tempdir().expect("temp dir");
