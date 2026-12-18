@@ -32,11 +32,10 @@ use crate::http::{
 };
 use crate::ledger::Ledger;
 use crate::login::{
-    production_browser_factory, CredentialProbe, HttpCredentialProbe, LoginBrowserFactory,
-    LoginService,
+    production_browser_factory, CredentialProbe, LoginBrowserFactory, LoginService,
 };
 use crate::messages::handle_messages_with_dispatch;
-use crate::readonly::ProxyState;
+use crate::readonly::{CatalogCredentialProbe, ProxyState};
 use crate::reauth::{
     AuthWaitBudget, MissingLoginProvider, ReauthLimits, ReauthTrigger, ReauthenticationProvider,
     ReauthenticationService,
@@ -211,7 +210,7 @@ impl GatewayServer {
                 match login_seam {
                     Some(seam) => seam,
                     None => {
-                        let probe = HttpCredentialProbe::from_config(&config)
+                        let probe = CatalogCredentialProbe::from_config(&config)
                             .map_err(ServerError::Config)?;
                         (
                             production_browser_factory(&config),
@@ -227,6 +226,16 @@ impl GatewayServer {
                 Arc::clone(&watch),
             )))
         };
+        if let Some(login) = login.as_ref() {
+            let login = Arc::clone(login);
+            proxy.set_catalog_rejection_hook(Arc::new(move |rejection| {
+                login.note_probe(
+                    "rejected",
+                    Some("upstream_rejected"),
+                    Some(rejection.status),
+                );
+            }));
+        }
         let provider = provider
             .or_else(|| {
                 login
@@ -1505,6 +1514,21 @@ fn health_snapshot(state: &AppState) -> Value {
     snapshot
 }
 
+fn trigger_background_reauth(state: &AppState) {
+    if !state.proxy.try_begin_background_reauth() {
+        return;
+    }
+    let reauth = Arc::clone(&state.reauth);
+    let proxy = Arc::clone(&state.proxy);
+    let budget_limit = state.config.auth_wait_budget();
+    let deadline = Instant::now() + state.config.login_timeout;
+    thread::spawn(move || {
+        let mut budget = AuthWaitBudget::new(budget_limit);
+        let _ = reauth.trigger(ReauthTrigger::BusinessRequest, &mut budget, deadline);
+        proxy.finish_background_reauth();
+    });
+}
+
 /// `/health` has no control token: only a reason code or class name may pass.
 fn health_primary(value: &Value) -> Value {
     let Some(value) = value.as_str() else {
@@ -1574,15 +1598,20 @@ fn handle_get(state: &AppState, request: &Request) -> Response {
                 .headers
                 .get("X-Chat2Api-Models")
                 .is_some_and(|value| value.to_ascii_lowercase().contains("raw-fresh"));
-            match state.proxy.models(raw_fresh) {
-                Ok((payload, marker)) => {
+            match state.proxy.models_with_rejection(raw_fresh) {
+                (Ok((payload, marker)), _) => {
                     let mut response = Response::json(200, &payload);
                     if marker {
                         response = response.with_header("X-Chat2Api-Raw-Models", "1");
                     }
                     response
                 }
-                Err(error) => error.response(),
+                (Err(error), rejection) => {
+                    if rejection.is_some() {
+                        trigger_background_reauth(state);
+                    }
+                    error.response()
+                }
             }
         }
         "/admin/auth/status" => {
