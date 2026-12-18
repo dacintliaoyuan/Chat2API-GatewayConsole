@@ -1123,6 +1123,62 @@ fn missing_unverified_old_file_cannot_be_reported_as_restored() {
     assert_eq!(backup_dirs(&portable).len(), 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn cleanup_preserves_a_file_substituted_after_the_last_check() {
+    let (temp, portable, staged) = fixture("replace-changed-before-delete");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    let mut transaction = replace::begin(&portable, &staged, || false).unwrap();
+    let backup = backup_dirs(&portable).pop().unwrap();
+    let path = backup.join("UM2API.exe");
+    let saved = temp.path().join("saved");
+    let (at, to) = (path.clone(), saved.clone());
+    let hook = replace::set_before_delete_hook(move |p| {
+        if p == at {
+            fs::rename(p, &to).unwrap();
+            fs::write(p, b"user-data").unwrap();
+        }
+    });
+    let outcome = transaction.commit();
+    drop(hook);
+    assert_eq!(fs::read(&path).unwrap(), b"user-data");
+    assert_eq!(fs::read(&saved).unwrap(), b"old:old-desktop");
+    assert!(matches!(outcome, replace::CommitOutcome::CleanupFailed(_)));
+    assert_payload(&portable, b"new:");
+    fs::remove_file(&path).unwrap();
+    fs::rename(saved, path).unwrap();
+    assert_eq!(transaction.commit(), replace::CommitOutcome::Success);
+    assert!(!backup.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_preserves_a_directory_substituted_before_rmdir() {
+    let (temp, portable, staged) = fixture("replace-changed-before-rmdir");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    let mut transaction = replace::begin(&portable, &staged, || false).unwrap();
+    let backup = backup_dirs(&portable).pop().unwrap();
+    let saved = temp.path().join("saved");
+    let (at, to) = (backup.clone(), saved.clone());
+    let hook = replace::set_before_delete_hook(move |p| {
+        if p == at {
+            fs::rename(p, &to).unwrap();
+            fs::create_dir(p).unwrap();
+        }
+    });
+    let outcome = transaction.commit();
+    drop(hook);
+    assert!(saved.is_dir() && backup.is_dir());
+    assert!(matches!(outcome, replace::CommitOutcome::CleanupFailed(_)));
+    assert_payload(&portable, b"new:");
+    fs::remove_dir(&backup).unwrap();
+    fs::rename(saved, &backup).unwrap();
+    assert_eq!(transaction.commit(), replace::CommitOutcome::Success);
+    assert!(!backup.exists());
+}
+
 #[test]
 fn commit_cleanup_failure_preserves_backup_and_allows_retry() {
     let (_temp, portable, staged) = fixture("replace-commit-cleanup");

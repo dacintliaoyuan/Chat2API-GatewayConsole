@@ -1066,8 +1066,8 @@ impl Replacement {
         if guard.backup_identity()? != expected_id {
             return Err("备份目录身份发生变化，已保留".into());
         }
-        #[cfg(not(windows))]
-        let _ = expected_id;
+        #[cfg(unix)]
+        let _backup = pin_directory(&backup_dir, expected_id)?;
 
         let mut actual = HashSet::new();
         let entries =
@@ -1099,29 +1099,46 @@ impl Replacement {
                 continue;
             }
             let name = self.entries[index].name;
-            remove_verified_file(&backup_dir.join(name), self.entries[index].old)?;
+            let path = backup_dir.join(name);
+            let proof = self.entries[index].old;
+            #[cfg(windows)]
+            remove_verified_file(&path, proof)?;
+            #[cfg(unix)]
+            {
+                let _pin = pin_verified_file(&path, proof)?;
+                remove_quarantined(
+                    &path,
+                    expected_id,
+                    |p| verify_proof(p, proof),
+                    |p| fs::remove_file(p),
+                )?;
+            }
             self.entries[index].old_in_backup = false;
             self.entries[index].old_unverified = false;
         }
-        finish_backup_cleanup(guard, &backup_dir)?;
+        #[cfg(windows)]
+        {
+            let mut guard = guard;
+            guard.delete_empty_backup()?;
+        }
+        #[cfg(unix)]
+        {
+            remove_quarantined(
+                &backup_dir,
+                self.portable_root_id,
+                |p| {
+                    if directory_identity(p)? != expected_id {
+                        return Err("备份目录身份发生变化，已保留".into());
+                    }
+                    Ok(())
+                },
+                |p| fs::remove_dir(p),
+            )?;
+            drop(guard);
+        }
         self.backup_dir = None;
         self.backup_dir_id = None;
         Ok(())
-    }
-}
-
-fn finish_backup_cleanup(
-    #[allow(unused_mut)] mut guard: DirectoryGuard,
-    #[allow(unused_variables)] backup_dir: &Path,
-) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        guard.delete_empty_backup()
-    }
-    #[cfg(not(windows))]
-    {
-        drop(guard);
-        fs::remove_dir(backup_dir).map_err(|error| io_reason("清理备份目录", error))
     }
 }
 
@@ -1885,11 +1902,43 @@ fn remove_verified_file(path: &Path, expected: FileProof) -> Result<(), String> 
     Ok(())
 }
 
-#[cfg(not(windows))]
-fn remove_verified_file(path: &Path, expected: FileProof) -> Result<(), String> {
-    verify_proof(path, expected)?;
+// Unix 不能按已打开的句柄删除。先以不覆盖方式移到同目录的随机名称，
+// 再复核实际移入的对象。即使原名被抢占，恢复也不能覆盖同名新文件。
+#[cfg(unix)]
+fn remove_quarantined(
+    path: &Path,
+    parent_id: FileIdentity,
+    verify: impl Fn(&Path) -> Result<(), String>,
+    remove: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<(), String> {
+    let parent = path.parent().ok_or("缺少备份父目录")?;
+    let name = path.file_name().ok_or("缺少备份名称")?;
+    let _parent_pin = pin_directory(parent, parent_id)?;
+    #[cfg(target_os = "linux")]
+    let anchor = {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}", _parent_pin.as_raw_fd()))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let anchor = parent.to_path_buf();
+    let source = anchor.join(name);
+    let mut random = [0; 16];
+    getrandom::getrandom(&mut random).map_err(|_| "无法生成清理临时名称")?;
+    let target = anchor.join(format!(
+        ".um2api-clean-{:032x}",
+        u128::from_le_bytes(random)
+    ));
     run_before_delete_hook(path);
-    fs::remove_file(path).map_err(|error| io_reason("清理旧文件", error))
+    if checked_root_identity(parent)? != parent_id {
+        return Err("备份父目录身份发生变化，已保留".into());
+    }
+    move_no_replace(&source, &target).map_err(|error| io_reason("隔离待清理的备份", error))?;
+    let result = verify(&target)
+        .and_then(|()| remove(&target).map_err(|error| io_reason("清理已核实的备份", error)));
+    if result.is_err() && move_no_replace(&target, &source).is_err() {
+        return Err("无法安全恢复原名，已保留 .um2api-clean- 开头的隔离项".into());
+    }
+    result
 }
 
 #[cfg(target_os = "linux")]
