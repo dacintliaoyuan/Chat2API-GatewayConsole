@@ -138,6 +138,7 @@ pub(crate) fn accept_connections(
     let mut last_spawn_error: Option<Instant> = None;
     while !shutdown.load(Ordering::SeqCst) {
         let (operation, error, last_error) = match accept() {
+            Ok(_) if shutdown.load(Ordering::SeqCst) => break,
             Ok((stream, peer)) => match start(stream, peer) {
                 Ok(()) => continue,
                 Err(error) => ("thread_spawn", error, &mut last_spawn_error),
@@ -309,6 +310,41 @@ pub struct RequestHead {
 }
 
 impl RequestHead {
+    /// The final error response has already been sent. Closing a socket while
+    /// POST data is arriving can reset it and truncate the response. Signal
+    /// EOF to the client first, then discard only this upload within a short
+    /// deadline. This connection is never reused or admitted to dispatch.
+    pub(crate) fn finish_rejected_upload(&self, stream: &mut TcpStream, max_body: u64) {
+        let Some(length) = self
+            .headers
+            .get("Content-Length")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        else {
+            return;
+        };
+        let mut left = length
+            .min(max_body)
+            .min(HARD_BODY_CAP)
+            .saturating_sub(self.leftover.len() as u64);
+        if left == 0 || stream.shutdown(std::net::Shutdown::Write).is_err() {
+            return;
+        }
+        // A stalled sender must not hold a worker for the normal body timeout.
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut buf = [0; 8192];
+        while left > 0 {
+            let budget = deadline.saturating_duration_since(Instant::now());
+            if budget.is_zero() || stream.set_read_timeout(Some(budget)).is_err() {
+                return;
+            }
+            let count = left.min(buf.len() as u64) as usize;
+            match stream.read(&mut buf[..count]) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => left -= n as u64,
+            }
+        }
+    }
+
     /// Path without the query string, matching `urllib.parse.urlparse().path`.
     pub fn path(&self) -> &str {
         self.target.split('?').next().unwrap_or(&self.target)
@@ -674,6 +710,128 @@ mod tests {
         assert!(head.ends_with("Connection: close"));
         let body: Value = serde_json::from_str(body).unwrap();
         assert_eq!(body["error"]["code"], "gateway_memory_pressure");
+    }
+
+    fn rejected_head(content_length: &str) -> RequestHead {
+        let mut headers = Headers::new();
+        headers.push("Content-Length", content_length);
+        RequestHead {
+            method: "POST".to_string(),
+            target: "/v1/chat/completions".to_string(),
+            headers,
+            peer_ip: "127.0.0.1".parse().unwrap(),
+            request_id: "rejected-upload-test".to_string(),
+            leftover: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rejected_upload_drain_stops_at_declared_length_and_cap() {
+        for (declared, cap) in [(8192u64, 4096u64), (4096u64, 8192u64)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(addr).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let head = rejected_head(&declared.to_string());
+            let payload = [vec![b'a'; 4096], vec![b'b'; 4096]].concat();
+            client.write_all(&payload).unwrap();
+
+            head.finish_rejected_upload(&mut stream, cap);
+
+            let mut remaining = [0u8; 4096];
+            stream.read_exact(&mut remaining).unwrap();
+            assert!(remaining.iter().all(|byte| *byte == b'b'));
+        }
+    }
+
+    #[test]
+    fn rejected_upload_drain_has_a_total_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let head = rejected_head("32768");
+        let watchdog_client = client.try_clone().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let watchdog = thread::spawn(move || {
+            if done_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+                let _ = watchdog_client.shutdown(Shutdown::Both);
+            }
+        });
+
+        let started = Instant::now();
+        head.finish_rejected_upload(&mut stream, 1024 * 1024);
+        let elapsed = started.elapsed();
+        let _ = done_tx.send(());
+        watchdog.join().unwrap();
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "drain waited for the configured 10s body timeout: {elapsed:?}"
+        );
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut tail = [0u8; 1];
+        assert_eq!(client.read(&mut tail).unwrap(), 0);
+    }
+
+    #[test]
+    fn rejected_upload_drain_returns_when_peer_ends_upload() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let head = rejected_head("32768");
+        client.write_all(b"x").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+
+        let started = Instant::now();
+        head.finish_rejected_upload(&mut stream, 1024 * 1024);
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "drain waited after the peer ended its upload: {elapsed:?}"
+        );
+        let mut tail = [0u8; 1];
+        assert_eq!(client.read(&mut tail).unwrap(), 0);
+    }
+
+    #[test]
+    fn shutdown_during_successful_accept_does_not_start_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).unwrap();
+        let shutdown = AtomicBool::new(false);
+        let mut accept_calls = 0;
+        let mut start_calls = 0;
+
+        accept_connections(
+            &shutdown,
+            || {
+                accept_calls += 1;
+                shutdown.store(true, Ordering::SeqCst);
+                listener.accept()
+            },
+            |_, _| {
+                start_calls += 1;
+                Ok(())
+            },
+            |_, _| {},
+        );
+
+        assert_eq!(accept_calls, 1);
+        assert_eq!(start_calls, 0);
     }
 
     #[test]

@@ -923,7 +923,9 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream, peer_ip: IpAdd
                             response = response.with_header("Access-Control-Allow-Origin", origin);
                         }
                         let response = with_error_headers(response, &request_id);
-                        let _ = write_response(&mut stream, &response);
+                        if write_response(&mut stream, &response).is_ok() {
+                            head.finish_rejected_upload(&mut stream, body_read_cap(&state, &head));
+                        }
                         return;
                     }
                 }
