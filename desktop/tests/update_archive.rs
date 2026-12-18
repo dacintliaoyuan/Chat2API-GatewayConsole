@@ -1,9 +1,15 @@
 #[path = "../src/updates/archive.rs"]
 mod archive;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/updates/staging.rs"]
+mod staging;
 
 use std::fs;
-use std::io::{Cursor, Write};
-use std::path::Path;
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, System, ZipWriter};
@@ -751,10 +757,301 @@ fn cancels_before_writing_anything() {
     );
 }
 
+#[test]
+fn reports_cleanup_failure_when_created_root_contains_foreign_content() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let root = destination.join("UM2API");
+    let foreign = root.join("foreign.txt");
+    let archive_bytes = archive_with_stored_first_entry();
+
+    let error = archive::extract_portable_archive_with_root_hooks(
+        &archive_bytes,
+        &destination,
+        || false,
+        |created| {
+            assert!(created.is_dir());
+            fs::write(created.join("foreign.txt"), b"foreign content")
+                .expect("write foreign content inside created root");
+            Err(PortableArchiveError::InvalidDestination(
+                "模拟创建后失败".to_owned(),
+            ))
+        },
+        |_| Ok(()),
+    )
+    .expect_err("post-creation failure must be reported");
+
+    assert!(
+        matches!(
+            error,
+            PortableArchiveError::CleanupFailed { ref cause, ref reason }
+                if matches!(cause.as_ref(), PortableArchiveError::InvalidDestination(_))
+                    && reason.contains("无法移除解压根目录")
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(fs::read(&foreign).unwrap(), b"foreign content");
+    assert!(root.is_dir(), "foreign content must keep the created root");
+}
+
+#[test]
+fn removes_verified_root_after_post_open_failure() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let root = destination.join("UM2API");
+    let archive_bytes = archive_with_stored_first_entry();
+
+    let error = archive::extract_portable_archive_with_root_hooks(
+        &archive_bytes,
+        &destination,
+        || false,
+        |_| Ok(()),
+        |_| {
+            Err(PortableArchiveError::InvalidDestination(
+                "模拟目录打开后失败".to_owned(),
+            ))
+        },
+    )
+    .expect_err("post-open failure must be reported");
+
+    assert!(
+        matches!(
+            error,
+            PortableArchiveError::InvalidDestination(ref reason)
+                if reason.contains("模拟目录打开后失败")
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert!(!root.exists(), "verified created root must be removed");
+}
+
+#[test]
+fn reports_cleanup_failure_when_root_changes_after_open() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let root = destination.join("UM2API");
+    let moved = destination.join("UM2API.created");
+    let archive_bytes = archive_with_stored_first_entry();
+
+    let error = archive::extract_portable_archive_with_root_hooks(
+        &archive_bytes,
+        &destination,
+        || false,
+        |_| Ok(()),
+        |created| {
+            fs::rename(created, &moved).expect("move verified created root");
+            fs::create_dir(created).expect("create replacement root");
+            Ok(())
+        },
+    )
+    .expect_err("changed root after open must fail");
+
+    assert!(
+        matches!(
+            error,
+            PortableArchiveError::CleanupFailed { ref cause, .. }
+                if matches!(cause.as_ref(), PortableArchiveError::InvalidDestination(_))
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert!(root.is_dir(), "replacement root must be preserved");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    assert!(moved.is_dir(), "moved created root must be preserved");
+}
+
+#[cfg(windows)]
+#[test]
+fn created_root_handle_blocks_empty_directory_replacement_before_cancel() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let root = destination.join("UM2API");
+    let moved = destination.join("UM2API.created");
+    let sentinel = destination.join("keep.txt");
+    fs::write(&sentinel, b"keep").expect("write sentinel");
+    let archive_bytes = archive_with_stored_first_entry();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut rename_rejected = false;
+    let mut replaced = false;
+
+    let error = archive::extract_portable_archive_with_root_hooks(
+        &archive_bytes,
+        &destination,
+        || cancelled.load(Ordering::SeqCst),
+        |created| {
+            assert!(created.is_dir(), "atomic create must create a directory");
+            assert!(
+                fs::remove_dir(created).is_err(),
+                "atomic root handle must block removing the created directory"
+            );
+            rename_rejected = fs::rename(created, &moved).is_err();
+            if !rename_rejected {
+                fs::create_dir(created).expect("create same-name replacement directory");
+                replaced = true;
+            }
+            cancelled.store(true, Ordering::SeqCst);
+            Ok(())
+        },
+        |_| Ok(()),
+    )
+    .expect_err("cancel after root creation");
+
+    assert!(
+        rename_rejected,
+        "atomic root handle must block moving the created directory"
+    );
+    assert!(!replaced, "no replacement directory should be created");
+    assert!(matches!(error, PortableArchiveError::Cancelled));
+    assert!(
+        !root.exists(),
+        "created root must be removed by verified handle"
+    );
+    assert!(!moved.exists(), "no other directory may remain");
+    assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+}
+
 fn archive_with_stored_first_entry() -> Vec<u8> {
     let mut entries = valid_entries();
     entries[0].2 = CompressionMethod::Stored;
     build_zip(&entries)
+}
+
+fn archive_with_large_stored_readme() -> Vec<u8> {
+    let mut entries = valid_entries();
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut readme = Vec::with_capacity(64 * 1024);
+    for _ in 0..64 * 1024 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        readme.push((state >> 24) as u8);
+    }
+    entries[3] = ("UM2API/Readme.txt", readme, CompressionMethod::Stored);
+    build_zip(&entries)
+}
+
+fn all_extracted_files_exist(root: &Path) -> bool {
+    archive::PORTABLE_ENTRY_NAMES.iter().all(|name| {
+        root.join(
+            name.strip_prefix("UM2API/")
+                .expect("便携包条目位于固定根目录"),
+        )
+        .exists()
+    })
+}
+
+struct VerificationCancellingReader<R> {
+    inner: R,
+    root: PathBuf,
+    cancelled: Arc<AtomicBool>,
+    read_after_complete: usize,
+    threshold: usize,
+}
+
+impl<R: Read> Read for VerificationCancellingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        if all_extracted_files_exist(&self.root) {
+            self.read_after_complete += read;
+            if self.read_after_complete >= self.threshold {
+                self.cancelled.store(true, Ordering::SeqCst);
+            }
+        }
+        Ok(read)
+    }
+}
+
+impl<R: Seek> Seek for VerificationCancellingReader<R> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(position)
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct RootSwappingReader<R> {
+    inner: R,
+    root: PathBuf,
+    moved: PathBuf,
+    swapped: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "linux")]
+impl<R> RootSwappingReader<R> {
+    fn swap_root_if_ready(&self) -> io::Result<()> {
+        if !self.swapped.load(Ordering::SeqCst) && self.root.is_dir() {
+            fs::rename(&self.root, &self.moved)?;
+            fs::create_dir(&self.root)?;
+            fs::write(self.root.join("foreign.bin"), b"keep")?;
+            self.swapped.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<R: Read> Read for RootSwappingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.swap_root_if_ready()?;
+        self.inner.read(buffer)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<R: Seek> Seek for RootSwappingReader<R> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.swap_root_if_ready()?;
+        self.inner.seek(position)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_extraction_anchors_output_file_to_verified_root_before_swap() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let root = destination.join("UM2API");
+    let moved = destination.join("UM2API.original");
+    let archive_bytes = archive_with_stored_first_entry();
+    let swapped = Arc::new(AtomicBool::new(false));
+    let reader = RootSwappingReader {
+        inner: Cursor::new(archive_bytes.clone()),
+        root: root.clone(),
+        moved: moved.clone(),
+        swapped: Arc::clone(&swapped),
+    };
+
+    let error = archive::extract_portable_archive_reader(
+        reader,
+        archive_bytes.len() as u64,
+        &destination,
+        || false,
+    )
+    .expect_err("replacement root must be rejected");
+
+    assert!(swapped.load(Ordering::SeqCst), "root swap hook must run");
+    assert!(
+        matches!(
+            error,
+            PortableArchiveError::CleanupFailed { ref cause, .. }
+                if matches!(cause.as_ref(), PortableArchiveError::InvalidDestination(_))
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(fs::read(root.join("foreign.bin")).unwrap(), b"keep");
+    assert_eq!(
+        fs::read_dir(&root).unwrap().count(),
+        1,
+        "replacement root must not receive extracted file"
+    );
+    assert!(moved.is_dir(), "original root must remain for inspection");
+    assert!(
+        moved.join("UM2API.exe").is_file(),
+        "output file must be anchored to the verified held root"
+    );
 }
 
 #[test]
@@ -791,6 +1088,62 @@ fn cleanup_preserves_replacement_file_and_reports_failure() {
     );
     assert_eq!(fs::read(&first).unwrap(), b"user replacement");
     assert_eq!(fs::read(&backup).unwrap(), program_header(2));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cleanup_pins_root_and_file_handles_during_delete() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let root = destination.join("UM2API");
+    let first = root.join("UM2API.exe");
+    let moved_root = destination.join("UM2API.moved");
+    let moved_file = root.join("UM2API.exe.moved");
+    let archive_bytes = archive_with_stored_first_entry();
+    let mut calls = 0;
+    let mut root_checked = false;
+    let mut file_checked = false;
+
+    let error = archive::extract_portable_archive_with_cleanup_hook(
+        &archive_bytes,
+        &destination,
+        || {
+            calls += 1;
+            calls == 7
+        },
+        |path| {
+            if path == root {
+                assert!(
+                    fs::rename(&root, &moved_root).is_err(),
+                    "cleanup must pin the verified root directory"
+                );
+                assert!(
+                    fs::remove_dir(&root).is_err(),
+                    "cleanup must not remove the root directory by path"
+                );
+                root_checked = true;
+            } else if path == first {
+                assert!(
+                    fs::rename(&first, &moved_file).is_err(),
+                    "cleanup must pin the verified file handle"
+                );
+                assert!(
+                    fs::remove_file(&first).is_err(),
+                    "cleanup must not remove the file by path"
+                );
+                file_checked = true;
+            }
+        },
+    )
+    .expect_err("cancel extraction");
+
+    assert!(matches!(error, PortableArchiveError::Cancelled));
+    assert!(root_checked, "cleanup root hook must run");
+    assert!(file_checked, "cleanup file hook must run");
+    assert!(!root.exists());
+    assert!(!moved_root.exists());
+    assert!(!moved_file.exists());
 }
 
 #[test]
@@ -1153,6 +1506,35 @@ fn rejects_modified_file_content_before_normal_return() {
 }
 
 #[test]
+fn cancels_during_final_content_verification_and_cleans_root() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let destination = temp.path().join("fresh");
+    fs::create_dir(&destination).expect("create destination");
+    let root = destination.join("UM2API");
+    let archive_bytes = archive_with_large_stored_readme();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let reader = VerificationCancellingReader {
+        inner: Cursor::new(&archive_bytes),
+        root: root.clone(),
+        cancelled: Arc::clone(&cancelled),
+        read_after_complete: 0,
+        threshold: 16 * 1024,
+    };
+
+    let error = archive::extract_portable_archive_reader(
+        reader,
+        archive_bytes.len() as u64,
+        &destination,
+        || cancelled.load(Ordering::SeqCst),
+    )
+    .expect_err("final content verification must observe cancellation");
+
+    assert!(matches!(error, PortableArchiveError::Cancelled));
+    assert!(cancelled.load(Ordering::SeqCst));
+    assert!(!root.exists(), "created directory must be cleaned up");
+}
+
+#[test]
 fn rejects_hard_linked_file_before_normal_return() {
     let temp = tempfile::tempdir().expect("temp dir");
     let destination = temp.path().join("fresh");
@@ -1176,10 +1558,19 @@ fn rejects_hard_linked_file_before_normal_return() {
 
     assert!(linked);
     assert!(
-        matches!(error, PortableArchiveError::Io(ref error) if error.to_string().contains("链接数")),
+        matches!(
+            error,
+            PortableArchiveError::CleanupFailed { ref cause, ref reason }
+                if matches!(cause.as_ref(), PortableArchiveError::Io(error) if error.to_string().contains("链接数"))
+                    && reason.contains("硬链接")
+        ),
         "unexpected error: {error:?}"
     );
-    assert!(!root.exists(), "created directory must be cleaned up");
+    assert!(
+        root.exists(),
+        "hard-linked file and its root must be preserved"
+    );
+    assert_eq!(fs::read(&first).unwrap(), program_header(2));
     assert_eq!(fs::read(&outside).unwrap(), program_header(2));
 }
 

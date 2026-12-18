@@ -342,6 +342,236 @@ fn create_file_failure_removes_the_empty_private_stage_and_keeps_the_original_er
     assert!(fs::read_dir(&base).unwrap().next().is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn stage_replaced_during_creation_never_receives_a_download_file() {
+    for replace_at in 0..3 {
+        let test_dir = TestDir::new("stage-directory-replaced");
+        let base = test_dir.path.join("base");
+        fs::create_dir(&base).unwrap();
+        let token = [7u8; 16];
+        let stage = base.join(format!("um2api-update-{}", hex(&token)));
+        let moved = base.join("original");
+        let swap = |step: usize| {
+            if step == replace_at {
+                fs::rename(&stage, &moved).unwrap();
+                fs::create_dir(&stage).unwrap();
+                fs::write(stage.join("foreign"), b"keep").unwrap();
+            }
+        };
+        let result = StagedDownload::create_with_test_directory_hooks(
+            &base,
+            ArtifactKind::Installer,
+            16,
+            || Ok(token),
+            |_| swap(2),
+            |_| {
+                swap(0);
+                Ok(())
+            },
+            |_| {
+                swap(1);
+                Ok(())
+            },
+        );
+        assert!(
+            result.is_err(),
+            "accepted a replacement at step {replace_at}"
+        );
+        assert!(moved.is_dir());
+        assert_eq!(fs::read(stage.join("foreign")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&stage).unwrap().count(), 1);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_create_file_hook_swap_is_anchored_and_preserves_replacement() {
+    let test_dir = TestDir::new("linux-create-race");
+    let base = test_dir.path.join("base");
+    fs::create_dir(&base).expect("创建合成基础目录");
+    let token = [12u8; 16];
+    let stage = base.join(format!("um2api-update-{}", hex(&token)));
+    let moved = base.join("original");
+    let created = stage.join("UM2API-Setup-x64.exe");
+    let moved_created = moved.join("UM2API-Setup-x64.exe");
+    let mut swapped = false;
+
+    let error = StagedDownload::create_with_test_operation_hooks(
+        &base,
+        ArtifactKind::Installer,
+        16,
+        || Ok(token),
+        |_| {},
+        |path| {
+            fs::rename(&stage, &moved).expect("移动已校验的暂存目录");
+            fs::create_dir(&stage).expect("创建同名替换目录");
+            fs::write(stage.join("foreign.bin"), b"keep").expect("写入替身内的旁人文件");
+            swapped = true;
+            staging::create_platform_file(path)
+        },
+        || Ok(()),
+    )
+    .err()
+    .expect("替换目录后创建文件必须被拒绝");
+
+    assert!(swapped, "替换钩子必须执行");
+    assert!(
+        matches!(
+            error,
+            StagingError::CleanupFailed { ref reason, ref cleanup }
+                if matches!(reason.as_ref(), StagingError::IdentityChanged)
+                    && matches!(cleanup, CleanupError::IdentityChanged)
+        ),
+        "unexpected error: {error}"
+    );
+    assert!(!created.exists(), "替身目录不得收到暂存文件");
+    assert_eq!(fs::read(stage.join("foreign.bin")).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(&stage).unwrap().count(), 1);
+    assert!(moved.is_dir(), "原暂存目录必须保留现场");
+    assert!(moved_created.is_file(), "创建必须锚定到已持有的原目录");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn directory_open_failure_reports_unconfirmed_cleanup_and_preserves_replacement() {
+    let test_dir = TestDir::new("directory-open-cleanup");
+    let base = test_dir.path.join("base");
+    fs::create_dir(&base).expect("创建合成基础目录");
+    let token = [9u8; 16];
+    let stage = base.join(format!("um2api-update-{}", hex(&token)));
+    let moved = base.join("um2api-update-moved");
+    let mut replaced = false;
+
+    let error = StagedDownload::create_with_test_directory_hooks(
+        &base,
+        ArtifactKind::Installer,
+        16,
+        || Ok(token),
+        |_| {},
+        |directory| {
+            assert_eq!(directory, stage);
+            fs::rename(directory, &moved).expect("移动刚创建的暂存目录");
+            fs::write(directory, b"foreign replacement").expect("用普通文件替换暂存目录");
+            replaced = true;
+            Ok(())
+        },
+        |_| Ok(()),
+    )
+    .err()
+    .expect("目录打开失败必须返回错误");
+
+    assert!(replaced, "替换钩子必须执行");
+    match error {
+        StagingError::CleanupFailed { reason, cleanup } => {
+            assert!(matches!(
+                *reason,
+                StagingError::Io(_) | StagingError::UnsafeDirectory
+            ));
+            match cleanup {
+                CleanupError::IdentityChanged => {}
+                CleanupError::Io(ref error)
+                    if error.to_string().contains("无法确认新建暂存目录身份") => {}
+                other => panic!("清理失败信号不明确：{other}"),
+            }
+        }
+        other => panic!("应区分原错误与未确认清理，实际为：{other}"),
+    }
+    assert_eq!(fs::read(&stage).unwrap(), b"foreign replacement");
+    assert!(moved.is_dir(), "无法证明身份的目录不得删除");
+    fs::remove_file(&stage).unwrap();
+    fs::remove_dir(&moved).unwrap();
+}
+
+#[test]
+fn post_open_failure_removes_verified_stage_and_keeps_original_error() {
+    let test_dir = TestDir::new("post-open-cleanup");
+    let base = test_dir.path.join("base");
+    fs::create_dir(&base).expect("创建合成基础目录");
+    let token = [10u8; 16];
+    let stage = base.join(format!("um2api-update-{}", hex(&token)));
+    let mut opened = false;
+
+    let error = StagedDownload::create_with_test_directory_hooks(
+        &base,
+        ArtifactKind::Installer,
+        16,
+        || Ok(token),
+        |_| {},
+        |_| Ok(()),
+        |directory| {
+            assert_eq!(directory, stage);
+            assert!(directory.is_dir());
+            opened = true;
+            Err(StagingError::Io(io::Error::other("模拟目录打开后失败")))
+        },
+    )
+    .err()
+    .expect("目录打开后失败必须返回错误");
+
+    assert!(opened, "打开后失败钩子必须执行");
+    assert!(
+        matches!(
+            error,
+            StagingError::Io(ref error)
+                if error.kind() == io::ErrorKind::Other
+                    && error.to_string().contains("模拟目录打开后失败")
+        ),
+        "unexpected error: {error}"
+    );
+    assert!(!stage.exists(), "已确认身份的空暂存目录必须清理");
+    assert!(fs::read_dir(&base).unwrap().next().is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn created_directory_handle_blocks_empty_stage_replacement_before_post_open_failure() {
+    let test_dir = TestDir::new("atomic-directory-replacement");
+    let base = test_dir.path.join("base");
+    fs::create_dir(&base).expect("创建合成基础目录");
+    let token = [11u8; 16];
+    let stage = base.join(format!("um2api-update-{}", hex(&token)));
+    let moved = base.join("um2api-update-moved");
+    let sentinel = base.join("keep.txt");
+    fs::write(&sentinel, b"keep").expect("写入合成哨兵文件");
+    let mut rename_rejected = false;
+    let mut replaced = false;
+
+    let error = StagedDownload::create_with_test_directory_hooks(
+        &base,
+        ArtifactKind::Installer,
+        16,
+        || Ok(token),
+        |_| {},
+        |directory| {
+            assert!(
+                fs::remove_dir(directory).is_err(),
+                "原子创建句柄必须阻止删除新建暂存目录"
+            );
+            rename_rejected = fs::rename(directory, &moved).is_err();
+            if !rename_rejected {
+                fs::create_dir(directory).expect("创建同名替换目录");
+                replaced = true;
+            }
+            Ok(())
+        },
+        |_| Err(StagingError::Io(io::Error::other("模拟打开后失败"))),
+    )
+    .err()
+    .expect("打开后失败必须返回错误");
+
+    assert!(rename_rejected, "原子创建句柄必须阻止移动新建暂存目录");
+    assert!(!replaced, "不应创建替换目录");
+    assert!(matches!(
+        error,
+        StagingError::Io(ref error) if error.to_string().contains("模拟打开后失败")
+    ));
+    assert!(!stage.exists(), "原暂存目录必须按已核实句柄清理");
+    assert!(!moved.exists(), "不得留下其他目录");
+    assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(&base).unwrap().count(), 1);
+}
+
 #[test]
 fn prepare_file_failure_removes_the_created_file_and_empty_private_stage() {
     let test_dir = TestDir::new("prepare-failure-cleanup");
@@ -590,6 +820,12 @@ fn external_writers_and_rename_are_blocked_while_staged_file_is_held() {
     let staged_file = stage_dir.join("UM2API-Setup-x64.exe");
 
     assert_eq!(fs::read(&staged_file).unwrap(), b"abc");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = fs::metadata(&staged_file).unwrap().permissions();
+        assert_eq!(permissions.mode() & 0o777, 0o400);
+    }
     let writer = fs::OpenOptions::new().write(true).open(&staged_file);
     assert!(writer.is_err(), "其他写句柄不得打开暂存文件");
     let moved_stage = base.join("moved-stage");

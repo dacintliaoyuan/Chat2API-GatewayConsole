@@ -166,14 +166,89 @@ where
 }
 
 pub fn extract_portable_archive_reader<R, C>(
-    mut source: R,
+    source: R,
     expected_len: u64,
     destination: &Path,
-    mut is_cancelled: C,
+    is_cancelled: C,
 ) -> Result<PathBuf, PortableArchiveError>
 where
     R: Read + Seek,
     C: FnMut() -> bool,
+{
+    extract_portable_archive_reader_with_hooks(
+        source,
+        expected_len,
+        destination,
+        is_cancelled,
+        |_| Ok(()),
+        |_| Ok(()),
+        |_| {},
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn extract_portable_archive_with_root_hooks<C, F, G>(
+    source: &[u8],
+    destination: &Path,
+    is_cancelled: C,
+    after_root_created: F,
+    after_root_opened: G,
+) -> Result<PathBuf, PortableArchiveError>
+where
+    C: FnMut() -> bool,
+    F: FnOnce(&Path) -> Result<(), PortableArchiveError>,
+    G: FnOnce(&Path) -> Result<(), PortableArchiveError>,
+{
+    let expected_len = source.len() as u64;
+    extract_portable_archive_reader_with_hooks(
+        Cursor::new(source),
+        expected_len,
+        destination,
+        is_cancelled,
+        after_root_created,
+        after_root_opened,
+        |_| {},
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn extract_portable_archive_with_cleanup_hook<C, H>(
+    source: &[u8],
+    destination: &Path,
+    is_cancelled: C,
+    cleanup_observer: H,
+) -> Result<PathBuf, PortableArchiveError>
+where
+    C: FnMut() -> bool,
+    H: FnMut(&Path),
+{
+    let expected_len = source.len() as u64;
+    extract_portable_archive_reader_with_hooks(
+        Cursor::new(source),
+        expected_len,
+        destination,
+        is_cancelled,
+        |_| Ok(()),
+        |_| Ok(()),
+        cleanup_observer,
+    )
+}
+
+fn extract_portable_archive_reader_with_hooks<R, C, F, G, H>(
+    mut source: R,
+    expected_len: u64,
+    destination: &Path,
+    mut is_cancelled: C,
+    after_root_created: F,
+    after_root_opened: G,
+    mut cleanup_observer: H,
+) -> Result<PathBuf, PortableArchiveError>
+where
+    R: Read + Seek,
+    C: FnMut() -> bool,
+    F: FnOnce(&Path) -> Result<(), PortableArchiveError>,
+    G: FnOnce(&Path) -> Result<(), PortableArchiveError>,
+    H: FnMut(&Path),
 {
     if expected_len > MAX_PORTABLE_ARCHIVE_BYTES {
         return Err(PortableArchiveError::ArchiveTooLarge {
@@ -215,21 +290,49 @@ where
         .verify(&destination_snapshot)
         .map_err(PortableArchiveError::InvalidDestination)?;
     check_new_root(&root)?;
-    match fs::create_dir(&root) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            return Err(PortableArchiveError::ExistingTarget(
-                PORTABLE_DIRECTORY.to_owned(),
-            ));
-        }
-        Err(error) => return Err(PortableArchiveError::Io(error)),
+    let (root_guard, root_snapshot) = DirectoryGuard::create_new(&root)?;
+    if let Err(error) = after_root_created(&root) {
+        drop(root_guard);
+        return Err(created_root_failure(
+            &root,
+            &destination_snapshot,
+            Some(&root_snapshot),
+            error,
+            &mut cleanup_observer,
+        ));
     }
-    let (root_guard, root_snapshot) = DirectoryGuard::open_new(&root)?;
-    verify_directory(&root_snapshot).map_err(PortableArchiveError::InvalidDestination)?;
-    root_guard
-        .verify(&root_snapshot)
-        .map_err(PortableArchiveError::InvalidDestination)?;
+    if let Err(reason) = verify_directory(&root_snapshot) {
+        drop(root_guard);
+        return Err(created_root_failure(
+            &root,
+            &destination_snapshot,
+            Some(&root_snapshot),
+            PortableArchiveError::InvalidDestination(reason),
+            &mut cleanup_observer,
+        ));
+    }
+    if let Err(reason) = root_guard.verify(&root_snapshot) {
+        drop(root_guard);
+        return Err(created_root_failure(
+            &root,
+            &destination_snapshot,
+            Some(&root_snapshot),
+            PortableArchiveError::InvalidDestination(reason),
+            &mut cleanup_observer,
+        ));
+    }
+    // Unix 保留首次打开的句柄，直到解压结束，避免目录删除后 inode 被复用。
+    #[cfg(windows)]
     drop(root_guard);
+    if let Err(error) = after_root_opened(&root) {
+        return Err(created_root_failure(
+            &root,
+            &destination_snapshot,
+            Some(&root_snapshot),
+            error,
+            &mut cleanup_observer,
+        ));
+    }
     drop(destination_guards);
     let mut created_files = Vec::new();
     let result = extract_entries(
@@ -247,11 +350,18 @@ where
             &created_files,
             &root_snapshot,
             &destination_snapshot,
+            &mut is_cancelled,
         )
     });
     match result {
         Ok(()) => Ok(root),
-        Err(error) => match cleanup(&created_files, &root, &root_snapshot, &destination_snapshot) {
+        Err(error) => match cleanup(
+            &created_files,
+            &root,
+            &root_snapshot,
+            &destination_snapshot,
+            &mut cleanup_observer,
+        ) {
             Ok(()) => Err(error),
             Err(reason) => Err(PortableArchiveError::CleanupFailed {
                 cause: Box::new(error),
@@ -299,6 +409,9 @@ where
             .map_err(|error| PortableArchiveError::InvalidArchive(error.to_string()))?;
         let name = &plan.name[PORTABLE_DIRECTORY.len() + 1..];
         let path = root.join(name);
+        #[cfg(target_os = "linux")]
+        let mut target = root_guard.open_new_child(name)?;
+        #[cfg(not(target_os = "linux"))]
         let mut target = match open_new_output_file(&path) {
             Ok(target) => target,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -317,6 +430,8 @@ where
         let identity = handle_identity(&target)
             .ok_or_else(|| PortableArchiveError::Io(io::Error::other("无法确认已创建文件身份")))?;
         created_files[created_index].identity = Some(identity);
+        #[cfg(target_os = "linux")]
+        root_guard.verify_created_file(root_snapshot, &path, &target, name, identity)?;
         let mut written = 0u64;
         let mut header = Vec::new();
         loop {
@@ -398,15 +513,20 @@ fn open_new_output_file(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-fn verify_extracted_files<R>(
+fn verify_extracted_files<R, C>(
     archive: &mut ZipArchive<R>,
     created_files: &[CreatedFile],
     root_snapshot: &DirectorySnapshot,
     destination_snapshot: &[DirectorySnapshot],
+    is_cancelled: &mut C,
 ) -> Result<(), PortableArchiveError>
 where
     R: Read + Seek,
+    C: FnMut() -> bool,
 {
+    if is_cancelled() {
+        return Err(PortableArchiveError::Cancelled);
+    }
     let destination_guards = DirectoryGuards::acquire(destination_snapshot)?;
     let root_guard = DirectoryGuard::open(root_snapshot)?;
     verify_directories(destination_snapshot).map_err(PortableArchiveError::InvalidDestination)?;
@@ -419,9 +539,15 @@ where
         .map_err(PortableArchiveError::InvalidDestination)?;
 
     for created in created_files {
-        verify_created_file(archive, created)?;
+        if is_cancelled() {
+            return Err(PortableArchiveError::Cancelled);
+        }
+        verify_created_file(archive, created, is_cancelled)?;
     }
 
+    if is_cancelled() {
+        return Err(PortableArchiveError::Cancelled);
+    }
     verify_directories(destination_snapshot).map_err(PortableArchiveError::InvalidDestination)?;
     destination_guards
         .verify(destination_snapshot)
@@ -430,16 +556,24 @@ where
     root_guard
         .verify(root_snapshot)
         .map_err(PortableArchiveError::InvalidDestination)?;
+    if is_cancelled() {
+        return Err(PortableArchiveError::Cancelled);
+    }
     Ok(())
 }
 
-fn verify_created_file<R>(
+fn verify_created_file<R, C>(
     archive: &mut ZipArchive<R>,
     created: &CreatedFile,
+    is_cancelled: &mut C,
 ) -> Result<(), PortableArchiveError>
 where
     R: Read + Seek,
+    C: FnMut() -> bool,
 {
+    if is_cancelled() {
+        return Err(PortableArchiveError::Cancelled);
+    }
     let expected_identity = created.identity.ok_or_else(|| {
         PortableArchiveError::Io(io::Error::other(format!(
             "无法确认已写出文件身份：{}",
@@ -455,9 +589,12 @@ where
             ZipReadOptions::new().enforce_header_consistency(true),
         )
         .map_err(|error| PortableArchiveError::InvalidArchive(error.to_string()))?;
-    compare_file_with_entry(&mut file, &mut entry, created)?;
+    compare_file_with_entry(&mut file, &mut entry, created, is_cancelled)?;
     verify_path_file(&created.path, created.name, expected_identity)?;
     verify_open_file(&file, created.name, expected_identity, created.size)?;
+    if is_cancelled() {
+        return Err(PortableArchiveError::Cancelled);
+    }
     Ok(())
 }
 
@@ -621,18 +758,31 @@ fn read_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
-fn compare_file_with_entry(
+fn compare_file_with_entry<C>(
     file: &mut File,
     entry: &mut impl Read,
     created: &CreatedFile,
-) -> Result<(), PortableArchiveError> {
+    is_cancelled: &mut C,
+) -> Result<(), PortableArchiveError>
+where
+    C: FnMut() -> bool,
+{
     let mut file_buffer = [0u8; COPY_BUFFER_BYTES];
     let mut entry_buffer = [0u8; COPY_BUFFER_BYTES];
     let mut total = 0u64;
     loop {
+        if is_cancelled() {
+            return Err(PortableArchiveError::Cancelled);
+        }
         let file_read = read_chunk(file, &mut file_buffer)?;
+        if is_cancelled() {
+            return Err(PortableArchiveError::Cancelled);
+        }
         let entry_read = read_chunk(entry, &mut entry_buffer)
             .map_err(|error| map_read_error(created.name, error))?;
+        if is_cancelled() {
+            return Err(PortableArchiveError::Cancelled);
+        }
         if file_read != entry_read {
             return Err(PortableArchiveError::ChecksumMismatch(
                 created.name.to_owned(),
@@ -659,6 +809,9 @@ fn compare_file_with_entry(
         return Err(PortableArchiveError::TruncatedEntry(
             created.name.to_owned(),
         ));
+    }
+    if is_cancelled() {
+        return Err(PortableArchiveError::Cancelled);
     }
     Ok(())
 }
@@ -703,27 +856,42 @@ struct DirectoryGuard {
 #[cfg(windows)]
 impl DirectoryGuard {
     fn open(snapshot: &DirectorySnapshot) -> Result<Self, PortableArchiveError> {
+        Self::open_with_access(snapshot, false)
+    }
+
+    fn open_for_delete(snapshot: &DirectorySnapshot) -> Result<Self, PortableArchiveError> {
+        Self::open_with_access(snapshot, true)
+    }
+
+    fn open_with_access(
+        snapshot: &DirectorySnapshot,
+        delete_access: bool,
+    ) -> Result<Self, PortableArchiveError> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-            FILE_SHARE_WRITE,
+            DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
         };
 
         let mut flags = FILE_FLAG_BACKUP_SEMANTICS.0;
         if !snapshot.raw_is_reparse {
             flags |= FILE_FLAG_OPEN_REPARSE_POINT.0;
         }
-        let file = OpenOptions::new()
-            .read(true)
+        let mut options = OpenOptions::new();
+        options
             .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
-            .custom_flags(flags)
-            .open(&snapshot.path)
-            .map_err(|error| {
-                PortableArchiveError::InvalidDestination(format!(
-                    "无法锁定目录句柄 {}：{error}",
-                    snapshot.path.display()
-                ))
-            })?;
+            .custom_flags(flags);
+        if delete_access {
+            options.access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0);
+        } else {
+            options.read(true);
+        }
+        let file = options.open(&snapshot.path).map_err(|error| {
+            PortableArchiveError::InvalidDestination(format!(
+                "无法锁定目录句柄 {}：{error}",
+                snapshot.path.display()
+            ))
+        })?;
         let guard = Self { file };
         guard
             .verify(snapshot)
@@ -731,26 +899,36 @@ impl DirectoryGuard {
         Ok(guard)
     }
 
-    fn open_new(root: &Path) -> Result<(Self, DirectorySnapshot), PortableArchiveError> {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-            FILE_SHARE_WRITE,
+    fn create_new(root: &Path) -> Result<(Self, DirectorySnapshot), PortableArchiveError> {
+        let handle = match super::staging::create_locked_directory(root) {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(PortableArchiveError::ExistingTarget(
+                    PORTABLE_DIRECTORY.to_owned(),
+                ));
+            }
+            Err(error) => return Err(PortableArchiveError::Io(error)),
         };
-
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(root)
-            .map_err(PortableArchiveError::Io)?;
-        let information = handle_information(&file)
-            .ok_or_else(|| PortableArchiveError::Io(io::Error::other("无法确认新建根目录身份")))?;
+        let file = File::from(handle);
+        let information = match handle_information(&file) {
+            Some(information) => information,
+            None => {
+                return Err(PortableArchiveError::CleanupFailed {
+                    cause: Box::new(PortableArchiveError::Io(io::Error::other(
+                        "无法确认新建根目录身份",
+                    ))),
+                    reason: "无法确认新建根目录身份，未执行清理".to_owned(),
+                });
+            }
+        };
         if !information.is_directory || information.is_reparse_point {
-            return Err(PortableArchiveError::InvalidDestination(format!(
-                "新建根目录不是普通目录：{}",
-                root.display()
-            )));
+            return Err(PortableArchiveError::CleanupFailed {
+                cause: Box::new(PortableArchiveError::InvalidDestination(format!(
+                    "新建根目录不是普通目录：{}",
+                    root.display()
+                ))),
+                reason: "新建根目录类型或重解析属性异常，未执行清理".to_owned(),
+            });
         }
         let snapshot = DirectorySnapshot {
             path: root.to_path_buf(),
@@ -775,24 +953,125 @@ impl DirectoryGuard {
     }
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn extraction_guard_binds_the_open_directory_to_its_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("package");
+    let (guard, original) = DirectoryGuard::create_new(&root).unwrap();
+    guard.verify(&original).unwrap();
+    fs::rename(&root, dir.path().join("original")).unwrap();
+    fs::create_dir(&root).unwrap();
+    let other = capture_real_directory(&root, "replacement").unwrap();
+    assert!(guard.verify(&other).is_err());
+    assert!(guard.verify(&original).is_err());
+    assert!(DirectoryGuard::open(&original).is_err());
+    assert!(DirectoryGuard::open_for_delete(&original).is_err());
+}
+
 #[cfg(not(windows))]
-struct DirectoryGuard;
+struct DirectoryGuard(File);
 
 #[cfg(not(windows))]
 impl DirectoryGuard {
-    fn open(_snapshot: &DirectorySnapshot) -> Result<Self, PortableArchiveError> {
-        Ok(Self)
-    }
-
-    fn open_new(root: &Path) -> Result<(Self, DirectorySnapshot), PortableArchiveError> {
-        let snapshot = capture_real_directory(root, PORTABLE_DIRECTORY)
+    fn open(snapshot: &DirectorySnapshot) -> Result<Self, PortableArchiveError> {
+        let guard = Self(File::open(snapshot.path.join(".")).map_err(PortableArchiveError::Io)?);
+        guard
+            .verify(snapshot)
             .map_err(PortableArchiveError::InvalidDestination)?;
-        Ok((Self, snapshot))
+        Ok(guard)
     }
 
-    fn verify(&self, _snapshot: &DirectorySnapshot) -> Result<(), String> {
+    fn open_for_delete(snapshot: &DirectorySnapshot) -> Result<Self, PortableArchiveError> {
+        Self::open(snapshot)
+    }
+
+    fn create_new(root: &Path) -> Result<(Self, DirectorySnapshot), PortableArchiveError> {
+        match fs::create_dir(root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(PortableArchiveError::ExistingTarget(
+                    PORTABLE_DIRECTORY.to_owned(),
+                ));
+            }
+            Err(error) => return Err(PortableArchiveError::Io(error)),
+        }
+        let unconfirmed = |cause| PortableArchiveError::CleanupFailed {
+            cause: Box::new(cause),
+            reason: "无法确认新建根目录身份，未执行清理".to_owned(),
+        };
+        let guard =
+            Self(File::open(root.join(".")).map_err(|e| unconfirmed(PortableArchiveError::Io(e)))?);
+        let snapshot = capture_real_directory(root, PORTABLE_DIRECTORY)
+            .map_err(|reason| unconfirmed(PortableArchiveError::InvalidDestination(reason)))?;
+        guard
+            .verify(&snapshot)
+            .map_err(|reason| unconfirmed(PortableArchiveError::InvalidDestination(reason)))?;
+        Ok((guard, snapshot))
+    }
+
+    fn verify(&self, snapshot: &DirectorySnapshot) -> Result<(), String> {
+        if handle_identity(&self.0) != Some(snapshot.identity) {
+            return Err("目录句柄身份已变化".to_owned());
+        }
+        verify_directory(snapshot)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_new_child(&self, file_name: &str) -> Result<File, PortableArchiveError> {
+        use std::os::unix::io::AsRawFd;
+
+        validate_leaf_name(file_name)?;
+        let anchored =
+            PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd())).join(file_name);
+        open_new_output_file(&anchored).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                PortableArchiveError::ExistingTarget(file_name.to_owned())
+            } else {
+                PortableArchiveError::Io(error)
+            }
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_created_file(
+        &self,
+        snapshot: &DirectorySnapshot,
+        path: &Path,
+        file: &File,
+        name: &str,
+        identity: FileIdentity,
+    ) -> Result<(), PortableArchiveError> {
+        self.verify(snapshot)
+            .map_err(PortableArchiveError::InvalidDestination)?;
+        verify_path_file(path, name, identity)?;
+        verify_open_file(file, name, identity, 0)?;
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn validate_leaf_name(file_name: &str) -> Result<(), PortableArchiveError> {
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name
+            .chars()
+            .any(|character| matches!(character, '/' | '\\' | '\0'))
+    {
+        return Err(PortableArchiveError::InvalidDestination(
+            "目标文件名无效".to_owned(),
+        ));
+    }
+    let mut components = Path::new(file_name).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Err(PortableArchiveError::InvalidDestination(
+            "目标文件名无效".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -936,25 +1215,40 @@ fn verify_directories(snapshots: &[DirectorySnapshot]) -> Result<(), String> {
     Ok(())
 }
 
-fn cleanup(
+fn cleanup<H>(
     created_files: &[CreatedFile],
     root: &Path,
     root_snapshot: &DirectorySnapshot,
     destination_snapshot: &[DirectorySnapshot],
-) -> Result<(), String> {
+    cleanup_observer: &mut H,
+) -> Result<(), String>
+where
+    H: FnMut(&Path),
+{
+    let destination_guards =
+        DirectoryGuards::acquire(destination_snapshot).map_err(|error| error.to_string())?;
+    let root_guard =
+        DirectoryGuard::open_for_delete(root_snapshot).map_err(|error| error.to_string())?;
     verify_directories(destination_snapshot)?;
+    destination_guards.verify(destination_snapshot)?;
     verify_directory(root_snapshot)?;
+    root_guard.verify(root_snapshot)?;
+    cleanup_observer(root);
     let mut failures = Vec::new();
     for created in created_files.iter().rev() {
-        if let Err(reason) = remove_owned_file(created) {
+        if let Err(reason) = remove_owned_file(created, cleanup_observer) {
             failures.push(reason);
         }
     }
-    if let Err(reason) = verify_directory(root_snapshot) {
-        failures.push(reason);
-    } else if let Err(error) = fs::remove_dir(root) {
-        failures.push(format!("无法移除解压根目录：{error}"));
+    if failures.is_empty() {
+        if let Err(reason) = root_guard.verify(root_snapshot) {
+            failures.push(reason);
+        } else if let Err(reason) = delete_directory(&root_guard, root) {
+            failures.push(reason);
+        }
     }
+    drop(root_guard);
+    drop(destination_guards);
     if failures.is_empty() {
         Ok(())
     } else {
@@ -962,7 +1256,128 @@ fn cleanup(
     }
 }
 
-fn remove_owned_file(created: &CreatedFile) -> Result<(), String> {
+#[cfg(windows)]
+fn delete_directory(guard: &DirectoryGuard, _root: &Path) -> Result<(), String> {
+    mark_delete(&guard.file).map_err(|reason| format!("无法移除解压根目录：{reason}"))
+}
+
+#[cfg(not(windows))]
+fn delete_directory(_guard: &DirectoryGuard, root: &Path) -> Result<(), String> {
+    fs::remove_dir(root).map_err(|error| format!("无法移除解压根目录：{error}"))
+}
+
+fn created_root_failure<H>(
+    root: &Path,
+    destination_snapshot: &[DirectorySnapshot],
+    root_snapshot: Option<&DirectorySnapshot>,
+    cause: PortableArchiveError,
+    cleanup_observer: &mut H,
+) -> PortableArchiveError
+where
+    H: FnMut(&Path),
+{
+    let Some(root_snapshot) = root_snapshot else {
+        return PortableArchiveError::CleanupFailed {
+            cause: Box::new(cause),
+            reason: "无法确认新建根目录身份，未执行清理".to_owned(),
+        };
+    };
+    match cleanup(
+        &[],
+        root,
+        root_snapshot,
+        destination_snapshot,
+        cleanup_observer,
+    ) {
+        Ok(()) => cause,
+        Err(reason) => PortableArchiveError::CleanupFailed {
+            cause: Box::new(cause),
+            reason,
+        },
+    }
+}
+
+#[cfg(windows)]
+fn remove_owned_file<H>(created: &CreatedFile, cleanup_observer: &mut H) -> Result<(), String>
+where
+    H: FnMut(&Path),
+{
+    let expected = created
+        .identity
+        .ok_or_else(|| format!("无法确认已创建文件身份：{}", created.name))?;
+    let file = match open_owned_file_for_delete(&created.path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("无法打开已创建文件 {}：{error}", created.name)),
+    };
+    let information = handle_information(&file)
+        .ok_or_else(|| format!("无法确认已创建文件身份：{}", created.name))?;
+    if information.is_directory || information.is_reparse_point {
+        return Err(format!("已创建文件类型已变化：{}", created.name));
+    }
+    if information.identity != expected {
+        return Err(format!("已创建文件已被替换：{}", created.name));
+    }
+    if information.link_count != 1 {
+        return Err(format!(
+            "已创建文件存在硬链接：{}（{}）",
+            created.name, information.link_count
+        ));
+    }
+    cleanup_observer(&created.path);
+    mark_delete(&file).map_err(|reason| format!("无法移除已创建文件 {}：{reason}", created.name))
+}
+
+#[cfg(windows)]
+fn open_owned_file_for_delete(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, SYNCHRONIZE,
+    };
+
+    OpenOptions::new()
+        .read(true)
+        .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn mark_delete(file: &File) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileDispositionInfoEx, SetFileInformationByHandle, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
+    };
+
+    let flags = FILE_DISPOSITION_INFO_EX_FLAGS(
+        FILE_DISPOSITION_FLAG_DELETE.0
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+    );
+    let information = FILE_DISPOSITION_INFO_EX { Flags: flags };
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfoEx,
+            &information as *const _ as *const c_void,
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    }
+    .map_err(|error| error.to_string())
+}
+
+#[cfg(not(windows))]
+fn remove_owned_file<H>(created: &CreatedFile, cleanup_observer: &mut H) -> Result<(), String>
+where
+    H: FnMut(&Path),
+{
     let expected = created
         .identity
         .ok_or_else(|| format!("无法确认已创建文件身份：{}", created.name))?;
@@ -975,6 +1390,18 @@ fn remove_owned_file(created: &CreatedFile) -> Result<(), String> {
             {
                 return Err(format!("已创建文件已被替换：{}", created.name));
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() != 1 {
+                    return Err(format!(
+                        "已创建文件存在硬链接：{}（{}）",
+                        created.name,
+                        metadata.nlink()
+                    ));
+                }
+            }
+            cleanup_observer(&created.path);
             fs::remove_file(&created.path)
                 .map_err(|error| format!("无法移除已创建文件 {}：{error}", created.name))
         }
