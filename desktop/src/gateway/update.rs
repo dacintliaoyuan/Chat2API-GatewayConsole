@@ -138,13 +138,62 @@ impl<'a> UpdateDrain<'a> {
             BindingKind::Managed(_) | BindingKind::Attached => {
                 let lease = new_lease()?;
                 let original = self.original.clone();
-                let token = self.verified_running(&original)?;
-                let count = self
-                    .supervisor
-                    .http
-                    .port_switch_drain(&original.base_url, &token, &lease, DrainAction::Wait)
-                    .map_err(|error| format!("无法开始排空：{error}"))?;
                 self.originally_running = true;
+                let token = self.verified_running(&original)?;
+                let wait_started = Instant::now();
+                let count = match self.supervisor.http.port_switch_drain(
+                    &original.base_url,
+                    &token,
+                    &lease,
+                    DrainAction::Wait,
+                ) {
+                    Ok(count) => count,
+                    Err(error) => {
+                        let mut message = format!("无法开始排空：{error}");
+                        let mut lease_maybe_active = false;
+                        if lease_is_fresh(wait_started, Instant::now()) {
+                            match self.verified_running(&original) {
+                                Ok(_) => {
+                                    if lease_is_fresh(wait_started, Instant::now()) {
+                                        match self.supervisor.http.port_switch_drain(
+                                            &original.base_url,
+                                            &token,
+                                            &lease,
+                                            DrainAction::Cancel,
+                                        ) {
+                                            Ok(_) => message.push_str("；已取消排空"),
+                                            Err(cancel_error) => {
+                                                lease_maybe_active = true;
+                                                message.push_str(&format!(
+                                                    "；取消排空失败：{cancel_error}"
+                                                ));
+                                            }
+                                        }
+                                    } else {
+                                        lease_maybe_active = true;
+                                    }
+                                }
+                                Err(owner_error) => {
+                                    lease_maybe_active = true;
+                                    message.push_str(&format!(
+                                        "；未确认原实例归属，未发送取消排空（{owner_error}）"
+                                    ));
+                                }
+                            }
+                        } else {
+                            lease_maybe_active = true;
+                        }
+                        if lease_maybe_active {
+                            self.lease = Some(ActiveLease {
+                                raw: lease,
+                                snapshot: original,
+                                wait_zero: false,
+                                last_wait_at: wait_started,
+                            });
+                        }
+                        return Err(message);
+                    }
+                };
                 self.controlled_stop = false;
                 self.commit_uncertain = false;
                 self.accepted_live = Some(original.clone());
@@ -152,7 +201,7 @@ impl<'a> UpdateDrain<'a> {
                     raw: lease.clone(),
                     snapshot: original,
                     wait_zero: count == 0,
-                    last_wait_at: Instant::now(),
+                    last_wait_at: wait_started,
                 });
                 Ok(Some(lease))
             }
@@ -170,6 +219,7 @@ impl<'a> UpdateDrain<'a> {
             active.snapshot.clone()
         };
         let token = self.verified_running(&snapshot)?;
+        let wait_started = Instant::now();
         let result = self.supervisor.http.port_switch_drain(
             &snapshot.base_url,
             &token,
@@ -180,7 +230,7 @@ impl<'a> UpdateDrain<'a> {
             match &result {
                 Ok(count) => {
                     active.wait_zero = *count == 0;
-                    active.last_wait_at = Instant::now();
+                    active.last_wait_at = wait_started;
                 }
                 Err(_) => active.wait_zero = false,
             }
@@ -198,6 +248,7 @@ impl<'a> UpdateDrain<'a> {
             active.snapshot.clone()
         };
         let token = self.verified_running(&snapshot)?;
+        self.ensure_lease_fresh(lease, "拒绝取消排空")?;
         self.supervisor
             .http
             .port_switch_drain(&snapshot.base_url, &token, lease, DrainAction::Cancel)
@@ -208,7 +259,7 @@ impl<'a> UpdateDrain<'a> {
 
     /// 仅在已观察到 `Wait=0` 后提交停止，并确认旧实例实际退出。
     pub fn stop(&mut self, lease: &str) -> Result<(), String> {
-        let snapshot = {
+        let (snapshot, last_wait_at) = {
             let active = self.checked_lease(lease)?;
             if !active.wait_zero {
                 return Err("尚未确认在途请求为 0，拒绝停止网关".to_string());
@@ -216,9 +267,10 @@ impl<'a> UpdateDrain<'a> {
             if !lease_is_fresh(active.last_wait_at, Instant::now()) {
                 return Err("排空租约快照已过期，拒绝停止网关".to_string());
             }
-            active.snapshot.clone()
+            (active.snapshot.clone(), active.last_wait_at)
         };
         let token = self.verified_running(&snapshot)?;
+        self.ensure_lease_fresh(lease, "拒绝停止网关")?;
         let commit = self.supervisor.http.port_switch_drain(
             &snapshot.base_url,
             &token,
@@ -229,7 +281,7 @@ impl<'a> UpdateDrain<'a> {
         self.commit_uncertain = true;
         match commit {
             Ok(_) => self.confirm_stop_after_commit(&snapshot),
-            Err(error) => self.handle_commit_error(&snapshot, &token, lease, error),
+            Err(error) => self.handle_commit_error(&snapshot, &token, lease, last_wait_at, error),
         }
     }
 
@@ -274,25 +326,7 @@ impl<'a> UpdateDrain<'a> {
         {
             return Err("网关实例已变化，拒绝恢复".to_string());
         }
-        if let BindingKind::Managed(expected_pid) = current.kind {
-            let child = self
-                .supervisor
-                .child
-                .as_mut()
-                .ok_or_else(|| "网关子进程归属不明，拒绝恢复".to_string())?;
-            if child.id() != expected_pid {
-                return Err("网关子进程已更换，拒绝恢复".to_string());
-            }
-            match child.try_wait() {
-                Ok(None) => {}
-                Ok(Some(_)) => return Err("网关子进程已退出，拒绝重复启动".to_string()),
-                Err(error) => {
-                    return Err(format!("无法确认网关子进程状态：{error}"));
-                }
-            }
-        } else if self.supervisor.child.is_some() {
-            return Err("网关子进程归属不一致，拒绝恢复".to_string());
-        }
+        self.check_managed_child(&current.kind, "恢复")?;
         let token = self
             .supervisor
             .token
@@ -307,6 +341,7 @@ impl<'a> UpdateDrain<'a> {
             }
             return Err(format!("无法确认原网关实例归属：{error}"));
         }
+        self.check_managed_child(&current.kind, "恢复")?;
         if let Some(active) = self.lease.take() {
             if lease_is_fresh(active.last_wait_at, Instant::now()) {
                 if let Err(error) = self.supervisor.http.port_switch_drain(
@@ -353,6 +388,43 @@ impl<'a> UpdateDrain<'a> {
         Ok(active)
     }
 
+    fn ensure_lease_fresh(&self, lease: &str, action: &str) -> Result<(), String> {
+        let active = self.checked_lease(lease)?;
+        if !lease_is_fresh(active.last_wait_at, Instant::now()) {
+            return Err(format!("排空租约快照已过期，{action}"));
+        }
+        Ok(())
+    }
+
+    fn check_managed_child(&mut self, kind: &BindingKind, action: &str) -> Result<(), String> {
+        match kind {
+            BindingKind::Managed(expected_pid) => {
+                let child = self
+                    .supervisor
+                    .child
+                    .as_mut()
+                    .ok_or_else(|| format!("网关子进程归属不明，拒绝{action}"))?;
+                if child.id() != *expected_pid {
+                    return Err(format!("网关子进程已更换，拒绝{action}"));
+                }
+                match child.try_wait() {
+                    Ok(None) => Ok(()),
+                    Ok(Some(_)) => Err(format!("网关子进程已退出，拒绝{action}")),
+                    Err(error) => Err(format!("无法确认网关子进程状态：{error}")),
+                }
+            }
+            BindingKind::Attached => {
+                if self.supervisor.child.is_some() {
+                    return Err(format!("网关子进程归属不一致，拒绝{action}"));
+                }
+                Ok(())
+            }
+            BindingKind::Stopped | BindingKind::Unknown(_) => {
+                Err(format!("网关状态不明，拒绝{action}"))
+            }
+        }
+    }
+
     fn verified_running(&mut self, expected: &BindingSnapshot) -> Result<ControlToken, String> {
         let current = capture_snapshot(self.supervisor);
         if current != *expected {
@@ -369,39 +441,14 @@ impl<'a> UpdateDrain<'a> {
         if token_digest(&token) != expected.token_digest.as_deref().unwrap_or("") {
             return Err("网关控制令牌与快照不一致，拒绝发送管理请求".to_string());
         }
-        match expected.kind {
-            BindingKind::Managed(expected_pid) => {
-                let child = self
-                    .supervisor
-                    .child
-                    .as_mut()
-                    .ok_or_else(|| "网关子进程归属不明，拒绝发送管理请求".to_string())?;
-                if child.id() != expected_pid {
-                    return Err("网关子进程已更换，拒绝发送管理请求".to_string());
-                }
-                match child.try_wait() {
-                    Ok(None) => {}
-                    Ok(Some(_)) => return Err("网关子进程已退出，拒绝发送管理请求".to_string()),
-                    Err(error) => {
-                        return Err(format!("无法确认网关子进程状态：{error}"));
-                    }
-                }
-            }
-            BindingKind::Attached => {
-                if self.supervisor.child.is_some() {
-                    return Err("网关子进程归属不一致，拒绝发送管理请求".to_string());
-                }
-            }
-            BindingKind::Stopped | BindingKind::Unknown(_) => {
-                return Err("网关状态不明，拒绝发送管理请求".to_string());
-            }
-        }
+        self.check_managed_child(&expected.kind, "发送管理请求")?;
         if let Err(error) = self.supervisor.instance_health() {
             if self.supervisor.has_attachment() {
                 self.supervisor.unconfirmed_attachment();
             }
             return Err(format!("无法确认当前网关实例归属：{error}"));
         }
+        self.check_managed_child(&expected.kind, "发送管理请求")?;
         Ok(token)
     }
 
@@ -421,6 +468,7 @@ impl<'a> UpdateDrain<'a> {
         snapshot: &BindingSnapshot,
         token: &ControlToken,
         lease: &str,
+        last_wait_at: Instant,
         commit_error: String,
     ) -> Result<(), String> {
         self.commit_uncertain = true;
@@ -447,8 +495,11 @@ impl<'a> UpdateDrain<'a> {
                 self.supervisor.child = None;
                 return self.finish_confirmed_stop(snapshot);
             }
-            if self.verify_owner(snapshot, token).is_ok() {
-                return match self.supervisor.http.port_switch_drain(
+            let mut cancel_error = None;
+            if self.verify_owner(snapshot, token).is_ok()
+                && lease_is_fresh(last_wait_at, Instant::now())
+            {
+                match self.supervisor.http.port_switch_drain(
                     &snapshot.base_url,
                     token,
                     lease,
@@ -456,18 +507,12 @@ impl<'a> UpdateDrain<'a> {
                 ) {
                     Ok(_) => {
                         self.commit_uncertain = false;
-                        Err(format!(
+                        return Err(format!(
                             "停止旧网关失败：提交响应丢失（{commit_error}），已取消排空恢复接单"
-                        ))
+                        ));
                     }
-                    Err(cancel_error) => {
-                        let error = format!(
-                            "停止旧网关失败：提交响应丢失（{commit_error}），取消排空失败（{cancel_error}）"
-                        );
-                        self.mark_stop_failed(error.clone());
-                        Err(error)
-                    }
-                };
+                    Err(error) => cancel_error = Some(error),
+                }
             }
             return match self.supervisor.wait_for_exit(STOP_TIMEOUT) {
                 ExitWait::Exited(_) => {
@@ -475,22 +520,28 @@ impl<'a> UpdateDrain<'a> {
                     self.finish_confirmed_stop(snapshot)
                 }
                 ExitWait::TimedOut => {
-                    self.mark_stop_failed("提交响应丢失后无法确认旧网关退出".to_string());
-                    Err(format!(
-                        "停止旧网关失败：提交响应丢失（{commit_error}），无法确认进程退出"
-                    ))
+                    let error = commit_wait_error(
+                        &commit_error,
+                        cancel_error.as_deref(),
+                        "无法确认进程退出",
+                    );
+                    self.mark_stop_failed(error.clone());
+                    Err(error)
                 }
                 ExitWait::Failed(error) => {
-                    self.mark_stop_failed(format!("等待旧网关进程退出失败：{error}"));
-                    Err(format!(
-                        "停止旧网关失败：提交响应丢失（{commit_error}），等待进程失败（{error}）"
-                    ))
+                    let tail = format!("等待进程失败（{error}）");
+                    let error = commit_wait_error(&commit_error, cancel_error.as_deref(), &tail);
+                    self.mark_stop_failed(error.clone());
+                    Err(error)
                 }
             };
         }
         if snapshot.kind == BindingKind::Attached {
-            if self.verify_owner(snapshot, token).is_ok() {
-                return match self.supervisor.http.port_switch_drain(
+            let mut cancel_error = None;
+            if self.verify_owner(snapshot, token).is_ok()
+                && lease_is_fresh(last_wait_at, Instant::now())
+            {
+                match self.supervisor.http.port_switch_drain(
                     &snapshot.base_url,
                     token,
                     lease,
@@ -498,26 +549,20 @@ impl<'a> UpdateDrain<'a> {
                 ) {
                     Ok(_) => {
                         self.commit_uncertain = false;
-                        Err(format!(
+                        return Err(format!(
                             "停止旧网关失败：提交响应丢失（{commit_error}），已取消排空恢复接单"
-                        ))
+                        ));
                     }
-                    Err(cancel_error) => {
-                        let error = format!(
-                            "停止旧网关失败：提交响应丢失（{commit_error}），取消排空失败（{cancel_error}）"
-                        );
-                        self.mark_stop_failed(error.clone());
-                        Err(error)
-                    }
-                };
+                    Err(error) => cancel_error = Some(error),
+                }
             }
             if self.supervisor.wait_for_health_down(STOP_TIMEOUT, true) {
                 return self.finish_confirmed_stop(snapshot);
             }
-            self.mark_stop_failed("提交响应丢失后无法确认旧网关退出".to_string());
-            return Err(format!(
-                "停止旧网关失败：提交响应丢失（{commit_error}），无法确认进程退出"
-            ));
+            let error =
+                commit_wait_error(&commit_error, cancel_error.as_deref(), "无法确认进程退出");
+            self.mark_stop_failed(error.clone());
+            return Err(error);
         }
         self.mark_stop_failed("网关实例状态不明".to_string());
         Err(format!(
@@ -540,32 +585,14 @@ impl<'a> UpdateDrain<'a> {
         if token_digest(token) != snapshot.token_digest.as_deref().unwrap_or("") {
             return Err("网关控制令牌与快照不一致".to_string());
         }
-        match snapshot.kind {
-            BindingKind::Managed(expected_pid) => {
-                let child = self
-                    .supervisor
-                    .child
-                    .as_ref()
-                    .ok_or_else(|| "网关子进程归属不明".to_string())?;
-                if child.id() != expected_pid {
-                    return Err("网关子进程已更换".to_string());
-                }
-            }
-            BindingKind::Attached => {
-                if self.supervisor.child.is_some() {
-                    return Err("网关子进程归属不一致".to_string());
-                }
-            }
-            BindingKind::Stopped | BindingKind::Unknown(_) => {
-                return Err("网关状态不明".to_string())
-            }
-        }
+        self.check_managed_child(&snapshot.kind, "发送管理请求")?;
         if let Err(error) = self.supervisor.instance_health() {
             if self.supervisor.has_attachment() {
                 self.supervisor.unconfirmed_attachment();
             }
             return Err(format!("无法确认当前网关实例归属：{error}"));
         }
+        self.check_managed_child(&snapshot.kind, "发送管理请求")?;
         Ok(())
     }
 
@@ -692,6 +719,15 @@ fn unconfirmed_label(snapshot: &BindingSnapshot) -> String {
 
 fn lease_is_fresh(last_wait_at: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last_wait_at) < DRAIN_LEASE_TTL
+}
+
+fn commit_wait_error(commit_error: &str, cancel_error: Option<&str>, tail: &str) -> String {
+    match cancel_error {
+        Some(cancel_error) => format!(
+            "停止旧网关失败：提交响应丢失（{commit_error}），取消排空失败（{cancel_error}），{tail}"
+        ),
+        None => format!("停止旧网关失败：提交响应丢失（{commit_error}），{tail}"),
+    }
 }
 
 #[cfg(test)]

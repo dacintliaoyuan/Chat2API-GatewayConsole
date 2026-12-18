@@ -23,6 +23,12 @@ struct ChildState {
     exit: Option<ProcessExit>,
     killed: bool,
     try_wait_calls: usize,
+    exit_after_try_wait: Option<usize>,
+}
+
+enum WaitFailureEffect {
+    Unconfirm,
+    ChangeToken(String),
 }
 
 struct FakeChild {
@@ -37,6 +43,13 @@ impl ChildProcess for FakeChild {
     fn try_wait(&mut self) -> Result<Option<ProcessExit>, String> {
         let mut state = self.state.lock().unwrap();
         state.try_wait_calls += 1;
+        if state.exit.is_none() {
+            if let Some(limit) = state.exit_after_try_wait {
+                if state.try_wait_calls >= limit {
+                    state.exit = Some(ProcessExit { code: Some(0) });
+                }
+            }
+        }
         Ok(state.exit)
     }
 
@@ -62,6 +75,12 @@ struct HttpState {
     commit_stops_health: bool,
     commit_exits_child: bool,
     lose_commit_reply: bool,
+    lose_wait_reply: bool,
+    wait_failure_effect: Option<WaitFailureEffect>,
+    listener_down_after_polls: Option<usize>,
+    listener_down_calls: usize,
+    instance_health_calls: usize,
+    exit_children_after_instance_health_calls: Option<usize>,
     shutdown_calls: usize,
 }
 
@@ -81,6 +100,12 @@ impl Default for HttpState {
             commit_stops_health: true,
             commit_exits_child: true,
             lose_commit_reply: false,
+            lose_wait_reply: false,
+            wait_failure_effect: None,
+            listener_down_after_polls: None,
+            listener_down_calls: 0,
+            instance_health_calls: 0,
+            exit_children_after_instance_health_calls: None,
             shutdown_calls: 0,
         }
     }
@@ -139,6 +164,34 @@ impl FakeHttp {
         self.state.lock().unwrap().lose_commit_reply = true;
     }
 
+    fn lose_wait_reply(&self) {
+        self.state.lock().unwrap().lose_wait_reply = true;
+    }
+
+    fn unconfirm_after_lost_wait(&self) {
+        self.state.lock().unwrap().wait_failure_effect = Some(WaitFailureEffect::Unconfirm);
+    }
+
+    fn change_token_after_lost_wait(&self, token: &str) {
+        self.state.lock().unwrap().wait_failure_effect =
+            Some(WaitFailureEffect::ChangeToken(token.to_string()));
+    }
+
+    fn listener_down_after_polls(&self, polls: usize) {
+        self.state.lock().unwrap().listener_down_after_polls = Some(polls);
+    }
+
+    fn instance_health_calls(&self) -> usize {
+        self.state.lock().unwrap().instance_health_calls
+    }
+
+    fn exit_children_after_instance_health_calls(&self, calls: usize) {
+        self.state
+            .lock()
+            .unwrap()
+            .exit_children_after_instance_health_calls = Some(calls);
+    }
+
     fn drain_calls(&self) -> Vec<(DrainAction, String)> {
         self.state.lock().unwrap().drain_calls.clone()
     }
@@ -164,13 +217,21 @@ impl GatewayHttp for FakeHttp {
     }
 
     fn instance_health(&self, _base_url: &str, token: &ControlToken) -> Result<(), String> {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        state.instance_health_calls += 1;
         if !state.healthy || state.unconfirmed {
             return Err("fixture: instance unconfirmed".to_string());
         }
         if let Some(expected) = state.accept_token.as_deref() {
             if token.expose() != expected {
                 return Err("fixture: different control token".to_string());
+            }
+        }
+        if let Some(limit) = state.exit_children_after_instance_health_calls {
+            if state.instance_health_calls >= limit {
+                for child in self.children.lock().unwrap().iter() {
+                    child.lock().unwrap().exit = Some(ProcessExit { code: Some(0) });
+                }
             }
         }
         Ok(())
@@ -207,6 +268,17 @@ impl GatewayHttp for FakeHttp {
         }
         match action {
             DrainAction::Wait => {
+                if state.lose_wait_reply {
+                    if let Some(effect) = state.wait_failure_effect.take() {
+                        match effect {
+                            WaitFailureEffect::Unconfirm => state.unconfirmed = true,
+                            WaitFailureEffect::ChangeToken(token) => {
+                                state.accept_token = Some(token);
+                            }
+                        }
+                    }
+                    return Err("fixture: lost wait reply".to_string());
+                }
                 if let Some(reason) = state.fail_wait.as_ref() {
                     return Err(reason.clone());
                 }
@@ -244,7 +316,19 @@ impl GatewayHttp for FakeHttp {
     }
 
     fn listener_down(&self, _base_url: &str) -> bool {
-        !self.state.lock().unwrap().healthy
+        let mut state = self.state.lock().unwrap();
+        state.listener_down_calls += 1;
+        if let Some(limit) = state.listener_down_after_polls {
+            if state.listener_down_calls >= limit {
+                state.healthy = false;
+            }
+        }
+        let children = self.children.lock().unwrap();
+        let child_exited = !children.is_empty()
+            && children
+                .iter()
+                .all(|child| child.lock().unwrap().exit.is_some());
+        !state.healthy || child_exited
     }
 }
 
@@ -315,6 +399,7 @@ impl ProcessLauncher for FakeLauncher {
             exit: None,
             killed: false,
             try_wait_calls: 0,
+            exit_after_try_wait: None,
         }));
         self.children.lock().unwrap().push(Arc::clone(&state));
         self.http.on_spawn();
@@ -381,6 +466,557 @@ fn start_managed(world: &FakeWorld, dir: &TempDir, port: u16) -> GatewaySupervis
         }
     ));
     supervisor
+}
+
+fn start_attached(world: &FakeWorld, dir: &TempDir, port: u16) -> GatewaySupervisor {
+    seed_instance_token(dir);
+    world.http.set_healthy(true);
+    let mut supervisor = world.supervisor(dir, port);
+    assert!(matches!(
+        supervisor.start_or_attach().state,
+        GatewayState::Running {
+            ownership: Ownership::Attached
+        }
+    ));
+    let token = std::fs::read_to_string(supervisor.paths().control_token.clone())
+        .unwrap()
+        .trim()
+        .to_string();
+    world.http.set_accept_token(token);
+    supervisor
+}
+
+#[test]
+fn begin_drain_lost_wait_reply_cancels_same_lease_once() {
+    let dir = TempDir::new("update-drain-begin-lost");
+    let port = free_port();
+    let world = FakeWorld::new();
+    let mut supervisor = start_managed(&world, &dir, port);
+    world.http.lose_wait_reply();
+
+    let mut drain = UpdateDrain::new(&mut supervisor);
+    let error = drain.begin_drain().unwrap_err();
+    assert!(error.contains("无法开始排空"), "{error}");
+    assert!(error.contains("fixture: lost wait reply"), "{error}");
+
+    let calls = world.http.drain_calls();
+    assert_eq!(
+        calls.iter().map(|(action, _)| *action).collect::<Vec<_>>(),
+        vec![DrainAction::Wait, DrainAction::Cancel]
+    );
+    assert_eq!(calls[0].1, calls[1].1);
+    assert_eq!(world.launcher.spawn_count(), 1);
+    assert!(world.launcher.child(0).lock().unwrap().exit.is_none());
+
+    drain.restore().unwrap();
+    assert_eq!(
+        world
+            .http
+            .drain_calls()
+            .iter()
+            .map(|(action, _)| *action)
+            .collect::<Vec<_>>(),
+        vec![DrainAction::Wait, DrainAction::Cancel]
+    );
+    assert_eq!(world.launcher.spawn_count(), 1);
+    drop(drain);
+    assert_eq!(supervisor.child_count(), 1);
+    assert_eq!(
+        supervisor.status().state,
+        GatewayState::Running {
+            ownership: Ownership::Managed
+        }
+    );
+}
+
+#[test]
+fn begin_drain_lost_wait_reply_unconfirmed_owner_sends_no_control_request() {
+    let dir = TempDir::new("update-drain-begin-unconfirmed");
+    let port = free_port();
+    let world = FakeWorld::new();
+    let mut supervisor = start_managed(&world, &dir, port);
+    world.http.lose_wait_reply();
+    world
+        .http
+        .change_token_after_lost_wait("fixture: different control token");
+
+    let mut drain = UpdateDrain::new(&mut supervisor);
+    let error = drain.begin_drain().unwrap_err();
+    assert!(error.contains("无法开始排空"), "{error}");
+    assert!(error.contains("fixture: lost wait reply"), "{error}");
+    assert!(!error.contains("取消排空失败"), "{error}");
+
+    let calls = world.http.drain_calls();
+    assert_eq!(
+        calls.iter().map(|(action, _)| *action).collect::<Vec<_>>(),
+        vec![DrainAction::Wait]
+    );
+    assert!(drain.restore().is_err());
+    assert_eq!(
+        world
+            .http
+            .drain_calls()
+            .iter()
+            .map(|(action, _)| *action)
+            .collect::<Vec<_>>(),
+        vec![DrainAction::Wait]
+    );
+    assert_eq!(world.launcher.spawn_count(), 1);
+}
+
+#[test]
+fn begin_drain_lost_wait_reply_attached_unconfirmed_sends_no_control_request() {
+    let dir = TempDir::new("update-drain-begin-attached-unconfirmed");
+    let port = free_port();
+    let world = FakeWorld::new();
+    let mut supervisor = start_attached(&world, &dir, port);
+    world.http.lose_wait_reply();
+    world.http.unconfirm_after_lost_wait();
+
+    let mut drain = UpdateDrain::new(&mut supervisor);
+    let error = drain.begin_drain().unwrap_err();
+    assert!(error.contains("无法开始排空"), "{error}");
+    assert!(error.contains("fixture: lost wait reply"), "{error}");
+    assert!(!error.contains("取消排空失败"), "{error}");
+    assert_eq!(
+        world
+            .http
+            .drain_calls()
+            .iter()
+            .map(|(action, _)| *action)
+            .collect::<Vec<_>>(),
+        vec![DrainAction::Wait]
+    );
+    assert!(drain.restore().is_err());
+    assert_eq!(world.http.drain_calls().len(), 1);
+    assert_eq!(world.launcher.spawn_count(), 0);
+}
+
+#[test]
+fn begin_drain_lost_wait_reply_cancel_failure_is_not_reported_as_restored() {
+    let dir = TempDir::new("update-drain-begin-cancel-failed");
+    let port = free_port();
+    let world = FakeWorld::new();
+    let mut supervisor = start_managed(&world, &dir, port);
+    world.http.lose_wait_reply();
+    world.http.fail_cancel("fixture cancel failed");
+
+    let mut drain = UpdateDrain::new(&mut supervisor);
+    let error = drain.begin_drain().unwrap_err();
+    assert!(error.contains("无法开始排空"), "{error}");
+    assert!(error.contains("fixture: lost wait reply"), "{error}");
+    assert!(error.contains("取消排空失败"), "{error}");
+    assert!(error.contains("fixture cancel failed"), "{error}");
+    assert!(!error.contains("已取消"), "{error}");
+    assert!(!error.contains("恢复接单"), "{error}");
+
+    let calls = world.http.drain_calls();
+    assert_eq!(
+        calls.iter().map(|(action, _)| *action).collect::<Vec<_>>(),
+        vec![DrainAction::Wait, DrainAction::Cancel]
+    );
+    assert_eq!(calls[0].1, calls[1].1);
+
+    assert!(drain.restore().is_err());
+    assert_eq!(
+        world
+            .http
+            .drain_calls()
+            .iter()
+            .map(|(action, _)| *action)
+            .collect::<Vec<_>>(),
+        vec![DrainAction::Wait, DrainAction::Cancel, DrainAction::Cancel]
+    );
+    assert_eq!(world.launcher.spawn_count(), 1);
+    assert!(world.launcher.child(0).lock().unwrap().exit.is_none());
+}
+
+#[test]
+fn begin_drain_lost_wait_reply_rechecks_child_after_health_probe() {
+    let dir = TempDir::new("update-drain-begin-child-after-health");
+    let port = free_port();
+    let world = FakeWorld::new();
+    let mut supervisor = start_managed(&world, &dir, port);
+    world.http.lose_wait_reply();
+    world
+        .http
+        .exit_children_after_instance_health_calls(world.http.instance_health_calls() + 2);
+
+    let mut drain = UpdateDrain::new(&mut supervisor);
+    let error = drain.begin_drain().unwrap_err();
+    assert!(error.contains("无法开始排空"), "{error}");
+    assert!(error.contains("fixture: lost wait reply"), "{error}");
+    assert!(!error.contains("已取消"), "{error}");
+
+    assert_eq!(
+        world
+            .http
+            .drain_calls()
+            .iter()
+            .map(|(action, _)| *action)
+            .collect::<Vec<_>>(),
+        vec![DrainAction::Wait]
+    );
+    assert!(drain.restore().is_err());
+    assert_eq!(world.http.drain_calls().len(), 1);
+    assert_eq!(world.launcher.spawn_count(), 1);
+}
+
+#[test]
+fn commit_failure_cancel_rechecks_child_after_health_probe() {
+    let dir = TempDir::new("update-drain-commit-child-after-health");
+    let port = free_port();
+    let world = FakeWorld::new();
+    let mut supervisor = start_managed(&world, &dir, port);
+    world.http.push_counts([0]);
+    world.http.lose_commit_reply();
+    world.http.set_commit_stops_health(false);
+    world.http.set_commit_exits_child(false);
+    let _replacement = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+
+    let mut drain = UpdateDrain::new(&mut supervisor);
+    let lease = drain.begin_drain().unwrap().unwrap();
+    assert_eq!(drain.in_flight(&lease).unwrap(), 0);
+    world
+        .http
+        .exit_children_after_instance_health_calls(world.http.instance_health_calls() + 2);
+    let error = drain.stop(&lease).unwrap_err();
+    assert!(error.contains("端口仍被占用"), "{error}");
+    assert!(drain.restore().is_err());
+    drop(drain);
+
+    assert_eq!(
+        world
+            .http
+            .drain_calls()
+            .iter()
+            .map(|(action, _)| *action)
+            .collect::<Vec<_>>(),
+        vec![DrainAction::Wait, DrainAction::Wait, DrainAction::Commit]
+    );
+    assert!(matches!(
+        supervisor.status().state,
+        GatewayState::StopFailed { .. }
+    ));
+    assert_eq!(world.launcher.spawn_count(), 1);
+}
+
+#[test]
+fn cancel_drain_rechecks_child_after_health_probe() {
+    let dir = TempDir::new("update-drain-cancel-child-after-health");
+    let port = free_port();
+    let world = FakeWorld::new();
+    let mut supervisor = start_managed(&world, &dir, port);
+    world.http.push_counts([2]);
+
+    let mut drain = UpdateDrain::new(&mut supervisor);
+    let lease = drain.begin_drain().unwrap().unwrap();
+    world
+        .http
+        .exit_children_after_instance_health_calls(world.http.instance_health_calls() + 1);
+    assert!(drain.cancel_drain(&lease).is_err());
+    assert_eq!(
+        world
+            .http
+            .drain_calls()
+            .iter()
+            .map(|(action, _)| *action)
+            .collect::<Vec<_>>(),
+        vec![DrainAction::Wait]
+    );
+    assert!(drain.restore().is_err());
+    assert_eq!(world.launcher.spawn_count(), 1);
+}
+
+#[test]
+fn stop_rechecks_child_after_health_probe_before_commit() {
+    let dir = TempDir::new("update-drain-stop-child-after-health");
+    let port = free_port();
+    let world = FakeWorld::new();
+    let mut supervisor = start_managed(&world, &dir, port);
+    world.http.push_counts([0]);
+
+    let mut drain = UpdateDrain::new(&mut supervisor);
+    let lease = drain.begin_drain().unwrap().unwrap();
+    assert_eq!(drain.in_flight(&lease).unwrap(), 0);
+    world
+        .http
+        .exit_children_after_instance_health_calls(world.http.instance_health_calls() + 1);
+    assert!(drain.stop(&lease).is_err());
+    assert_eq!(
+        world
+            .http
+            .drain_calls()
+            .iter()
+            .map(|(action, _)| *action)
+            .collect::<Vec<_>>(),
+        vec![DrainAction::Wait, DrainAction::Wait]
+    );
+    assert!(drain.restore().is_err());
+    assert_eq!(world.launcher.spawn_count(), 1);
+}
+
+#[test]
+fn restore_rechecks_child_after_health_probe_before_cancel() {
+    let dir = TempDir::new("update-drain-restore-child-after-health");
+    let port = free_port();
+    let world = FakeWorld::new();
+    let mut supervisor = start_managed(&world, &dir, port);
+
+    let mut drain = UpdateDrain::new(&mut supervisor);
+    let lease = drain.begin_drain().unwrap().unwrap();
+    world
+        .http
+        .exit_children_after_instance_health_calls(world.http.instance_health_calls() + 1);
+    assert!(drain.restore().is_err());
+    assert_eq!(
+        world
+            .http
+            .drain_calls()
+            .iter()
+            .map(|(action, _)| *action)
+            .collect::<Vec<_>>(),
+        vec![DrainAction::Wait]
+    );
+    let _ = lease;
+    assert_eq!(world.launcher.spawn_count(), 1);
+}
+
+#[test]
+fn attached_restore_cancels_fresh_lease_without_requiring_pid() {
+    let dir = TempDir::new("update-drain-attached-restore");
+    let port = free_port();
+    let world = FakeWorld::new();
+    let mut supervisor = start_attached(&world, &dir, port);
+
+    let mut drain = UpdateDrain::new(&mut supervisor);
+    let instance = drain.instance();
+    let _lease = drain.begin_drain().unwrap().unwrap();
+    drain.restore().unwrap();
+    assert_eq!(drain.instance(), instance);
+    assert_eq!(
+        world
+            .http
+            .drain_calls()
+            .iter()
+            .map(|(action, _)| *action)
+            .collect::<Vec<_>>(),
+        vec![DrainAction::Wait, DrainAction::Cancel]
+    );
+    assert_eq!(world.launcher.spawn_count(), 0);
+    drop(drain);
+    assert_eq!(
+        supervisor.status().state,
+        GatewayState::Running {
+            ownership: Ownership::Attached
+        }
+    );
+}
+
+#[test]
+fn lost_commit_reply_cancel_409_managed_confirms_child_exit() {
+    let dir = TempDir::new("update-drain-commit-409-managed");
+    let port = free_port();
+    let world = FakeWorld::new();
+    let mut supervisor = start_managed(&world, &dir, port);
+    world.http.push_counts([0]);
+    world.http.lose_commit_reply();
+    world.http.set_commit_stops_health(false);
+    world.http.set_commit_exits_child(false);
+
+    let mut drain = UpdateDrain::new(&mut supervisor);
+    let instance = drain.instance();
+    let lease = drain.begin_drain().unwrap().unwrap();
+    assert_eq!(drain.in_flight(&lease).unwrap(), 0);
+    {
+        let child = world.launcher.child(0);
+        let mut child = child.lock().unwrap();
+        child.exit_after_try_wait = Some(child.try_wait_calls + 6);
+    }
+    drain.stop(&lease).unwrap();
+    assert_eq!(drain.instance(), instance);
+    drop(drain);
+
+    assert_eq!(supervisor.child_count(), 0);
+    assert_eq!(supervisor.status().state, GatewayState::Stopped);
+    assert_eq!(world.launcher.spawn_count(), 1);
+    let calls = world.http.drain_calls();
+    assert_eq!(
+        calls.iter().map(|(action, _)| *action).collect::<Vec<_>>(),
+        vec![
+            DrainAction::Wait,
+            DrainAction::Wait,
+            DrainAction::Commit,
+            DrainAction::Cancel
+        ]
+    );
+}
+
+#[test]
+fn lost_commit_reply_cancel_409_attached_confirms_listener_down() {
+    let dir = TempDir::new("update-drain-commit-409-attached");
+    let port = free_port();
+    let world = FakeWorld::new();
+    let mut supervisor = start_attached(&world, &dir, port);
+    world.http.push_counts([0]);
+    world.http.lose_commit_reply();
+    world.http.set_commit_stops_health(false);
+    world.http.listener_down_after_polls(3);
+
+    let mut drain = UpdateDrain::new(&mut supervisor);
+    let instance = drain.instance();
+    let lease = drain.begin_drain().unwrap().unwrap();
+    assert_eq!(drain.in_flight(&lease).unwrap(), 0);
+    drain.stop(&lease).unwrap();
+    assert_eq!(drain.instance(), instance);
+    drop(drain);
+
+    assert_eq!(supervisor.status().state, GatewayState::Stopped);
+    assert_eq!(world.launcher.spawn_count(), 0);
+    let calls = world.http.drain_calls();
+    assert_eq!(
+        calls.iter().map(|(action, _)| *action).collect::<Vec<_>>(),
+        vec![
+            DrainAction::Wait,
+            DrainAction::Wait,
+            DrainAction::Commit,
+            DrainAction::Cancel
+        ]
+    );
+}
+
+#[test]
+fn lost_commit_reply_cancel_409_managed_timeout_refuses_stop() {
+    let dir = TempDir::new("update-drain-commit-409-managed-timeout");
+    let port = free_port();
+    let world = FakeWorld::new();
+    let mut supervisor = start_managed(&world, &dir, port);
+    world.http.push_counts([0]);
+    world.http.lose_commit_reply();
+    world.http.set_commit_stops_health(false);
+    world.http.set_commit_exits_child(false);
+
+    let mut drain = UpdateDrain::new(&mut supervisor);
+    let lease = drain.begin_drain().unwrap().unwrap();
+    assert_eq!(drain.in_flight(&lease).unwrap(), 0);
+    let error = drain.stop(&lease).unwrap_err();
+    assert!(error.contains("取消排空失败"), "{error}");
+    assert!(error.contains("无法确认进程退出"), "{error}");
+    assert!(drain.restore().is_err());
+    drop(drain);
+
+    assert_eq!(supervisor.child_count(), 1);
+    assert!(matches!(
+        supervisor.status().state,
+        GatewayState::StopFailed { .. }
+    ));
+    assert_eq!(world.launcher.spawn_count(), 1);
+    let calls = world.http.drain_calls();
+    assert_eq!(
+        calls.iter().map(|(action, _)| *action).collect::<Vec<_>>(),
+        vec![
+            DrainAction::Wait,
+            DrainAction::Wait,
+            DrainAction::Commit,
+            DrainAction::Cancel
+        ]
+    );
+}
+
+#[test]
+fn lost_commit_reply_cancel_409_attached_timeout_refuses_stop() {
+    let dir = TempDir::new("update-drain-commit-409-attached-timeout");
+    let port = free_port();
+    let world = FakeWorld::new();
+    let mut supervisor = start_attached(&world, &dir, port);
+    world.http.push_counts([0]);
+    world.http.lose_commit_reply();
+    world.http.set_commit_stops_health(false);
+
+    let mut drain = UpdateDrain::new(&mut supervisor);
+    let lease = drain.begin_drain().unwrap().unwrap();
+    assert_eq!(drain.in_flight(&lease).unwrap(), 0);
+    let error = drain.stop(&lease).unwrap_err();
+    assert!(error.contains("取消排空失败"), "{error}");
+    assert!(error.contains("无法确认进程退出"), "{error}");
+    assert!(drain.restore().is_err());
+    drop(drain);
+
+    assert!(matches!(
+        supervisor.status().state,
+        GatewayState::StopFailed { .. }
+    ));
+    assert_eq!(world.launcher.spawn_count(), 0);
+    let calls = world.http.drain_calls();
+    assert_eq!(
+        calls.iter().map(|(action, _)| *action).collect::<Vec<_>>(),
+        vec![
+            DrainAction::Wait,
+            DrainAction::Wait,
+            DrainAction::Commit,
+            DrainAction::Cancel
+        ]
+    );
+}
+
+#[test]
+fn lost_commit_reply_cancel_409_managed_new_instance_port_fails_closed() {
+    let dir = TempDir::new("update-drain-commit-409-managed-port");
+    let port = free_port();
+    let world = FakeWorld::new();
+    let mut supervisor = start_managed(&world, &dir, port);
+    world.http.push_counts([0]);
+    world.http.lose_commit_reply();
+    world.http.set_commit_stops_health(false);
+    world.http.set_commit_exits_child(false);
+    let _replacement = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+
+    let mut drain = UpdateDrain::new(&mut supervisor);
+    let lease = drain.begin_drain().unwrap().unwrap();
+    assert_eq!(drain.in_flight(&lease).unwrap(), 0);
+    {
+        let child = world.launcher.child(0);
+        let mut child = child.lock().unwrap();
+        child.exit_after_try_wait = Some(child.try_wait_calls + 6);
+    }
+    let error = drain.stop(&lease).unwrap_err();
+    assert!(error.contains("端口仍被占用"), "{error}");
+    assert!(drain.restore().is_err());
+    drop(drain);
+
+    assert_eq!(supervisor.child_count(), 0);
+    assert!(matches!(
+        supervisor.status().state,
+        GatewayState::StopFailed { .. }
+    ));
+    assert_eq!(world.launcher.spawn_count(), 1);
+}
+
+#[test]
+fn lost_commit_reply_cancel_409_attached_new_instance_port_fails_closed() {
+    let dir = TempDir::new("update-drain-commit-409-attached-port");
+    let port = free_port();
+    let world = FakeWorld::new();
+    let mut supervisor = start_attached(&world, &dir, port);
+    world.http.push_counts([0]);
+    world.http.lose_commit_reply();
+    world.http.set_commit_stops_health(false);
+    world.http.listener_down_after_polls(2);
+    let _replacement = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+
+    let mut drain = UpdateDrain::new(&mut supervisor);
+    let lease = drain.begin_drain().unwrap().unwrap();
+    assert_eq!(drain.in_flight(&lease).unwrap(), 0);
+    let error = drain.stop(&lease).unwrap_err();
+    assert!(error.contains("端口仍被占用"), "{error}");
+    assert!(drain.restore().is_err());
+    drop(drain);
+
+    assert!(matches!(
+        supervisor.status().state,
+        GatewayState::StopFailed { .. }
+    ));
+    assert_eq!(world.launcher.spawn_count(), 0);
 }
 
 #[test]
