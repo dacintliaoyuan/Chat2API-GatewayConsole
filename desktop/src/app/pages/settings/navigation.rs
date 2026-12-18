@@ -26,6 +26,10 @@ pub(super) struct Navigation {
 }
 
 impl Navigation {
+    pub(super) fn reset_content_scroll(&self) {
+        self.scroll.set_offset(Default::default());
+    }
+
     pub(super) fn new(cx: &App) -> Self {
         Self {
             active: None,
@@ -153,6 +157,9 @@ impl SettingsPage {
                         this.navigation.scroll.set_offset(Default::default());
                     }
                     this.navigation.active = Some(category);
+                    if category == About {
+                        this.updates.dismiss_banner();
+                    }
                     if category == Data {
                         this.refresh_inventory(cx);
                     } else {
@@ -238,7 +245,8 @@ impl SettingsPage {
             }
             Data => self.data_card(cx).into_any_element(),
             Advanced => self.paths_card(cx).into_any_element(),
-            About => div()
+            About => v_flex()
+                .gap(px(6.))
                 .id("settings-about-brand")
                 .test_support()
                 .aria_label("UM2API")
@@ -247,7 +255,7 @@ impl SettingsPage {
                     "settings-about-row",
                     IconName::Info,
                     "UM2API",
-                    "桌面版版本",
+                    "当前版本",
                     div()
                         .id("settings-version")
                         .test_support()
@@ -256,6 +264,7 @@ impl SettingsPage {
                         .child(env!("CARGO_PKG_VERSION")),
                     cx,
                 ))
+                .child(self.update_rows(cx))
                 .into_any_element(),
         };
         v_flex()
