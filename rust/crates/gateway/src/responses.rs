@@ -1312,6 +1312,17 @@ fn record_translated_usage(
     record_usage(context, status, usage, output_estimate);
 }
 
+fn observed_ledger_usage(via_messages: bool, usage: Option<&Value>) -> Option<Value> {
+    let usage = usage?;
+    if via_messages {
+        let fields = crate::ledger::anthropic_usage_fields(Some(usage), true, true);
+        if !fields.is_empty() {
+            return Some(crate::ledger::usage_fields_to_json(&fields));
+        }
+    }
+    crate::ledger::merge_usage_snapshots(None, usage)
+}
+
 fn output_text_chars(translated: &Value) -> u64 {
     let mut chars = 0u64;
     if let Some(output) = translated.get("output").and_then(Value::as_array) {
@@ -1520,11 +1531,7 @@ fn forward_json_inner(
                 GatewayError::new(502, "unexpected_upstream_response", "chat2api_error").response(),
             );
         };
-        let ledger_usage = if via_messages {
-            translated.get("usage")
-        } else {
-            payload.get("usage")
-        };
+        let ledger_usage = observed_ledger_usage(via_messages, payload.get("usage"));
         let valid_business = if via_messages {
             payload
                 .get("content")
@@ -1542,7 +1549,7 @@ fn forward_json_inner(
                 .proxy
                 .record_business_success(context.http_request_id, "responses_completion", Some(200));
         }
-        record_translated_usage(context, &translated, ledger_usage, "ok");
+        record_translated_usage(context, &translated, ledger_usage.as_ref(), "ok");
         return ChatResult::Response(Response::json(200, &translated));
     }
 }
@@ -1771,10 +1778,11 @@ fn forward_aggregate_inner(
             };
             let Ok(translated) = translated else {
                 context.state.proxy.observe_business_failure(None);
+                let ledger_usage = observed_ledger_usage(via_messages, aggregator.usage());
                 record_usage(
                     context,
                     "unexpected_upstream_response",
-                    aggregator.usage(),
+                    ledger_usage.as_ref(),
                     aggregator.output_estimate(),
                 );
                 return ChatResult::Response(
@@ -1782,11 +1790,7 @@ fn forward_aggregate_inner(
                         .response(),
                 );
             };
-            let ledger_usage = if via_messages {
-                translated.get("usage")
-            } else {
-                data.get("usage")
-            };
+            let ledger_usage = observed_ledger_usage(via_messages, data.get("usage"));
             if translated["status"] == "completed" {
                 context.state.proxy.record_business_success(
                     context.http_request_id,
@@ -1794,14 +1798,15 @@ fn forward_aggregate_inner(
                     Some(200),
                 );
             }
-            record_translated_usage(context, &translated, ledger_usage, "ok");
+            record_translated_usage(context, &translated, ledger_usage.as_ref(), "ok");
             return ChatResult::Response(Response::json(200, &translated));
         }
         if status == "client_disconnected" {
+            let ledger_usage = observed_ledger_usage(via_messages, aggregator.usage());
             record_usage(
                 context,
                 "client_disconnected",
-                aggregator.usage(),
+                ledger_usage.as_ref(),
                 aggregator.output_estimate(),
             );
             return ChatResult::ClientDisconnected;
@@ -1813,10 +1818,11 @@ fn forward_aggregate_inner(
             .state
             .proxy
             .observe_business_failure(summary.as_deref());
+        let ledger_usage = observed_ledger_usage(via_messages, aggregator.usage());
         record_usage(
             context,
             &format!("aggregate_{status}"),
-            aggregator.usage(),
+            ledger_usage.as_ref(),
             aggregator.output_estimate(),
         );
         return ChatResult::Response(aggregate_failure_response(&status, exception.as_deref()));
@@ -2167,22 +2173,12 @@ fn forward_stream_with_inner(
                 output: state.output,
             });
         }
-        // Only completed/incomplete events carry normalized usage in the
-        // response payload. Other endings can still have real upstream usage.
-        if !matches!(state.status.as_str(), "ok" | "incomplete") {
-            state.usage = if via_messages {
-                let fields =
-                    crate::ledger::anthropic_usage_fields(Some(&translator.usage), true, true);
-                crate::ledger::usage_fields_to_json(&fields)
-            } else {
-                translator.usage
-            };
-        }
+        let ledger_usage = translator.ledger_usage();
         if state.status == "client_disconnected" {
             record_stream_usage(
                 context,
                 &state.status,
-                &state.usage,
+                ledger_usage.as_ref(),
                 state.output_chars,
                 state.first_token_ms,
             );
@@ -2223,7 +2219,7 @@ fn forward_stream_with_inner(
             record_stream_usage(
                 context,
                 &state.status,
-                &state.usage,
+                ledger_usage.as_ref(),
                 state.output_chars,
                 state.first_token_ms,
             );
@@ -2260,7 +2256,7 @@ fn forward_stream_with_inner(
         record_stream_usage(
             context,
             &state.status,
-            &state.usage,
+            ledger_usage.as_ref(),
             state.output_chars,
             state.first_token_ms,
         );
@@ -2330,7 +2326,6 @@ struct ResponsesStreamState {
     output: StreamOutputTiming,
     prelude: Vec<u8>,
     status: String,
-    usage: Value,
     output_chars: u64,
     terminal: bool,
     failure: Option<ResponsesStreamFailure>,
@@ -2345,7 +2340,6 @@ impl ResponsesStreamState {
             output: StreamOutputTiming::default(),
             prelude,
             status: "ok".to_string(),
-            usage: Value::Object(Map::new()),
             output_chars: 0,
             terminal: false,
             failure: None,
@@ -2403,7 +2397,6 @@ fn handle_responses_stream_event(
         name,
         payload,
         &mut state.status,
-        &mut state.usage,
         &mut state.output_chars,
         &mut state.terminal,
     );
@@ -2600,7 +2593,7 @@ fn response_failed_payload(
 fn record_stream_usage(
     context: &ResponsesContext<'_, '_>,
     status: &str,
-    usage: &Value,
+    usage: Option<&Value>,
     output_chars: u64,
     first_token_ms: Option<u64>,
 ) {
@@ -2630,7 +2623,7 @@ fn record_stream_usage(
     record_usage_with_first_token(
         context,
         status,
-        Some(usage).filter(|usage| usage.as_object().is_some_and(|usage| !usage.is_empty())),
+        usage,
         output_estimate,
         first_token_ms,
     );
@@ -2640,7 +2633,6 @@ fn update_stream_status(
     name: &str,
     payload: &Value,
     status: &mut String,
-    usage: &mut Value,
     output_chars: &mut u64,
     terminal: &mut bool,
 ) {
@@ -2651,11 +2643,6 @@ fn update_stream_status(
             }
         }
         "response.completed" | "response.incomplete" => {
-            if let Some(response) = payload.get("response") {
-                if let Some(stream_usage) = response.get("usage") {
-                    *usage = stream_usage.clone();
-                }
-            }
             *status = if name == "response.completed" {
                 "ok".to_string()
             } else {
@@ -2752,6 +2739,7 @@ pub struct ResponsesStreamTranslator {
     blocks: BTreeMap<i64, Option<BlockSlot>>,
     output_items: BTreeMap<usize, Value>,
     usage: Value,
+    ledger_usage: Option<Value>,
     done_seen: bool,
     finish_reason_seen: bool,
     finish_reason: Option<String>,
@@ -2788,6 +2776,7 @@ impl ResponsesStreamTranslator {
             blocks: BTreeMap::new(),
             output_items: BTreeMap::new(),
             usage: Value::Object(Map::new()),
+            ledger_usage: None,
             done_seen: false,
             finish_reason_seen: false,
             finish_reason: None,
@@ -2807,6 +2796,16 @@ impl ResponsesStreamTranslator {
             StreamMode::Messages => StreamTerminalMarkers::Messages {
                 message_stop: self.saw_message_stop,
             },
+        }
+    }
+
+    fn ledger_usage(&self) -> Option<Value> {
+        match self.mode {
+            StreamMode::Chat => self.ledger_usage.clone(),
+            StreamMode::Messages => {
+                let fields = crate::ledger::anthropic_usage_fields(Some(&self.usage), true, true);
+                (!fields.is_empty()).then(|| crate::ledger::usage_fields_to_json(&fields))
+            }
         }
     }
 
@@ -2893,8 +2892,12 @@ impl ResponsesStreamTranslator {
                 json!({"upstream_message": reason}),
             );
         }
-        if let Some(usage) = chunk.get("usage").and_then(Value::as_object) {
-            self.usage = Value::Object(usage.clone());
+        if let Some(usage) = chunk.get("usage") {
+            if usage.is_object() {
+                self.usage = usage.clone();
+            }
+            self.ledger_usage =
+                crate::ledger::merge_usage_snapshots(self.ledger_usage.as_ref(), usage);
         }
         let mut events = Vec::new();
         if let Some(choices) = chunk.get("choices").and_then(Value::as_array) {
