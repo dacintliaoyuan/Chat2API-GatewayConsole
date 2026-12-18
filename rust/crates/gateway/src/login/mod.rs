@@ -1717,6 +1717,8 @@ fn status_from_locked(state: &LoginState, inner: &LoginInner) -> Value {
         } else {
             format!("{label}（正在核验登录结果）")
         };
+    } else if phase == Some("receiving_session") {
+        label = "正在接收 UM 登录结果".to_string();
     } else if phase == Some("awaiting_duo") {
         label = "正在完成 Duo 验证".to_string();
     } else if early_rejection.is_some() && matches!(state.auth_state, AuthState::NeedsLogin) {
@@ -2641,6 +2643,31 @@ fn drive_login(
         } else {
             "unknown".to_string()
         };
+
+        // 首次渲染 SSO 按钮的时间不能计入返回页。手机确认期间可能早已耗尽
+        // 那个窗口。保留整轮截止时间、点击和提交次数，只重置页面渲染计时。
+        if inner.config.desktop_instance && stage != "openwebui" {
+            stage_seen.remove("openwebui");
+        }
+        if stage != "duo" {
+            duo_manual_since = None;
+            duo_manual_published = false;
+        }
+        if inner.config.desktop_instance
+            && stage == "openwebui"
+            && stage_seen.remove("duo").is_some()
+            && manual_reason.is_none()
+            && verifying.is_none()
+        {
+            note_progress(
+                inner,
+                round,
+                "receiving_session",
+                Some(&url),
+                None,
+                Some("已返回 UM，正在等待页面完成登录。"),
+            );
+        }
 
         if stage == "duo" {
             stage_seen.entry(stage.clone()).or_insert_with(Instant::now);
