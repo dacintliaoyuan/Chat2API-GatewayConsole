@@ -312,23 +312,25 @@ pub struct RequestHead {
 impl RequestHead {
     /// The final error response has already been sent. Closing a socket while
     /// POST data is arriving can reset it and truncate the response. Signal
-    /// EOF to the client first, then discard only this upload within a short
-    /// deadline. This connection is never reused or admitted to dispatch.
+    /// EOF even if the head already included the declared body. This connection
+    /// is never reused. An upload without a usable length (e.g. chunked) can
+    /// only be discarded as raw bytes, within the same byte and time limits.
     pub(crate) fn finish_rejected_upload(&self, stream: &mut TcpStream, max_body: u64) {
-        let Some(length) = self
+        if stream.shutdown(std::net::Shutdown::Write).is_err() {
+            return;
+        }
+        let cap = max_body.min(HARD_BODY_CAP);
+        let received = self.leftover.len() as u64;
+        // A complete body in the head may be followed by a pipelined upload.
+        // Its bytes are opaque here. Never parse or dispatch a second request.
+        let mut left = self
             .headers
             .get("Content-Length")
             .and_then(|s| s.trim().parse::<u64>().ok())
-        else {
-            return;
-        };
-        let mut left = length
-            .min(max_body)
-            .min(HARD_BODY_CAP)
-            .saturating_sub(self.leftover.len() as u64);
-        if left == 0 || stream.shutdown(std::net::Shutdown::Write).is_err() {
-            return;
-        }
+            .filter(|&length| length > received)
+            .unwrap_or(cap)
+            .min(cap)
+            .saturating_sub(received);
         // A stalled sender must not hold a worker for the normal body timeout.
         let deadline = Instant::now() + Duration::from_millis(100);
         let mut buf = [0; 8192];
@@ -723,6 +725,78 @@ mod tests {
             request_id: "rejected-upload-test".to_string(),
             leftover: Vec::new(),
         }
+    }
+
+    #[test]
+    fn refused_response_signals_eof_even_without_a_remaining_body_length() {
+        for declared in ["", "invalid", "0", "2"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let mut head = rejected_head(declared);
+            if declared.is_empty() {
+                head.headers = Headers::new();
+                head.headers.push("Transfer-Encoding", "chunked");
+            }
+            head.leftover.extend_from_slice(b"{}");
+            client.shutdown(Shutdown::Write).unwrap();
+            head.finish_rejected_upload(&mut stream, 1024);
+            assert_eq!(
+                client
+                    .read(&mut [0; 1])
+                    .expect("EOF with server socket still held"),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn refused_pipelined_upload_after_a_complete_body_is_bounded_by_cap() {
+        for prefix in [b"{}".as_slice(), b"{}POST "] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = rejected_head("2");
+            head.leftover.extend_from_slice(prefix);
+            client.write_all(b"1234extra").unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+
+            head.finish_rejected_upload(&mut stream, prefix.len() as u64 + 4);
+
+            let mut remaining = Vec::new();
+            stream.read_to_end(&mut remaining).unwrap();
+            assert_eq!(remaining, b"extra");
+            assert_eq!(client.read(&mut [0; 1]).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn a_late_upload_cannot_delay_the_eof_of_an_already_sent_refusal() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let sender = thread::spawn(move || {
+            let mut reply = Vec::new();
+            client
+                .read_to_end(&mut reply)
+                .expect("EOF before upload completes");
+            assert_eq!(reply, b"refused");
+            client.write_all(b"late").unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+        });
+        stream.write_all(b"refused").unwrap();
+        rejected_head("4").finish_rejected_upload(&mut stream, 4096);
+        sender.join().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
     }
 
     #[test]
