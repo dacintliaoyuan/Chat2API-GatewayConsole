@@ -48,7 +48,9 @@ python -X utf8 scripts/check_agent_work.py preflight --plan tmp/batch.json
 
 ## 每张票交付时
 
-执行者先完成本票测试，再回传 `git log --oneline -1`、`git rev-parse HEAD` 和 `git status --short` 的真实结果。总控按下面的顺序核对，计划与分支名称沿用本批记录。
+执行者先完成本票测试；按 `implement-spec` 第 4 步，在自己干净票枝上执行 `git merge -m "merge: 同步本地集成分支" <integration-branch>` 同步集成分支（已包含时记录 `already up to date`）。有冲突时保留现场并报告，不得反向合入集成分支或改写历史。同步后若引入相关变动，先复测，再回传 `git log --oneline -1`、`git rev-parse HEAD` 和 `git status --short` 的真实结果。
+
+计划中的原始 `base` 与 `pilot` 保持不变。不要把 `base` 改为同步基线，也不要伪造或重做试运行 probe 来匹配新基线；`preflight` 只核对开工起点，同步后仍用原计划的 `delivery` 和 `landed`。总控按下面的顺序核对，计划与分支名称沿用本批记录。
 
 ```powershell
 python -X utf8 scripts/check_agent_work.py delivery --plan tmp/batch.json --ticket A --sha $sha
@@ -56,6 +58,7 @@ python -X utf8 scripts/check_agent_work.py delivery --plan tmp/batch.json --tick
 python -X utf8 scripts/check_agent_work.py landed --plan tmp/batch.json --ticket A --sha $sha
 ```
 
-- `delivery` 核对票枝尖端、工作树和起点，检查从起点到交付提交的全部路径。重命名同时检查旧路径和新路径。出现越界改动时先查明来源，保留其他任务的现场。
-- `landed` 额外确认该提交是本次集成分支的祖先。先执行这一步，再按项目规则清理已合入的干净票枝和工作树。此检查适用于保留原提交的合并。
-- 票枝开始时需要先同步集成分支的，在同步后记录起点。若工作中途同步改变了范围，重新核对批次和起点，保留原记录以便审阅差异。
+- `delivery` 核对票枝尖端、工作树和原计划起点，保留重命名两侧路径检查。无同步的普通票仍逐提交核对改动范围；有同步合并时，脚本沿票枝第一父链从原始 `base` 开始逐段核对：普通提交和同步后的净增量都必须落在授权路径内；每个同步合并必须由票枝当前尖端作第一父、集成分支第一父历史中的已有快照作第二父，父顺序颠倒、无关或伪造第二父、多父合并、旧快照回退、重复同步一律拒绝。同步点还须无冲突合并，`git merge-tree --write-tree` 的树哈希必须与合并提交树一致，且同步前原票差异与同步后相对集成快照的净增量一致；冲突解决、夹带隐藏改动、额外路径或票外修改都会被拒绝。
+- 同步后可以继续提交或再次同步，脚本按同样规则逐段核对。`delivery` 输出的 `files` 只列票本身贡献的路径，受信同步导入的集成分支文件不计入票范围。无法证明来源或结果时一律拒绝。
+- `landed` 在相同历史核对之外，额外确认该提交是本次集成分支的祖先。不能因为合入后的集成分支尖端包含该提交、使尖端差异为空就跳过票枝历史核对。先执行这一步，再按项目规则清理已合入的干净票枝和工作树。此检查适用于保留原提交的合并。
+- 普通票不需要同步合并；票枝第一父链从原始 `base` 起且改动不越界即可。同步后发现范围被扩大或历史无法证明时，先查明来源并保留现场。

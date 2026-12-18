@@ -80,6 +80,92 @@ def require_ancestor(root, commit, ref):
     result.check_returncode()
 
 
+def is_ancestor(root, commit, ref):
+    result = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", commit, ref])
+    if result.returncode == 1:
+        return False
+    result.check_returncode()
+    return True
+
+
+def commit_parents(root, commit):
+    fields = git(root, "rev-list", "--parents", "-n", "1", commit).split()
+    if not fields or fields[0] != commit:
+        raise ValueError(f"无法读取提交 {commit} 的父提交")
+    return fields[1:]
+
+
+def first_parent_chain(root, base, tip):
+    chain = git(root, "rev-list", "--first-parent", "--reverse", tip).splitlines()
+    if base not in chain:
+        raise ValueError(f"{base} 不在票枝第一父链上")
+    return chain[chain.index(base) + 1:]
+
+
+def changed_files(root, old, new):
+    files = git(root, "diff", "--no-renames", "--name-only", "-z", old, new, "--")
+    return [name for name in files.split("\0") if name]
+
+
+def require_scope(task, changed, prefix=""):
+    allowed = tuple(scoped_path(p) for p in task["paths"])
+    outside = [name for name in changed if not (name + "/").startswith(allowed)]
+    if outside:
+        where = f"{prefix} " if prefix else ""
+        raise ValueError(f"{task['ticket']} {where}改动越界 {outside}")
+
+
+def git_bytes(root, *args):
+    return subprocess.check_output(
+        ["git", "--no-optional-locks", "-C", str(root), *args]
+    )
+
+
+def patch_id(root, patch):
+    result = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(root), "patch-id", "--stable"],
+        input=patch, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+    )
+    fields = result.stdout.decode("ascii", "replace").split()
+    return fields[0] if fields else ""
+
+
+def diff_preserved(root, old_base, old_tip, new_base, new_tip):
+    def raw_diff(left, right, *extra):
+        return git_bytes(root, "diff", *extra, "--no-renames", "--full-index",
+                         left, right, "--")
+
+    if raw_diff(old_base, old_tip, "--binary") == raw_diff(new_base, new_tip, "--binary"):
+        return True
+    old_patch = raw_diff(old_base, old_tip, "-U0", "--binary")
+    new_patch = raw_diff(new_base, new_tip, "-U0", "--binary")
+    old_id = patch_id(root, old_patch)
+    if not old_id or old_id != patch_id(root, new_patch):
+        return False
+    old_summary = git(root, "diff", "--no-renames", "--summary", old_base, old_tip, "--")
+    new_summary = git(root, "diff", "--no-renames", "--summary", new_base, new_tip, "--")
+    if old_summary != new_summary:
+        return False
+    old_counts = git(root, "diff", "--no-renames", "--numstat", old_base, old_tip, "--")
+    new_counts = git(root, "diff", "--no-renames", "--numstat", new_base, new_tip, "--")
+    return old_counts == new_counts
+
+
+def merge_tree(root, left, right):
+    result = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(root), "merge-tree", "--write-tree",
+         left, right],
+        capture_output=True, encoding="utf-8",
+    )
+    if result.returncode != 0:
+        raise ValueError("同步合并存在冲突或无法验证无冲突合并")
+    lines = result.stdout.splitlines()
+    tree = lines[0].strip() if lines else ""
+    if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", tree):
+        raise ValueError("无法读取无冲突合并的树哈希")
+    return tree
+
+
 def checkout_for(task):
     root = Path(task["worktree"]).resolve()
     actual = probe(root)
@@ -104,16 +190,58 @@ def verify_delivery(task, integration, sha, landed=False):
     require_ancestor(root, sha, f"refs/heads/{task['branch']}")
     if landed:
         require_ancestor(root, sha, target)
-    # 关闭重命名合并，防止只核对新路径而漏掉从其他范围删除的文件。
-    files = git(root, "diff", "--no-renames", "--name-only", "-z", task["base"], sha, "--")
-    changed = [name for name in files.split("\0") if name]
-    if not changed:
+    integration_main = set(git(root, "rev-list", "--first-parent", target).splitlines())
+    baseline = task["base"]
+    tip = baseline
+    ticket_files = []
+    synced = False
+    for commit in first_parent_chain(root, task["base"], sha):
+        parents = commit_parents(root, commit)
+        if len(parents) == 1:
+            if parents[0] != tip:
+                raise ValueError(f"{task['ticket']} 票枝第一父链不连续")
+            step_files = changed_files(root, tip, commit)
+            require_scope(task, step_files)
+            tip = commit
+            continue
+        if len(parents) != 2:
+            raise ValueError(f"{task['ticket']} 票枝包含无法核实的多父合并 {commit}")
+        if parents[0] != tip:
+            raise ValueError(f"{task['ticket']} 同步合并父提交顺序错误")
+        sync = parents[1]
+        if is_ancestor(root, sync, tip):
+            raise ValueError(f"{task['ticket']} 同步来源已包含在票枝中")
+        if sync not in integration_main:
+            if tip in integration_main:
+                raise ValueError(f"{task['ticket']} 同步合并父提交顺序颠倒")
+            raise ValueError(f"{task['ticket']} 同步合并第二父不是集成分支第一父历史快照")
+        require_ancestor(root, baseline, sync)
+        if git(root, "merge-base", tip, sync) != baseline:
+            raise ValueError(f"{task['ticket']} 同步来源与上次基线不一致")
+        if merge_tree(root, tip, sync) != git(root, "rev-parse", f"{commit}^{{tree}}"):
+            raise ValueError(f"{task['ticket']} 同步合并结果与无冲突合并树不符")
+        before = changed_files(root, baseline, tip)
+        after = changed_files(root, sync, commit)
+        if not before:
+            raise ValueError(f"{task['ticket']} 同步前没有可核实的文件贡献")
+        require_scope(task, before, "同步前")
+        require_scope(task, after, "同步后")
+        if set(before) != set(after) or not diff_preserved(root, baseline, tip, sync, commit):
+            raise ValueError(f"{task['ticket']} 同步后的净增量与原票差异不一致")
+        ticket_files.extend(before)
+        baseline = sync
+        tip = commit
+        synced = True
+    final_files = changed_files(root, baseline, sha)
+    require_scope(task, final_files, "同步后" if synced else "")
+    if not final_files:
         raise ValueError(f"{task['ticket']} 没有文件变更")
-    allowed = tuple(scoped_path(p) for p in task["paths"])
-    outside = [name for name in changed if not (name + "/").startswith(allowed)]
-    if outside:
-        raise ValueError(f"{task['ticket']} 改动越界 {outside}")
-    return {**actual, "owner": task["owner"], "ticket": task["ticket"], "files": changed,
+    if synced:
+        ticket_files.extend(final_files)
+        files = sorted(set(ticket_files))
+    else:
+        files = final_files
+    return {**actual, "owner": task["owner"], "ticket": task["ticket"], "files": files,
             "integration": integration, "landed_checked": landed}
 
 
