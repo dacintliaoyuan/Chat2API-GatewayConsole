@@ -1148,6 +1148,14 @@ mod cancellation_tests {
 
     #[test]
     fn cancellation_unblocks_a_silent_tls_handshake() {
+        // Cover cancellation both during the first write and while the peer
+        // has the complete ClientHello but sends no response.
+        for full_record in [false, true] {
+            cancel_silent_handshake(full_record);
+        }
+    }
+
+    fn cancel_silent_handshake(full_record: bool) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let cancel = CancellationToken::new();
@@ -1172,7 +1180,14 @@ mod cancellation_tests {
         });
         let (mut peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        peer.read_exact(&mut [0u8; 1]).unwrap();
+        let mut header = [0u8; 5];
+        peer.read_exact(&mut header[..1]).unwrap();
+        if full_record {
+            peer.read_exact(&mut header[1..]).unwrap();
+            assert_eq!(header[0], 22, "expected a TLS handshake record");
+            let len = u16::from_be_bytes([header[3], header[4]]);
+            peer.read_exact(&mut vec![0u8; usize::from(len)]).unwrap();
+        }
         cancel.cancel();
         let result = receive.recv_timeout(Duration::from_secs(2));
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
