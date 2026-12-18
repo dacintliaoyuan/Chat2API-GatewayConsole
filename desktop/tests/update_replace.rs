@@ -396,16 +396,17 @@ fn cancellation_during_final_validation_rolls_back_every_file() {
     write_package(&portable, b"old:");
     write_package(&staged, b"new:");
     add_user_files(&portable);
-    let mut moved = false;
+    let mut final_checks = 0;
     let result = replace::begin(&portable, &staged, || {
         // The first check with all files in place runs just after the final move.
-        // Cancellation arrives while the complete installed set is being verified.
+        // The second runs after the complete installed set has been verified.
         if PAYLOAD.iter().all(|(name, _)| !staged.join(name).exists()) {
-            return std::mem::replace(&mut moved, true);
+            final_checks += 1;
+            return final_checks == 2;
         }
         false
     });
-    assert!(moved);
+    assert_eq!(final_checks, 2);
     assert!(matches!(
         result,
         Err(replace::BeginError::Cancelled {
