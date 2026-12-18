@@ -4,21 +4,51 @@ English | [简体中文](README.md)
 
 UM2API gives UM users on Windows x64 a local model gateway and a native desktop console. Download the installer or portable package, sign in to UM, copy the model API URL, and call models from your own client. Regular use does not require running deployment scripts or installing Python, Node.js, or Rust development tools.
 
-> **[Windows x64 release candidate v1.0.0-rc.1](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1)** · [Release notes](docs/um2api-v1/release-candidate.md#english)
+> **[Windows x64 release candidate v1.0.0-rc.2](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.2)** · [Validation report in Chinese](docs/um2api-v1/rc2-validation.md)
 >
-> Choose the installer `UM2API-Setup-x64.exe` or the portable ZIP `UM2API-Windows-x64.zip`. First sign-in requires Microsoft Edge and an active UM account.
+> First sign-in requires Microsoft Edge and an active UM account.
 
-The source tree is under validation for RC.2. The download above still points to RC.1. See the [RC.2 validation record](docs/um2api-v1/rc2-validation.md) (in Chinese).
+[Download the installer](https://github.com/dacintliaoyuan/UM2API/releases/download/v1.0.0-rc.2/UM2API-Setup-x64.exe) · [Download the portable ZIP](https://github.com/dacintliaoyuan/UM2API/releases/download/v1.0.0-rc.2/UM2API-Windows-x64.zip) · [SHA-256 checksums](https://github.com/dacintliaoyuan/UM2API/releases/download/v1.0.0-rc.2/SHA256SUMS.txt)
 
-[Quick Start](#quick-start) · [First Use](#first-use) · [Client Setup](#client-setup) · [UM Sign-in and Duo](#um-sign-in-and-duo) · [Tray and Exit](#tray-and-exit) · [Limits and Privacy](#limits-and-privacy) · [Troubleshooting](#troubleshooting) · [Development and Operations](#development-and-operations) · [Attribution and Licensing](#attribution-and-licensing)
+[Quick Start](#quick-start) · [Screenshots](#screenshots) · [First Use](#first-use) · [Client Setup](#client-setup) · [UM Sign-in and Duo](#um-sign-in-and-duo) · [Tray and Exit](#tray-and-exit) · [Limits and Privacy](#limits-and-privacy) · [Troubleshooting](#troubleshooting) · [Development and Operations](#development-and-operations) · [Attribution and Licensing](#attribution-and-licensing)
 
 ## Quick Start
 
-1. Choose a package on the [release page](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1) and compare its SHA-256 hash after downloading.
+1. Choose a package on the [release page](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.2) and compare its SHA-256 hash after downloading.
 2. Use the installer wizard for the installed build. For the portable build, extract the entire archive to a writable folder, keep `portable.flag` and `data/` together, and run `UM2API.exe`.
 3. You can choose **暂时跳过** on first launch. To call models, sign in to UM from **UM 账号** at the bottom of the sidebar.
 4. In Overview, choose **复制模型 API 地址**, enter the URL ending in `/v1` as your client's Base URL, and use **接入配置** to copy a snippet and run the local connectivity test.
 5. Closing the window may only hide the app to the tray. To exit completely and stop the gateway, choose **退出并停止网关** from the tray menu.
+
+## Screenshots
+
+The overview shows gateway status, usage and trends by model. These screenshots use sample data. Use the address and port shown in your own app.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png">
+  <img src="docs/images/overview.png" alt="UM2API overview showing live statistics, usage and seven-day trends by model" width="100%">
+</picture>
+
+<table>
+  <tr>
+    <th width="50%">Request diagnostics</th>
+    <th width="50%">Appearance settings</th>
+  </tr>
+  <tr>
+    <td>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/requests-dark.png">
+        <img src="docs/images/requests.png" alt="Request diagnostics showing failures, time to first token and model details" width="100%">
+      </picture>
+    </td>
+    <td>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/appearance-dark.png">
+        <img src="docs/images/appearance.png" alt="Appearance settings with theme previews, accent colors and display scaling" width="100%">
+      </picture>
+    </td>
+  </tr>
+</table>
 
 ## First Use
 
@@ -117,7 +147,7 @@ The app uses `UM2API-update.json` and its signature `UM2API-update.json.sig` for
 
 | Symptom | Check first | What to do |
 | --- | --- | --- |
-| Missing installer or checksums | Check the release tag `v1.0.0-rc.1` | Expand **Assets** and look for the installer or portable ZIP and `SHA256SUMS.txt`. The **Source code** archives contain the project files and cannot be used as installers. |
+| Missing installer or checksums | Check the release tag `v1.0.0-rc.2` | Expand **Assets** and look for the installer or portable ZIP and `SHA256SUMS.txt`. The **Source code** archives contain the project files and cannot be used as installers. |
 | A client cannot connect | Gateway status, model API URL, and port in Overview | Confirm the gateway is running, then copy the URL from Overview again. Update the client after changing the port. |
 | HTTP `401` or `403` | Access requirements and UM sign-in state in Overview | Configure the API key if required, then check or restore UM sign-in. |
 | Model not found or invalid parameters | Whether the model ID came from the current catalog | Read `/v1/models` again and copy an exact ID. Check account permissions and upstream status. |
@@ -153,7 +183,7 @@ The desktop app manages its own loopback instance and does not take over local `
 - Local `8000/8001` source deployment, verification, and recovery: [local gateway operations](docs/agents/local-gateway.md), [local UM flows](docs/local-um-flows.md).
 - Cloud `8002/8003` console and sharing API: [um-cloud-deploy/README.md](um-cloud-deploy/README.md), [SHARING.md](SHARING.md), [cloud onboarding](docs/agents/cloud-onboarding.md). The old Windows local sharing chain is retired.
 - Architecture, product, and design boundaries: [GLOSSARY.md](GLOSSARY.md), [PRODUCT.md](PRODUCT.md), [DESIGN.md](DESIGN.md), [ADR 0016](docs/adr/0016-retire-local-web-console.md), [ADR 0018](docs/adr/0018-desktop-gpui-kit-and-six-page-architecture.md), [ADR 0019](docs/adr/0019-desktop-um-account-change-and-sign-out.md), [ADR 0020](docs/adr/0020-desktop-temporary-content-capture.md), [ADR 0021](docs/adr/0021-desktop-gateway-maintenance.md).
-- Plan, progress, and release notes: [UM2API v1.0.0 plan](docs/um2api-v1/README.md), [decisions](docs/um2api-v1/decisions.md), [progress](docs/um2api-v1/progress.md), [release candidate notes](docs/um2api-v1/release-candidate.md).
+- Plan, progress, and release notes: [UM2API v1.0.0 plan](docs/um2api-v1/README.md), [decisions](docs/um2api-v1/decisions.md), [progress](docs/um2api-v1/progress.md), [RC.2 release notes](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.2).
 
 ### Repository and Verification
 
@@ -163,11 +193,9 @@ The desktop app manages its own loopback instance and does not take over local `
 
 ## Attribution and Licensing
 
-### Historical Attribution and Thanks
+The current desktop app uses GPUI Kit (`longbridge/gpui-kit`) and the Lucide icons supplied with the crate. Thanks also to the GPUI Kit, Lucide, MiSans, and JetBrains Mono projects and their contributors.
 
-The early `chat2api` implementation was based on a modified version of Sozbo-Tang/openwebui-chat2api. Thank you to the upstream author and contributors for their work. The current desktop app uses GPUI Kit (`longbridge/gpui-kit`) and the Lucide icons supplied with the crate. Thanks also to the GPUI Kit, Lucide, MiSans, and JetBrains Mono projects and their contributors.
-
-Existing licenses, third-party code, fonts, icons, historical provenance, and notices remain in their original directories with the original text unchanged:
+Third-party code, fonts and icons retain their licenses and notices in their respective directories.
 
 - [web/LICENSE](web/LICENSE)
 - [Third-party components and attribution](THIRD_PARTY_NOTICES.md)
