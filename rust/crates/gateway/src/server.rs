@@ -35,7 +35,7 @@ use crate::login::{
     production_browser_factory, CredentialProbe, LoginBrowserFactory, LoginService,
 };
 use crate::messages::handle_messages_with_dispatch;
-use crate::readonly::{CatalogCredentialProbe, ProxyState};
+use crate::readonly::{CatalogRejection, ProxyState};
 use crate::reauth::{
     AuthWaitBudget, MissingLoginProvider, ReauthLimits, ReauthTrigger, ReauthenticationProvider,
     ReauthenticationService,
@@ -210,7 +210,7 @@ impl GatewayServer {
                 match login_seam {
                     Some(seam) => seam,
                     None => {
-                        let probe = CatalogCredentialProbe::from_config(&config)
+                        let probe = crate::login::HttpCredentialProbe::from_config(&config)
                             .map_err(ServerError::Config)?;
                         (
                             production_browser_factory(&config),
@@ -227,13 +227,16 @@ impl GatewayServer {
             )))
         };
         if let Some(login) = login.as_ref() {
-            let login = Arc::clone(login);
+            // LoginService already owns the proxy as its credential sink.
+            let login = Arc::downgrade(login);
             proxy.set_catalog_rejection_hook(Arc::new(move |rejection| {
-                login.note_probe(
-                    "rejected",
-                    Some("upstream_rejected"),
-                    Some(rejection.status),
-                );
+                if let Some(login) = login.upgrade() {
+                    login.note_probe(
+                        "rejected",
+                        Some("upstream_rejected"),
+                        Some(rejection.status),
+                    );
+                }
             }));
         }
         let provider = provider
@@ -1514,19 +1517,23 @@ fn health_snapshot(state: &AppState) -> Value {
     snapshot
 }
 
-fn trigger_background_reauth(state: &AppState) {
-    if !state.proxy.try_begin_background_reauth() {
+fn trigger_background_reauth(state: &AppState, rejection: &CatalogRejection) {
+    let Some(recovery) = state.proxy.try_begin_background_reauth(rejection) else {
         return;
-    }
+    };
     let reauth = Arc::clone(&state.reauth);
-    let proxy = Arc::clone(&state.proxy);
     let budget_limit = state.config.auth_wait_budget();
     let deadline = Instant::now() + state.config.login_timeout;
-    thread::spawn(move || {
-        let mut budget = AuthWaitBudget::new(budget_limit);
-        let _ = reauth.trigger(ReauthTrigger::BusinessRequest, &mut budget, deadline);
-        proxy.finish_background_reauth();
-    });
+    // The client already receives its original rejection. A failed worker start must
+    // leave the next request able to recover, without blocking this response.
+    let _ = thread::Builder::new()
+        .name("catalog-reauth".into())
+        .spawn(move || {
+            if recovery.is_current() {
+                let mut budget = AuthWaitBudget::new(budget_limit);
+                let _ = reauth.trigger(ReauthTrigger::BusinessRequest, &mut budget, deadline);
+            }
+        });
 }
 
 /// `/health` has no control token: only a reason code or class name may pass.
@@ -1607,8 +1614,8 @@ fn handle_get(state: &AppState, request: &Request) -> Response {
                     response
                 }
                 (Err(error), rejection) => {
-                    if rejection.is_some() {
-                        trigger_background_reauth(state);
+                    if let Some(rejection) = rejection {
+                        trigger_background_reauth(state, &rejection);
                     }
                     error.response()
                 }

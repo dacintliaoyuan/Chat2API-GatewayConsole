@@ -20,9 +20,7 @@ use crate::config::{
 use crate::error::GatewayError;
 use crate::event_log::EventLog;
 use crate::http::Response;
-use crate::login::{
-    CredentialEvidence, CredentialProbe, CredentialSink, CredentialVerdict, VerifiedLogin,
-};
+use crate::login::{CredentialEvidence, CredentialSink, VerifiedLogin};
 use crate::tls::{self, UpstreamStream};
 use crate::upstream::MAX_UPSTREAM_ERROR_TEXT;
 use crate::upstream_fault::{
@@ -63,6 +61,22 @@ pub struct UpstreamResponse {
     pub status: u16,
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
+}
+
+impl UpstreamResponse {
+    pub(crate) fn rejects_credentials(&self) -> bool {
+        match self.status {
+            401 => true,
+            403 => {
+                let text: String = String::from_utf8_lossy(&self.body)
+                    .chars()
+                    .take(MAX_UPSTREAM_ERROR_TEXT)
+                    .collect();
+                crate::retry::is_reauthentication_text(&text)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Why an upstream request could not produce an HTTP response.
@@ -229,75 +243,6 @@ impl UpstreamClient {
         let response = self.request("GET", path, bearer, None, timeout)?;
         let payload = serde_json::from_slice(&response.body).ok();
         Ok((response.status, payload))
-    }
-}
-
-/// The production credential probe over the configured loopback upstream.
-pub(crate) struct CatalogCredentialProbe {
-    client: UpstreamClient,
-}
-
-impl CatalogCredentialProbe {
-    pub(crate) fn from_config(config: &GatewayConfig) -> Result<Self, ConfigError> {
-        UpstreamClient::from_config(config).map(|client| Self { client })
-    }
-}
-
-impl CredentialProbe for CatalogCredentialProbe {
-    fn classify(&self, bearer: &str) -> CredentialVerdict {
-        self.classify_with_budget(bearer, PROBE_TIMEOUT)
-    }
-
-    fn classify_with_budget(&self, bearer: &str, budget: Duration) -> CredentialVerdict {
-        if bearer.is_empty() {
-            return CredentialVerdict::needs_login();
-        }
-        if budget.is_zero() {
-            return CredentialVerdict::unknown("Timeout", None);
-        }
-        let response = match self.client.request(
-            "GET",
-            "/api/models",
-            Some(bearer),
-            None,
-            budget.min(PROBE_TIMEOUT),
-        ) {
-            Ok(response) => response,
-            Err(failure) => return CredentialVerdict::unknown(failure.name(), None),
-        };
-        let status = response.status;
-        let payload: Option<Value> = serde_json::from_slice(&response.body).ok();
-        let body_text = String::from_utf8_lossy(&response.body);
-        let bounded_text: String = body_text
-            .chars()
-            .take(MAX_UPSTREAM_ERROR_TEXT)
-            .collect();
-        if status == 401
-            || (status == 403 && crate::retry::is_reauthentication_text(&bounded_text))
-        {
-            return CredentialVerdict::rejected(status);
-        }
-        if status == 403 {
-            return CredentialVerdict::unknown("upstream_forbidden", Some(status));
-        }
-        if (500..=599).contains(&status) {
-            return CredentialVerdict::unknown("upstream_5xx", Some(status));
-        }
-        if status != 200 {
-            return CredentialVerdict::unknown("unexpected_status", Some(status));
-        }
-        let Some(payload) = payload else {
-            return CredentialVerdict::unknown("non_json_response", Some(status));
-        };
-        if payload
-            .as_object()
-            .and_then(|payload| payload.get("data"))
-            .and_then(Value::as_array)
-            .is_none()
-        {
-            return CredentialVerdict::unknown("invalid_catalog_shape", Some(status));
-        }
-        CredentialVerdict::valid(status)
     }
 }
 
@@ -490,8 +435,34 @@ struct BearerRejection {
 /// One current catalog rejection that the login surface may reflect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CatalogRejection {
+    revision: u64,
     pub(crate) status: u16,
     pub(crate) summary: Option<String>,
+}
+
+/// The single pending catalog wait. Dropping an unstarted job also releases its slot.
+pub(crate) struct CatalogRecovery {
+    proxy: Arc<ProxyState>,
+    revision: u64,
+}
+
+impl CatalogRecovery {
+    pub(crate) fn is_current(&self) -> bool {
+        *self
+            .proxy
+            .credential_revision
+            .lock()
+            .expect("credential revision")
+            == self.revision
+    }
+}
+
+impl Drop for CatalogRecovery {
+    fn drop(&mut self) {
+        self.proxy
+            .background_reauth_active
+            .store(false, Ordering::Release);
+    }
 }
 
 type CatalogRejectionHook = Arc<dyn Fn(&CatalogRejection) + Send + Sync>;
@@ -611,16 +582,24 @@ impl ProxyState {
             .expect("catalog rejection hook poisoned") = Some(hook);
     }
 
-    /// Claim the one background recovery waiter for the current cycle.
-    pub(crate) fn try_begin_background_reauth(&self) -> bool {
-        !self
-            .background_reauth_active
-            .swap(true, Ordering::SeqCst)
-    }
-
-    pub(crate) fn finish_background_reauth(&self) {
-        self.background_reauth_active
-            .store(false, Ordering::SeqCst);
+    /// Claim one background waiter, only for the credential that was rejected.
+    pub(crate) fn try_begin_background_reauth(
+        self: &Arc<Self>,
+        rejection: &CatalogRejection,
+    ) -> Option<CatalogRecovery> {
+        let revision = self
+            .credential_revision
+            .lock()
+            .expect("credential revision");
+        if *revision != rejection.revision
+            || self.background_reauth_active.swap(true, Ordering::AcqRel)
+        {
+            return None;
+        }
+        Some(CatalogRecovery {
+            proxy: Arc::clone(self),
+            revision: *revision,
+        })
     }
 
     /// One public `/api/config` observation, without the user's bearer.
@@ -988,15 +967,7 @@ impl ProxyState {
             Ok(response) => {
                 let status = response.status;
                 let payload = serde_json::from_slice(&response.body).ok();
-                let body_text = String::from_utf8_lossy(&response.body);
-                let bounded_text: String = body_text
-                    .chars()
-                    .take(MAX_UPSTREAM_ERROR_TEXT)
-                    .collect();
-                let auth_rejection = status == 401
-                    || (status == 403
-                        && crate::retry::is_reauthentication_text(&bounded_text));
-                if auth_rejection {
+                if response.rejects_credentials() {
                     CredentialObservation {
                         verdict: "rejected",
                         reason: Some("upstream_rejected"),
@@ -1137,10 +1108,7 @@ impl ProxyState {
                     .expect("credential revision");
                 (*revision, self.upstream_credential())
             };
-            let response = match self
-                .upstream
-                .get("/api/models", Some(&credential.value))
-            {
+            let response = match self.upstream.get("/api/models", Some(&credential.value)) {
                 Ok(response) => response,
                 Err(failure) => {
                     let class = match failure {
@@ -1157,25 +1125,16 @@ impl ProxyState {
                 }
             };
             let status = response.status;
-            let retry_after = response
-                .headers
-                .get("retry-after")
-                .map(String::as_str);
+            let retry_after = response.headers.get("retry-after").map(String::as_str);
             let body_text = String::from_utf8_lossy(&response.body);
-            let bounded_text: String = body_text
-                .chars()
-                .take(MAX_UPSTREAM_ERROR_TEXT)
-                .collect();
+            let bounded_text: String = body_text.chars().take(MAX_UPSTREAM_ERROR_TEXT).collect();
             let summary = summarize_error_text(&bounded_text);
             let payload: Option<Value> = serde_json::from_slice(&response.body).ok();
 
-            if credential.api_key && matches!(status, 401 | 403) {
-                match self.commit_catalog_api_key_rejection(
-                    revision,
-                    &credential,
-                    status,
-                    summary,
-                ) {
+            let rejected = response.rejects_credentials();
+            if credential.api_key && rejected {
+                match self.commit_catalog_api_key_rejection(revision, &credential, status, summary)
+                {
                     CatalogApiKeyCommit::Stale => {
                         if stale_retry_used {
                             return (
@@ -1202,16 +1161,10 @@ impl ProxyState {
                 }
             }
 
-            let auth_rejection = status == 401
-                || (status == 403
-                    && crate::retry::is_reauthentication_text(&bounded_text));
-            if auth_rejection {
-                if let Some(rejection) = self.commit_catalog_rejection(
-                    revision,
-                    &credential,
-                    status,
-                    summary,
-                ) {
+            if rejected {
+                if let Some(rejection) =
+                    self.commit_catalog_rejection(revision, &credential, status, summary)
+                {
                     return (
                         Err(GatewayError::reauthentication_required(Some(
                             "upstream_rejected",
@@ -1244,8 +1197,7 @@ impl ProxyState {
 
             if status == 200 {
                 let valid = payload.as_ref().is_some_and(|payload| {
-                    payload.is_object()
-                        && payload.get("data").and_then(Value::as_array).is_some()
+                    payload.is_object() && payload.get("data").and_then(Value::as_array).is_some()
                 });
                 if valid {
                     let payload = payload.expect("validated catalog payload");
@@ -1328,7 +1280,11 @@ impl ProxyState {
         }
         self.reject_api_key(&mut current);
         if self.upstream_credential().value.is_empty() {
-            let rejection = CatalogRejection { status, summary };
+            let rejection = CatalogRejection {
+                revision: *current,
+                status,
+                summary,
+            };
             self.record_catalog_rejection(&rejection);
             return CatalogApiKeyCommit::NoCredential(rejection);
         }
@@ -1349,12 +1305,14 @@ impl ProxyState {
         if *_revision != revision || self.upstream_credential() != credential.clone() {
             return None;
         }
-        if !credential.api_key
-            && !self.observe_bearer_rejection(&credential.value, status, true)
-        {
+        if !credential.api_key && !self.observe_bearer_rejection(&credential.value, status, true) {
             return None;
         }
-        let rejection = CatalogRejection { status, summary };
+        let rejection = CatalogRejection {
+            revision,
+            status,
+            summary,
+        };
         self.record_catalog_rejection(&rejection);
         Some(rejection)
     }
@@ -1992,6 +1950,7 @@ fn epoch_now() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::login::CredentialProbe;
 
     #[test]
     fn a_chunked_response_stops_at_the_terminator() {
@@ -2027,8 +1986,6 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(payload.expect("payload")["data"][0]["id"], json!("fixture-model"));
     }
-
-    use super::*;
 
     fn proxy() -> ProxyState {
         let config = GatewayConfig {
@@ -2092,6 +2049,29 @@ mod tests {
     }
 
     #[test]
+    fn pending_catalog_recovery_cannot_restart_login_after_credentials_change() {
+        let proxy = Arc::new(proxy());
+        proxy.publish_credential("first", None);
+        let revision = *proxy.credential_revision.lock().unwrap();
+        let rejected = proxy
+            .commit_catalog_rejection(revision, &proxy.upstream_credential(), 401, None)
+            .expect("current rejection");
+        let recovery = proxy
+            .try_begin_background_reauth(&rejected)
+            .expect("single recovery");
+        assert!(recovery.is_current());
+        assert!(proxy.try_begin_background_reauth(&rejected).is_none());
+        drop(recovery);
+        let queued = proxy
+            .try_begin_background_reauth(&rejected)
+            .expect("released on drop");
+        proxy.publish_credential("replacement", None);
+        assert!(!queued.is_current());
+        drop(queued);
+        assert!(proxy.try_begin_background_reauth(&rejected).is_none());
+    }
+
+    #[test]
     fn the_default_credential_probe_only_rejects_authentication_403() {
         for (status, body, expected_verdict, expected_reason) in [
             (
@@ -2122,7 +2102,7 @@ mod tests {
                 upstream_base_url: format!("http://127.0.0.1:{}", server.port()),
                 ..GatewayConfig::default()
             };
-            let probe = CatalogCredentialProbe::from_config(&config).expect("probe");
+            let probe = crate::login::HttpCredentialProbe::from_config(&config).expect("probe");
             let verdict = probe.classify("fixture-token");
             assert_eq!(verdict.verdict, expected_verdict);
             assert_eq!(verdict.reason, expected_reason);

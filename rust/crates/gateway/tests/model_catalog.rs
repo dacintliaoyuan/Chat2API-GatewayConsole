@@ -175,9 +175,16 @@ fn a_current_catalog_401_marks_the_session_needs_login_and_keeps_the_503() {
     let status = auth_status(&server);
     assert_eq!(status["state"], json!("needs_login"), "{status}");
     assert_eq!(status["evidence"]["verdict"], json!("rejected"), "{status}");
-    assert_eq!(status["evidence"]["upstream_status"], json!(401), "{status}");
+    assert_eq!(
+        status["evidence"]["upstream_status"],
+        json!(401),
+        "{status}"
+    );
     let health = client_request(server.addr(), &ClientRequest::get("/health")).expect("health");
-    assert_eq!(health.json()["authentication"]["state"], json!("needs_login"));
+    assert_eq!(
+        health.json()["authentication"]["state"],
+        json!("needs_login")
+    );
 }
 
 #[test]
@@ -194,10 +201,7 @@ fn a_403_permission_catalog_response_does_not_invalidate_the_session() {
     let models =
         client_request(server.addr(), &ClientRequest::get("/v1/models")).expect("models request");
     assert_eq!(models.status, 403, "{:?}", models.json());
-    assert_eq!(
-        models.json()["error"]["code"],
-        json!("upstream_forbidden")
-    );
+    assert_eq!(models.json()["error"]["code"], json!("upstream_forbidden"));
     let status = auth_status(&server);
     assert_eq!(status["state"], json!("valid"), "{status}");
     assert_ne!(status["evidence"]["verdict"], json!("rejected"), "{status}");
@@ -286,6 +290,33 @@ fn a_late_catalog_200_cannot_poison_the_new_credentials_cache() {
 }
 
 #[test]
+fn a_catalog_permission_denial_does_not_switch_to_a_different_credential() {
+    let temp = TempDir::new(unique_temp_prefix());
+    let stub = StubUpstream::start();
+    stub.set(StubBehaviour {
+        models_status: 403,
+        models_body: Some(json!({"detail": "forbidden"})),
+        ..StubBehaviour::default()
+    });
+    let server = start_assembled_local_gateway_with_api_key(
+        &stub,
+        &temp,
+        "saved-session-token",
+        Some("limited-api-key"),
+    );
+    let result = client_request(server.addr(), &ClientRequest::get("/v1/models")).unwrap();
+    assert_eq!(result.status, 403);
+    let seen: Vec<_> = stub
+        .seen()
+        .into_iter()
+        .filter(|request| request.path == "/api/models")
+        .filter_map(|request| request.authorization)
+        .collect();
+    assert_eq!(seen, ["Bearer limited-api-key"]);
+    assert!(!server.state().proxy.api_key_rejected());
+}
+
+#[test]
 fn a_rejected_api_key_falls_back_without_invalidating_the_session() {
     let temp = TempDir::new(unique_temp_prefix());
     let stub = StubUpstream::start();
@@ -358,7 +389,10 @@ fn a_missing_credential_catalog_rejection_keeps_the_session_needs_login() {
     );
     assert_eq!(auth_status(&server)["state"], json!("needs_login"));
     let health = client_request(server.addr(), &ClientRequest::get("/health")).expect("health");
-    assert_eq!(health.json()["authentication"]["state"], json!("needs_login"));
+    assert_eq!(
+        health.json()["authentication"]["state"],
+        json!("needs_login")
+    );
 }
 
 #[test]
@@ -382,7 +416,11 @@ fn a_403_authentication_text_catalog_rejection_marks_the_session_needs_login() {
     let status = auth_status(&server);
     assert_eq!(status["state"], json!("needs_login"), "{status}");
     assert_eq!(status["evidence"]["verdict"], json!("rejected"), "{status}");
-    assert_eq!(status["evidence"]["upstream_status"], json!(403), "{status}");
+    assert_eq!(
+        status["evidence"]["upstream_status"],
+        json!(403),
+        "{status}"
+    );
 }
 
 #[test]
@@ -532,6 +570,39 @@ impl CredentialProbe for FixtureProbe {
             CredentialVerdict::valid(200)
         }
     }
+}
+
+#[test]
+fn shutting_down_the_catalog_gateway_releases_the_login_driver() {
+    let temp = TempDir::new(unique_temp_prefix());
+    let stub = StubUpstream::start();
+    let factory = Arc::new(FixtureFactory {
+        page: Arc::new(FixturePage {
+            url: stub.url(),
+            token: Mutex::new(None),
+            clicked: AtomicBool::new(false),
+        }),
+        launches: Arc::new(AtomicUsize::new(0)),
+    });
+    let driver = Arc::downgrade(&factory);
+    let config = GatewayConfig {
+        candidate: true,
+        role: Role::Local,
+        upstream_base_url: stub.url(),
+        control_token_file: Some(temp.write("control.token", CONTROL_TOKEN)),
+        token_file: Some(temp.path().join("token.json")),
+        profile_dir: Some(temp.path().join("profile")),
+        auth_state_file: Some(temp.path().join("auth-state.json")),
+        login_display_file: Some(temp.path().join("login-display.env")),
+        ..GatewayConfig::default()
+    };
+    let server = GatewayServer::start_with_login(config, factory, Arc::new(FixtureProbe))
+        .expect("gateway with login driver");
+    drop(server);
+    assert!(
+        driver.upgrade().is_none(),
+        "停机后登录驱动仍被目录拒绝回调持有"
+    );
 }
 
 #[test]

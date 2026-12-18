@@ -905,12 +905,7 @@ fn a_models_503_does_not_prevent_a_later_business_401_from_starting_recovery() {
     wait_for_provider_calls(&provider, 1);
 
     let chat = client_request(gateway.addr, &chat_request()).expect("chat request");
-    assert_eq!(
-        chat.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&chat.body)
-    );
+    assert_eq!(chat.status, 200, "{}", String::from_utf8_lossy(&chat.body));
     assert_eq!(provider.calls(), 2);
     assert_eq!(stub.attempts(), 2);
 }

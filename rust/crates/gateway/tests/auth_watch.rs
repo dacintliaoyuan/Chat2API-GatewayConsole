@@ -9,8 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use support::{
-    client_request, ClientRequest, StubBehaviour, StubUpstream, TempDir, CONTROL_TOKEN,
-    STUB_TOKEN,
+    client_request, ClientRequest, StubBehaviour, StubUpstream, TempDir, CONTROL_TOKEN, STUB_TOKEN,
 };
 use um_gateway::config::GatewayConfig;
 use um_gateway::reauth::{ReauthProviderResult, ReauthenticationProvider};
@@ -336,8 +335,7 @@ fn health_ready_and_model_auto_refresh_never_start_login() {
     assert_eq!(ready.status, 503);
     let admin = client_request(
         server.addr(),
-        &ClientRequest::get("/admin/models?fresh=1")
-            .header("X-Admin-Control", CONTROL_TOKEN),
+        &ClientRequest::get("/admin/models?fresh=1").header("X-Admin-Control", CONTROL_TOKEN),
     )
     .expect("admin models");
     assert_eq!(admin.status, 503);
@@ -347,8 +345,7 @@ fn health_ready_and_model_auto_refresh_never_start_login() {
         "健康、就绪和自动刷新都不能启动登录"
     );
 
-    let models =
-        client_request(server.addr(), &ClientRequest::get("/v1/models")).expect("models");
+    let models = client_request(server.addr(), &ClientRequest::get("/v1/models")).expect("models");
     assert_eq!(models.status, 503);
     let deadline = Instant::now() + Duration::from_secs(2);
     while provider.0.load(Ordering::SeqCst) == 0 {
