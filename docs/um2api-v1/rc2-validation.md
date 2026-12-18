@@ -2,7 +2,7 @@
 
 [进度](progress.md) · [验收条件](acceptance.md) · [构建与发布步骤](../../packaging/windows/README.md) · [PR #210](https://github.com/dacintliaoyuan/UM2API/pull/210)
 
-本文记录源码候选 `1.0.0-rc.2` 的实测范围。已发布的 [RC.1](release-candidate.md) 有独立的说明。以下命令都从对应提交的仓库根运行，测试使用独立的数据目录。工作流结果、提交和安装包需分别核对。
+[Windows x64 RC.2](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.2) 已于 2026-12-18 公开预发行。上一个版本见 [RC.1 说明](release-candidate.md)。以下命令都从对应提交的仓库根运行，测试使用独立的数据目录。工作流结果、提交和安装包需分别核对。
 
 ## 登录与 Windows 回归
 
@@ -26,6 +26,14 @@
 
 1. 在 `d5e4e9b8` 运行 `scripts/build_windows_candidate.py` 和 `scripts/check_windows_product.py`，本机使用隔离安装器和核对过的 RC.1 安装版、便携版。验证当前版全新安装、从上版覆盖、便携启动、模拟上游流式回复、回滚与重新提交、卸载和保留用户文件。三种运行布局均正常结束并释放端口。
 2. 同一提交的 [push](https://github.com/dacintliaoyuan/UM2API/actions/runs/50301679981) 和 [pull_request](https://github.com/dacintliaoyuan/UM2API/actions/runs/50301687761) 各 6 项通过。`windows-release` 在 GitHub 托管 Windows 上构建成品，使用注册安装模式验证安装、升级及卸载。本机不修改现有安装注册信息。
-3. 在 `3f837b2a` 运行 `python scripts/check_release_tests.py --require-windows`，打包、版本、许可与更新签名 93 项通过。发布工具的草稿和公开流程使用模拟服务。实际在线核对只针对已发布的 RC.1，使用旧版号测试预览频道和应用内验签。
+3. 在 `3f837b2a` 运行 `python scripts/check_release_tests.py --require-windows`，打包、版本、许可与更新签名 93 项通过。发布工具的草稿和公开流程使用模拟服务。该阶段的在线核对只针对当时已发布的 RC.1，使用旧版号测试预览频道和应用内验签。
 
-准备 RC.2 时以最终合并提交重新构建，核对同一提交的 CI、成品验收记录、更新清单及两份载荷的摘要。Ed25519 签名用于应用内更新清单，程序没有 Windows Authenticode 签名。打标签、上传草稿、公开发布和上线后的 RC.2 更新源检查均为独立步骤。正式版仍需在另一套干净 Windows 环境验收。
+## 已发布的安装包
+
+最终成品由 [主线提交 `780ef18a`](https://github.com/dacintliaoyuan/UM2API/commit/780ef18a2b3fd9993ee934f8239639ed1316be94) 构建。合并前的[分支检查](https://github.com/dacintliaoyuan/UM2API/actions/runs/50308243620)、[合并请求检查](https://github.com/dacintliaoyuan/UM2API/actions/runs/50308250264)和合并后的[主线检查](https://github.com/dacintliaoyuan/UM2API/actions/runs/50312742032)各有 6 项通过。
+
+- 本机运行 `scripts/release_candidate.py prepare` 时，托盘退出项未高亮，自动化脚本在发送回车前停止。确认隔离进程结束、端口释放后，对照摘要复测同一批安装包。`python scripts/check_release_tests.py --require-windows` 的 93 项测试和 `scripts/check_windows_product.py` 均通过，覆盖全新安装、从 RC.1 升级、便携运行、回滚、卸载和保留用户文件。首次未高亮的原因尚未确定。
+- 使用最终成品运行 `scripts/check_desktop_acceptance.py --mode gateway` 和 `scripts/check_desktop_native.py --watch-cycle`。4 项网关进程测试通过。桌面端收到完整流式回复，退出后又观察了一个守护周期，未重新启动。端口可重新绑定，计划任务和启动项未变。
+- 用发布工具的 `sign` 和 `verify` 验证 Ed25519 更新清单。Python 校验与桌面内置公钥校验均通过。分别改动五个附件的副本，五次均被拒绝。公开后匿名下载的五个附件与本地原件逐一匹配。GitHub 对匿名请求限流时，应用可能暂时无法查询版本，额度恢复后可在「设置 → 关于」重新检查。
+
+[发行页](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.2)提供安装版、便携版、`SHA256SUMS.txt`、更新清单和签名。安装器和程序没有 Windows Authenticode 签名。正式版发布前仍需在另一套干净的 Windows 环境验收。

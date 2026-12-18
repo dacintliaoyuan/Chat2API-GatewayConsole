@@ -4,21 +4,51 @@
 
 UM2API 为 Windows x64 上的 UM 用户提供本机模型网关和原生桌面控制台。下载安装版或便携版后，登录 UM、复制模型 API 地址，即可在自己的客户端调用模型；普通使用不需要另跑部署脚本，也不需要安装 Python、Node.js 或 Rust 开发工具。
 
-> **[Windows x64 候选版 v1.0.0-rc.1](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1)** · [版本说明](docs/um2api-v1/release-candidate.md)
+> **[Windows x64 候选版 v1.0.0-rc.2](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.2)** · [验收记录](docs/um2api-v1/rc2-validation.md)
 >
-> 选安装版 `UM2API-Setup-x64.exe` 或便携版 `UM2API-Windows-x64.zip` 即可。首次登录需要 Microsoft Edge 和可用的 UM 账号。
+> 首次登录需要 Microsoft Edge 和可用的 UM 账号。
 
-当前源码正在验收 RC.2。上面的下载链接仍指向 RC.1，见 [RC.2 验收记录](docs/um2api-v1/rc2-validation.md)。
+[下载安装版](https://github.com/dacintliaoyuan/UM2API/releases/download/v1.0.0-rc.2/UM2API-Setup-x64.exe) · [下载便携版](https://github.com/dacintliaoyuan/UM2API/releases/download/v1.0.0-rc.2/UM2API-Windows-x64.zip) · [SHA-256 校验清单](https://github.com/dacintliaoyuan/UM2API/releases/download/v1.0.0-rc.2/SHA256SUMS.txt)
 
-[快速开始](#快速开始) · [首次使用](#首次使用) · [客户端接入](#客户端接入) · [UM 登录与 Duo](#um-登录与-duo) · [退出托盘](#退出托盘) · [限制与隐私](#限制与隐私) · [排查](#排查) · [开发运维](#开发运维) · [致谢与许可](#致谢与许可)
+[快速开始](#快速开始) · [软件截图](#软件截图) · [首次使用](#首次使用) · [客户端接入](#客户端接入) · [UM 登录与 Duo](#um-登录与-duo) · [退出托盘](#退出托盘) · [限制与隐私](#限制与隐私) · [排查](#排查) · [开发运维](#开发运维) · [致谢与许可](#致谢与许可)
 
 ## 快速开始
 
-1. 在[发行页](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1)选择一个安装包，下载后核对文件摘要。
+1. 在[发行页](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.2)选择一个安装包，下载后核对文件摘要。
 2. 安装版按向导安装；便携版把整个压缩包解压到可写目录，保留 `portable.flag` 与 `data/`，再运行 `UM2API.exe`。
 3. 首次启动可「暂时跳过」登录；需要调用模型时，从侧栏底部「UM 账号」登录 UM。
 4. 在总览点「复制模型 API 地址」，把以 `/v1` 结尾的地址填入客户端 Base URL，按「接入配置」复制片段并做本地连通自测。
 5. 关闭窗口可能只是隐藏到托盘；要完全退出并停止网关，从托盘菜单选择「退出并停止网关」。
+
+## 软件截图
+
+总览显示网关状态、用量和各模型的调用趋势。截图使用示例数据，接入地址和端口以你的总览为准。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png">
+  <img src="docs/images/overview.png" alt="UM2API 总览中的实时状态、用量分析和近七天的模型趋势" width="100%">
+</picture>
+
+<table>
+  <tr>
+    <th width="50%">请求诊断</th>
+    <th width="50%">外观设置</th>
+  </tr>
+  <tr>
+    <td>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/requests-dark.png">
+        <img src="docs/images/requests.png" alt="请求诊断中的失败次数、首字耗时和模型明细" width="100%">
+      </picture>
+    </td>
+    <td>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/appearance-dark.png">
+        <img src="docs/images/appearance.png" alt="外观设置中的主题预览、强调色和界面缩放" width="100%">
+      </picture>
+    </td>
+  </tr>
+</table>
 
 ## 首次使用
 
@@ -117,7 +147,7 @@ Invoke-RestMethod -Uri "$baseUrl/chat/completions" `
 
 | 现象 | 先检查 | 处理 |
 | --- | --- | --- |
-| 找不到安装包或校验文件 | 是否打开了 `v1.0.0-rc.1` 的发行页 | 展开 **Assets**，找到安装程序或便携 ZIP 和 `SHA256SUMS.txt`。若只看到 Source code，请勿用源码压缩包代替安装包。 |
+| 找不到安装包或校验文件 | 是否打开了 `v1.0.0-rc.2` 的发行页 | 展开 **Assets**，找到安装程序或便携 ZIP 和 `SHA256SUMS.txt`。若只看到 Source code，请勿用源码压缩包代替安装包。 |
 | 客户端连接被拒绝 | 总览的网关状态、模型 API 地址和端口 | 确认网关正在运行，重新从总览复制地址；改端口后同步更新客户端。 |
 | 返回 `401` 或 `403` | 总览的访问要求和 UM 登录状态 | 按要求配置调用密钥（如需要），再检查或恢复 UM 登录。 |
 | 模型不存在或参数错误 | 模型 ID 是否来自当前目录 | 重新读取 `/v1/models`，复制精确 ID；确认账号权限与上游状态。 |
@@ -153,7 +183,7 @@ $env:UM_DESKTOP_GATEWAY_BIN = (Resolve-Path 'rust/target/debug/um-gateway-candid
 - 本机 `8000/8001` 源码部署、核验和恢复：[本机网关运维](docs/agents/local-gateway.md)、[本机 UM 流程](docs/local-um-flows.md)。
 - 云端 `8002/8003` 控制台与分享 API：[um-cloud-deploy/README.md](um-cloud-deploy/README.md)、[SHARING.md](SHARING.md)、[云端 onboarding](docs/agents/cloud-onboarding.md)。旧 Windows 本机分享链已退役。
 - 架构、产品与设计边界：[GLOSSARY.md](GLOSSARY.md)、[PRODUCT.md](PRODUCT.md)、[DESIGN.md](DESIGN.md)、[ADR 0016](docs/adr/0016-retire-local-web-console.md)、[ADR 0018](docs/adr/0018-desktop-gpui-kit-and-six-page-architecture.md)、[ADR 0019](docs/adr/0019-desktop-um-account-change-and-sign-out.md)、[ADR 0020](docs/adr/0020-desktop-temporary-content-capture.md)、[ADR 0021](docs/adr/0021-desktop-gateway-maintenance.md)。
-- 规划、进度与发行说明：[UM2API v1.0.0 总体规划](docs/um2api-v1/README.md)、[决策记录](docs/um2api-v1/decisions.md)、[进度记录](docs/um2api-v1/progress.md)、[候选说明](docs/um2api-v1/release-candidate.md)。
+- 规划、进度与发行说明：[UM2API v1.0.0 总体规划](docs/um2api-v1/README.md)、[决策记录](docs/um2api-v1/decisions.md)、[进度记录](docs/um2api-v1/progress.md)、[RC.2 发行说明](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.2)。
 
 ### 仓库与验证
 
@@ -163,11 +193,9 @@ $env:UM_DESKTOP_GATEWAY_BIN = (Resolve-Path 'rust/target/debug/um-gateway-candid
 
 ## 致谢与许可
 
-### 历史归属与致谢
+当前桌面程序使用 GPUI Kit（`longbridge/gpui-kit`）和随 crate 提供的 Lucide 图标，感谢 GPUI Kit、Lucide、MiSans、JetBrains Mono 等项目的作者与贡献者。
 
-早期 `chat2api` 实现基于 Sozbo-Tang/openwebui-chat2api 的修改版，感谢上游作者的探索和工作。当前桌面程序使用 GPUI Kit（`longbridge/gpui-kit`）和随 crate 提供的 Lucide 图标，感谢 GPUI Kit、Lucide、MiSans、JetBrains Mono 等项目的作者与贡献者。
-
-现有许可证、第三方代码、字体、图标、历史来源和声明保留在原目录，原文不作改写：
+第三方代码、字体和图标的许可证与声明保留在各自目录。
 
 - [web/LICENSE](web/LICENSE)
 - [第三方组件与归属说明](THIRD_PARTY_NOTICES.md)
