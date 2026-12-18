@@ -1,8 +1,14 @@
 //! GitHub Releases 更新清单与附件校验。
 
+pub mod apply;
+pub mod archive;
 pub mod flow;
+#[cfg(windows)]
+pub mod handoff;
+pub mod runtime;
 pub mod source;
 pub mod staging;
+mod ticket;
 
 use std::cmp::Ordering;
 use std::fmt;
