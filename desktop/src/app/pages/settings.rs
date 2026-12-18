@@ -160,6 +160,7 @@ impl PortSwitchBackend for SupervisorPortSwitch {
             PortSwitch::Switched { .. }
                 | PortSwitch::Restored { .. }
                 | PortSwitch::RestoreFailed { .. }
+                | PortSwitch::Unconfirmed { .. }
         );
         let changed = self.services.gateway_status() != status
             || self.services.port.load(Ordering::SeqCst) != status.port;
@@ -237,6 +238,9 @@ pub fn switch_message(outcome: &PortSwitch) -> (String, Tone) {
             format!("无法切换到 {to}：{reason}；恢复 {from} 失败：{restore_error}"),
             Tone::Bad,
         ),
+        PortSwitch::Unconfirmed { to, reason, .. } => {
+            (format!("无法切换到 {to}：{reason}"), Tone::Bad)
+        }
     }
 }
 
@@ -1110,6 +1114,7 @@ impl SettingsPage {
                     actual != *from
                 }
                 PortSwitch::Unchanged { port } => actual != *port,
+                PortSwitch::Unconfirmed { from, .. } => actual != *from,
                 PortSwitch::RestoreFailed { .. } => false,
             };
         let changed = matches!(
@@ -1117,6 +1122,7 @@ impl SettingsPage {
             PortSwitch::Switched { .. }
                 | PortSwitch::Restored { .. }
                 | PortSwitch::RestoreFailed { .. }
+                | PortSwitch::Unconfirmed { .. }
         );
         if superseded || changed {
             self.reflect_port(actual, window, cx);
