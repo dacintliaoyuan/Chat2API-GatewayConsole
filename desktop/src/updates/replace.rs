@@ -141,6 +141,23 @@ struct TransactionLock {
     _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+#[cfg(all(unix, test))]
+#[test]
+fn directory_lock_rejects_a_replacement_and_releases_the_original_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let moved = temp.path().join("original");
+    fs::create_dir(&root).unwrap();
+    let expected = directory_identity(&root).unwrap();
+    fs::rename(&root, &moved).unwrap();
+    fs::create_dir(&root).unwrap();
+    assert!(TransactionLock::acquire(&root, expected).is_err());
+    let original = TransactionLock::acquire(&moved, expected).unwrap();
+    assert!(TransactionLock::acquire(&moved, expected).is_err());
+    drop(original);
+    assert!(TransactionLock::acquire(&moved, expected).is_ok());
+}
+
 impl TransactionLock {
     fn acquire(portable_root: &Path, identity: FileIdentity) -> Result<Self, BeginError> {
         #[cfg(windows)]
@@ -198,16 +215,13 @@ impl TransactionLock {
         {
             use std::fs::TryLockError;
 
-            let file = match File::open(portable_root) {
-                Ok(file) => file,
-                Err(error) => {
-                    release_active_root(key);
-                    return Err(BeginError::InstallFailed {
-                        reason: io_reason("打开原目录锁", error),
-                        rollback: RollbackOutcome::Success,
-                    });
+            let file = pin_directory(portable_root, identity).map_err(|reason| {
+                release_active_root(key);
+                BeginError::InstallFailed {
+                    reason,
+                    rollback: RollbackOutcome::Success,
                 }
-            };
+            })?;
             match file.try_lock() {
                 Ok(()) => Ok(Self { key, file }),
                 Err(TryLockError::WouldBlock) => {
@@ -559,8 +573,8 @@ where
     }
     // Unix 允许移除仍然打开的文件。持有原件能防止 inode 在提交或回滚前被复用。
     #[cfg(unix)]
-    let identity_pins = {
-        let mut pins = Vec::with_capacity(1 + old.len() + new.len());
+    let mut identity_pins = {
+        let mut pins = Vec::with_capacity(2 + old.len() + new.len());
         pins.push(
             hold_identity(&portable_root.join(PORTABLE_FLAG), flag.identity).map_err(invalid)?,
         );
@@ -602,6 +616,13 @@ where
             });
         }
     };
+    #[cfg(unix)]
+    identity_pins.push(
+        pin_directory(&backup_path, backup_dir_id).map_err(|reason| BeginError::InstallFailed {
+            reason,
+            rollback: RollbackOutcome::CleanupFailed("备份目录身份校验失败，已保留".into()),
+        })?,
+    );
     drop(creation_guard);
 
     let entries = PAYLOAD_FILES
@@ -843,6 +864,9 @@ impl Replacement {
         let guard = self.guard_all().map_err(InstallError::Failed)?;
         self.verify_installed().map_err(InstallError::Failed)?;
         drop(guard);
+        if cancelled() {
+            return Err(InstallError::Cancelled);
+        }
         Ok(())
     }
 
@@ -1252,6 +1276,22 @@ fn pin_verified_file(path: &Path, expected: FileProof) -> Result<File, String> {
         .open(path)
         .map_err(|error| io_reason("锁定新文件", error))?;
     verify_open_file(&mut file, expected)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn pin_directory(path: &Path, expected: FileIdentity) -> Result<File, String> {
+    // “/.” 让打开操作本身要求目录。路径复核不能替代对实际持有句柄的检查。
+    let file = File::open(path.join(".")).map_err(|error| io_reason("打开更新目录", error))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| io_reason("读取目录属性", error))?;
+    if !metadata.is_dir()
+        || inspect_path_identity(path, &metadata)?.0 != expected
+        || directory_identity(path)? != expected
+    {
+        return Err("目录身份发生变化".into());
+    }
     Ok(file)
 }
 

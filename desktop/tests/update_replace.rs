@@ -391,6 +391,34 @@ fn cancellation_before_mutation_and_after_first_move_restores_immediately() {
 }
 
 #[test]
+fn cancellation_during_final_validation_rolls_back_every_file() {
+    let (_temp, portable, staged) = fixture("replace-cancel-final");
+    write_package(&portable, b"old:");
+    write_package(&staged, b"new:");
+    add_user_files(&portable);
+    let mut moved = false;
+    let result = replace::begin(&portable, &staged, || {
+        // The first check with all files in place runs just after the final move.
+        // Cancellation arrives while the complete installed set is being verified.
+        if PAYLOAD.iter().all(|(name, _)| !staged.join(name).exists()) {
+            return std::mem::replace(&mut moved, true);
+        }
+        false
+    });
+    assert!(moved);
+    assert!(matches!(
+        result,
+        Err(replace::BeginError::Cancelled {
+            rollback: replace::RollbackOutcome::Success
+        })
+    ));
+    assert_payload(&portable, b"old:");
+    assert_payload(&staged, b"new:");
+    assert_user_files(&portable);
+    assert!(backup_dirs(&portable).is_empty());
+}
+
+#[test]
 fn explicit_and_drop_rollbacks_restore_original_and_staged_files() {
     let (_temp, portable, staged) = fixture("replace-rollback");
     write_package(&portable, b"old:");
