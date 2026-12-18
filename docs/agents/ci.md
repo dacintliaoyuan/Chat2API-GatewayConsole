@@ -17,10 +17,11 @@ gh run view $run --json event,headBranch,headSha,attempt,status,conclusion,jobs,
 
 | 任务 | 环境与入口 |
 |---|---|
-| `check` | Linux 下运行 `bash scripts/check.sh --full`，包含快速检查、前端契约、Python 全量和 GPUI。云端控制台、Chromium 和本机生产页直达检查按工作流另跑。单跑桌面用 `bash scripts/check-desktop.sh --no-fail-fast`。 |
+| `check` | Linux 下运行 `bash scripts/check.sh --full`，包含快速检查、前端契约、Python 全量、`scripts/check_release_tests.py` 和 GPUI。云端控制台、Chromium 和本机生产页直达检查按工作流另跑。单跑桌面用 `bash scripts/check-desktop.sh --no-fail-fast`。 |
 | `rust` | Linux 下运行 `xvfb-run -a bash scripts/check-rust.sh`。虚拟显示供登录流程的测试夹具使用。 |
 | `windows-runtime` | Windows 下用 PowerShell 7 依次运行 `tests/gateway-runtime.Tests.ps1`、`tests/console-runtime.Tests.ps1` 和 `tests/local-release.Tests.ps1`。 |
 | `edge-regression` | Windows 下运行 `bash scripts/check-rust.sh --edge`，使用已安装的 Edge、独立配置和回环夹具。 |
+| `windows-release` | 用 `scripts/setup_inno.ps1` 校验官方安装包 SHA-256 后在临时目录展开便携 Inno Setup 7.1.1。执行 `python scripts/check_release_tests.py --require-windows`，打包、许可、更新签名、真实 Windows DPAPI 和安装器测试均不允许跳过。 |
 | `windows-desktop` | Windows 下按[桌面验收入口](../../desktop/README.md#实机验收)顺序运行 `Full` 和 `Gateway`，分别核对 GPUI 与真实网关。交互桌面的通知区和标题栏另做[原生验收](desktop-preview.md#原生窗口与托盘)。 |
 
 桌面任务的 GitHub Step Summary 列出每个测试程序的退出码、结果完整性和逐项状态。用完整的「套件名 + 用例名」定位缺项，并按故事编号核对[验收矩阵](../../desktop/acceptance/178-matrix.json)。Windows 专有用例和独立网关组见[平台清单](../../desktop/acceptance/platform-cases.json)。`Full` 中默认忽略的真实网关用例必须在 `Gateway` 中单独通过。
