@@ -114,7 +114,7 @@ impl Upstream {
             status.port = server.addr().port();
             status.base_url = svc.base_url();
         }
-        um_desktop::gateway::bump_status_revision(&svc.base_url());
+        svc.status_revision.advance();
         server
     }
 }

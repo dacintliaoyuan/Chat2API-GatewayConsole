@@ -13,11 +13,11 @@
 //! Port changes first drain admitted model requests through the desktop-only
 //! control route. Explicit maintenance shares this admission mechanism.
 
-use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_INSTANCE_PORT: u16 = 7999;
@@ -36,28 +36,19 @@ const DRAIN_LEASE_TTL: Duration = Duration::from_secs(8);
 pub const GATEWAY_BIN_ENV: &str = "UM_DESKTOP_GATEWAY_BIN";
 pub const LOGIN_HISTORY_ENV: &str = "CHAT2API_LOGIN_HISTORY_FILE";
 
-static STATUS_REVISIONS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+/// 监督者开始切换和界面收到状态时都要让旧读数失效。
+/// 同一地址可被其他实例复用，通知只发给持有同一计数器的读者。
+#[derive(Clone, Default)]
+pub struct StatusRevision(Arc<AtomicU64>);
 
-fn status_revisions() -> &'static Mutex<HashMap<String, u64>> {
-    STATUS_REVISIONS.get_or_init(|| Mutex::new(HashMap::new()))
-}
+impl StatusRevision {
+    pub fn current(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
 
-pub fn status_revision(base_url: &str) -> u64 {
-    status_revisions()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(base_url)
-        .copied()
-        .unwrap_or(1)
-}
-
-pub fn bump_status_revision(base_url: &str) -> u64 {
-    let mut revisions = status_revisions()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let revision = revisions.entry(base_url.to_string()).or_insert(1);
-    *revision = revision.saturating_add(1);
-    *revision
+    pub fn advance(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1062,6 +1053,7 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Owns the single app-instance gateway child.
 pub struct GatewaySupervisor {
+    status_revision: StatusRevision,
     limits: um_gateway::config::DesktopLimits,
     capture_retention_hours: u32,
     port: u16,
@@ -1090,6 +1082,7 @@ impl GatewaySupervisor {
             port,
             paths,
             program,
+            status_revision: StatusRevision::default(),
             http,
             launcher,
             sleeper,
@@ -1160,7 +1153,7 @@ impl GatewaySupervisor {
             } else {
                 self.unconfirmed_attachment();
             }
-            bump_status_revision(&self.base_url());
+            self.status_revision.advance();
             return Some(self.status());
         }
         if !matches!(
@@ -1185,7 +1178,7 @@ impl GatewaySupervisor {
             serde_json::json!({"exit":exit.describe(),"auto_recovery":enabled}),
         );
         self.state = GatewayState::Stopped;
-        bump_status_revision(&self.base_url());
+        self.status_revision.advance();
         if !enabled {
             return Some(self.status());
         }
@@ -1212,6 +1205,10 @@ impl GatewaySupervisor {
         usize::from(self.child.is_some())
     }
 
+    pub fn status_revision(&self) -> &StatusRevision {
+        &self.status_revision
+    }
+
     pub fn status(&self) -> GatewayStatus {
         GatewayStatus {
             state: self.state.clone(),
@@ -1227,7 +1224,7 @@ impl GatewaySupervisor {
 
     /// Attaches to a healthy instance or starts exactly one managed child.
     pub fn start_or_attach(&mut self) -> GatewayStatus {
-        bump_status_revision(&self.base_url());
+        self.status_revision.advance();
         if let Some(program) = self.resolve_program.as_ref().map(|resolve| resolve()) {
             self.program = program;
         }
@@ -1483,7 +1480,7 @@ impl GatewaySupervisor {
 
     /// Stops the instance, waiting for the child before killing it.
     pub fn stop(&mut self, reason: StopReason) -> GatewayStatus {
-        bump_status_revision(&self.base_url());
+        self.status_revision.advance();
         let managed = self.child.is_some();
         let attached = self.has_attachment();
         if !managed && !attached {
@@ -1924,7 +1921,7 @@ impl GatewaySupervisor {
         progress: &mut dyn FnMut(PortSwitchProgress),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), DrainFailure> {
-        bump_status_revision(&self.base_url());
+        self.status_revision.advance();
         let base = self.base_url();
         if self.child.is_none() && self.http.listener_down(&base) {
             self.state = GatewayState::Stopped;
@@ -2264,7 +2261,7 @@ impl GatewaySupervisor {
         config_restore: Result<(), String>,
         progress: &mut dyn FnMut(PortSwitchProgress),
     ) -> PortSwitch {
-        bump_status_revision(&self.base_url());
+        self.status_revision.advance();
         progress(PortSwitchProgress::Restoring);
         if let Some(child) = self.child.as_mut() {
             // The listener can close before its process exits. Keep ownership

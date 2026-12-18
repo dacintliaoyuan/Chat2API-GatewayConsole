@@ -4428,12 +4428,11 @@ fn a_switch_to_the_same_port_is_unchanged() {
 }
 
 #[test]
-fn publishing_gateway_status_updates_legacy_revision_and_refreshes_once() {
+fn publishing_gateway_status_updates_instance_revision_and_refreshes_once() {
     let dir = TempDir::new("settings-publish-status");
     let services = services(&dir, None, DesktopConfig::default(), LoadOutcome::Missing);
     let status = running_status(&services, 7999);
-    let base_url = status.base_url.clone();
-    let revision_before = um_desktop::gateway::status_revision(&base_url);
+    let revision_before = services.status_revision.current();
     let epoch_before = services.refresh_epoch();
     let generation_before = services.gateway_instance_generation();
 
@@ -4442,18 +4441,12 @@ fn publishing_gateway_status_updates_legacy_revision_and_refreshes_once() {
     assert_eq!(generation, generation_before + 1);
     assert_eq!(services.gateway_instance_generation(), generation);
     assert_eq!(services.gateway_status(), status);
-    assert_eq!(
-        um_desktop::gateway::status_revision(&base_url),
-        revision_before + 1
-    );
+    assert_eq!(services.status_revision.current(), revision_before + 1);
     assert_eq!(services.refresh_epoch(), epoch_before + 1);
 
     services.bump_refresh();
     assert_eq!(services.gateway_instance_generation(), generation);
-    assert_eq!(
-        um_desktop::gateway::status_revision(&base_url),
-        revision_before + 1
-    );
+    assert_eq!(services.status_revision.current(), revision_before + 1);
 }
 
 fn isolated_sources() -> SettingsSources {
