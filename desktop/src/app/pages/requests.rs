@@ -840,17 +840,19 @@ impl RequestsPage {
         self.leaving = self
             .detail
             .take()
-            .map(|detail| (std::time::Instant::now(), detail));
-        if self.leaving.is_some() {
+            .map(|detail| (cx.background_executor().now(), detail));
+        if let Some((started, _)) = &self.leaving {
+            let started = *started;
+            let timer = cx
+                .background_executor()
+                .timer(Duration::from_millis(Drawer::EXIT_MS));
             cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(200))
-                    .await;
+                timer.await;
                 let _ = this.update(cx, |page, cx| {
                     if page
                         .leaving
                         .as_ref()
-                        .is_some_and(|(start, _)| start.elapsed().as_millis() >= 200)
+                        .is_some_and(|(start, _)| *start == started)
                     {
                         page.leaving = None;
                         cx.notify();
@@ -1641,7 +1643,7 @@ impl RequestsPage {
             (detail, "requests-drawer", None)
         } else {
             let (start, detail) = self.leaving.as_ref()?;
-            if crate::app::theme::progress(Some(*start), 200, window, cx) >= 1. {
+            if Drawer::exit_progress(*start, window, cx) >= 1. {
                 return None;
             }
             (detail, "requests-drawer-leaving", Some(*start))

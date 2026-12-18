@@ -513,10 +513,19 @@ pub(crate) fn motion_enabled(cx: &App) -> bool {
 /// Functional transitions run only while a change is in progress.
 pub fn progress(start: Option<std::time::Instant>, ms: u64, window: &mut Window, cx: &App) -> f32 {
     let Some(start) = start else { return 1. };
+    elapsed_progress(start.elapsed(), ms, window, cx)
+}
+
+pub(crate) fn elapsed_progress(
+    elapsed: std::time::Duration,
+    ms: u64,
+    window: &mut Window,
+    cx: &App,
+) -> f32 {
     if !motion_enabled(cx) {
         return 1.;
     }
-    let t = (start.elapsed().as_secs_f32() * 1000. / ms as f32).min(1.);
+    let t = (elapsed.as_secs_f32() * 1000. / ms as f32).min(1.);
     if t < 1. {
         window.request_animation_frame();
     }

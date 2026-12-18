@@ -730,6 +730,10 @@ fn drawer_keeps_its_own_wheel_while_leaving_without_scrolling_the_background(
     click(&mut window, "requests-drawer-close");
     render(&mut window);
     let leaving = id_top(&mut window);
+    window
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(100));
     let background = table_top(&mut window);
     scroll_at(&mut window, over_detail, delta());
     assert!(window.update(|w, _| w.find("requests-drawer-leaving").visible()));
@@ -765,13 +769,17 @@ fn short_table_stays_in_place_below_the_drawer_and_its_exit(cx: &mut TestAppCont
     assert!(window.update(|w, _| w.find("requests-drawer-leaving").visible()));
     scroll_at(&mut window, shade, delta());
     assert_eq!(before, table_top(&mut window), "短表抽屉退场中不可滚动背景");
-    // Drive the same real frames as a visible drawer. The animation clock
-    // uses std::time::Instant, independent of GPUI's executor timers.
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while window.update(|w, _| w.try_find("requests-drawer-leaving").is_some()) {
-        assert!(std::time::Instant::now() < deadline, "退场动画没有结束");
-        render(&mut window);
-    }
+    window
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(100));
+    render(&mut window);
+    assert!(window.update(|w, _| w.find("requests-drawer-leaving").visible()));
+    window
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(100));
+    render(&mut window);
     assert!(window.update(|w, _| w.try_find("requests-drawer-leaving").is_none()));
     scroll_at(&mut window, shade, delta());
     assert!(
