@@ -47,9 +47,14 @@ web/docs/
 .env.*
 !.env.example
 *.zip
-.zcode/*
-# The workspace hook config is shared with the repository; workflow artifacts stay local.
-!.zcode/config.json
+
+# Local agent settings, skills and attachments at the repository root.
+/.agents/
+/.claude/
+/.codex/
+/.codex-attachments/
+/.impeccable/
+/.zcode/
 
 # #72 cutover parity fixtures deliberately carry the production ledger and
 # browser-profile lock names; they are isolated test data, not runtime state.
