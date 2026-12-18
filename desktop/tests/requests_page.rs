@@ -2000,7 +2000,11 @@ fn request_export_notice_path_can_be_selected_and_copied_with_ctrl_c(cx: &mut Te
         })
         .collect::<Vec<_>>();
     write_rows(&sources.ledger, &rows);
-    let (mut window, page, _) = open_page(cx, services, sources);
+    // Force wrapping even with short temporary roots and narrow fallback fonts.
+    let (mut window, page, handle) = open_page(cx, services, sources);
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(540.), px(1800.)));
     refresh(&mut window, &page);
 
     click(&mut window, "requests-export");
