@@ -1,7 +1,7 @@
 //! The two address shortcuts and read-only actions always remain in the header.
-use super::{Overview, OverviewPage};
+use super::OverviewPage;
 use crate::app::components::{address_chip::AddressChip, icon_button, refresh_button};
-use crate::app::{shell, theme};
+use crate::app::theme;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -10,16 +10,6 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{div, px, Context, IntoElement, ParentElement, Styled, TestSupportExt as _, Window};
-
-pub(super) fn diagnostic(v: &Overview) -> String {
-    format!(
-        "桌面版 {}\n服务状态 {}\nUM 登录 {}\n上游状态 {}",
-        env!("CARGO_PKG_VERSION"),
-        crate::logs::diagnostic_text(&v.gateway.value),
-        crate::logs::diagnostic_text(&v.auth.value),
-        crate::logs::diagnostic_text(&v.upstream.value)
-    )
-}
 
 impl OverviewPage {
     fn open_access(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -64,13 +54,13 @@ impl OverviewPage {
             })
     }
 
-    pub(super) fn toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let width = window.viewport_size().width;
-        let icons = self.services.config_snapshot().settings.sidebar
-            == crate::config::SidebarMode::IconsOnly;
-        let rail = shell::sidebar_width(shell::effective_collapsed(icons, width));
+    pub(super) fn toolbar(
+        &self,
+        width: gpui_kit::Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         // Includes the page title and horizontal padding at the current zoom.
-        let compact = width - rail < theme::metric(cx, 672., 640.);
+        let compact = width < theme::metric(cx, 672., 640.);
         let mut actions = h_flex()
             .min_w_0()
             .items_center()
@@ -122,7 +112,6 @@ impl OverviewPage {
                 .gap_1()
                 .min_w_0()
                 .flex_wrap()
-                .child(self.copy_diagnostic.clone())
                 .child(
                     div()
                         .id("overview-refresh")

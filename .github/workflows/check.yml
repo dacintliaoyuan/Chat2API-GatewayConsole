@@ -44,6 +44,10 @@ jobs:
         if: ${{ !cancelled() && steps.python-deps.outcome == 'success' && steps.web-deps.outcome == 'success' }}
         run: python -m unittest discover -s tests -p "test_*.py"
 
+      - name: Packaging, notices and update signatures
+        if: ${{ !cancelled() && steps.python-deps.outcome == 'success' }}
+        run: python scripts/check_release_tests.py
+
       - name: Install Linux desktop build dependencies
         id: desktop-deps
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}
@@ -121,6 +125,8 @@ jobs:
           pwsh -NoProfile -File tests/console-runtime.Tests.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pwsh -NoProfile -File tests/local-release.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File tests/desktop-tray-menu.Tests.ps1
           exit $LASTEXITCODE
 
   windows-desktop:
@@ -154,3 +160,45 @@ jobs:
         run: |
           $env:UM_DESKTOP_REAL_GATEWAY = "$env:RUNNER_TEMP/desktop-cargo/debug/um-gateway-candidate.exe"
           ./scripts/check-desktop-178-acceptance.ps1 -Mode Gateway -CargoTargetDir "$env:RUNNER_TEMP/desktop-cargo"
+
+  windows-release:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    env:
+      PYTHONUTF8: "1"
+      CARGO_BUILD_JOBS: "3"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Prepare the isolated Windows packaging toolchain
+        shell: pwsh
+        run: |
+          python -m pip install cryptography
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/setup_inno.ps1 -Destination "$env:RUNNER_TEMP/um2api-inno"
+      - name: Packaging, notices, signatures and Windows DPAPI
+        env:
+          UM2API_ISCC: ${{ runner.temp }}/um2api-inno/compiler/ISCC.exe
+        run: python scripts/check_release_tests.py --require-windows
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release executables and check strict license inventory
+        shell: pwsh
+        env:
+          UM2API_ISCC: ${{ runner.temp }}/um2api-inno/compiler/ISCC.exe
+        run: |
+          python scripts/build_windows_candidate.py --commit "$env:GITHUB_SHA" --fetch --target-dir "$env:RUNNER_TEMP/um2api-target" --output "tmp/um2api-candidate"
+      - name: Install, upgrade, exercise both packages, roll back and uninstall
+        shell: pwsh
+        run: |
+          python scripts/check_windows_product.py --candidate "tmp/um2api-candidate" --target-dir "$env:RUNNER_TEMP/um2api-target" --registered-runner
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $proof = Get-Content "tmp/um2api-candidate/acceptance.json" -Raw | ConvertFrom-Json
+          "Windows x64 · $($proof.previous) → $($proof.version) · $($proof.commit)" >> $env:GITHUB_STEP_SUMMARY
+          "安装、升级、便携回滚、两种成品流式请求、退出释放、卸载与数据保留通过。" >> $env:GITHUB_STEP_SUMMARY

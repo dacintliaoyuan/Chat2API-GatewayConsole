@@ -9,7 +9,8 @@ use chrono::{DateTime, Local, TimeZone};
 use serde_json::json;
 use um_desktop::log_history::{
     append_history_rows, filter_history_rows, history_failure, level_label, parse_history_payload,
-    source_label, HistoryQuery, HistoryRange, HistoryRow, LevelSelection,
+    source_label, HistoryClient, HistoryQuery, HistoryRange, HistoryRow, HttpHistoryClient,
+    LevelSelection,
 };
 use um_desktop::overview::Tone;
 
@@ -80,6 +81,124 @@ fn the_query_sends_repeated_levels_source_cursor_and_limit() {
     assert!(text.contains("limit=100"), "{text}");
 }
 
+#[path = "common/desktop_identity.rs"]
+mod desktop_identity;
+use desktop_identity::{serve_once, serve_with_length};
+
+fn marker_query(source: &str, keyword: &str) -> HistoryQuery {
+    HistoryQuery {
+        range: HistoryRange::All,
+        levels: LevelSelection::default(),
+        source: source.to_string(),
+        keyword: keyword.to_string(),
+        cursor: None,
+        limit: 100,
+    }
+}
+
+#[test]
+fn an_http_history_error_omits_url_query_and_response_body() {
+    let body = r#"{"error":{"message":"fixture-response-detail-secret","password":"fixture-response-password-secret"},"raw":"fixture-response-raw-secret"}"#;
+    let token = um_desktop::gateway::ControlToken::parse(&"ab".repeat(32)).expect("token");
+    let (address, request, server) = serve_once(&token, "503 Service Unavailable", body);
+    let base = format!("http://{address}");
+    let query = marker_query(
+        "api_key=fixture-query-source-secret",
+        "fixture-query-keyword-secret",
+    );
+    let error = HttpHistoryClient::with_timeout(std::time::Duration::from_secs(2))
+        .read_history(&base, &token, &query)
+        .expect_err("503 must fail");
+    let request = request
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("fixture request");
+    assert!(request.starts_with("GET /admin/um/logs?"), "{request}");
+    assert!(
+        request.contains("source=api_key%3Dfixture-query-source-secret"),
+        "{request}"
+    );
+    server.join().unwrap();
+
+    assert!(error.contains("请求失败"), "{error}");
+    assert!(error.contains("HTTP 503"), "{error}");
+    assert!(!error.contains("连接被拒绝"), "{error}");
+    assert!(!error.contains("JSON"), "{error}");
+    for leaked in [
+        base.as_str(),
+        "127.0.0.1",
+        "/admin/um/logs",
+        "source=",
+        "api_key",
+        "fixture-query-source-secret",
+        "fixture-query-keyword-secret",
+        "fixture-response-detail-secret",
+        "fixture-response-password-secret",
+        "fixture-response-raw-secret",
+    ] {
+        assert!(!error.contains(leaked), "{leaked} leaked in {error}");
+    }
+}
+
+#[test]
+fn an_invalid_json_history_error_omits_url_query_and_response_body() {
+    let body = r#"{"fixture-response-raw-secret":"fixture-response-detail-secret","unterminated":"#;
+    let token = um_desktop::gateway::ControlToken::parse(&"cd".repeat(32)).expect("token");
+    let (address, request, server) = serve_once(&token, "200 OK", body);
+    let base = format!("http://{address}");
+    let query = marker_query(
+        "api_key=fixture-invalid-source-secret",
+        "fixture-invalid-keyword-secret",
+    );
+    let error = HttpHistoryClient::with_timeout(std::time::Duration::from_secs(2))
+        .read_history(&base, &token, &query)
+        .expect_err("invalid JSON must fail");
+    let request = request
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("fixture request");
+    assert!(
+        request.contains("source=api_key%3Dfixture-invalid-source-secret"),
+        "{request}"
+    );
+    server.join().unwrap();
+
+    assert!(error.contains("请求失败"), "{error}");
+    assert!(error.contains("无效 JSON"), "{error}");
+    assert!(!error.contains("HTTP"), "{error}");
+    assert!(!error.contains("连接被拒绝"), "{error}");
+    for leaked in [
+        base.as_str(),
+        "127.0.0.1",
+        "/admin/um/logs",
+        "source=",
+        "api_key",
+        "fixture-invalid-source-secret",
+        "fixture-invalid-keyword-secret",
+        "fixture-response-raw-secret",
+        "fixture-response-detail-secret",
+    ] {
+        assert!(!error.contains(leaked), "{leaked} leaked in {error}");
+    }
+}
+
+#[test]
+fn history_body_cut_short_omits_the_query_and_the_response_fragment() {
+    let body = r#"{"secret":"fixture-truncated-response-secret"}"#;
+    let token = um_desktop::gateway::ControlToken::parse(&"ef".repeat(32)).unwrap();
+    let (address, request, server) = serve_with_length(&token, "200 OK", body, body.len() + 32);
+    let query = marker_query("api_key=fixture-truncated-source", "fixture-local-keyword");
+    let error = HttpHistoryClient::with_timeout(std::time::Duration::from_secs(2))
+        .read_history(&format!("http://{address}"), &token, &query)
+        .expect_err("an incomplete body must fail even after a valid JSON prefix");
+    server.join().unwrap();
+    let sent = request.recv().unwrap();
+    assert!(sent.contains("source=api_key%3Dfixture-truncated-source"));
+    assert!(!sent.contains("fixture-local-keyword"));
+    assert!(error.contains("响应未完整接收"), "{error}");
+    for marker in ["127.0.0.1", "source=", "fixture-", "无效 JSON"] {
+        assert!(!error.contains(marker), "{error}");
+    }
+}
+
 #[test]
 fn level_selection_is_multi_select_and_unfiled_rows_show_when_empty() {
     let all = LevelSelection::default();
@@ -143,6 +262,71 @@ fn the_history_payload_parses_rows_sources_and_the_earlier_cursor() {
     assert_eq!(view.earlier, Some("8".to_string()));
     assert_eq!(view.note, "");
     assert!(!view.empty);
+}
+
+#[test]
+fn history_rows_redact_complex_json_without_dropping_safe_fields() {
+    const REQUEST_ID: &str = "f314e7d8c7526367baec95ac155b6406";
+    let line = json!({
+        "time": "2026-11-20T10:00:00+08:00",
+        "level": "warn",
+        "event": "upstream_retry",
+        "request_id": REQUEST_ID,
+        "input_tokens": 123,
+        "output_tokens": 45,
+        "safe": "KEEP-ME",
+        "note": r#"{"nested":"{\"p\u0061ssword\":\"TEST-HISTORY-NESTED\"}"}"#,
+        "password": "first\"TEST-QUOTE",
+        "authorization": "first,TEST-COMMA",
+        "secret": {"nested": "TEST-SUB"},
+        "api_key": ["TEST-ARR", "TEST-ARR2"]
+    })
+    .to_string();
+    let payload = json!({
+        "status": "ok",
+        "error": null,
+        "lines": [
+            {
+                "key": "10",
+                "at": 1000,
+                "level": "warn",
+                "source": "chat2api",
+                "text": line,
+                "requestId": REQUEST_ID
+            },
+            {
+                "key": "11",
+                "at": 1001,
+                "level": "raw",
+                "source": "chat2api",
+                "text": r#"KEEP-ME authorization={"x":["TEST-1","TEST-2"]} TAIL-ME"#,
+                "requestId": null
+            }
+        ],
+        "sources": ["chat2api"],
+        "earlier": null
+    });
+    let view = parse_history_payload(&payload).expect("history");
+    let row = &view.rows[0];
+    for text in [&row.text, &row.detail] {
+        assert!(!text.contains("TEST-"), "{text}");
+        for safe in [
+            REQUEST_ID,
+            "KEEP-ME",
+            "input_tokens\":123",
+            "output_tokens\":45",
+        ] {
+            assert!(text.contains(safe), "missing {safe}: {text}");
+        }
+        assert!(text.contains("[redacted]"), "{text}");
+    }
+    let inline = &view.rows[1];
+    for text in [&inline.text, &inline.detail] {
+        assert!(!text.contains("TEST-"), "{text}");
+        assert!(text.contains("KEEP-ME"), "{text}");
+        assert!(text.contains("TAIL-ME"), "{text}");
+        assert!(text.contains("authorization=[redacted]"), "{text}");
+    }
 }
 
 #[test]

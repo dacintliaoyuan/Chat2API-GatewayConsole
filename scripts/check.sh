@@ -75,6 +75,7 @@ case "${1:-}" in
     ;;
   --full)
     run python -m unittest discover -s tests -p "test_*.py"
+    run python scripts/check_release_tests.py
     run bash scripts/check-desktop.sh --no-fail-fast
     ;;
 esac

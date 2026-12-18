@@ -1,6 +1,5 @@
 //! 本实例的请求时间线只保留阶段、计量和请求标识，不保存正文、请求头或凭据。
 
-use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -11,7 +10,6 @@ use crate::ledger::{Ledger, UsageRecord};
 
 #[derive(Default)]
 pub(super) struct DesktopTrace {
-    attempts: Cell<u32>,
     progress: Arc<Mutex<Progress>>,
 }
 
@@ -154,12 +152,12 @@ impl ModelDispatch<'_> {
     }
 
     pub(crate) fn begin_attempt(&self) {
+        let previous = self.attempts.get();
+        self.attempts.set(previous.saturating_add(1));
         if let Some(trace) = &self.trace {
-            let previous = trace.attempts.get();
             if previous > 0 {
                 trace.mark("retry");
             }
-            trace.attempts.set(previous + 1);
         }
     }
 

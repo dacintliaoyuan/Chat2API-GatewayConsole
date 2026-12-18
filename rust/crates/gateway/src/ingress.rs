@@ -29,8 +29,9 @@ use crate::error::{ErrorProtocol, GatewayError};
 use crate::event_log::EventLog;
 use crate::gate::constant_time_eq;
 use crate::http::{
-    accept_connections, peer_disconnected, random_hex, read_request_body, read_request_head,
-    write_response, write_response_head, BodyRead, Headers, Request, Response, MAX_HEADER_BYTES,
+    accept_connections, peer_disconnected, peer_disconnected_nonblocking_preserving_timeout,
+    random_hex, read_request_body, read_request_head, write_response, write_response_head,
+    BodyRead, Headers, Request, Response, MAX_HEADER_BYTES,
 };
 use crate::server::{
     error_protocol, is_local_control_request, with_error_headers, write_memory_pressure,
@@ -961,7 +962,7 @@ fn forward_to_worker(
     }
     // Only model requests wait for UM recovery. Control requests, including
     // shutdown, still observe the worker outcome if the caller disconnects.
-    let client_timeout = is_model_path(request.path()).then_some(config.head_read_timeout);
+    let monitor_client = is_model_path(request.path());
     let head_timeout = (request.method == "POST").then(|| {
         config
             .model_response_head_timeout
@@ -969,7 +970,7 @@ fn forward_to_worker(
     });
     let head = match read_worker_response_head(
         worker,
-        client_timeout.map(|timeout| (&*client, timeout)),
+        monitor_client.then_some(&*client),
         head_timeout,
     ) {
         Ok(ResponseHeadRead::Ready(head)) => head,
@@ -996,7 +997,7 @@ fn forward_to_worker(
     let status = head.status;
     let framing = response_framing(&head);
     write_client_response_head(client, &head, &framing)?;
-    let close = relay_body(client, worker, client_timeout, &framing, head.leftover)?;
+    let close = relay_body(client, worker, monitor_client, &framing, head.leftover)?;
     Ok(ForwardOutcome {
         close,
         upstream_status: Some(status),
@@ -1083,18 +1084,17 @@ enum ResponseHeadRead {
 
 struct WorkerResponseReader<'a> {
     stream: &'a mut TcpStream,
-    client: Option<(&'a TcpStream, Duration)>,
+    client: Option<&'a TcpStream>,
     socket_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
     read_timeout: Option<Duration>,
-    last_probe: Instant,
     cancelled: bool,
 }
 
 impl<'a> WorkerResponseReader<'a> {
     fn new(
         stream: &'a mut TcpStream,
-        client: Option<(&'a TcpStream, Duration)>,
+        client: Option<&'a TcpStream>,
         minimum_idle_timeout: Option<Duration>,
     ) -> io::Result<Self> {
         let socket_timeout = if client.is_some() {
@@ -1109,9 +1109,16 @@ impl<'a> WorkerResponseReader<'a> {
             idle_timeout: socket_timeout
                 .map(|timeout| timeout.max(minimum_idle_timeout.unwrap_or_default())),
             read_timeout: socket_timeout,
-            last_probe: Instant::now(),
             cancelled: false,
         })
+    }
+
+    fn check_peer(&mut self, client: &TcpStream) -> io::Result<()> {
+        if peer_disconnected_nonblocking_preserving_timeout(client) {
+            self.cancelled = true;
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(())
     }
 
     fn restore_timeout(&self) -> io::Result<()> {
@@ -1124,7 +1131,7 @@ impl<'a> WorkerResponseReader<'a> {
 
 impl Read for WorkerResponseReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let Some((client, client_timeout)) = self.client else {
+        let Some(client) = self.client else {
             return self.stream.read(buffer);
         };
         if buffer.is_empty() {
@@ -1132,26 +1139,24 @@ impl Read for WorkerResponseReader<'_> {
         }
         let read_started = Instant::now();
         loop {
-            if self.last_probe.elapsed() >= WORKER_RESPONSE_POLL {
-                if peer_disconnected(client, client_timeout) {
-                    self.cancelled = true;
-                    return Err(io::ErrorKind::ConnectionAborted.into());
-                }
-                self.last_probe = Instant::now();
-            }
             // A short socket timeout only wakes the cancellation check. The
             // original idle window applies to this entire read across all polls.
             let poll_timeout = self.idle_timeout.map_or(WORKER_RESPONSE_POLL, |timeout| {
                 WORKER_RESPONSE_POLL.min(timeout.saturating_sub(read_started.elapsed()))
             });
             if poll_timeout.is_zero() {
+                self.check_peer(client)?;
                 return Err(io::ErrorKind::TimedOut.into());
             }
             if self.read_timeout != Some(poll_timeout) {
                 self.stream.set_read_timeout(Some(poll_timeout))?;
                 self.read_timeout = Some(poll_timeout);
             }
-            match self.stream.read(buffer) {
+            let result = self.stream.read(buffer);
+            // A final frame can arrive before the next idle poll. Check the
+            // peer after the read, before exposing bytes or an error.
+            self.check_peer(client)?;
+            match result {
                 Err(error) if is_timeout_error(&error) => continue,
                 result => return result,
             }
@@ -1161,7 +1166,7 @@ impl Read for WorkerResponseReader<'_> {
 
 fn read_worker_response_head(
     stream: &mut TcpStream,
-    client: Option<(&TcpStream, Duration)>,
+    client: Option<&TcpStream>,
     head_timeout: Option<Duration>,
 ) -> io::Result<ResponseHeadRead> {
     let mut reader = WorkerResponseReader::new(stream, client, head_timeout)?;
@@ -1284,15 +1289,11 @@ fn write_client_response_head(
 fn relay_body(
     mut client: &TcpStream,
     worker: &mut TcpStream,
-    client_timeout: Option<Duration>,
+    monitor_client: bool,
     framing: &Framing,
     leftover: Vec<u8>,
 ) -> io::Result<bool> {
-    let mut worker = WorkerResponseReader::new(
-        worker,
-        client_timeout.map(|timeout| (client, timeout)),
-        None,
-    )?;
+    let mut worker = WorkerResponseReader::new(worker, monitor_client.then_some(client), None)?;
     match framing {
         Framing::Length(length) => {
             copy_length(&mut client, &mut worker, leftover, *length)?;

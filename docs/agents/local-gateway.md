@@ -47,7 +47,7 @@ pwsh -NoProfile -File scripts/deploy-local-gateway.ps1
 
 在 agent 命令会话中执行发布脚本后，会话退出时 Windows 可能回收脚本直接拉起的子进程（8000 会被 watchdog 自动拉回，8001 无 watchdog 守护）。完成判据：**另起一条独立命令运行 `pwsh -NoProfile -File scripts/verify-local-release.ps1` 核实 8000 与 8001 仍真实存活**；若 8001 未存活，明确提示用户在独立终端运行 `pwsh -NoProfile -File scripts/Open-GatewayConsole.ps1` 或双击桌面快捷方式拉起。
 
-8000 先验收。脚本核对入口、worker 正在运行的二进制和当前开机的运行意图，再发一条短模型请求。SSE 需要返回文本、结束原因和 `[DONE]`。默认模型是 `DeepSeek-V4.1-Flash-1017`，可在首次发布时用 `-Model` 指定其他模型。通过后才安装 8001 和本机页面，核对控制台二进制、首页、入口脚本和上游故障接口。
+8000 先验收。脚本核对入口、worker 正在运行的二进制和当前开机的运行意图，再发一条短模型请求。SSE 需要返回文本、结束原因和 `[DONE]`。默认模型是 `DeepSeek-V4.1-Flash-1214`，可在首次发布时用 `-Model` 指定其他模型。通过后才安装 8001 和本机页面，核对控制台二进制、首页、入口脚本和上游故障接口。
 
 首次迁移可用 `-SkipRustBuild` 导入 `rust/target/release` 里的二进制。已有安装时该参数复用 `data/runtime/bin`。`-SkipWebBuild` 复用 `web/dist`。验收单元的产物未变且服务已运行时复用进程。
 

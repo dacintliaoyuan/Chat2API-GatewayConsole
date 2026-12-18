@@ -9,13 +9,16 @@
 mod support;
 
 use std::fs;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use support::{
-    parse_raw_response, sse_payloads, start_chat_gateway, ChatAttempt, ChatChunk, ChatStub,
-    ClientRequest, StreamingClient, TempDir, SHARE_SECRET,
+    assert_upstream_usage, parse_raw_response, read_jsonl, sse_payloads, start_chat_gateway,
+    start_desktop_capture, start_desktop_capture_gateway, wait_capture_record, wait_jsonl,
+    wait_until, ChatAttempt, ChatChunk, ChatSignal, ChatStub, ClientRequest, StreamingClient,
+    TempDir, SHARE_SECRET,
 };
 
 fn request() -> ClientRequest {
@@ -40,6 +43,11 @@ fn metadata_event() -> Vec<u8> {
 
 fn content_event() -> Vec<u8> {
     b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n"
+        .to_vec()
+}
+
+fn usage_content_event() -> Vec<u8> {
+    b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n"
         .to_vec()
 }
 
@@ -123,6 +131,58 @@ fn an_explicit_error_event_before_the_200_is_502() {
 }
 
 #[test]
+fn shutdown_before_an_unobserved_sse_error_closes_without_bytes_or_settlement() {
+    let temp = TempDir::new("um-rust-chat-errors-shutdown-");
+    let stub = ChatStub::start();
+    let headers_written = ChatSignal::new();
+    let release = ChatSignal::new();
+    stub.push(ChatAttempt::SignaledHeadSseGate {
+        chunks: vec![ChatChunk::now(explicit_error_event())],
+        headers_written: headers_written.clone(),
+        release: release.clone(),
+        hold: Duration::from_secs(2),
+    });
+    let ledger = temp.path().join("usage.jsonl");
+    let mut gateway = start_chat_gateway(&stub, &temp, true, |config| {
+        config.usage_log = Some(ledger.clone());
+        config.first_byte_timeout = Duration::from_secs(2);
+        config.socket_silence_timeout = Duration::from_secs(2);
+        config.request_total = Duration::from_secs(5);
+        config.max_fast_retries = 0;
+        config.max_slow_retries = 0;
+    });
+
+    let mut client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
+    assert!(
+        headers_written.wait(Duration::from_secs(2)),
+        "the upstream 200 headers were not written"
+    );
+    gateway
+        .server
+        .state()
+        .shutdown_request
+        .store(true, Ordering::SeqCst);
+
+    let (raw, eof) = client
+        .read_to_eof(Duration::from_secs(2))
+        .expect("read zero-byte shutdown close");
+    release.signal();
+    assert!(eof, "shutdown must close before the unobserved error event");
+    assert!(
+        raw.is_empty(),
+        "unobserved queued SSE error must not write a 502 or stream error"
+    );
+    wait_until(Duration::from_secs(2), || stub.closed());
+    assert_eq!(stub.attempts(), 1, "shutdown must not retry upstream");
+
+    gateway.server.shutdown();
+    assert!(
+        read_jsonl(&ledger).is_empty(),
+        "unwritten shutdown must not record a settlement"
+    );
+}
+
+#[test]
 fn a_post_commit_eof_writes_one_in_band_error_and_no_done() {
     let temp = TempDir::new("um-rust-chat-errors-");
     let stub = ChatStub::start();
@@ -156,6 +216,91 @@ fn a_post_commit_eof_writes_one_in_band_error_and_no_done() {
         .map(|(_, value)| value.as_str())
         .expect("X-Request-Id header");
     assert_eq!(error["error"]["detail"]["request_id"], json!(header_id));
+}
+
+#[test]
+fn a_delivered_post_commit_error_preserves_upstream_usage_and_truncated_capture() {
+    const OWNER: &str = "dddddddddddddddddddddddddddddddd";
+
+    let temp = TempDir::new("um-rust-chat-errors-capture-");
+    let stub = ChatStub::start();
+    let content = usage_content_event();
+    stub.push(ChatAttempt::Sse {
+        chunks: vec![ChatChunk::now(content.clone())],
+        hold: Duration::ZERO,
+    });
+    let capture_dir = temp.path().join("capture");
+    let ledger = temp.path().join("usage.jsonl");
+    let service_log = temp.path().join("service.log");
+    let gateway =
+        start_desktop_capture_gateway(&stub, &temp, capture_dir, ledger.clone(), |config| {
+            config.first_byte_timeout = Duration::from_secs(2);
+            config.socket_silence_timeout = Duration::from_secs(2);
+            config.request_total = Duration::from_secs(5);
+            config.max_fast_retries = 0;
+            config.max_slow_retries = 0;
+            config.service_log = Some(service_log.clone());
+        });
+    start_desktop_capture(&gateway, OWNER);
+
+    let mut client = StreamingClient::send(gateway.addr, &request()).expect("stream request");
+    let (raw, eof) = client
+        .read_to_eof(Duration::from_secs(5))
+        .expect("gateway closes after the delivered error event");
+    assert!(eof, "gateway did not close after the delivered error event");
+    let (status, headers, body) = parse_raw_response(&raw);
+    assert_eq!(status, 200);
+    assert!(body.starts_with(&content), "content was forwarded");
+    assert_eq!(
+        sse_payloads(&body)
+            .into_iter()
+            .filter(|payload| payload.get("error").is_some())
+            .count(),
+        1,
+        "the delivered stream has exactly one error event"
+    );
+    assert!(
+        body.windows(b"upstream_eof_without_done".len())
+            .any(|window| window == b"upstream_eof_without_done"),
+        "the delivered error event names the upstream failure"
+    );
+    assert!(
+        !body.windows(12).any(|window| window == b"data: [DONE]"),
+        "a failed stream must not forward [DONE]"
+    );
+
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1, "exactly one upstream settlement");
+    assert_eq!(rows[0]["status"], json!("upstream_eof_without_done"));
+    assert_upstream_usage(&rows[0], 11, 7);
+    assert!(
+        !rows[0].to_string().contains("client_disconnected"),
+        "successful error delivery must not overwrite the upstream outcome"
+    );
+    assert_eq!(read_jsonl(&ledger).len(), 1);
+
+    let record = wait_capture_record(&gateway, OWNER);
+    assert_eq!(record.state, "truncated");
+    assert!(record.response_truncated);
+    assert!(
+        record.response_body.contains("partial"),
+        "the capture keeps the upstream content it observed"
+    );
+
+    let request_id = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-request-id"))
+        .map(|(_, value)| value.as_str())
+        .expect("gateway request ID");
+    let summaries = fs::read_to_string(&service_log)
+        .expect("service log")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("JSON service event"))
+        .filter(|row| row["event"] == "request_summary")
+        .collect::<Vec<_>>();
+    assert_eq!(summaries.len(), 1, "exactly one final-failure summary");
+    assert_eq!(summaries[0]["request_id"], request_id);
+    assert_eq!(summaries[0]["final"], "stream_error");
 }
 
 #[test]

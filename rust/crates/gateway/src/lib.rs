@@ -14,6 +14,7 @@ pub mod body;
 pub mod capture;
 pub mod chat;
 pub mod config;
+pub mod desktop_identity;
 pub mod embeddings;
 pub mod error;
 pub mod event_log;

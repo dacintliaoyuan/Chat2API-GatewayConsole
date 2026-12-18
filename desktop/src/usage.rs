@@ -9,11 +9,14 @@ use std::sync::Arc;
 use chrono::{FixedOffset, TimeZone};
 use serde_json::Value;
 pub use um_console::local_um::RequestSource;
-use um_console::local_um::{scoped_requests, scoped_trend};
+use um_console::local_um::{
+    scoped_requests, scoped_trend, visit_request_export_rows, RequestExportCoverage,
+    RequestExportError,
+};
 
 use crate::logs::{parse_log_line, sanitize_text};
 use crate::logstream::{DEFAULT_MAX_LINES, DEFAULT_TAIL_BYTES};
-use crate::tail::read_tail;
+use crate::tail::{read_tail_window, TailReadError};
 
 #[derive(Clone, Debug, Default)]
 pub struct ExportCancel {
@@ -109,7 +112,7 @@ impl Range {
         }
     }
 
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Self::Today | Self::Yesterday => "today",
             Self::Day => "24h",
@@ -120,7 +123,7 @@ impl Range {
     }
 
     // 北京时间没有夏令时，复用自然日查询及其小时桶。
-    fn query_time(self, now: i64) -> f64 {
+    pub(crate) fn query_time(self, now: i64) -> f64 {
         if self == Self::Yesterday {
             now.saturating_sub(86_400_000) as f64
         } else {
@@ -151,6 +154,8 @@ pub enum Coverage {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bucket {
+    pub token_kind: AmountKind,
+    pub request_kind: AmountKind,
     pub label: String,
     pub tokens: String,
     pub requests: String,
@@ -158,9 +163,48 @@ pub struct Bucket {
     pub request_count: Option<i64>,
 }
 
+/// The numeric signal is separate from its localized presentation. None
+/// in the amount itself still denotes unavailable or missing data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmountKind {
+    Reported,
+    Estimate,
+    AtLeast,
+}
+
+impl AmountKind {
+    fn from_reading(reading: &Value) -> Self {
+        match reading["kind"].as_str() {
+            Some("estimate") => Self::Estimate,
+            Some("atLeast") => Self::AtLeast,
+            _ => Self::Reported,
+        }
+    }
+
+    pub(crate) fn prefix(self) -> &'static str {
+        match self {
+            Self::Reported => "",
+            Self::Estimate => "约 ",
+            Self::AtLeast => "≥ ",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelUsage {
+    pub token_kind: AmountKind,
+    pub request_kind: AmountKind,
+    pub model: String,
+    pub token_count: Option<i64>,
+    pub request_count: Option<i64>,
+    pub tokens: String,
+    pub requests: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct UsageView {
     pub buckets: Vec<Bucket>,
+    pub by_model: Vec<Vec<ModelUsage>>,
     pub token_total: String,
     pub request_total: String,
     pub coverage: Coverage,
@@ -251,6 +295,7 @@ pub struct RequestSummary {
     pub token_output: String,
     pub request_total: String,
     pub request_failed: String,
+    pub request_failed_count: Option<i64>,
     pub cache_hit_rate: String,
     pub speed: String,
     pub speed_note: String,
@@ -276,6 +321,7 @@ impl Default for RequestSummary {
             token_output: "—".into(),
             request_total: "—".into(),
             request_failed: "—".into(),
+            request_failed_count: None,
             cache_hit_rate: "—".into(),
             speed: "—".into(),
             speed_note: String::new(),
@@ -338,8 +384,7 @@ impl RequestSummary {
             format!("{} Token/秒", self.speed)
         };
         // The failure count is the one metric that reads as bad when it is real.
-        let failures = self.request_failed.trim();
-        let failed = failures != "0" && failures != "—" && !failures.is_empty();
+        let failed = self.request_failed_count.is_some_and(|count| count > 0);
         // The value already carries Token/秒; a note that repeats it would print
         // the unit twice, so only the qualifier stays in the detail line.
         let speed_note = self.speed_note.as_str();
@@ -636,9 +681,9 @@ impl RequestNav {
             .map(|page| (page.filters.clone(), page.now))
     }
 
-    /// Reads every page of the displayed filter, oldest cursor last, for the CSV
-    /// export. A failed read returns its reason instead of a partial list; the
-    /// bounded page count refuses an export that would silently stop early.
+    /// Exports every matching row of the displayed filter from one ledger
+    /// snapshot. A failed or partial read returns its reason instead of a partial
+    /// list.
     pub fn export_rows(&self, ledger: &Path) -> (Vec<RequestRow>, Option<String>) {
         match self.export_snapshot() {
             Some((filters, now)) => export_request_rows(ledger, &filters, now),
@@ -772,10 +817,177 @@ impl RequestNav {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestLogsState {
+    NoRequestId,
+    InvalidRequestId,
+    Missing,
+    Empty,
+    NoMatch,
+    Ready,
+    Partial,
+    Corrupt,
+    Failed,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestLogs {
     pub lines: Vec<String>,
     pub message: String,
+    pub state: RequestLogsState,
+    damaged_lines: usize,
+    empty_file: bool,
+    window_truncated: bool,
+    line_limit_reached: bool,
+    previous_state: Option<RequestLogsState>,
+}
+
+impl RequestLogs {
+    fn empty(message: impl Into<String>, state: RequestLogsState) -> Self {
+        Self {
+            lines: Vec::new(),
+            message: message.into(),
+            state,
+            damaged_lines: 0,
+            empty_file: false,
+            window_truncated: false,
+            line_limit_reached: false,
+            previous_state: None,
+        }
+    }
+
+    pub fn can_reread(&self) -> bool {
+        !matches!(
+            self.state,
+            RequestLogsState::NoRequestId | RequestLogsState::InvalidRequestId
+        )
+    }
+
+    fn scope_note(&self) -> String {
+        let mut note =
+            "只检查本实例运行日志最近 256 KiB 内最新的 400 条完整行，最多显示最新 20 条匹配。"
+                .to_string();
+        if self.window_truncated {
+            note.push_str("文件较早内容未读取。");
+        }
+        if self.line_limit_reached {
+            note.push_str("较早完整行未读取。");
+        }
+        note
+    }
+
+    fn last_result_state(&self) -> Option<RequestLogsState> {
+        self.previous_state
+            .filter(|state| Self::is_retained_result(*state))
+            .or_else(|| Self::is_retained_result(self.state).then_some(self.state))
+    }
+
+    fn is_retained_result(state: RequestLogsState) -> bool {
+        matches!(
+            state,
+            RequestLogsState::Ready
+                | RequestLogsState::Partial
+                | RequestLogsState::Corrupt
+                | RequestLogsState::Empty
+                | RequestLogsState::NoMatch
+        )
+    }
+
+    fn previous_damage_note(&self) -> String {
+        match self.last_result_state() {
+            Some(RequestLogsState::Partial) if self.damaged_lines > 0 => format!(
+                "该数据部分损坏，另有 {} 条完整记录无法解析。",
+                self.damaged_lines
+            ),
+            Some(RequestLogsState::Corrupt) if self.damaged_lines > 0 => format!(
+                "该数据全部损坏，{} 条完整记录均无法解析。",
+                self.damaged_lines
+            ),
+            _ => String::new(),
+        }
+    }
+
+    fn previous_result_note(&self, loading: bool) -> String {
+        if !self.lines.is_empty() {
+            return format!("当前仍显示上次数据。{}", self.previous_damage_note());
+        }
+        match self.last_result_state() {
+            Some(RequestLogsState::Empty) if self.empty_file => {
+                "上次读取结果为空文件，当前没有可显示的旧行。".to_string()
+            }
+            Some(RequestLogsState::Empty) => {
+                "上次读取范围内没有完整记录，当前没有可显示的旧行。".to_string()
+            }
+            Some(RequestLogsState::NoMatch) => {
+                "上次读取没有匹配记录，当前没有可显示的旧行。".to_string()
+            }
+            Some(RequestLogsState::Partial) => format!(
+                "上次读取没有可确认的匹配记录，当前没有可显示的旧行。{}",
+                self.previous_damage_note()
+            ),
+            Some(RequestLogsState::Corrupt) => format!(
+                "上次读取结果：{}当前没有可显示的旧行。",
+                self.previous_damage_note()
+            ),
+            _ if loading && self.state == RequestLogsState::Missing => {
+                "上次读取时日志尚未生成，当前没有可显示的旧行。".to_string()
+            }
+            _ if loading && self.state == RequestLogsState::Failed => {
+                "上次读取失败，当前没有可显示的旧行。".to_string()
+            }
+            _ => "当前没有可显示的旧行。".to_string(),
+        }
+    }
+
+    pub fn as_previous_loading(&self) -> Self {
+        let mut previous = self.clone();
+        previous.previous_state = self.last_result_state();
+        previous.message = format!(
+            "正在重新读取。{}{}",
+            previous.previous_result_note(true),
+            previous.scope_note()
+        );
+        previous
+    }
+
+    pub fn as_previous_after_failure(&self, reason: &str) -> Self {
+        let mut previous = self.clone();
+        previous.previous_state = self.last_result_state();
+        let previous_note = previous.previous_result_note(false);
+        previous.state = RequestLogsState::Failed;
+        previous.message = format!(
+            "本次重新读取失败。{reason} {previous_note}{}",
+            previous.scope_note()
+        );
+        previous
+    }
+
+    fn label(&self) -> String {
+        if self.previous_state.is_some() && !self.lines.is_empty() {
+            return format!("原始日志（{} 条，上次数据）", self.lines.len());
+        }
+        match self.state {
+            RequestLogsState::Ready => format!("原始日志（{} 条）", self.lines.len()),
+            RequestLogsState::Partial => {
+                format!("原始日志（{} 条可确认）", self.lines.len())
+            }
+            RequestLogsState::Empty | RequestLogsState::NoMatch => "原始日志（0 条）".to_string(),
+            RequestLogsState::NoRequestId
+            | RequestLogsState::InvalidRequestId
+            | RequestLogsState::Missing
+            | RequestLogsState::Corrupt
+            | RequestLogsState::Failed => "原始日志".to_string(),
+        }
+    }
+}
+
+pub fn request_id_is_linkable(request_id: Option<&str>) -> bool {
+    request_id.is_some_and(|id| {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    })
 }
 
 fn text(value: &Value, fallback: &str) -> String {
@@ -798,11 +1010,7 @@ fn display(reading: &Value) -> String {
     let Some(value) = amount(reading) else {
         return "—".to_string();
     };
-    let prefix = match reading["kind"].as_str() {
-        Some("estimate") => "约 ",
-        Some("atLeast") => "≥ ",
-        _ => "",
-    };
+    let prefix = AmountKind::from_reading(reading).prefix();
     format!("{prefix}{value}")
 }
 
@@ -813,11 +1021,7 @@ fn amount_display(reading: &Value) -> String {
     let Some(value) = amount(reading) else {
         return "—".to_string();
     };
-    let prefix = match reading["kind"].as_str() {
-        Some("estimate") => "约 ",
-        Some("atLeast") => "≥ ",
-        _ => "",
-    };
+    let prefix = AmountKind::from_reading(reading).prefix();
     format!("{prefix}{}", grouped(value))
 }
 
@@ -1003,19 +1207,13 @@ pub fn read_usage(ledger: &Path, range: Range, now_ms: i64) -> UsageView {
     scoped_usage(ledger, range, now_ms, RequestSource::All)
 }
 pub fn scoped_usage(ledger: &Path, range: Range, now_ms: i64, source: RequestSource) -> UsageView {
-    let value = match scoped_trend(ledger, range.key(), range.query_time(now_ms), source) {
-        Ok(value) => value,
-        Err(error) => {
-            return UsageView {
-                buckets: Vec::new(),
-                token_total: "—".into(),
-                request_total: "—".into(),
-                coverage: Coverage::Unavailable,
-                message: format!("无法读取选定时间的用量：{error}"),
-                scanned: 0,
-            };
-        }
-    };
+    match scoped_trend(ledger, range.key(), range.query_time(now_ms), source) {
+        Ok(value) => usage_view(&value),
+        Err(error) => usage_failure(&error.to_string()),
+    }
+}
+
+pub(crate) fn usage_view(value: &Value) -> UsageView {
     let rows = value["buckets"]
         .as_array()
         .map(Vec::as_slice)
@@ -1028,6 +1226,8 @@ pub fn scoped_usage(ledger: &Path, range: Range, now_ms: i64, source: RequestSou
     let buckets = rows
         .iter()
         .map(|row| Bucket {
+            token_kind: AmountKind::from_reading(&row["tokens"]),
+            request_kind: AmountKind::from_reading(&row["requests"]),
             label: text(&row["label"], "—"),
             tokens: amount_display(&row["tokens"]),
             requests: amount_display(&row["requests"]),
@@ -1035,13 +1235,46 @@ pub fn scoped_usage(ledger: &Path, range: Range, now_ms: i64, source: RequestSou
             request_count: amount(&row["requests"]),
         })
         .collect();
+    let by_model = rows
+        .iter()
+        .map(|row| {
+            row["models"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .map(|model| ModelUsage {
+                    token_kind: AmountKind::from_reading(&model["tokens"]),
+                    request_kind: AmountKind::from_reading(&model["requests"]),
+                    model: text(&model["model"], "未知模型"),
+                    token_count: amount(&model["tokens"]),
+                    request_count: amount(&model["requests"]),
+                    tokens: amount_display(&model["tokens"]),
+                    requests: amount_display(&model["requests"]),
+                })
+                .collect()
+        })
+        .collect();
     UsageView {
         buckets,
+        by_model,
         token_total: amount_display(&value["total"]["tokens"]),
         request_total: amount_display(&value["total"]["requests"]),
         coverage,
         message,
         scanned: value["coverage"]["scanned"].as_u64().unwrap_or(0),
+    }
+}
+
+pub(crate) fn usage_failure(error: &str) -> UsageView {
+    UsageView {
+        buckets: Vec::new(),
+        by_model: Vec::new(),
+        token_total: "—".into(),
+        request_total: "—".into(),
+        coverage: Coverage::Unavailable,
+        message: format!("无法读取选定时间的用量：{error}"),
+        scanned: 0,
     }
 }
 
@@ -1110,7 +1343,7 @@ pub fn export_usage_csv_with_cancel(
     ))
 }
 
-/// Export a fixed query snapshot. Reject broken cursor chains.
+/// Export every matching row from one fixed ledger snapshot.
 pub fn export_request_rows(
     ledger: &Path,
     filters: &RequestFilters,
@@ -1128,47 +1361,70 @@ pub fn export_request_rows_with_cancel(
     now: i64,
     cancel: &ExportCancel,
 ) -> Result<Vec<RequestRow>, ExportError> {
+    collect_export_request_rows(ledger, filters, now, cancel, |_| Ok(()))
+}
+
+fn collect_export_request_rows(
+    ledger: &Path,
+    filters: &RequestFilters,
+    now: i64,
+    cancel: &ExportCancel,
+    mut on_row: impl FnMut(&RequestRow) -> Result<(), ExportError>,
+) -> Result<Vec<RequestRow>, ExportError> {
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
     let model = (!filters.model.is_empty()).then_some(filters.model.as_str());
+    let result = crate::config::RequestResult::from_index(filters.result).key();
     let mut rows = Vec::new();
-    let mut seen = HashSet::new();
-    let mut cursor: Option<String> = None;
-    let mut cursors = HashSet::new();
-    loop {
-        if cancel.is_cancelled() {
-            return Err(ExportError::Cancelled);
-        }
-        let page = read_scoped_requests(
-            ledger,
-            filters.range,
-            model,
-            filters.result,
-            &filters.keyword,
-            cursor.as_deref(),
-            now,
-            filters.source,
-        );
-        if cancel.is_cancelled() {
-            return Err(ExportError::Cancelled);
-        }
-        if matches!(page.coverage, Coverage::Unavailable | Coverage::Partial) {
+    let mut reported = 0usize;
+    let outcome = visit_request_export_rows(
+        ledger,
+        filters.range.key(),
+        model,
+        result,
+        &filters.keyword,
+        filters.range.query_time(now),
+        filters.source,
+        |value| {
+            if cancel.is_cancelled() {
+                return Err(ExportError::Cancelled);
+            }
+            let row = request_row(&value);
+            on_row(&row)?;
+            rows.push(row);
+            if rows.len() - reported >= 60 {
+                reported = rows.len();
+                cancel.report(reported);
+            }
+            Ok(())
+        },
+    );
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
+    let coverage = match outcome {
+        Ok(coverage) => coverage,
+        Err(RequestExportError::Query(error)) => {
             return Err(ExportError::Read(format!(
                 "导出未完成：{}",
-                crate::logs::diagnostic_text(&page.message)
+                crate::logs::diagnostic_text(&format!("无法读取所选请求：{error}"))
             )));
         }
-        let before = rows.len();
-        for row in page.rows {
-            if seen.insert(row.key.clone()) {
-                rows.push(row);
+        Err(RequestExportError::Visit(error)) => return Err(error),
+    };
+    match coverage {
+        RequestExportCoverage::Complete | RequestExportCoverage::Missing => {
+            if reported != rows.len() || rows.is_empty() {
+                cancel.report(rows.len());
             }
+            Ok(rows)
         }
-        cancel.report(rows.len());
-        match page.earlier {
-            Some(next) if rows.len() > before && cursors.insert(next.clone()) => {
-                cursor = Some(next)
-            }
-            Some(_) => return Err(ExportError::Read("导出未完成：分页游标未前进".into())),
-            None => return Ok(rows),
+        RequestExportCoverage::Partial(note) | RequestExportCoverage::Unavailable(note) => {
+            Err(ExportError::Read(format!(
+                "导出未完成：{}",
+                crate::logs::diagnostic_text(&note)
+            )))
         }
     }
 }
@@ -1304,6 +1560,7 @@ pub fn keep_previous_on_failure(previous: &UsageView, next: UsageView) -> UsageV
     }
     UsageView {
         buckets: previous.buckets.clone(),
+        by_model: previous.by_model.clone(),
         token_total: previous.token_total.clone(),
         request_total: previous.request_total.clone(),
         coverage: Coverage::Unavailable,
@@ -1417,7 +1674,7 @@ pub fn read_scoped_requests(
     }
 }
 
-fn request_summary(value: &Value, models: &Value) -> RequestSummary {
+pub(crate) fn request_summary(value: &Value, models: &Value) -> RequestSummary {
     let count = |name: &str| {
         value["requests"]["counts"][name]
             .as_u64()
@@ -1451,6 +1708,7 @@ fn request_summary(value: &Value, models: &Value) -> RequestSummary {
         token_output: amount_display(&value["tokens"]["output"]),
         request_total: amount_display(&value["requests"]["recorded"]),
         request_failed: amount_display(&value["requests"]["failed"]),
+        request_failed_count: amount(&value["requests"]["failed"]),
         cache_hit_rate: percent_display(&value["cache"]["hitRate"]),
         speed: float_display(&value["speed"]["value"]),
         speed_note: text(&value["speed"]["coverage"]["note"], ""),
@@ -1604,44 +1862,119 @@ pub fn read_request_logs(
     request_id: Option<&str>,
     _now_ms: i64,
 ) -> RequestLogs {
-    let Some(id) = request_id.filter(|id| {
-        id.len() == 32
-            && id
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    }) else {
-        return RequestLogs {
-            lines: Vec::new(),
-            message: "这条账本记录没有可关联的请求 ID。".into(),
-        };
-    };
-    let Ok(tail) = read_tail(service_log, DEFAULT_TAIL_BYTES) else {
-        return RequestLogs {
-            lines: Vec::new(),
-            message: "本实例运行日志暂不可读。".into(),
-        };
-    };
-    let complete = tail.rsplit_once('\n').map_or("", |(complete, _)| complete);
-    let lines = complete
-        .lines()
-        .rev()
-        .take(DEFAULT_MAX_LINES)
-        .filter_map(|line| {
-            let value: Value = serde_json::from_str(line).ok()?;
-            (value["request_id"].as_str() == Some(id)).then(|| parse_log_line(line))
-        })
-        .take(20)
-        .map(|entry| format!("{}  {}", format_at(entry.at), entry.text))
-        .collect::<Vec<_>>();
-    let message = if lines.is_empty() {
-        "近期运行日志里没有匹配的记录。"
-    } else {
-        "仅列出近期运行日志中的匹配事件。"
-    };
-    RequestLogs {
-        lines,
-        message: message.into(),
+    if request_id.is_none() {
+        return RequestLogs::empty(
+            "这条账本记录没有可关联的请求 ID。",
+            RequestLogsState::NoRequestId,
+        );
     }
+    let Some(id) = request_id.filter(|_| request_id_is_linkable(request_id)) else {
+        return RequestLogs::empty(
+            "请求 ID 格式无效，无法关联本实例运行日志。",
+            RequestLogsState::InvalidRequestId,
+        );
+    };
+    let window = match read_tail_window(service_log, DEFAULT_TAIL_BYTES) {
+        Ok(window) => window,
+        Err(error) => {
+            let state = if matches!(error, TailReadError::Missing) {
+                RequestLogsState::Missing
+            } else {
+                RequestLogsState::Failed
+            };
+            return RequestLogs::empty(error.user_message(), state);
+        }
+    };
+
+    let mut content_lines = 0usize;
+    let mut readable_lines = 0usize;
+    let mut damaged_lines = 0usize;
+    let mut lines = Vec::new();
+    let mut line_limit_reached = false;
+    for (index, raw) in window
+        .bytes
+        .rsplit(|byte| *byte == b'\n')
+        .skip(1)
+        .enumerate()
+    {
+        if index == DEFAULT_MAX_LINES {
+            line_limit_reached = true;
+            break;
+        }
+        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if raw.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        content_lines += 1;
+        let Ok(line) = std::str::from_utf8(raw) else {
+            damaged_lines += 1;
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            damaged_lines += 1;
+            continue;
+        };
+        readable_lines += 1;
+        if value["request_id"].as_str() != Some(id) {
+            continue;
+        }
+        if lines.len() == 20 {
+            continue;
+        }
+        let entry = parse_log_line(line);
+        lines.push(format!("{}  {}", format_at(entry.at), entry.text));
+    }
+
+    let (state, status) = if content_lines == 0 {
+        (
+            RequestLogsState::Empty,
+            "最近读取窗口内还没有完整记录。".to_string(),
+        )
+    } else if readable_lines == 0 && damaged_lines > 0 {
+        (
+            RequestLogsState::Corrupt,
+            format!(
+                "该数据全部损坏，读取范围内的 {damaged_lines} 条完整记录均无法解析，暂时无法确认是否匹配。"
+            ),
+        )
+    } else if damaged_lines > 0 && lines.is_empty() {
+        (
+            RequestLogsState::Partial,
+            format!(
+                "读取窗口内有 {readable_lines} 条可解析完整记录，其中没有匹配。该数据部分损坏，另有 {damaged_lines} 条完整记录无法解析，结果可能不完整。"
+            ),
+        )
+    } else if damaged_lines > 0 {
+        (
+            RequestLogsState::Partial,
+            format!(
+                "读取到 {} 条可确认的匹配记录。该数据部分损坏，另有 {damaged_lines} 条完整记录无法解析，结果可能不完整。",
+                lines.len()
+            ),
+        )
+    } else if lines.is_empty() {
+        (
+            RequestLogsState::NoMatch,
+            "最近读取范围内没有匹配记录。".to_string(),
+        )
+    } else {
+        (
+            RequestLogsState::Ready,
+            format!("读取到 {} 条匹配记录。", lines.len()),
+        )
+    };
+    let mut logs = RequestLogs {
+        lines,
+        message: status,
+        state,
+        damaged_lines,
+        empty_file: !window.window_truncated && window.bytes.is_empty(),
+        window_truncated: window.window_truncated,
+        line_limit_reached,
+        previous_state: None,
+    };
+    logs.message.push_str(&logs.scope_note());
+    logs
 }
 
 /// One request's detail panel: the sectioned body plus the raw log disclosure.
@@ -1730,11 +2063,7 @@ pub fn request_detail(row: &RequestRow, logs: Option<&RequestLogs>) -> RequestDe
         ));
     }
     let (log_label, log_note, log_text) = match logs {
-        Some(logs) => (
-            format!("原始日志（{} 条）", logs.lines.len()),
-            logs.message.clone(),
-            logs.lines.join("\n"),
-        ),
+        Some(logs) => (logs.label(), logs.message.clone(), logs.lines.join("\n")),
         None => (
             "原始日志".to_string(),
             "正在读取关联运行日志…".to_string(),
@@ -1754,4 +2083,309 @@ fn indent(text: &str) -> String {
         .map(|line| format!("  {line}"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+pub(crate) mod ledger_fixture {
+    use serde_json::{json, Value};
+    pub(crate) fn sample_time() -> i64 {
+        let text = "2026-11-20T19:00:00+08:00";
+        chrono::DateTime::parse_from_rfc3339(text)
+            .expect("timestamp")
+            .timestamp_millis()
+    }
+
+    pub(crate) fn ledger_row(
+        at: &str,
+        status: &str,
+        model: &str,
+        source: Option<&str>,
+        request_id: u64,
+        (input, output): (u64, u64),
+    ) -> Value {
+        let mut row = json!({
+            "time": at,
+            "service": "chat2api",
+            "model": model,
+            "stream": false,
+            "status": status,
+            "input_tokens": input,
+            "output_tokens": output,
+            "cached_input_tokens": 0,
+            "cache_report_status": "reported",
+            "reasoning_tokens": 0,
+            "total_tokens": input + output,
+            "estimated": false,
+            "duration_ms": 1000,
+            "usage_source": "upstream",
+            "protocol": "chat",
+            "key_id": null,
+            "request_id": format!("{request_id:032x}"),
+            "attribution": "absent",
+        });
+        if let Some(source) = source {
+            row["request_source"] = json!(source);
+        }
+        row
+    }
+
+    pub(crate) fn write_rows(path: &std::path::Path, rows: &[Value]) {
+        let content = rows
+            .iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>();
+        std::fs::write(path, content).expect("write ledger");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ledger_fixture::{ledger_row, sample_time, write_rows};
+    use super::*;
+    use serde_json::json;
+    use um_console::local_um::{scoped_requests, scoped_trend};
+
+    #[test]
+    fn usage_view_reuses_scoped_usage_parsing_and_failure_semantics() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let ledger = temp.path().join("usage.jsonl");
+        let rows = [
+            ledger_row(
+                "2026-11-19T23:30:00+08:00",
+                "ok",
+                "yesterday-daily",
+                Some("daily"),
+                1,
+                (100, 20),
+            ),
+            ledger_row(
+                "2026-11-20T09:00:00+08:00",
+                "ok",
+                "daily-model",
+                Some("daily"),
+                2,
+                (50, 10),
+            ),
+            ledger_row(
+                "2026-11-20T09:05:00+08:00",
+                "ok",
+                "speed-model",
+                Some("speed_test"),
+                3,
+                (30, 15),
+            ),
+            ledger_row(
+                "2026-11-20T09:10:00+08:00",
+                "ok",
+                "probe-model",
+                Some("context_probe"),
+                4,
+                (20, 5),
+            ),
+            ledger_row(
+                "2026-11-20T09:15:00+08:00",
+                "ok",
+                "legacy-model",
+                None,
+                5,
+                (10, 5),
+            ),
+            ledger_row(
+                "2026-11-20T09:20:00+08:00",
+                "upstream_unavailable",
+                "failed-model",
+                Some("daily"),
+                6,
+                (40, 0),
+            ),
+            ledger_row(
+                "2026-11-20T09:20:01+08:00",
+                "upstream_transient_retried",
+                "failed-model",
+                Some("daily"),
+                6,
+                (10, 5),
+            ),
+        ];
+        write_rows(&ledger, &rows);
+        let now = sample_time();
+
+        for range in [
+            Range::Today,
+            Range::Yesterday,
+            Range::Day,
+            Range::Week,
+            Range::Month,
+            Range::All,
+        ] {
+            for source in [
+                RequestSource::All,
+                RequestSource::Daily,
+                RequestSource::Test,
+            ] {
+                let trend = scoped_trend(&ledger, range.key(), range.query_time(now), source)
+                    .expect("scoped trend");
+                assert_eq!(
+                    usage_view(&trend),
+                    scoped_usage(&ledger, range, now, source),
+                    "usage view mismatch for {range:?}/{source:?}"
+                );
+                let requests = scoped_requests(
+                    &ledger,
+                    range.key(),
+                    None,
+                    "all",
+                    "",
+                    None,
+                    60,
+                    range.query_time(now),
+                    source,
+                )
+                .expect("scoped requests");
+                let summary = request_summary(&requests["summary"], &requests["modelSpeeds"]);
+                let legacy =
+                    read_scoped_requests(&ledger, range, None, 0, "", None, now, source).summary;
+                assert_eq!(
+                    summary, legacy,
+                    "request summary mismatch for {range:?}/{source:?}"
+                );
+            }
+        }
+
+        let yesterday = scoped_usage(&ledger, Range::Yesterday, now, RequestSource::Daily);
+        assert_eq!(yesterday.token_total, "120");
+        assert_eq!(yesterday.request_total, "1");
+        let test = scoped_usage(&ledger, Range::Today, now, RequestSource::Test);
+        assert_eq!(test.token_total, "70");
+        assert_eq!(test.request_total, "2");
+        let daily = read_scoped_requests(
+            &ledger,
+            Range::Today,
+            None,
+            0,
+            "",
+            None,
+            now,
+            RequestSource::Daily,
+        )
+        .summary;
+        assert_eq!(daily.request_total, "2");
+        assert_eq!(daily.request_failed_count, Some(1));
+        assert!(daily
+            .shares
+            .iter()
+            .any(|(model, _)| model == "failed-model"));
+        assert!(!daily.shares.iter().any(|(model, _)| model == "speed-model"));
+
+        let missing_path = temp.path().join("missing.jsonl");
+        let missing_trend = scoped_trend(&missing_path, "today", now as f64, RequestSource::All)
+            .expect("missing trend");
+        let missing = usage_view(&missing_trend);
+        assert_eq!(missing.coverage, Coverage::Empty);
+        assert_eq!(missing.token_total, "—");
+        assert!(missing.message.contains("尚未生成"), "{}", missing.message);
+        assert_eq!(
+            missing,
+            scoped_usage(&missing_path, Range::Today, now, RequestSource::All)
+        );
+
+        let empty_path = temp.path().join("empty.jsonl");
+        std::fs::write(&empty_path, "").expect("empty ledger");
+        let empty_trend = scoped_trend(&empty_path, "today", now as f64, RequestSource::All)
+            .expect("empty trend");
+        let empty = usage_view(&empty_trend);
+        assert_eq!(empty.coverage, Coverage::Empty);
+        assert_eq!(empty.token_total, "0");
+        assert_eq!(
+            empty,
+            scoped_usage(&empty_path, Range::Today, now, RequestSource::All)
+        );
+
+        let corrupt_path = temp.path().join("corrupt.jsonl");
+        std::fs::write(&corrupt_path, format!("{}\n{{bad JSON\n", rows[1]))
+            .expect("corrupt ledger");
+        let corrupt_trend = scoped_trend(&corrupt_path, "today", now as f64, RequestSource::All)
+            .expect("partial trend");
+        let corrupt = usage_view(&corrupt_trend);
+        assert_eq!(corrupt.coverage, Coverage::Partial);
+        assert!(
+            corrupt.token_total.starts_with('≥'),
+            "{}",
+            corrupt.token_total
+        );
+        assert!(corrupt.message.contains("坏行"), "{}", corrupt.message);
+        assert_eq!(
+            corrupt,
+            scoped_usage(&corrupt_path, Range::Today, now, RequestSource::All)
+        );
+
+        let unreadable = temp.path().join("unreadable.jsonl");
+        std::fs::create_dir(&unreadable).expect("unreadable path");
+        let unreadable_trend = scoped_trend(&unreadable, "today", now as f64, RequestSource::All)
+            .expect("unavailable trend");
+        let unreadable_view = usage_view(&unreadable_trend);
+        assert_eq!(unreadable_view.coverage, Coverage::Unavailable);
+        assert_eq!(unreadable_view.token_total, "—");
+        assert_eq!(
+            unreadable_view,
+            scoped_usage(&unreadable, Range::Today, now, RequestSource::All)
+        );
+
+        let failed = usage_failure("synthetic failure");
+        assert_eq!(failed.coverage, Coverage::Unavailable);
+        assert_eq!(failed.token_total, "—");
+        assert_eq!(failed.request_total, "—");
+        assert!(failed.buckets.is_empty());
+        assert!(failed.by_model.is_empty());
+        assert_eq!(failed.message, "无法读取选定时间的用量：synthetic failure");
+    }
+
+    #[test]
+    fn export_rows_stops_between_rows_when_cancelled() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let ledger = temp.path().join("usage.jsonl");
+        let mut text = String::new();
+        for index in 0..70u64 {
+            let row = json!({
+                "time": format!(
+                    "2026-11-17T10:{:02}:{:02}+08:00",
+                    1 + index / 60,
+                    index % 60
+                ),
+                "model": "fixture-model",
+                "status": "ok",
+                "input_tokens": 10 + index,
+                "output_tokens": 2,
+                "usage_source": "upstream",
+                "duration_ms": 900,
+                "request_id": format!("{:032x}", index + 1),
+            });
+            text.push_str(&row.to_string());
+            text.push('\n');
+        }
+        std::fs::write(&ledger, text).expect("write ledger");
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-17T19:00:00+08:00")
+            .expect("timestamp")
+            .timestamp_millis();
+        let filters = RequestFilters {
+            source: RequestSource::All,
+            range: Range::Today,
+            model: String::new(),
+            result: 0,
+            keyword: String::new(),
+        };
+        let cancel = ExportCancel::new();
+        let mut visited = 0usize;
+        let error = collect_export_request_rows(&ledger, &filters, now, &cancel, |_row| {
+            visited += 1;
+            if visited == 65 {
+                cancel.cancel();
+            }
+            Ok(())
+        })
+        .expect_err("midway cancellation must stop the export");
+        assert_eq!(error, ExportError::Cancelled);
+        assert_eq!(visited, 65);
+        assert_eq!(cancel.processed(), 60);
+    }
 }

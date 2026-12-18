@@ -153,6 +153,142 @@ impl DesktopGateway {
 }
 
 #[test]
+fn a_refused_request_with_unread_bytes_still_has_a_complete_503() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let temp = TempDir::new("um-desktop-drain-unread-");
+    let stub = ChatStub::start();
+    let gateway = start_chat_gateway(&stub, &temp, false, |config| {
+        config.role = Role::Local;
+        config.desktop_instance = true;
+    });
+    assert_eq!(
+        control(gateway.addr, "wait", LEASE, CONTROL_TOKEN).status,
+        200
+    );
+    let body = "x".repeat(32 * 1024);
+    let next = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 32768\r\n\r\n{body}"
+    );
+    let requests = [
+        format!("Transfer-Encoding: chunked\r\n\r\n8000\r\n{body}\r\n0\r\n\r\n"),
+        format!("Content-Length: invalid\r\n\r\n{body}"),
+        format!("Content-Length: 2\r\n\r\n{{}}{next}"),
+        format!("Content-Length: 32768\r\n\r\n{body}{next}"),
+    ];
+    for (case, tail) in requests.into_iter().enumerate() {
+        let mut socket = TcpStream::connect(gateway.addr).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        socket
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let head = "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n";
+        socket
+            .write_all(format!("{head}{tail}").as_bytes())
+            .unwrap();
+        // Read the pipelined reply only after the supervisor has polled again.
+        // A client need not read the refusal before the worker closes its socket.
+        if case >= 2 {
+            let status = control(gateway.addr, "wait", LEASE, CONTROL_TOKEN);
+            assert_eq!(status.status, 200);
+            assert_eq!(status.json()["in_flight"], 0);
+        }
+        let response = support::read_client_response(&mut socket)
+            .unwrap_or_else(|error| panic!("case {case}: complete drain reply: {error:?}"));
+        assert_eq!(response.status, 503);
+        assert_eq!(response.header("Connection"), Some("close"));
+        assert_eq!(response.header("Retry-After"), Some("1"));
+        assert_eq!(
+            response.json()["error"]["code"],
+            "desktop_port_switch_in_progress"
+        );
+        let trailing = socket
+            .read(&mut [0; 1])
+            .unwrap_or_else(|error| panic!("case {case}: orderly EOF after 503: {error:?}"));
+        assert_eq!(trailing, 0);
+    }
+    assert_eq!(stub.attempts(), 0);
+    assert_eq!(
+        control(gateway.addr, "wait", LEASE, CONTROL_TOKEN).json()["in_flight"],
+        0
+    );
+    assert_eq!(
+        control(gateway.addr, "cancel", LEASE, CONTROL_TOKEN).status,
+        200
+    );
+}
+
+#[test]
+fn desktop_drain_returns_a_complete_503_while_the_request_body_is_arriving() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let temp = TempDir::new("um-desktop-drain-body-");
+    let stub = ChatStub::start();
+    let gateway = start_chat_gateway(&stub, &temp, false, |config| {
+        config.role = Role::Local;
+        config.desktop_instance = true;
+        config.body_read_timeout = Duration::from_secs(10);
+    });
+    assert_eq!(
+        control(gateway.addr, "wait", LEASE, CONTROL_TOKEN).status,
+        200
+    );
+    let body = vec![b' '; 32 * 1024];
+    for route in ["/v1/chat/completions", "/v1/responses", "/v1/messages"] {
+        for sending in [true, false] {
+            let mut socket = TcpStream::connect(gateway.addr).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let expect = if sending {
+                ""
+            } else {
+                "Expect: 100-continue\r\n"
+            };
+            let mut request = format!(
+                "POST {route} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n{expect}\r\n",
+                body.len()
+            )
+            .into_bytes();
+            if sending {
+                request.extend_from_slice(&body);
+            }
+            socket.write_all(&request).unwrap();
+            let response =
+                support::read_client_response(&mut socket).expect("complete drain reply");
+            assert_eq!(response.status, 503);
+            assert_eq!(response.header("Connection"), Some("close"));
+            assert_eq!(response.header("Retry-After"), Some("1"));
+            if route.ends_with("messages") {
+                assert_eq!(response.json()["type"], "error");
+                assert!(response.json()["error"].is_object());
+            } else {
+                assert_eq!(
+                    response.json()["error"]["code"],
+                    "desktop_port_switch_in_progress"
+                );
+            }
+            let mut tail = [0; 1];
+            assert_eq!(socket.read(&mut tail).expect("orderly EOF after 503"), 0);
+        }
+    }
+    assert_eq!(stub.attempts(), 0);
+    let drained = control(gateway.addr, "wait", LEASE, CONTROL_TOKEN);
+    assert_eq!(drained.json()["in_flight"], 0);
+    assert_eq!(
+        control(gateway.addr, "cancel", LEASE, CONTROL_TOKEN).status,
+        200
+    );
+}
+
+#[test]
 fn desktop_port_switch_finishes_the_admitted_sse_before_stopping() {
     let temp = TempDir::new("um-desktop-drain-");
     let stub = ChatStub::start();

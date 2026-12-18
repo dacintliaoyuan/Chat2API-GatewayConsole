@@ -6,13 +6,18 @@ import json
 import os
 from pathlib import Path
 import re
-import socket
 import subprocess
 import sys
+
+if __package__:
+    from .check_desktop_native import verify_port_free
+else:
+    from check_desktop_native import verify_port_free
 
 ROOT = Path(__file__).resolve().parents[1]
 DESKTOP = ROOT / "desktop"
 MATRIX = DESKTOP / "acceptance"
+GATEWAY_PORTS = (7997, 7998, 7999)
 
 CASE = re.compile(r"^test ([\w:]+) \.\.\. (ok|ignored|FAILED)(?:, .*)?$", re.MULTILINE)
 
@@ -121,15 +126,23 @@ def prepare_environment(mode):
         if not Path(gateway).is_file():
             raise ValueError("UM_DESKTOP_REAL_GATEWAY 需要指向本次构建的隔离网关")
         os.environ["UM_DESKTOP_REAL_GATEWAY"] = str(Path(gateway).resolve())
-        for port in (7997, 7998, 7999):
-            with socket.socket() as probe:
-                if os.name == "nt":
-                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                try:
-                    probe.bind(("127.0.0.1", port))
-                except OSError as error:
-                    raise ValueError(f"测试端口 {port} 不可用，保留已有实例") from error
+        for port in GATEWAY_PORTS:
+            try:
+                verify_port_free(port)
+            except OSError as error:
+                raise ValueError(f"测试端口 {port} 不可用，保留已有实例") from error
     os.environ.update(CARGO_INCREMENTAL="0", CARGO_PROFILE_TEST_DEBUG="0", CARGO_PROFILE_DEV_DEBUG="0")
+
+
+def verify_released_ports(record, ports):
+    record["rebound_ports"] = []
+    for port in ports:
+        try:
+            verify_port_free(port)
+        except OSError as error:
+            record["test_exit"] = record["test_exit"] or 1
+            raise ValueError(f"网关测试退出后端口 {port} 无法重新绑定，请核对占用者") from error
+        record["rebound_ports"].append(port)
 
 
 def run_tests(args, record, log):
@@ -163,6 +176,8 @@ def run_tests(args, record, log):
     for miss in record["unmet"]:
         origin = f"故事 {miss['stories']}" if miss["stories"] else "平台专项"
         print(f"{origin} {miss['case']} — {miss['reason']}", file=sys.stderr)
+    if args.mode == "gateway":
+        verify_released_ports(record, GATEWAY_PORTS)
 
 
 def markdown_report(mode, record):
@@ -175,6 +190,10 @@ def markdown_report(mode, record):
     ]
     if not record.get("suites"):
         return lines[0] + "\n\n未取得测试程序的结果，请检查构建与运行日志。\n"
+    if "rebound_ports" in record:
+        lines.append(f"退出后重新绑定成功的端口：{record['rebound_ports']}")
+        if record["rebound_ports"] != list(GATEWAY_PORTS):
+            lines.append("端口复核未通过，请检查占用者。")
     for item in record["unmet"]:
         source = "故事 " + "、".join(map(str, item["stories"])) if item["stories"] else "平台专项"
         lines.append(f"- {source} · `{item['case']}` · {item['reason']}")

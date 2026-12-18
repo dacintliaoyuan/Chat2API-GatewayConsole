@@ -115,15 +115,18 @@ impl LogsPage {
         if let Some(input) = &self.live.input {
             controls = controls.child(search_input("logs-live-keyword", "筛选实时日志", input, cx));
         }
+        let labels = source_labels(
+            self.live.filters_open,
+            self.live.source.as_ref(),
+            self.live.rows.iter().map(|line| line.source_key()),
+            LogSourceKey::label,
+        );
         if self.live.filters_open {
-            let mut sources: std::collections::BTreeSet<_> =
-                self.live.rows.iter().map(live_source).collect();
-            sources.extend(self.live.source.clone());
             let choices = std::iter::once((None, "全部来源".into(), "all".into())).chain(
-                sources
+                labels
                     .into_iter()
                     .enumerate()
-                    .map(|(i, value)| (Some(value.clone()), value, i.to_string())),
+                    .map(|(i, (key, label))| (Some(key), label, i.to_string())),
             );
             controls = controls.child(
                 h_flex()
@@ -150,7 +153,7 @@ impl LogsPage {
                         "来源",
                         self.live.source.clone(),
                         choices,
-                        cx.listener(|page, value: &Option<String>, _, cx| {
+                        cx.listener(|page, value: &Option<LogSourceKey>, _, cx| {
                             page.live.source = value.clone();
                             page.filter_changed(cx);
                         }),
@@ -172,17 +175,20 @@ impl LogsPage {
                             cx,
                         ))
                     })
-                    .when_some(self.live.source.clone(), |bar, v| {
-                        bar.child(filter_chip(
-                            "logs-live-remove-source",
-                            v,
-                            cx.listener(|page, _, _, cx| {
-                                page.live.source = None;
-                                page.filter_changed(cx);
-                            }),
-                            cx,
-                        ))
-                    }),
+                    .when_some(
+                        self.live.source.as_ref().and_then(|key| labels.get(key)),
+                        |bar, label| {
+                            bar.child(filter_chip(
+                                "logs-live-remove-source",
+                                label.clone(),
+                                cx.listener(|page, _, _, cx| {
+                                    page.live.source = None;
+                                    page.filter_changed(cx);
+                                }),
+                                cx,
+                            ))
+                        },
+                    ),
             );
         }
         let follow = self.live.follow;
@@ -311,24 +317,23 @@ impl LogsPage {
         group = group.child(search);
         let levels = query.levels;
         let source = &query.source;
-        if self.history.filters_open {
-            let mut options: std::collections::BTreeSet<_> = self
-                .history
+        let labels = source_labels(
+            self.history.filters_open,
+            (!source.is_empty()).then_some(source),
+            self.history
                 .view
-                .as_ref()
-                .into_iter()
-                .flat_map(|view| view.sources.iter().cloned())
-                .collect();
-            if !source.is_empty() {
-                options.insert(source.clone());
-            }
-            options.remove("");
+                .iter()
+                .flat_map(|view| view.sources.iter())
+                .filter(|key| !key.is_empty()),
+            |key| crate::logs::sanitize_text(key),
+        );
+        if self.history.filters_open {
             let choices =
                 std::iter::once((String::new(), "全部来源".to_string(), "all".to_string())).chain(
-                    options
+                    labels
                         .into_iter()
                         .enumerate()
-                        .map(|(i, value)| (value.clone(), value, i.to_string())),
+                        .map(|(i, (key, label))| (key, label, i.to_string())),
                 );
             group =
                 group.child(
@@ -357,10 +362,10 @@ impl LogsPage {
                 );
         } else if !source.is_empty() || levels.mask() != 0 {
             let mut active = h_flex().flex_wrap().gap_1();
-            if !source.is_empty() {
+            if let Some(label) = labels.get(source) {
                 active = active.child(filter_chip(
                     "logs-history-remove-source",
-                    source.clone(),
+                    label.clone(),
                     cx.listener(|page, _, _, cx| page.set_history_source(String::new(), cx)),
                     cx,
                 ));
@@ -387,6 +392,65 @@ impl LiveState {
             + usize::from(self.level != 0)
             + usize::from(self.source.is_some())
     }
+}
+
+// Keep raw keys for matching and use the same safe labels for menu entries and chips.
+// Number only collisions, reserving names that already occur in the list.
+fn source_labels<'a, K: Ord + Clone + 'a>(
+    open: bool,
+    selected: Option<&'a K>,
+    sources: impl Iterator<Item = &'a K>,
+    display: impl Fn(&K) -> String,
+) -> std::collections::BTreeMap<K, String> {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    let mut labels = BTreeMap::new();
+    if !open && selected.is_none() {
+        return labels;
+    }
+    let mut taken = HashSet::from(["全部来源".to_string()]);
+    let mut duplicates = HashMap::new();
+    for key in sources.chain(selected) {
+        if labels.contains_key(key) {
+            continue;
+        }
+        let label = display(key);
+        if !taken.insert(label.clone()) {
+            duplicates.insert(label.clone(), 0_usize);
+        }
+        labels.insert(key.clone(), label);
+    }
+    for label in labels.values_mut() {
+        if let Some(next) = duplicates.get_mut(label) {
+            loop {
+                *next += 1;
+                let distinct = format!("{next} · {label}");
+                if taken.insert(distinct.clone()) {
+                    *label = distinct;
+                    break;
+                }
+            }
+        }
+    }
+    labels
+}
+
+#[test]
+fn source_ordinals_do_not_mask_real_names_or_the_all_sources_action() {
+    let keys = ["a", "a", "b", "c", "d"];
+    let labels = source_labels(true, Some(&"e"), keys.iter(), |key| {
+        match *key {
+            "a" | "b" | "e" => "same",
+            "c" => "1 · same",
+            _ => "全部来源",
+        }
+        .to_string()
+    });
+    assert_eq!(labels.len(), 5);
+    assert_eq!(labels["a"], "2 · same");
+    assert_eq!(labels["b"], "3 · same");
+    assert_eq!(labels["e"], "4 · same");
+    assert_eq!(labels["c"], "1 · same");
+    assert_eq!(labels["d"], "1 · 全部来源");
 }
 
 fn history_count(query: &HistoryQuery) -> usize {

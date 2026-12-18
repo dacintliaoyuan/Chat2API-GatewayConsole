@@ -1,11 +1,12 @@
 # 由 check_desktop_native.py 调用。只接受同一父进程在本轮新目录启动的程序。
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Preflight','Ready','Exercise','Quit','Finished')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Preflight','Ready','Exercise','Quit','Finished','AfterWatch')][string]$Action,
     [Parameter(Mandatory)][string]$Run,
     [int]$AppId,
     [int]$GatewayId,
-    [switch]$FaultCopy
+    [switch]$FaultCopy,
+    [switch]$Packaged
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -14,28 +15,40 @@ if ($runDir.Parent.FullName -ne [IO.Path]::GetFullPath("$PSScriptRoot/../tmp/des
     $runDir.Name -notlike 'run-*' -or $runDir.LinkType) { throw '需要本轮临时目录' }
 
 # 只轮询本轮进程启动、窗口状态、托盘五秒自检及原生菜单选择等异步结果。
-function Wait-DesktopCondition([string]$Description, [scriptblock]$Condition, [int]$Seconds = 10) {
+function Wait-DesktopCondition([string]$Description, [scriptblock]$Condition, [double]$Seconds = 10) {
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     do {
         if (& $Condition) { return }
         Start-Sleep -Milliseconds 80
     } while ([DateTime]::UtcNow -lt $deadline)
-    throw "超时未满足条件 $Description"
+    throw [TimeoutException]::new("超时未满足条件 $Description")
 }
 
 function Get-PreviewListener {
     Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object { $_.LocalPort -eq 7998 }
 }
 
-if ($Action -eq 'Preflight' -or $Action -eq 'Finished') {
+. "$PSScriptRoot/desktop_lifecycle.ps1"
+if ($Action -eq 'AfterWatch') { Wait-PreviewWatch }
+
+if ($Action -in 'Preflight','Finished','AfterWatch') {
     if (![Environment]::UserInteractive) { throw '没有交互桌面' }
     $mutex = $null
-    if ([Threading.Mutex]::TryOpenExisting('Local\Chat2API-UmDesktop',[ref]$mutex)) {
+    if ([Threading.Mutex]::TryOpenExisting('Local\UM2API',[ref]$mutex)) {
         $mutex.Dispose()
         throw '已有桌面实例，请保留现场'
     }
     if (Get-Process -Name um-desktop -ErrorAction SilentlyContinue) { throw '检测到其他桌面应用实例' }
     if (Get-PreviewListener) { throw '回环端口 7998 已占用' }
+    if ($Action -ne 'Preflight') {
+        $prefix = $runDir.FullName + '\'
+        $left = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+            ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) -or
+            ($_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.Contains($prefix, [StringComparison]::OrdinalIgnoreCase))
+        })
+        if ($left.Count) { throw "退出后仍有进程引用本轮隔离目录，PID $($left.ProcessId -join ',')" }
+    }
+    Save-PreviewLifecycle $Run $Action
     return
 }
 
@@ -52,8 +65,7 @@ function Get-PreviewChild([int]$ProcessId, [string]$Name) {
     return $proc
 }
 
-$gateway = Get-PreviewChild $GatewayId 'um-gateway-candidate.exe'
-Wait-DesktopCondition '本轮网关独占 7998' {
+function Test-PreviewGatewayListener {
     if ($gateway.HasExited) { throw '测试网关已退出' }
     $sockets = @(Get-PreviewListener)
     if (!$sockets.Count) { return $false }
@@ -61,12 +73,22 @@ Wait-DesktopCondition '本轮网关独占 7998' {
         $sockets[0].OwningProcess -ne $GatewayId) { throw '监听进程不属于本轮网关' }
     return $true
 }
+$gateway = if ($Packaged) {
+    Get-PreviewChild $GatewayId 'um-gateway.exe'
+} else {
+    Get-PreviewChild $GatewayId 'um-gateway-candidate.exe'
+}
+Wait-DesktopCondition '本轮网关独占 7998' { Test-PreviewGatewayListener }
 if ($Action -eq 'Ready') {
     $health = Invoke-RestMethod -NoProxy -TimeoutSec 5 'http://127.0.0.1:7998/health'
     if ($health.status -ne 'ok') { throw '网关健康检查未通过' }
     return
 }
-$app = Get-PreviewChild $AppId 'um-desktop.exe'
+$app = if ($Packaged) {
+    Get-PreviewChild $AppId 'UM2API.exe'
+} else {
+    Get-PreviewChild $AppId 'um-desktop.exe'
+}
 
 Add-Type -TypeDefinition @'
 using System;
@@ -88,10 +110,16 @@ public static class PreviewWindow {
     [DllImport("user32.dll")] static extern uint GetMenuState(IntPtr menu, uint pos, uint flags);
     [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr menu);
     [DllImport("user32.dll")] static extern uint GetMenuItemID(IntPtr menu, int pos);
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
     [DllImport("shell32.dll")] static extern int Shell_NotifyIconGetRect(ref IconKey key, out RECT rect);
     [DllImport("shell32.dll")] static extern bool Shell_NotifyIconW(uint cmd, ref IconData data);
 
     struct RECT { public int Left, Top, Right, Bottom; }
+    struct GUITHREADINFO {
+        public uint cbSize, flags;
+        public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret;
+        public RECT rcCaret;
+    }
     struct IconKey { public uint cb; public IntPtr owner; public uint id; public Guid guid; }
     [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
     struct IconData {
@@ -117,6 +145,15 @@ public static class PreviewWindow {
     public static void Post(int pid, IntPtr h, uint msg, long w, long l) {
         if (!Owns(h, pid) || !PostMessageW(h, msg, (IntPtr)w, (IntPtr)l))
             throw new InvalidOperationException("窗口已变化或拒绝消息");
+    }
+    public static bool OwnsMenu(int pid, IntPtr menu, IntPtr owner) {
+        if (!Owns(menu, pid) || !Owns(owner, pid) || !IsWindowVisible(menu)) return false;
+        if (menu != Find(pid, "#32768") || owner != Find(pid, "UmDesktopTrayWnd")) return false;
+        uint thread = GetWindowThreadProcessId(menu, out int menuPid);
+        if (thread == 0 || menuPid != pid) return false;
+        var info = new GUITHREADINFO{ cbSize = (uint)Marshal.SizeOf<GUITHREADINFO>() };
+        return GetGUIThreadInfo(thread, ref info) &&
+            info.hwndMenuOwner == owner && (info.flags & 0x10) != 0;
     }
     public static bool Registered(IntPtr tray) {
         var key = new IconKey{cb=(uint)Marshal.SizeOf<IconKey>(), owner=tray, id=1};
@@ -177,52 +214,124 @@ Wait-DesktopCondition '本轮控制台窗口和托盘' {
 }
 $window = [PreviewWindow]::Find($AppId, 'Zed::Window')
 $tray = [PreviewWindow]::Find($AppId, 'UmDesktopTrayWnd')
-function Step-PreviewMenu([IntPtr]$Handle, [int]$Key) {
+function Step-PreviewMenu([IntPtr]$Handle, [int]$Key, [IntPtr]$Owner) {
+    if (![PreviewWindow]::OwnsMenu($AppId, $Handle, $Owner)) { return }
     $previous = [PreviewWindow]::Highlighted($AppId, $Handle)
     if ($previous -lt 0) { return }
-    [PreviewWindow]::Post($AppId, $Handle, 256, $Key, 1)
-    [PreviewWindow]::Post($AppId, $Handle, 257, $Key, 0xc0000001L)
-    Wait-DesktopCondition "菜单离开位置 $previous" {
-        [PreviewWindow]::Highlighted($AppId, $Handle) -ne $previous
-    } 2
+    $deadline = [DateTime]::UtcNow.AddSeconds(2)
+    for ($sent = 0; $sent -lt 3; $sent++) {
+        $current = [PreviewWindow]::Highlighted($AppId, $Handle)
+        if ($current -ne $previous -or
+            [PreviewWindow]::Find($AppId, '#32768') -ne $Handle -or
+            ![PreviewWindow]::OwnsMenu($AppId, $Handle, $Owner) -or
+            [DateTime]::UtcNow -ge $deadline) { break }
+        [PreviewWindow]::Post($AppId, $Owner, 256, $Key, 1)
+        [PreviewWindow]::Post($AppId, $Owner, 257, $Key, 0xc0000001L)
+        $remaining = ($deadline - [DateTime]::UtcNow).TotalSeconds
+        if ($remaining -le 0) { break }
+        try {
+            Wait-DesktopCondition "菜单离开位置 $previous" {
+                [PreviewWindow]::Highlighted($AppId, $Handle) -ne $previous
+            } ([Math]::Min(0.5, $remaining))
+            return
+        } catch [TimeoutException] {}
+    }
+    if ([PreviewWindow]::Find($AppId, '#32768') -ne $Handle -or
+        ![PreviewWindow]::OwnsMenu($AppId, $Handle, $Owner)) { return }
+    $current = [PreviewWindow]::Highlighted($AppId, $Handle)
+    if ($current -ne $previous) { return }
+    throw [TimeoutException]::new("超时未满足条件 菜单离开位置 $previous")
 }
 
-if ($Action -eq 'Quit') {
+function Test-PreviewQuitMenuOpen([IntPtr]$Handle, [IntPtr]$Owner) {
+    $state = [PreviewWindow]::QuitState($Handle, $AppId)
+    return $state -ge 0 -and ($state -band 3) -eq 0 -and
+        [PreviewWindow]::OwnsMenu($AppId, $Handle, $Owner)
+}
+
+function Wait-PreviewQuitMenu([IntPtr]$Owner) {
+    Wait-DesktopCondition '托盘退出项已显示且可操作' {
+        $h = [PreviewWindow]::Find($AppId, '#32768')
+        return Test-PreviewQuitMenuOpen -Handle $h -Owner $Owner
+    }
+    return [PreviewWindow]::Find($AppId, '#32768')
+}
+
+function Assert-PreviewQuitReady([IntPtr]$Handle, [IntPtr]$Owner) {
+    $state = [PreviewWindow]::QuitState($Handle, $AppId)
+    if (![PreviewWindow]::OwnsMenu($AppId, $Handle, $Owner) -or
+        $state -lt 0 -or ($state -band 0x83) -ne 0x80) {
+        throw "未确认退出菜单项 $state"
+    }
+}
+
+function Reset-PreviewUnresponsiveMenu([IntPtr]$Handle, [IntPtr]$Owner) {
+    if ([PreviewWindow]::OwnsMenu($AppId, $Handle, $Owner)) {
+        [PreviewWindow]::Post($AppId, $Owner, 31, 0, 0)
+        Wait-DesktopCondition '本轮未响应的托盘菜单关闭' {
+            ![PreviewWindow]::IsWindowVisible($Handle)
+        } 2
+        return
+    }
+    if ([PreviewWindow]::IsWindowVisible($Handle)) {
+        throw '托盘菜单可见但已失去本轮归属'
+    }
+}
+
+function Send-PreviewQuitEnter([IntPtr]$Handle, [IntPtr]$Owner) {
+    Assert-PreviewQuitReady -Handle $Handle -Owner $Owner
+    [PreviewWindow]::Post($AppId, $Handle, 256, 13, 1)
+    # 回车按下即可关闭原生菜单。原菜单已消失时不向其他窗口补发抬键，
+    # 仍由调用方检查两个进程的实际退出码、端口和计划任务。
+    $keyUpSent = $true
+    try {
+        [PreviewWindow]::Post($AppId, $Handle, 257, 13, 0xc0000001L)
+    } catch {
+        if ([PreviewWindow]::IsWindowVisible($Handle)) { throw }
+        $keyUpSent = $false
+    }
+    return $keyUpSent
+}
+
+function Invoke-PreviewQuitMenu([IntPtr]$Window, [IntPtr]$Tray, [switch]$FaultCopy) {
     # 菜单失去焦点会自行消失。只在原菜单已关闭、且没有发出回车时重新打开一次。
     for ($attempt = 0; $attempt -lt 2; $attempt++) {
-        if ($app.HasExited -or ![PreviewWindow]::Owns($window, $AppId)) { throw '窗口已变化' }
-        [PreviewWindow]::Post($AppId, $tray, 32769, 1, 517)
-        Wait-DesktopCondition '托盘退出项已显示且可操作' {
-            $h = [PreviewWindow]::Find($AppId, '#32768')
-            $state = [PreviewWindow]::QuitState($h, $AppId)
-            return $state -ge 0 -and ($state -band 3) -eq 0
-        }
-        $menu = [PreviewWindow]::Find($AppId, '#32768')
-        # 故障副本同时覆盖菜单已有选中项的情形，只移动高亮，不触发命令。
-        if ($FaultCopy) {
-            foreach ($step in 1..3) { Step-PreviewMenu $menu 40 }
-        }
-        # 鼠标所在位置可能已让某行高亮。从实际位置向上走，最多走到首项再回到末项。
-        $position = [PreviewWindow]::Highlighted($AppId, $menu)
-        $visited = @($position)
-        for ($left = $position + 1; $left -gt 0; $left--) {
-            $state = [PreviewWindow]::QuitState($menu, $AppId)
-            if ($state -lt 0 -or ($state -band 0x83) -eq 0x80) { break }
-            Step-PreviewMenu $menu 38
+        if ($app.HasExited -or ![PreviewWindow]::Owns($Window, $AppId)) { throw '窗口已变化' }
+        [PreviewWindow]::Post($AppId, $Tray, 32769, 1, 517)
+        $menu = Wait-PreviewQuitMenu -Owner $Tray
+        try {
+            # 故障副本同时覆盖菜单已有选中项的情形，只移动高亮，不触发命令。
+            if ($FaultCopy) {
+                foreach ($step in 1..3) { Step-PreviewMenu -Handle $menu -Key 40 -Owner $Tray }
+            }
+            # 鼠标所在位置可能已让某行高亮。从实际位置向上走，最多走到首项再回到末项。
             $position = [PreviewWindow]::Highlighted($AppId, $menu)
-            $visited += $position
-            if ($position -lt 0) { break }
+            $visited = @($position)
+            for ($left = $position + 1; $left -gt 0; $left--) {
+                $state = [PreviewWindow]::QuitState($menu, $AppId)
+                if ($state -lt 0 -or ($state -band 0x83) -eq 0x80) { break }
+                Step-PreviewMenu -Handle $menu -Key 38 -Owner $Tray
+                $position = [PreviewWindow]::Highlighted($AppId, $menu)
+                $visited += $position
+                if ($position -lt 0) { break }
+            }
+        } catch [TimeoutException] {
+            if ($attempt -ne 0) { throw }
+            Reset-PreviewUnresponsiveMenu -Handle $menu -Owner $Tray
+            continue
         }
         $state = [PreviewWindow]::QuitState($menu, $AppId)
         if ($state -eq -1 -and ![PreviewWindow]::IsWindowVisible($menu)) { continue }
-        if (($state -band 0x83) -ne 0x80) { throw "未确认退出菜单项 $state" }
-        [PreviewWindow]::Post($AppId, $menu, 256, 13, 1)
-        [PreviewWindow]::Post($AppId, $menu, 257, 13, 0xc0000001L)
-        @{ positions=$visited; command=1002; attempt=$attempt + 1 } |
-            ConvertTo-Json | Set-Content -LiteralPath "$Run/quit.json" -Encoding utf8
-        return
+        $keyUpSent = Send-PreviewQuitEnter -Handle $menu -Owner $Tray
+        return @{ positions=$visited; command=1002; attempt=$attempt + 1; keyUpSent=$keyUpSent }
     }
     throw '托盘菜单在确认退出前关闭'
+}
+
+if ($Action -eq 'Quit') {
+    $quit = Invoke-PreviewQuitMenu -Window $window -Tray $tray -FaultCopy:$FaultCopy
+    $quit | ConvertTo-Json | Set-Content -LiteralPath "$Run/quit.json" -Encoding utf8
+    return
 }
 
 function Wait-PreviewVisible([bool]$Expected) {
@@ -233,12 +342,17 @@ function Wait-PreviewVisible([bool]$Expected) {
 }
 # GPUI 首帧绘制并处理鼠标移动后才注册标题栏命中区。
 Wait-DesktopCondition '关闭按钮的原生命中结果为 HTCLOSE' { [PreviewWindow]::HitClose($window, $AppId) }
+Save-PreviewLifecycle $Run 'Running'
 [PreviewWindow]::Post($AppId, $window, 16, 0, 0) # WM_CLOSE
 Wait-PreviewVisible $false
 [PreviewWindow]::Post($AppId, $tray, 32769, 1, 514)
 Wait-PreviewVisible $true
 [PreviewWindow]::ClickClose($window, $AppId)
 Wait-PreviewVisible $false
+Save-PreviewLifecycle $Run 'Tray'
+if ($app.HasExited -or !(Test-PreviewGatewayListener)) {
+    throw '收起到托盘后未保留原应用和网关监听'
+}
 if ($FaultCopy) { [IO.File]::WriteAllText("$Run/Local/fixture-no-shell", 'unavailable') }
 if (![PreviewWindow]::RemoveOwnIcon($tray, $AppId) -or [PreviewWindow]::Registered($tray)) {
     throw '未观测到本实例图标丢失'

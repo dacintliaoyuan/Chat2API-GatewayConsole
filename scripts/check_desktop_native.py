@@ -11,9 +11,11 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 PROBE = ROOT / "scripts/desktop_tray_probe.ps1"
@@ -21,25 +23,49 @@ HOST = "127.0.0.1"
 PORT = 7998
 
 
-def prepare(run, parent_env):
+def verify_port_free(port):
+    """端口可能只有出站连接或绑定，没有监听。使用与桌面验收相同的独占条件。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        if os.name == "nt":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        listener.bind((HOST, port))
+        listener.listen(1)
+
+
+def verify_lifecycle(before, current):
+    for snapshot in (before, current):
+        activity = snapshot["activity"]
+        if activity.keys() != snapshot["tasks"].keys() or any(
+                not {"last", "next", "result", "state"} <= item.keys() for item in activity.values()):
+            raise RuntimeError("计划任务运行证据不完整")
+    for key, label in (("tasks", "计划任务"), ("startup", "登录启动项")):
+        if before[key] != current[key]:
+            raise RuntimeError(f"本轮未更改启动偏好，但{label}定义发生变化，请核对现场")
+
+
+def prepare(run, parent_env, *, portable=False):
     local = run / "Local"
     roaming = run / "Roaming"
-    app = local / "Chat2API"
+    app = run / "data" if portable else local / "UM2API"
     local.mkdir()
     (app / "instance").mkdir(parents=True)
     roaming.mkdir()
     config = {"version": 2, "model_api_port": PORT, "intro_dismissed": True,
               "auto_refresh": 0, "notifications": {"enabled": False}}
     (app / "desktop.json").write_text(json.dumps(config), encoding="utf-8")
+    (app / "updates.json").write_text(json.dumps({
+        "version": 1, "channel": "preview", "auto_check": False,
+    }), encoding="utf-8")
     env = {k: v for k, v in parent_env.items() if not k.upper().startswith(("UM_", "CHAT2API_"))}
     # 已由脚本启动本轮网关。若其退出，显式的不存在路径阻止查找任何其他网关。
     env.update(LOCALAPPDATA=str(local), APPDATA=str(roaming),
+               CHAT2API_UPSTREAM_FAULT_LOG=str(app / "instance" / "upstream-faults.json"),
                UM_DESKTOP_GATEWAY_BIN=str(run / "no-fallback.exe"), CHAT2API_NO_BROWSER="1")
     return env
 
 
-def gateway_args(run, port):
-    root = run / "Local/Chat2API/instance"
+def gateway_args(run, port, *, portable=False):
+    root = run / ("data/instance" if portable else "Local/UM2API/instance")
     backend = f"http://{HOST}:{port}"
     (root / "admin-control-token").write_text(secrets.token_hex(32), encoding="ascii")
     (root / "token.json").write_text(json.dumps({
@@ -88,17 +114,19 @@ class Upstream(BaseHTTPRequestHandler):
             self.wfile.write(last)
 
 
-def probe(action, run, app=None, gateway=None, fault_copy=False):
+def probe(action, run, app=None, gateway=None, fault_copy=False, *, packaged=False):
     command = ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(PROBE),
                "-Action", action, "-Run", str(run)]
     if gateway is not None:
         command += ["-GatewayId", str(gateway.pid)]
     if app is not None:
         command += ["-AppId", str(app.pid)]
+    if packaged:
+        command.append("-Packaged")
     if fault_copy:
         command.append("-FaultCopy")
     result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace",
-                            timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
+                            timeout=115 if action == "AfterWatch" else 45, creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode:
         raise RuntimeError(f"{action} 失败，退出码 {result.returncode}\n{result.stderr}{result.stdout}")
 
@@ -143,14 +171,23 @@ def check_stream(server, exercise):
         conn.close()
 
 
-def check(app_path, gateway_path, run, fault_copy):
+def check(app_path, gateway_path, run, fault_copy, watch_cycle=False, *, package=False, prepared=None):
     probe("Preflight", run)
-    env = prepare(run, os.environ)
-    metadata = {"started": datetime.now(timezone.utc).isoformat(),
-                "kind": "fault-copy" if fault_copy else "ordinary"}
-    for src, name in [(app_path, "um-desktop.exe"), (gateway_path, "um-gateway-candidate.exe")]:
-        copy = Path(shutil.copyfile(src, run / name))
-        with copy.open("rb") as reader:
+    verify_port_free(PORT)
+    portable = package and (run / "portable.flag").is_file()
+    env = prepared if prepared is not None else prepare(run, os.environ, portable=portable)
+    kind = ("portable" if portable else "installed") if package else ("fault-copy" if fault_copy else "ordinary")
+    metadata = {"started": datetime.now(timezone.utc).isoformat(), "kind": kind}
+    app_name, gateway_name = (("UM2API.exe", "um-gateway.exe") if package else
+                              ("um-desktop.exe", "um-gateway-candidate.exe"))
+    for src, name in [(app_path, app_name), (gateway_path, gateway_name)]:
+        exe = run / name
+        if package:
+            if src != exe or exe.resolve(strict=True) != exe or not exe.is_file() or fault_copy:
+                raise ValueError("成品必须来自本轮隔离目录")
+        else:
+            shutil.copyfile(src, exe)
+        with exe.open("rb") as reader:
             metadata[name] = hashlib.file_digest(reader, "sha256").hexdigest()
     report = run / "evidence.json"
     report.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
@@ -159,17 +196,30 @@ def check(app_path, gateway_path, run, fault_copy):
         server.release = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         stack.callback(server.shutdown)
-        args = gateway_args(run, server.server_port)
-        gateway = stack.enter_context(child(run / "um-gateway-candidate.exe", args, env, run))
-        probe("Ready", run, gateway=gateway)
-        app = stack.enter_context(child(run / "um-desktop.exe", [], env, run))
-        check_stream(server, lambda: probe("Exercise", run, app, gateway, fault_copy))
-        probe("Quit", run, app, gateway, fault_copy)
+        args = gateway_args(run, server.server_port, portable=portable)
+        gateway = stack.enter_context(child(run / gateway_name, args, env, run))
+        probe("Ready", run, gateway=gateway, packaged=package)
+        app = stack.enter_context(child(run / app_name, [], env, run))
+        check_stream(server, lambda: probe("Exercise", run, app, gateway, fault_copy, packaged=package))
+        quit_started = time.monotonic()
+        probe("Quit", run, app, gateway, fault_copy, packaged=package)
         for proc in (app, gateway):
             if proc.wait(timeout=15) != 0:
                 raise RuntimeError("实机验收进程异常退出")
-        metadata.update(app=app.pid, gateway=gateway.pid, stream="first-token → last-token → [DONE]")
-    probe("Finished", run)
+        metadata.update(app=app.pid, gateway=gateway.pid, stream="first-token → last-token → [DONE]",
+                        quit_ms=round(1000 * (time.monotonic() - quit_started)))
+        verify_port_free(PORT)
+    before = json.loads((run / "Preflight.json").read_text(encoding="utf-8"))
+    stages = ["Running", "Tray", "Finished"]
+    if watch_cycle:
+        stages.append("AfterWatch")
+    for stage in stages:
+        if stage in ("Finished", "AfterWatch"):
+            probe(stage, run)
+            verify_port_free(PORT)
+        verify_lifecycle(before, json.loads((run / f"{stage}.json").read_text(encoding="utf-8")))
+    metadata.update(rebound_port=PORT, tasks=len(before["tasks"]), startup=len(before["startup"]),
+                    watch_cycle=watch_cycle)
     metadata.update(finished=datetime.now(timezone.utc).isoformat(), passed=True)
     report.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -179,6 +229,7 @@ def main():
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--gateway", type=Path, required=True)
     parser.add_argument("--fault-copy", action="store_true", help="仅限带有测试标志文件支持的隔离副本")
+    parser.add_argument("--watch-cycle", action="store_true", help="仅用于已配置本机每分钟守护任务的环境，退出后再观察一轮")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("需要交互式 Windows 桌面")
@@ -186,7 +237,7 @@ def main():
     parent.mkdir(exist_ok=True, parents=True)
     run = Path(tempfile.mkdtemp(prefix="run-", dir=parent))
     print(f"本轮隔离目录 {run}", flush=True)
-    check(args.app.resolve(strict=True), args.gateway.resolve(strict=True), run, args.fault_copy)
+    check(args.app.resolve(strict=True), args.gateway.resolve(strict=True), run, args.fault_copy, args.watch_cycle)
     print("通过，测试窗口与网关都已退出。")
 
 

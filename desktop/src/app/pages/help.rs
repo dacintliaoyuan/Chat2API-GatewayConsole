@@ -20,6 +20,26 @@ use gpui_kit::{
 use crate::app::components::{page_header::PageHeader, section_card::SectionCard};
 use crate::app::services::Services;
 
+#[cfg(windows)]
+const CREDENTIAL_KEYWORDS: &[&str] = &["账号", "密码", "凭据", "清除", "损坏", "DPAPI"];
+#[cfg(not(windows))]
+const CREDENTIAL_KEYWORDS: &[&str] = &["账号", "密码", "凭据", "清除", "损坏"];
+
+#[cfg(windows)]
+const CREDENTIAL_BODY: &str = "从侧栏底部登录或更新 UM 账号。点密码框右侧的眼睛查看密码，切换窗口后会重新遮挡。Windows 上勾选「记住账号和密码」并验证成功后，账号和密码由 Windows 当前用户 DPAPI 保护；也可使用浏览器登录。清除已保存凭据需要二次确认。";
+#[cfg(not(windows))]
+const CREDENTIAL_BODY: &str = "从侧栏底部登录或更新 UM 账号。点密码框右侧的眼睛查看密码，切换窗口后会重新遮挡。勾选「记住账号和密码」并验证成功后，账号和密码将保存在本机；也可使用浏览器登录。清除已保存凭据需要二次确认。";
+
+#[cfg(windows)]
+const UNAVAILABLE_KEYWORDS: &[&str] = &["凭据", "损坏", "不可读", "重新登录", "重新录入", "DPAPI"];
+#[cfg(not(windows))]
+const UNAVAILABLE_KEYWORDS: &[&str] = &["凭据", "损坏", "不可读", "重新登录", "重新录入"];
+
+#[cfg(windows)]
+const UNAVAILABLE_BODY: &str = "已保存的凭据不可用（例如换到另一台电脑、更换 Windows 用户或文件损坏）时，账号卡片显示「凭据不可用」及原因，并提示重新登录。重新录入账号密码并保存即可恢复；清除已保存凭据也需要二次确认。";
+#[cfg(not(windows))]
+const UNAVAILABLE_BODY: &str = "已保存的凭据损坏或无法读取时，账号卡片会说明原因并提示重新登录。请重新输入账号和密码。清除已保存凭据需要二次确认。";
+
 /// One read-only help entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HelpSection {
@@ -86,6 +106,11 @@ pub fn help_catalog() -> Vec<HelpCategory> {
                     keywords: &["失败", "重试", "原因", "上次结果"],
                     body: "读取失败时页面保留原因并标出仍显示的上次结果，可点重试。合法的空结果与失败分开显示。",
                 },
+                HelpSection {
+                    title: "开机自启",
+                    keywords: &["自启", "开机", "启动", "设置"],
+                    body: "应用不会自动注册开机自启；需要时可在「设置 → 常规」手动开启「随 Windows 登录自启」。",
+                },
             ],
         },
         HelpCategory {
@@ -98,8 +123,8 @@ pub fn help_catalog() -> Vec<HelpCategory> {
                 },
                 HelpSection {
                     title: "本实例数据路径",
-                    keywords: &["数据路径", "实例目录", "配置文件", "日志"],
-                    body: "设置页列出本实例的实例目录与配置文件路径。运行日志、用量账本和登录历史都在实例目录下，不会写入其他实例。",
+                    keywords: &["数据路径", "数据根", "配置文件", "日志", "portable.flag", "便携"],
+                    body: "安装版的数据根为 %LOCALAPPDATA%\\UM2API；程序同目录存在 portable.flag 时，便携版使用程序同目录的 data/。设置页列出本实例的数据与配置路径。运行日志、用量账本和登录历史都在数据根下，不会写入其他实例，也不会扫描、迁移或删除旧 Chat2API 数据。",
                 },
             ],
         },
@@ -108,8 +133,8 @@ pub fn help_catalog() -> Vec<HelpCategory> {
             sections: vec![
                 HelpSection {
                     title: "录入与更新账号密码",
-                    keywords: &["账号", "密码", "凭据", "清除", "损坏"],
-                    body: "从侧栏底部登录或更新 UM 账号。点密码框右侧的眼睛查看密码，切换窗口后会重新遮挡。勾选记住账号和密码会在本机明文保存。也可使用浏览器登录。清除已保存凭据需要二次确认。",
+                    keywords: CREDENTIAL_KEYWORDS,
+                    body: CREDENTIAL_BODY,
                 },
                 HelpSection {
                     title: "按需登录与人工接管",
@@ -138,8 +163,8 @@ pub fn help_catalog() -> Vec<HelpCategory> {
                 },
                 HelpSection {
                     title: "凭据不可用",
-                    keywords: &["凭据", "损坏", "不可读", "重新录入"],
-                    body: "凭据文件损坏或不可读时，账号卡片显示「凭据不可用」及原因。重新录入账号密码并保存即可恢复；清除损坏文件也需要二次确认。",
+                    keywords: UNAVAILABLE_KEYWORDS,
+                    body: UNAVAILABLE_BODY,
                 },
             ],
         },

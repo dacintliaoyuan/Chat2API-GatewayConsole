@@ -4,6 +4,11 @@ use um_desktop::account::{
     AccountSurface, AuthAdmin, AuthRead, AuthState, AuthStatus, Credentials, FormError,
     HttpAuthAdmin, LoadOutcome, PasswordInput, VerifyReport, VerifyVerdict,
 };
+#[cfg(windows)]
+use um_desktop::account::{
+    sync_verified_login_credentials, LoginCredentialAdmin, LoginCredentialCommit,
+    LoginCredentialLease, LoginCredentialSyncError,
+};
 use um_desktop::gateway::ControlToken;
 use um_desktop::overview::Tone;
 
@@ -23,9 +28,31 @@ fn a_corrupt_credentials_file_is_unusable_not_an_empty_account() {
     let path = dir.path().join("credentials.json");
     std::fs::write(&path, "{not json").unwrap();
     match load_from(&path) {
-        LoadOutcome::Unusable(reason) => assert!(reason.contains("JSON"), "{reason}"),
+        LoadOutcome::Unusable(reason) => {
+            assert!(reason.contains("JSON"), "{reason}");
+            #[cfg(windows)]
+            {
+                assert!(reason.contains("重新登录"), "{reason}");
+                assert_eq!(reason, "凭据文件不是有效 JSON，请重新登录");
+                assert!(!reason.contains("{not json"), "{reason}");
+            }
+        }
         other => panic!("a corrupt file must be unusable, got {other:?}"),
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn unreadable_credentials_and_invalid_json_have_distinct_safe_messages() {
+    let dir = TempDir::new("account-read-failure");
+    let path = dir.path().join("credentials.json");
+    std::fs::create_dir(&path).unwrap();
+    assert_safe_credential_error(
+        &path,
+        &["account-read-failure", "credentials.json"],
+        "读取凭据文件失败，请检查访问权限后重新登录",
+    );
+    assert!(path.is_dir());
 }
 
 #[test]
@@ -47,6 +74,7 @@ fn half_credentials_are_unusable_instead_of_configured() {
     }
 }
 
+#[cfg(not(windows))]
 #[test]
 fn saving_credentials_writes_plaintext_version_1_and_round_trips() {
     let dir = TempDir::new("account-save");
@@ -86,6 +114,268 @@ fn saving_credentials_writes_plaintext_version_1_and_round_trips() {
         assert!(aces >= 1);
         assert!(only_current_user, "credentials must be current-user only");
     }
+}
+
+#[cfg(windows)]
+struct RejectingCredentialAdmin {
+    error: LoginCredentialSyncError,
+}
+
+#[cfg(windows)]
+impl LoginCredentialAdmin for RejectingCredentialAdmin {
+    fn prepare_login_credentials(
+        &self,
+        _: &str,
+        _: &ControlToken,
+        round: u64,
+        remember: bool,
+    ) -> Result<LoginCredentialLease, LoginCredentialSyncError> {
+        Ok(LoginCredentialLease {
+            round,
+            remember,
+            sync_token: "fixture-sync-token".to_string(),
+        })
+    }
+
+    fn commit_login_credentials(
+        &self,
+        _: &str,
+        _: &ControlToken,
+        _: &LoginCredentialLease,
+        _: Option<&Credentials>,
+    ) -> Result<LoginCredentialCommit, LoginCredentialSyncError> {
+        Err(self.error.clone())
+    }
+}
+
+#[cfg(windows)]
+fn assert_unusable_without_leaking(path: &std::path::Path, forbidden: &[&str]) {
+    assert_safe_credential_error(path, forbidden, "已保存的凭据不可用，请重新登录");
+}
+
+#[cfg(windows)]
+fn assert_safe_credential_error(path: &std::path::Path, forbidden: &[&str], expected: &str) {
+    match load_from(path) {
+        LoadOutcome::Unusable(reason) => {
+            assert!(reason.contains("重新登录"), "{reason}");
+            assert_eq!(reason, expected);
+            for value in forbidden {
+                assert!(!reason.contains(value), "reason leaked {value:?}: {reason}");
+            }
+        }
+        other => panic!("expected unusable credentials, got {other:?}"),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_dpapi_credentials_round_trip_without_plaintext() {
+    let dir = TempDir::new("account-dpapi-roundtrip");
+    let path = credentials_path(dir.path());
+    let credentials = Credentials {
+        account: "fixture-account@example.invalid".to_string(),
+        password: "fixture-password-value".to_string(),
+    };
+    save_to(&path, &credentials).expect("save protected credentials");
+    let raw = std::fs::read_to_string(&path).expect("read protected credentials");
+    let body: serde_json::Value = serde_json::from_str(&raw).expect("protected wrapper json");
+    assert_eq!(body["format"], "windows-dpapi-current-user");
+    assert_eq!(body["version"], 1);
+    let ciphertext = body["ciphertext"].as_str().expect("ciphertext string");
+    assert!(!ciphertext.is_empty());
+    assert!(body.get("account").is_none());
+    assert!(body.get("password").is_none());
+    assert!(!raw.contains(&credentials.account), "{raw}");
+    assert!(!raw.contains(&credentials.password), "{raw}");
+    assert_eq!(load_from(&path), LoadOutcome::Loaded(credentials));
+
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        ["credentials.json"],
+        "no temp file may survive the save"
+    );
+    let (aces, only_current_user) = common::acl_ace_count(&path);
+    assert!(aces >= 1);
+    assert!(only_current_user, "credentials must be current-user only");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_dpapi_rejects_plaintext_unknown_truncated_and_tampered_files_without_leaking() {
+    let dir = TempDir::new("account-dpapi-invalid");
+    let path = credentials_path(dir.path());
+    let credentials = Credentials {
+        account: "fixture-account@example.invalid".to_string(),
+        password: "fixture-password-value".to_string(),
+    };
+    save_to(&path, &credentials).unwrap();
+    let protected = std::fs::read_to_string(&path).unwrap();
+    let body: serde_json::Value = serde_json::from_str(&protected).unwrap();
+    let ciphertext = body["ciphertext"].as_str().unwrap_or_default().to_string();
+    let path_text = path.to_string_lossy().into_owned();
+    let forbidden = [
+        credentials.account.as_str(),
+        credentials.password.as_str(),
+        ciphertext.as_str(),
+        path_text.as_str(),
+    ];
+
+    let plaintext = serde_json::json!({
+        "version": 1,
+        "account": credentials.account,
+        "password": credentials.password,
+    })
+    .to_string();
+    std::fs::write(&path, plaintext).unwrap();
+    assert_unusable_without_leaking(&path, &forbidden);
+
+    let unknown_format = serde_json::json!({
+        "format": "unknown-format",
+        "version": 1,
+        "ciphertext": ciphertext,
+    })
+    .to_string();
+    std::fs::write(&path, unknown_format).unwrap();
+    assert_unusable_without_leaking(&path, &forbidden);
+
+    let unknown_version = serde_json::json!({
+        "format": "windows-dpapi-current-user",
+        "version": 2,
+        "ciphertext": ciphertext,
+    })
+    .to_string();
+    std::fs::write(&path, unknown_version).unwrap();
+    assert_unusable_without_leaking(&path, &forbidden);
+
+    std::fs::write(&path, &protected.as_bytes()[..protected.len() / 2]).unwrap();
+    assert_safe_credential_error(&path, &forbidden, "凭据文件不是有效 JSON，请重新登录");
+
+    let truncated_ciphertext = &ciphertext[..ciphertext.len().saturating_sub(2)];
+    let truncated_ciphertext_file = serde_json::json!({
+        "format": "windows-dpapi-current-user",
+        "version": 1,
+        "ciphertext": truncated_ciphertext,
+    })
+    .to_string();
+    std::fs::write(&path, truncated_ciphertext_file).unwrap();
+    assert_unusable_without_leaking(&path, &forbidden);
+
+    let tampered_ciphertext = if ciphertext.is_empty() {
+        "00".to_string()
+    } else {
+        let mut tampered_bytes = ciphertext.clone().into_bytes();
+        tampered_bytes[0] = if tampered_bytes[0] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        String::from_utf8(tampered_bytes).unwrap()
+    };
+    let tampered_file = serde_json::json!({
+        "format": "windows-dpapi-current-user",
+        "version": 1,
+        "ciphertext": tampered_ciphertext,
+    })
+    .to_string();
+    std::fs::write(&path, tampered_file).unwrap();
+    let tampered_forbidden = [
+        credentials.account.as_str(),
+        credentials.password.as_str(),
+        tampered_ciphertext.as_str(),
+        ciphertext.as_str(),
+        path_text.as_str(),
+    ];
+    assert_unusable_without_leaking(&path, &tampered_forbidden);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_dpapi_snapshot_rollback_restores_protected_file() {
+    let dir = TempDir::new("account-dpapi-rollback");
+    let path = credentials_path(dir.path());
+    let original = Credentials {
+        account: "fixture-original@example.invalid".to_string(),
+        password: "fixture-original-password".to_string(),
+    };
+    save_to(&path, &original).unwrap();
+    let snapshot = std::fs::read(&path).unwrap();
+    let snapshot_text = String::from_utf8(snapshot.clone()).unwrap();
+    assert!(
+        !snapshot_text.contains(&original.account),
+        "{snapshot_text}"
+    );
+    assert!(
+        !snapshot_text.contains(&original.password),
+        "{snapshot_text}"
+    );
+    let next = Credentials {
+        account: "fixture-next@example.invalid".to_string(),
+        password: "fixture-next-password".to_string(),
+    };
+    let token = ControlToken::parse(&"ab".repeat(32)).unwrap();
+    let admin = RejectingCredentialAdmin {
+        error: LoginCredentialSyncError::RoundChanged {
+            detail: "fixture round changed".to_string(),
+            disk_restored: false,
+        },
+    };
+    let error = sync_verified_login_credentials(
+        &admin,
+        "http://fixture.invalid",
+        &token,
+        7,
+        &path,
+        Some(&next),
+    )
+    .unwrap_err();
+    match error {
+        LoginCredentialSyncError::RoundChanged { disk_restored, .. } => {
+            assert!(disk_restored, "snapshot rollback must succeed");
+        }
+        other => panic!("expected round changed, got {other:?}"),
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), snapshot);
+    assert_eq!(load_from(&path), LoadOutcome::Loaded(original));
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        ["credentials.json"],
+        "no temp file may survive the rollback"
+    );
+    let (aces, only_current_user) = common::acl_ace_count(&path);
+    assert!(aces >= 1);
+    assert!(
+        only_current_user,
+        "restored credentials must be current-user only"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_dpapi_clear_removes_protected_file() {
+    let dir = TempDir::new("account-dpapi-clear");
+    let path = credentials_path(dir.path());
+    let credentials = Credentials {
+        account: "fixture-clear@example.invalid".to_string(),
+        password: "fixture-clear-password".to_string(),
+    };
+    save_to(&path, &credentials).unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains(&credentials.account), "{raw}");
+    assert!(!raw.contains(&credentials.password), "{raw}");
+    assert!(clear(&path).expect("clear protected credentials"));
+    assert!(!path.exists());
+    assert_eq!(load_from(&path), LoadOutcome::Missing);
+    assert!(!clear(&path).expect("clear missing protected credentials"));
 }
 
 #[test]
@@ -233,7 +523,8 @@ fn first_login_is_requested_only_when_the_gateway_is_not_valid_or_already_loggin
         (AuthState::Unknown, true),
     ] {
         let status = AuthStatus {
-            round:None,
+            round: None,
+            retry_at: None,
             state,
             label: String::new(),
             error: None,
@@ -255,71 +546,19 @@ fn manual_reasons_are_explained_without_leaking_sensitive_values() {
     assert!(!other.contains("password"));
 }
 
-fn serve_once(
-    status: &str,
-    body: &str,
-) -> (
-    std::net::SocketAddr,
-    std::sync::mpsc::Receiver<String>,
-    std::thread::JoinHandle<()>,
-) {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::mpsc::channel;
-
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("fake auth server");
-    let address = listener.local_addr().unwrap();
-    let (sender, receiver) = channel();
-    let status = status.to_string();
-    let body = body.to_string();
-    let handle = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("auth request");
-        let mut buffer = Vec::new();
-        let mut chunk = [0u8; 1024];
-        loop {
-            let read = stream.read(&mut chunk).expect("read request");
-            if read == 0 {
-                break;
-            }
-            buffer.extend_from_slice(&chunk[..read]);
-            let text = String::from_utf8_lossy(&buffer);
-            if let Some(head_end) = text.find("\r\n\r\n") {
-                let head = &text[..head_end];
-                let length = head
-                    .lines()
-                    .find_map(|line| {
-                        line.strip_prefix("Content-Length:")
-                            .or_else(|| line.strip_prefix("content-length:"))
-                    })
-                    .and_then(|value| value.trim().parse::<usize>().ok())
-                    .unwrap_or(0);
-                if buffer.len() >= head_end + 4 + length {
-                    break;
-                }
-            }
-        }
-        sender
-            .send(String::from_utf8_lossy(&buffer).into_owned())
-            .expect("send request");
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write response");
-    });
-    (address, receiver, handle)
-}
+#[path = "common/desktop_identity.rs"]
+mod desktop_identity;
+use desktop_identity::serve_once;
 
 #[test]
 fn http_auth_admin_reads_status_with_the_control_token() {
+    let token = ControlToken::parse(&"ab".repeat(32)).unwrap();
     let (address, request, server) = serve_once(
+        &token,
         "200 OK",
         r#"{"state":"valid","label":"认证有效","error":null,"login":null}"#,
     );
     let admin = HttpAuthAdmin::new();
-    let token = ControlToken::parse(&"ab".repeat(32)).unwrap();
     let status = admin
         .read_status(&format!("http://{address}"), &token)
         .expect("status");
@@ -338,12 +577,13 @@ fn http_auth_admin_reads_status_with_the_control_token() {
 
 #[test]
 fn http_auth_admin_posts_one_visible_login() {
+    let token = ControlToken::parse(&"cd".repeat(32)).unwrap();
     let (address, request, server) = serve_once(
+        &token,
         "202 Accepted",
         r#"{"state":"logging_in","label":"登录中","login":{"phase":"awaiting_umpass"}}"#,
     );
     let admin = HttpAuthAdmin::new();
-    let token = ControlToken::parse(&"cd".repeat(32)).unwrap();
     let status = admin
         .start_visible_login(&format!("http://{address}"), &token)
         .expect("visible login");
@@ -365,12 +605,13 @@ fn http_auth_admin_posts_one_visible_login() {
 
 #[test]
 fn http_auth_admin_cancels_the_exact_round() {
+    let token = ControlToken::parse(&"dc".repeat(32)).unwrap();
     let (address, request, server) = serve_once(
+        &token,
         "200 OK",
         r#"{"cancelled":true,"state":"cancelled"}"#,
     );
     let admin = HttpAuthAdmin::new();
-    let token = ControlToken::parse(&"dc".repeat(32)).unwrap();
     admin
         .cancel_round(&format!("http://{address}"), &token, 7)
         .expect("round cancel");
@@ -393,12 +634,13 @@ fn http_auth_admin_cancels_the_exact_round() {
 
 #[test]
 fn http_auth_admin_never_relays_the_response_body_on_failure() {
+    let token = ControlToken::parse(&"ef".repeat(32)).unwrap();
     let (address, _request, server) = serve_once(
+        &token,
         "403 Forbidden",
         r#"{"error":"control_denied","password":"super-secret"}"#,
     );
     let admin = HttpAuthAdmin::new();
-    let token = ControlToken::parse(&"ef".repeat(32)).unwrap();
     let error = admin
         .read_status(&format!("http://{address}"), &token)
         .expect_err("403 must fail");
@@ -411,9 +653,9 @@ fn http_auth_admin_never_relays_the_response_body_on_failure() {
 
 #[test]
 fn http_auth_admin_rejects_a_status_without_a_state() {
-    let (address, _request, server) = serve_once("200 OK", r#"{"label":"x"}"#);
-    let admin = HttpAuthAdmin::new();
     let token = ControlToken::parse(&"12".repeat(32)).unwrap();
+    let (address, _request, server) = serve_once(&token, "200 OK", r#"{"label":"x"}"#);
+    let admin = HttpAuthAdmin::new();
     let error = admin
         .read_status(&format!("http://{address}"), &token)
         .expect_err("missing state");
@@ -423,7 +665,8 @@ fn http_auth_admin_rejects_a_status_without_a_state() {
 
 fn status(state: AuthState) -> AuthStatus {
     AuthStatus {
-        round:None,
+        round: None,
+        retry_at: None,
         state,
         label: state.label().to_string(),
         error: None,
@@ -557,7 +800,10 @@ fn not_logged_in_stays_not_logged_in_in_the_overview_and_offers_login() {
     );
     assert_eq!(logging_in.state_value, "登录中");
     assert_eq!(logging_in.overview_label, "登录中");
-    assert!(logging_in.pulse, "a login round keeps the status dot breathing");
+    assert!(
+        logging_in.pulse,
+        "a login round keeps the status dot breathing"
+    );
     assert!(!logging_in.can_continue_login);
 
     let failed = account_view(&saved, Some(&AuthRead::Status(status(AuthState::Failed))));
@@ -756,13 +1002,18 @@ fn an_unreachable_gateway_keeps_its_reason_and_does_not_claim_login() {
 fn the_tray_tooltip_reports_the_login_state_without_sensitive_values() {
     let valid = AuthRead::Status(status(AuthState::Valid));
     assert!(tray_tooltip(Some(&valid), false).contains("已登录"));
+    assert_eq!(tray_tooltip(Some(&valid), false), "UM2API · 已登录");
     let logging_in = AuthRead::Status(status(AuthState::LoggingIn));
     assert!(tray_tooltip(Some(&logging_in), false).contains("登录中"));
+    assert_eq!(tray_tooltip(Some(&logging_in), false), "UM2API · 登录中");
     assert!(tray_tooltip(None, false).contains("尚未登录"));
+    assert_eq!(tray_tooltip(None, false), "UM2API · 尚未登录");
     let unreachable = AuthRead::Unavailable("连接被拒绝".to_string());
     assert!(!tray_tooltip(Some(&unreachable), false).contains("已登录"));
+    assert_eq!(tray_tooltip(Some(&unreachable), false), "UM2API · 尚未登录");
     assert!(tray_tooltip(None, true).contains("日志已暂停"));
     assert!(!tray_tooltip(None, true).contains("已登录"));
+    assert_eq!(tray_tooltip(None, true), "UM2API · 尚未登录 · 日志已暂停");
 }
 
 struct RecordingAuthAdmin {
@@ -793,7 +1044,8 @@ impl AuthAdmin for RecordingAuthAdmin {
         self.started
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(AuthStatus {
-            round:None,
+            round: None,
+            retry_at: None,
             state: AuthState::LoggingIn,
             label: "登录中".to_string(),
             error: None,
@@ -815,7 +1067,8 @@ fn a_first_login_posts_exactly_one_visible_login() {
     assert!(matches!(
         auth,
         AuthRead::Status(AuthStatus {
-            round:None,
+            round: None,
+            retry_at: None,
             state: AuthState::LoggingIn,
             ..
         })
@@ -834,7 +1087,8 @@ fn a_running_auto_relogin_is_not_triggered_again() {
     assert!(matches!(
         auth,
         AuthRead::Status(AuthStatus {
-            round:None,
+            round: None,
+            retry_at: None,
             state: AuthState::LoggingIn,
             ..
         })
@@ -853,7 +1107,8 @@ fn a_valid_login_does_not_open_the_visible_edge() {
     assert!(matches!(
         auth,
         AuthRead::Status(AuthStatus {
-            round:None,
+            round: None,
+            retry_at: None,
             state: AuthState::Valid,
             ..
         })

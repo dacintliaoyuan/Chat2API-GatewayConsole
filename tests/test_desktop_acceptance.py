@@ -1,5 +1,6 @@
 """桌面验收使用编译产物的身份，不能从交错的标题行猜用例属于哪一组。"""
 
+import socket
 import sys
 import tempfile
 from pathlib import Path
@@ -9,6 +10,19 @@ from scripts import check_desktop_acceptance as acceptance
 
 
 class DesktopEvidenceTests(unittest.TestCase):
+    def test_gateway_suite_cannot_pass_with_a_bound_port_after_exit(self):
+        record = {"test_exit": 0}
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            port = occupied.getsockname()[1]
+            with self.assertRaisesRegex(ValueError, str(port)):
+                acceptance.verify_released_ports(record, [port])
+            self.assertNotEqual(0, record["test_exit"])
+        clean = {"test_exit": 0}
+        acceptance.verify_released_ports(clean, [port])
+        self.assertEqual([port], clean["rebound_ports"])
+        self.assertEqual(0, clean["test_exit"])
+
     def test_other_suite_banners_cannot_relabel_a_case(self):
         account = acceptance.suite_result(
             "account",

@@ -1,8 +1,10 @@
 //! Compact actions keep one name for the pointer, keyboard and screen reader.
+mod motion;
+
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
-    ActiveTheme as _, Icon, IconName, Sizable as _,
+    ActiveTheme as _, IconName, Sizable as _,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -10,16 +12,75 @@ use gpui_kit::{
     RenderOnce, SharedString, Styled, TestSupportExt as _, Window,
 };
 
+type InlineBuilder =
+    dyn FnOnce(gpui_kit::component::Icon, Option<gpui_kit::Entity<motion::Feedback>>) -> AnyElement;
+
+/// Animate only the glyph. The row keeps its existing hit target, focus,
+/// click handler, tooltip and layout, including in icon-only mode.
+#[derive(IntoElement)]
+struct InlineAction {
+    id: SharedString,
+    glyph: gpui_kit::assets::IconName,
+    build: Box<InlineBuilder>,
+}
+
+pub(crate) fn inline_action<Hit: StatefulInteractiveElement + IntoElement + 'static>(
+    id: impl Into<SharedString>,
+    glyph: impl Into<gpui_kit::assets::IconName>,
+    build: impl FnOnce(gpui_kit::component::Icon) -> Hit + 'static,
+) -> impl IntoElement {
+    InlineAction {
+        id: id.into(),
+        glyph: glyph.into(),
+        build: Box::new(move |icon, feedback| {
+            let target = build(icon);
+            match feedback {
+                Some(state) => motion::track(target, state).into_any_element(),
+                None => target.into_any_element(),
+            }
+        }),
+    }
+}
+
+impl RenderOnce for InlineAction {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let active = crate::app::theme::motion_enabled(cx);
+        let state = window.use_keyed_state(format!("{}-motion", self.id), cx, |_, _| {
+            motion::Feedback::default()
+        });
+        let icon = state.update(cx, |motion, _| {
+            motion.icon(self.glyph, false, active, window)
+        });
+        (self.build)(icon, active.then_some(state))
+    }
+}
+
+pub(crate) fn text_icon_button(
+    id: impl Into<SharedString>,
+    glyph: impl Into<gpui_kit::assets::IconName>,
+    button: Button,
+) -> impl IntoElement {
+    let id = id.into();
+    let hit = format!("{id}-hit");
+    inline_action(id, glyph, move |icon| {
+        div().id(hit).flex_none().child(button.icon(icon))
+    })
+}
+
 #[derive(IntoElement)]
 pub(crate) struct IconButton {
     id: SharedString,
     name: SharedString,
     button: Button,
+    glyph: gpui_kit::assets::IconName,
+    disabled: bool,
+    refreshing: bool,
+    handler: Option<std::rc::Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
 }
 
 pub(crate) fn icon_button(
     id: impl Into<SharedString>,
-    icon: impl Into<Icon>,
+    icon: impl Into<gpui_kit::assets::IconName>,
     name: impl Into<SharedString>,
 ) -> IconButton {
     let id = id.into();
@@ -27,10 +88,17 @@ pub(crate) fn icon_button(
     let button = Button::new(id.clone())
         .compact()
         .ghost()
-        .icon(icon.into())
         .accessibility_label(name.clone())
         .tooltip(name.clone());
-    IconButton { id, name, button }
+    IconButton {
+        id,
+        name,
+        button,
+        glyph: icon.into(),
+        disabled: false,
+        refreshing: false,
+        handler: None,
+    }
 }
 
 impl gpui_kit::base::Selectable for IconButton {
@@ -44,8 +112,15 @@ impl gpui_kit::base::Selectable for IconButton {
 }
 
 impl IconButton {
+    fn animates(&self, motion: bool) -> bool {
+        // A page may also disable all actions while its own read is active.
+        // Keep progress visible while the underlying button rejects input.
+        motion && (self.refreshing || !self.disabled)
+    }
+
     pub(crate) fn disabled(mut self, disabled: bool) -> Self {
-        self.button = self.button.disabled(disabled);
+        self.disabled = disabled;
+        self.button = self.button.disabled(disabled || self.refreshing);
         self
     }
 
@@ -53,7 +128,7 @@ impl IconButton {
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.button = self.button.on_click(handler);
+        self.handler = Some(std::rc::Rc::new(handler));
         self
     }
 }
@@ -65,13 +140,38 @@ impl RenderOnce for IconButton {
             .read(cx)
             .clone();
         let keyboard = focus.is_focused(window) && window.last_input_was_keyboard();
+        let feedback = window.use_keyed_state(format!("{}-motion", self.id), cx, |_, _| {
+            motion::Feedback::default()
+        });
+        let animate = self.animates(crate::app::theme::motion_enabled(cx));
+        let glyph = feedback.update(cx, |state, _| {
+            state.icon(self.glyph, self.refreshing, animate, window)
+        });
+        let mut button = self.button.icon(glyph);
+        if let Some(handler) = self.handler {
+            let state = feedback.clone();
+            let refresh = self.glyph == gpui_kit::assets::IconName::RefreshCw;
+            button = button.on_click(move |event, window, cx| {
+                if refresh && animate {
+                    state.update(cx, |feedback, cx| {
+                        feedback.activate(std::time::Instant::now());
+                        cx.notify();
+                    });
+                }
+                handler(event, window, cx);
+            });
+        }
         // GPUI's managed tooltip listens to hover only. Keep the keyboard hint
         // out of layout, including when the trigger lives inside an input.
         div()
+            .id(format!("{}-hit", self.id))
             .flex_none()
             .relative()
+            .when(animate && !self.refreshing, |el| {
+                motion::track(el, feedback)
+            })
             .child(
-                self.button
+                button
                     .track_focus(&focus)
                     .when(keyboard, |b| b.bg(cx.theme().muted)),
             )
@@ -139,21 +239,15 @@ pub(crate) fn refresh_button(
     };
     let mut action = icon_button(id, IconName::RefreshCw, name);
     if busy {
-        action.button = if crate::app::theme::motion_enabled(cx) {
-            action
+        action.refreshing = true;
+        action.button = action.button.disabled(true);
+        if !crate::app::theme::motion_enabled(cx) {
+            action.glyph = IconName::LoaderCircle.into();
+            action.button = action
                 .button
-                .loading_icon(IconName::RefreshCw)
-                .loading(true)
-        } else {
-            action
-                .button
-                .icon(IconName::LoaderCircle)
                 .label("刷新中")
-                // This is the only progress cue when motion is reduced. Block
-                // repeat activation without fading the status into the canvas.
-                .text_color(cx.theme().foreground)
-                .disabled(true)
-        };
+                .text_color(cx.theme().foreground);
+        }
     }
     action
 }
@@ -302,4 +396,23 @@ pub(crate) fn search_input(
                 ),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[gpui_kit::test]
+    fn disabled_busy_refresh_keeps_progress_but_never_enables_hover(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            let busy = refresh_button("busy-refresh", "保留设置", true, cx).disabled(true);
+            assert!(busy.refreshing && busy.disabled);
+            assert!(busy.animates(true));
+            assert!(!busy.animates(false));
+            let idle = refresh_button("idle-refresh", "保留设置", false, cx).disabled(true);
+            assert!(!idle.animates(true));
+        });
+    }
 }

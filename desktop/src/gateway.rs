@@ -16,6 +16,8 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_INSTANCE_PORT: u16 = 7999;
@@ -28,9 +30,45 @@ pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub(crate) const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(600);
+// The gateway expires an unused desktop drain lease after eight seconds.
+const DRAIN_LEASE_TTL: Duration = Duration::from_secs(8);
 
 pub const GATEWAY_BIN_ENV: &str = "UM_DESKTOP_GATEWAY_BIN";
 pub const LOGIN_HISTORY_ENV: &str = "CHAT2API_LOGIN_HISTORY_FILE";
+
+/// 监督者开始切换和界面收到状态时都要让旧读数失效。
+/// 同一地址可被其他实例复用，通知只发给持有同一计数器的读者。
+#[derive(Clone, Default)]
+pub struct StatusRevision(Arc<AtomicU64>);
+
+impl StatusRevision {
+    pub fn current(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub fn advance(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectorySetupLocation {
+    Instance,
+    Profile,
+    SupervisionLog,
+}
+
+#[derive(Debug)]
+struct DirectorySetupError {
+    location: DirectorySetupLocation,
+    detail: String,
+}
+
+impl fmt::Display for DirectorySetupError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.detail)
+    }
+}
 
 /// Every writable runtime file of one app instance.
 ///
@@ -77,13 +115,29 @@ impl InstancePaths {
     }
 
     pub fn ensure_dirs(&self) -> Result<(), String> {
-        for directory in [&self.instance_dir, &self.profile_dir] {
-            std::fs::create_dir_all(directory)
-                .map_err(|error| format!("创建实例目录失败（{}）：{error}", directory.display()))?;
+        self.ensure_dirs_detailed()
+            .map_err(|error| error.to_string())
+    }
+
+    fn ensure_dirs_detailed(&self) -> Result<(), DirectorySetupError> {
+        for (directory, location) in [
+            (&self.instance_dir, DirectorySetupLocation::Instance),
+            (&self.profile_dir, DirectorySetupLocation::Profile),
+        ] {
+            let label = match location {
+                DirectorySetupLocation::Instance => "创建实例目录失败",
+                DirectorySetupLocation::Profile => "创建资料目录失败",
+                DirectorySetupLocation::SupervisionLog => "创建监督日志目录失败",
+            };
+            std::fs::create_dir_all(directory).map_err(|error| DirectorySetupError {
+                location,
+                detail: format!("{label}（{}）：{error}", directory.display()),
+            })?;
         }
         if let Some(parent) = self.supervision_log.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                format!("创建监督日志目录失败（{}）：{error}", parent.display())
+            std::fs::create_dir_all(parent).map_err(|error| DirectorySetupError {
+                location: DirectorySetupLocation::SupervisionLog,
+                detail: format!("创建监督日志目录失败（{}）：{error}", parent.display()),
             })?;
         }
         Ok(())
@@ -423,6 +477,8 @@ pub enum DrainAction {
 /// The HTTP edge of the gateway's health and authenticated lifecycle routes.
 pub trait GatewayHttp: Send + Sync {
     fn health(&self, base_url: &str) -> Result<(), String>;
+    /// In addition to health, prove possession of this instance's control token.
+    fn instance_health(&self, base_url: &str, token: &ControlToken) -> Result<(), String>;
     fn shutdown(&self, base_url: &str, token: &ControlToken) -> Result<(), String>;
     fn port_switch_drain(
         &self,
@@ -445,7 +501,7 @@ impl HttpGateway {
 
     pub fn with_timeout(timeout: Duration) -> Self {
         Self {
-            agent: ureq::AgentBuilder::new().timeout(timeout).build(),
+            agent: crate::local_http::agent(timeout),
         }
     }
 }
@@ -456,6 +512,19 @@ impl Default for HttpGateway {
     }
 }
 
+fn check_health_body(response: ureq::Response) -> Result<(), String> {
+    let body: serde_json::Value = crate::local_http::read_json(response)
+        .map_err(|error| error.message("健康响应不是有效 JSON"))?;
+    if body.get("chat2api_version").is_none() {
+        return Err("不是本机网关".to_string());
+    }
+    if body.get("status").and_then(serde_json::Value::as_str) == Some("ok") {
+        Ok(())
+    } else {
+        Err("本机网关状态异常".to_string())
+    }
+}
+
 impl GatewayHttp for HttpGateway {
     fn health(&self, base_url: &str) -> Result<(), String> {
         let url = format!("{}/health", base_url.trim_end_matches('/'));
@@ -463,22 +532,15 @@ impl GatewayHttp for HttpGateway {
             .agent
             .get(&url)
             .call()
-            .map_err(|error| format!("{url}: {error}"))?;
-        let body: serde_json::Value = response
-            .into_json()
-            .map_err(|error| format!("{url}: {error}"))?;
-        if body.get("chat2api_version").is_none() {
-            return Err(format!("{url}: 不是本机网关"));
-        }
-        let status = body
-            .get("status")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown");
-        if status == "ok" {
-            Ok(())
-        } else {
-            Err(format!("{url}: status={status}"))
-        }
+            .map_err(|error| crate::local_http::request_error(&url, error))?;
+        check_health_body(response)
+    }
+
+    fn instance_health(&self, base_url: &str, token: &ControlToken) -> Result<(), String> {
+        let url = format!("{}/health", base_url.trim_end_matches('/'));
+        let response = crate::local_http::verified_health(&self.agent, base_url, token.expose())
+            .map_err(|error| crate::local_http::request_error(&url, error))?;
+        check_health_body(response)
     }
 
     fn shutdown(&self, base_url: &str, token: &ControlToken) -> Result<(), String> {
@@ -488,7 +550,7 @@ impl GatewayHttp for HttpGateway {
             .set("X-Admin-Control", token.expose())
             .call()
             .map(|_| ())
-            .map_err(|error| format!("{url}: {error}"))
+            .map_err(|error| crate::local_http::request_error(&url, error))
     }
 
     fn port_switch_drain(
@@ -514,13 +576,12 @@ impl GatewayHttp for HttpGateway {
             .set("X-Desktop-Port-Switch", lease)
             .set("X-Desktop-Port-Switch-Action", verb)
             .call()
-            .map_err(|error| format!("{url}: {error}"))?;
+            .map_err(|error| crate::local_http::request_error(&url, error))?;
         if response.status() != expected_status {
-            return Err(format!("{url}: 意外的 HTTP {}", response.status()));
+            return Err(format!("意外的 HTTP {}", response.status()));
         }
-        let body: serde_json::Value = response
-            .into_json()
-            .map_err(|error| format!("{url}: {error}"))?;
+        let body: serde_json::Value = crate::local_http::read_json(response)
+            .map_err(|error| error.message("端口切换响应不是有效 JSON"))?;
         match action {
             DrainAction::Wait => body
                 .get("in_flight")
@@ -619,7 +680,10 @@ impl ProcessLauncher for SystemLauncher {
         })?;
         let mut command = Command::new(&program.program);
         command.args(&program.prefix_args).args(args);
-        command.env_remove(crate::account::ACCOUNT_ENV).env_remove(crate::account::PASSWORD_ENV).env_remove("CHAT2API_UPSTREAM_TOKEN");
+        command
+            .env_remove(crate::account::ACCOUNT_ENV)
+            .env_remove(crate::account::PASSWORD_ENV)
+            .env_remove("CHAT2API_UPSTREAM_TOKEN");
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -696,16 +760,51 @@ impl StopReason {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewaySetupFailure {
+    InstanceDirectoryUnavailable,
+    ProfileDirectoryUnavailable,
+    ProfilePathOccupied,
+    SupervisionLogDirectoryUnavailable,
+    ControlPathOccupied,
+    ControlTokenUnavailable,
+    MissingBinary,
+    BinaryNotExecutable,
+    ReservedPort,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewayStartFailure {
+    SpawnFailed,
+    Exited { code: Option<i32> },
+    WaitFailed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatewayState {
     Starting,
     Stopped,
-    Running { ownership: Ownership },
-    PortInUse { port: u16, reason: String },
-    StartFailed { reason: String },
-    HealthTimeout { reason: String },
-    StopFailed { reason: String },
-    SetupFailed { reason: String },
+    Running {
+        ownership: Ownership,
+    },
+    PortInUse {
+        port: u16,
+        reason: String,
+    },
+    StartFailed {
+        reason: String,
+        kind: GatewayStartFailure,
+    },
+    HealthTimeout {
+        reason: String,
+    },
+    StopFailed {
+        reason: String,
+    },
+    SetupFailed {
+        reason: String,
+        kind: GatewaySetupFailure,
+    },
 }
 
 impl GatewayState {
@@ -718,7 +817,42 @@ impl GatewayState {
             Self::StartFailed { .. } => "启动失败",
             Self::HealthTimeout { .. } => "启动未就绪",
             Self::StopFailed { .. } => "停止失败",
-            Self::SetupFailed { .. } => "监督不可用",
+            Self::SetupFailed {
+                kind: GatewaySetupFailure::InstanceDirectoryUnavailable,
+                ..
+            } => "实例目录不可用",
+            Self::SetupFailed {
+                kind: GatewaySetupFailure::ProfileDirectoryUnavailable,
+                ..
+            } => "资料目录不可用",
+            Self::SetupFailed {
+                kind: GatewaySetupFailure::ProfilePathOccupied,
+                ..
+            } => "资料目录不可用",
+            Self::SetupFailed {
+                kind: GatewaySetupFailure::SupervisionLogDirectoryUnavailable,
+                ..
+            } => "日志目录不可用",
+            Self::SetupFailed {
+                kind: GatewaySetupFailure::ControlPathOccupied,
+                ..
+            } => "控制文件路径不可用",
+            Self::SetupFailed {
+                kind: GatewaySetupFailure::ControlTokenUnavailable,
+                ..
+            } => "控制凭据不可用",
+            Self::SetupFailed {
+                kind: GatewaySetupFailure::MissingBinary,
+                ..
+            } => "缺少网关程序",
+            Self::SetupFailed {
+                kind: GatewaySetupFailure::BinaryNotExecutable,
+                ..
+            } => "网关程序不可用",
+            Self::SetupFailed {
+                kind: GatewaySetupFailure::ReservedPort,
+                ..
+            } => "端口不可用",
         }
     }
 
@@ -733,10 +867,70 @@ impl GatewayState {
                 ownership: Ownership::Attached,
             } => "接入已有实例，未重复启动".to_string(),
             Self::PortInUse { reason, .. }
-            | Self::StartFailed { reason }
+            | Self::StartFailed { reason, .. }
             | Self::HealthTimeout { reason }
             | Self::StopFailed { reason }
-            | Self::SetupFailed { reason } => reason.clone(),
+            | Self::SetupFailed { reason, .. } => reason.clone(),
+        }
+    }
+
+    fn guidance(&self) -> String {
+        match self {
+            Self::Starting => {
+                "正在等待本机网关健康检查。等待启动完成，持续未就绪时查看运行日志。".to_string()
+            }
+            Self::Stopped => "本机网关未运行。需要时在维护操作中启动网关。".to_string(),
+            Self::Running { .. } => self.detail(),
+            Self::PortInUse { port, .. } => format!(
+                "127.0.0.1:{port} 已被其他程序监听。请在设置中更换端口，或确认占用程序后自行关闭。"
+            ),
+            Self::StartFailed { kind, .. } => match kind {
+                GatewayStartFailure::SpawnFailed => {
+                    "本机网关进程未能创建。请检查程序权限后重启网关。".to_string()
+                }
+                GatewayStartFailure::Exited { code: Some(code) } => {
+                    format!("本机网关进程启动后退出，退出码 {code}。请查看运行日志后重启网关。")
+                }
+                GatewayStartFailure::Exited { code: None } => {
+                    "本机网关进程启动后退出。请查看运行日志后重启网关。".to_string()
+                }
+                GatewayStartFailure::WaitFailed => {
+                    "等待本机网关进程失败。请查看运行日志后重启网关。".to_string()
+                }
+            },
+            Self::HealthTimeout { .. } => {
+                "健康检查在限定时间内未通过。稍后刷新，持续失败时查看运行日志。".to_string()
+            }
+            Self::StopFailed { .. } => "本机网关未确认停止。查看运行日志并重试停止。".to_string(),
+            Self::SetupFailed { kind, .. } => match kind {
+                GatewaySetupFailure::InstanceDirectoryUnavailable => {
+                    "实例目录无法创建。请检查数据目录权限后重启网关。".to_string()
+                }
+                GatewaySetupFailure::ProfileDirectoryUnavailable => {
+                    "资料目录无法创建。请检查数据目录权限或现有资料目录后重启网关。".to_string()
+                }
+                GatewaySetupFailure::ProfilePathOccupied => {
+                    "网关资料目录被同名文件占用。请将该文件改名后重启网关。".to_string()
+                }
+                GatewaySetupFailure::SupervisionLogDirectoryUnavailable => {
+                    "日志目录无法创建。请检查数据目录权限后重启网关。".to_string()
+                }
+                GatewaySetupFailure::ControlPathOccupied => {
+                    "控制文件路径被同名目录占用。请将该目录改名后重启网关。".to_string()
+                }
+                GatewaySetupFailure::ControlTokenUnavailable => {
+                    "控制凭据不可用。请检查实例目录权限并保留现有控制文件后重启网关。".to_string()
+                }
+                GatewaySetupFailure::MissingBinary => {
+                    "未找到网关程序。请检查安装目录或重新安装后重启网关。".to_string()
+                }
+                GatewaySetupFailure::BinaryNotExecutable => {
+                    "网关程序存在但无法执行。请检查文件权限或重新安装后重启网关。".to_string()
+                }
+                GatewaySetupFailure::ReservedPort => {
+                    "当前端口不可用于本机网关。请在设置中更换端口。".to_string()
+                }
+            },
         }
     }
 
@@ -762,24 +956,18 @@ pub struct GatewayStatus {
 }
 
 impl GatewayStatus {
+    pub fn confirms_running_at(&self, base_url: &str) -> bool {
+        self.port != 0
+            && matches!(self.state, GatewayState::Running { .. })
+            && self.base_url == base_url
+            && self.base_url == format!("http://127.0.0.1:{}", self.port)
+    }
+
     pub fn card(&self) -> crate::overview::Card {
-        let detail = if matches!(self.state, GatewayState::Stopped) {
-            self.state.detail()
-        } else {
-            // The status card stays one compact line. The full supervision log
-            // path is shown on the settings page's data card; here the file name
-            // is enough to identify it without wrapping the whole card.
-            let log = self
-                .supervision_log
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| self.supervision_log.display().to_string());
-            format!("{} · 日志 {log}", self.state.detail())
-        };
         crate::overview::Card {
             label: "网关监督",
             value: self.state.value().to_string(),
-            detail,
+            detail: self.state.guidance(),
             tone: self.state.tone(),
         }
     }
@@ -810,6 +998,11 @@ pub enum PortSwitch {
         reason: String,
         restore_error: String,
     },
+    Unconfirmed {
+        from: u16,
+        to: u16,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -832,10 +1025,35 @@ enum ExitWait {
     Failed(String),
 }
 
+enum DrainFailure {
+    BeforeStop(String),
+    Unconfirmed(String),
+}
+
+enum ManagedChildCheck {
+    Alive,
+    Stopped,
+    Unknown(String),
+}
+
+enum DrainOwner {
+    Confirmed,
+    Stopped,
+    Unconfirmed { child_unknown: bool, error: String },
+}
+
+fn unconfirmed_drain_reason(detail: &str, error: &str) -> String {
+    format!(
+        "排空状态未确认：{detail}；租约最长约 {} 秒，期间新请求可能被拒绝（{error}）",
+        DRAIN_LEASE_TTL.as_secs()
+    )
+}
+
 const KILL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Owns the single app-instance gateway child.
 pub struct GatewaySupervisor {
+    status_revision: StatusRevision,
     limits: um_gateway::config::DesktopLimits,
     capture_retention_hours: u32,
     port: u16,
@@ -848,6 +1066,7 @@ pub struct GatewaySupervisor {
     credentials: Option<crate::account::Credentials>,
     child: Option<Box<dyn ChildProcess>>,
     state: GatewayState,
+    resolve_program: Option<Box<dyn Fn() -> Result<GatewayProgram, BinaryError> + Send>>,
 }
 
 impl GatewaySupervisor {
@@ -863,40 +1082,106 @@ impl GatewaySupervisor {
             port,
             paths,
             program,
+            status_revision: StatusRevision::default(),
             http,
             launcher,
             sleeper,
-            limits:Default::default(),
+            limits: Default::default(),
             capture_retention_hours: 24,
             token: None,
             credentials: None,
             child: None,
             state: GatewayState::Stopped,
+            resolve_program: None,
         }
     }
 
-    pub fn set_limits(&mut self,limits:um_gateway::config::DesktopLimits){self.limits=limits;}
+    pub fn set_program_resolver(
+        &mut self,
+        resolver: impl Fn() -> Result<GatewayProgram, BinaryError> + Send + 'static,
+    ) {
+        self.resolve_program = Some(Box::new(resolver));
+    }
+
+    pub fn set_limits(&mut self, limits: um_gateway::config::DesktopLimits) {
+        self.limits = limits;
+    }
 
     /// #197 supplies `DesktopConfig.retention.content_capture_hours`.
     pub fn set_capture_retention_hours(&mut self, hours: u32) {
         self.capture_retention_hours = hours;
     }
 
+    fn instance_health(&self) -> Result<(), String> {
+        let token = self
+            .token
+            .as_ref()
+            .ok_or_else(|| "控制令牌不可用".to_string())?;
+        self.http.instance_health(&self.base_url(), token)
+    }
+
+    // An attached process has no child handle. Losing proof must not turn a
+    // possibly live listener into a free slot, or authorize a replacement.
+    fn has_attachment(&self) -> bool {
+        self.child.is_none()
+            && self.token.is_some()
+            && matches!(
+                self.state,
+                GatewayState::Running {
+                    ownership: Ownership::Attached
+                } | GatewayState::HealthTimeout { .. }
+            )
+    }
+
+    fn unconfirmed_attachment(&mut self) {
+        self.state = GatewayState::HealthTimeout {
+            reason: "无法确认已连接的本机网关归属".to_string(),
+        };
+    }
+
     /// Only a confirmed exit of our managed child permits one recovery attempt.
-    pub fn monitor_exit(&mut self,enabled:bool)->Option<GatewayStatus>{
-        if !matches!(self.state,GatewayState::Running{ownership:Ownership::Managed}) {return None;}
-        let exit=match self.child.as_mut()?.try_wait(){
-            Ok(Some(exit))=>exit,
-            Ok(None)=>return None,
-            Err(e)=>{
-                self.append_log("wait_failed",serde_json::json!({"reason":e}));
+    pub fn monitor_exit(&mut self, enabled: bool) -> Option<GatewayStatus> {
+        if self.has_attachment() {
+            let confirmed = self.instance_health().is_ok();
+            if confirmed == matches!(self.state, GatewayState::Running { .. }) {
+                return None;
+            }
+            if confirmed {
+                self.state = GatewayState::Running {
+                    ownership: Ownership::Attached,
+                };
+            } else {
+                self.unconfirmed_attachment();
+            }
+            self.status_revision.advance();
+            return Some(self.status());
+        }
+        if !matches!(
+            self.state,
+            GatewayState::Running {
+                ownership: Ownership::Managed
+            }
+        ) {
+            return None;
+        }
+        let exit = match self.child.as_mut()?.try_wait() {
+            Ok(Some(exit)) => exit,
+            Ok(None) => return None,
+            Err(e) => {
+                self.append_log("wait_failed", serde_json::json!({"reason":e}));
                 return None;
             }
         };
-        self.child=None;
-        self.append_log("unexpected_exit",serde_json::json!({"exit":exit.describe(),"auto_recovery":enabled}));
-        self.state=GatewayState::Stopped;
-        if !enabled {return Some(self.status());}
+        self.child = None;
+        self.append_log(
+            "unexpected_exit",
+            serde_json::json!({"exit":exit.describe(),"auto_recovery":enabled}),
+        );
+        self.state = GatewayState::Stopped;
+        self.status_revision.advance();
+        if !enabled {
+            return Some(self.status());
+        }
         Some(self.start_or_attach())
     }
 
@@ -920,6 +1205,10 @@ impl GatewaySupervisor {
         usize::from(self.child.is_some())
     }
 
+    pub fn status_revision(&self) -> &StatusRevision {
+        &self.status_revision
+    }
+
     pub fn status(&self) -> GatewayStatus {
         GatewayStatus {
             state: self.state.clone(),
@@ -935,17 +1224,45 @@ impl GatewaySupervisor {
 
     /// Attaches to a healthy instance or starts exactly one managed child.
     pub fn start_or_attach(&mut self) -> GatewayStatus {
+        self.status_revision.advance();
+        if let Some(program) = self.resolve_program.as_ref().map(|resolve| resolve()) {
+            self.program = program;
+        }
         if desktop_port_reserved(self.port) {
             self.state = GatewayState::SetupFailed {
                 reason: format!("127.0.0.1:{} 为保留端口", self.port),
+                kind: GatewaySetupFailure::ReservedPort,
             };
             return self.status();
         }
-        if let Err(error) = self.paths.ensure_dirs() {
+        if std::fs::metadata(&self.paths.profile_dir).is_ok_and(|metadata| metadata.is_file()) {
+            let reason = "网关资料目录被同名文件占用".to_string();
             self.state = GatewayState::SetupFailed {
-                reason: error.clone(),
+                reason: reason.clone(),
+                kind: GatewaySetupFailure::ProfilePathOccupied,
             };
-            self.append_log("setup_failed", serde_json::json!({ "reason": error }));
+            self.append_log(
+                "setup_failed",
+                serde_json::json!({ "kind": "ProfilePathOccupied" }),
+            );
+            return self.status();
+        }
+        if let Err(error) = self.paths.ensure_dirs_detailed() {
+            let kind = match error.location {
+                DirectorySetupLocation::Instance => {
+                    GatewaySetupFailure::InstanceDirectoryUnavailable
+                }
+                DirectorySetupLocation::Profile => GatewaySetupFailure::ProfileDirectoryUnavailable,
+                DirectorySetupLocation::SupervisionLog => {
+                    GatewaySetupFailure::SupervisionLogDirectoryUnavailable
+                }
+            };
+            let reason = error.to_string();
+            self.state = GatewayState::SetupFailed { reason, kind };
+            self.append_log(
+                "setup_failed",
+                serde_json::json!({ "kind": format!("{kind:?}") }),
+            );
             return self.status();
         }
         if self.child.is_some() {
@@ -958,7 +1275,9 @@ impl GatewaySupervisor {
             }
             self.child = None;
         }
-        if self.http.health(&self.base_url()).is_ok() {
+        // Never create a token to claim an already occupied port.
+        self.token = load_control_token(&self.paths.control_token).ok();
+        if self.instance_health().is_ok() {
             self.state = GatewayState::Running {
                 ownership: Ownership::Attached,
             };
@@ -980,20 +1299,46 @@ impl GatewaySupervisor {
             Ok(program) => program.clone(),
             Err(error) => {
                 let reason = error.to_string();
+                let kind = match error {
+                    BinaryError::NotExecutable { .. } => GatewaySetupFailure::BinaryNotExecutable,
+                    BinaryError::Missing { .. } | BinaryError::NotFound { .. } => {
+                        GatewaySetupFailure::MissingBinary
+                    }
+                };
                 self.state = GatewayState::SetupFailed {
                     reason: reason.clone(),
+                    kind,
                 };
-                self.append_log("setup_failed", serde_json::json!({ "reason": reason }));
+                self.append_log(
+                    "setup_failed",
+                    serde_json::json!({ "kind": format!("{kind:?}") }),
+                );
                 return self.status();
             }
         };
+        if std::fs::metadata(&self.paths.control_token).is_ok_and(|metadata| metadata.is_dir()) {
+            let reason = "控制文件路径被同名目录占用".to_string();
+            self.state = GatewayState::SetupFailed {
+                reason: reason.clone(),
+                kind: GatewaySetupFailure::ControlPathOccupied,
+            };
+            self.append_log(
+                "setup_failed",
+                serde_json::json!({ "kind": "ControlPathOccupied" }),
+            );
+            return self.status();
+        }
         let token = match ensure_control_token(&self.paths.control_token) {
             Ok(token) => token,
             Err(error) => {
                 self.state = GatewayState::SetupFailed {
                     reason: error.clone(),
+                    kind: GatewaySetupFailure::ControlTokenUnavailable,
                 };
-                self.append_log("setup_failed", serde_json::json!({ "reason": error }));
+                self.append_log(
+                    "setup_failed",
+                    serde_json::json!({ "kind": "ControlTokenUnavailable" }),
+                );
                 return self.status();
             }
         };
@@ -1004,7 +1349,11 @@ impl GatewaySupervisor {
             self.capture_retention_hours,
         );
         args.push("--desktop-limits".into());
-        args.push(serde_json::to_string(&self.limits).expect("numeric limits").into());
+        args.push(
+            serde_json::to_string(&self.limits)
+                .expect("numeric limits")
+                .into(),
+        );
         let envs = gateway_env(&self.paths, self.credentials.as_ref());
         let child = match self
             .launcher
@@ -1015,10 +1364,14 @@ impl GatewaySupervisor {
                 let reason = format!("启动本机网关进程失败：{error}");
                 self.state = GatewayState::StartFailed {
                     reason: reason.clone(),
+                    kind: GatewayStartFailure::SpawnFailed,
                 };
                 self.append_log(
                     "start_failed",
-                    serde_json::json!({ "port": self.port, "reason": reason }),
+                    serde_json::json!({
+                        "port": self.port,
+                        "kind": "SpawnFailed"
+                    }),
                 );
                 return self.status();
             }
@@ -1027,7 +1380,14 @@ impl GatewaySupervisor {
         self.state = GatewayState::Starting;
         self.append_log(
             "start",
-            serde_json::json!({ "port": self.port, "binary": program.program }),
+            serde_json::json!({
+                "port": self.port,
+                "binary": program
+                    .program
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "um-gateway".to_string())
+            }),
         );
         match self.wait_for_health(HEALTH_TIMEOUT) {
             HealthWait::Healthy => {
@@ -1045,14 +1405,19 @@ impl GatewaySupervisor {
                 );
                 self.state = GatewayState::StartFailed {
                     reason: reason.clone(),
+                    kind: GatewayStartFailure::Exited { code: exit.code },
                 };
                 self.append_log(
                     "start_failed",
-                    serde_json::json!({ "port": self.port, "reason": reason }),
+                    serde_json::json!({
+                        "port": self.port,
+                        "kind": "Exited",
+                        "exit_code": exit.code
+                    }),
                 );
             }
             HealthWait::Timeout => {
-                let reason = format!("20 秒内 127.0.0.1:{} 的 /health 未返回 200", self.port);
+                let reason = format!("20 秒内 127.0.0.1:{}  未通过健康与实例归属校验", self.port);
                 self.state = GatewayState::HealthTimeout {
                     reason: reason.clone(),
                 };
@@ -1065,10 +1430,14 @@ impl GatewaySupervisor {
                 let reason = format!("等待网关进程失败：{error}");
                 self.state = GatewayState::StartFailed {
                     reason: reason.clone(),
+                    kind: GatewayStartFailure::WaitFailed,
                 };
                 self.append_log(
                     "start_failed",
-                    serde_json::json!({ "port": self.port, "reason": reason }),
+                    serde_json::json!({
+                        "port": self.port,
+                        "kind": "WaitFailed"
+                    }),
                 );
             }
         }
@@ -1076,13 +1445,13 @@ impl GatewaySupervisor {
     }
 
     fn probe_managed(&mut self) -> GatewayStatus {
-        if self.http.health(&self.base_url()).is_ok() {
+        if self.instance_health().is_ok() {
             self.state = GatewayState::Running {
                 ownership: Ownership::Managed,
             };
         } else {
             self.state = GatewayState::HealthTimeout {
-                reason: format!("127.0.0.1:{} 的 /health 未返回 200", self.port),
+                reason: format!("127.0.0.1:{}  未通过健康与实例归属校验", self.port),
             };
         }
         self.status()
@@ -1091,7 +1460,7 @@ impl GatewaySupervisor {
     fn wait_for_health(&mut self, timeout: Duration) -> HealthWait {
         let mut waited = Duration::ZERO;
         loop {
-            if self.http.health(&self.base_url()).is_ok() {
+            if self.instance_health().is_ok() {
                 return HealthWait::Healthy;
             }
             if let Some(child) = self.child.as_mut() {
@@ -1111,20 +1480,17 @@ impl GatewaySupervisor {
 
     /// Stops the instance, waiting for the child before killing it.
     pub fn stop(&mut self, reason: StopReason) -> GatewayStatus {
+        self.status_revision.advance();
         let managed = self.child.is_some();
-        let attached = matches!(
-            self.state,
-            GatewayState::Running {
-                ownership: Ownership::Attached
-            }
-        );
+        let attached = self.has_attachment();
         if !managed && !attached {
             return self.status();
         }
-        let token = self
-            .token
-            .clone()
-            .or_else(|| ensure_control_token(&self.paths.control_token).ok());
+        if attached && self.http.listener_down(&self.base_url()) {
+            self.state = GatewayState::Stopped;
+            return self.status();
+        }
+        let token = self.token.clone();
         let Some(token) = token else {
             let reason = "控制令牌不可用，无法停止网关".to_string();
             self.state = GatewayState::StopFailed {
@@ -1136,7 +1502,15 @@ impl GatewaySupervisor {
             );
             return self.status();
         };
-        let shutdown_error = self.http.shutdown(&self.base_url(), &token).err();
+        let shutdown_error = match self.instance_health() {
+            Ok(()) => self.http.shutdown(&self.base_url(), &token).err(),
+            Err(_) if attached => {
+                self.unconfirmed_attachment();
+                return self.status();
+            }
+            // A managed child can still be reaped through its own OS handle.
+            Err(error) => Some(error),
+        };
         self.wait_until_stopped(reason, shutdown_error, true)
     }
 
@@ -1347,20 +1721,31 @@ impl GatewaySupervisor {
             return reject("已取消端口切换".to_string());
         }
         let has_listener = self.child.is_some()
+            || self.has_attachment()
             || matches!(
                 self.state,
                 GatewayState::Running { .. } | GatewayState::StopFailed { .. }
             );
         if has_listener {
-            if let Err(reason) = self.drain_before_switch(new_port, progress, cancelled) {
-                // A committed drain closes the old listener before the stop
-                // wait finishes. If it is already gone, bring the old port
-                // back before reporting the failure; an explicit quit keeps
-                // the stopped state instead.
-                if !cancelled() && self.http.listener_down(&self.base_url()) {
-                    return self.restore_port(from, new_port, reason, Ok(()), progress);
+            match self.drain_before_switch(new_port, progress, cancelled) {
+                Ok(()) => {}
+                Err(DrainFailure::BeforeStop(reason)) => {
+                    // A committed drain closes the old listener before the stop
+                    // wait finishes. If it is already gone, bring the old port
+                    // back before reporting the failure; an explicit quit keeps
+                    // the stopped state instead.
+                    if !cancelled() && self.http.listener_down(&self.base_url()) {
+                        return self.restore_port(from, new_port, reason, Ok(()), progress);
+                    }
+                    return reject(reason);
                 }
-                return reject(reason);
+                Err(DrainFailure::Unconfirmed(reason)) => {
+                    return PortSwitch::Unconfirmed {
+                        from,
+                        to: new_port,
+                        reason,
+                    };
+                }
             }
         } else {
             progress(PortSwitchProgress::Switching);
@@ -1404,40 +1789,175 @@ impl GatewaySupervisor {
         self.restore_port(from, new_port, reason, config_restore, progress)
     }
 
+    fn check_managed_child(&mut self, managed_pid: Option<u32>) -> ManagedChildCheck {
+        let Some(pid) = managed_pid else {
+            return ManagedChildCheck::Alive;
+        };
+        let Some(child) = self.child.as_mut() else {
+            return ManagedChildCheck::Unknown("托管网关进程句柄已变更".to_string());
+        };
+        if child.id() != pid {
+            return ManagedChildCheck::Unknown("托管网关进程 PID 已变更".to_string());
+        }
+        match child.try_wait() {
+            Ok(None) => ManagedChildCheck::Alive,
+            Ok(Some(_)) => ManagedChildCheck::Stopped,
+            Err(error) => ManagedChildCheck::Unknown(format!("无法读取托管网关进程状态：{error}")),
+        }
+    }
+
+    fn mark_managed_child_stopped(&mut self) {
+        self.child = None;
+        self.state = GatewayState::Stopped;
+    }
+
+    // Port ownership can change while requests drain, even at the same URL.
+    fn confirm_drain_owner(&mut self, managed_pid: Option<u32>) -> DrainOwner {
+        match self.check_managed_child(managed_pid) {
+            ManagedChildCheck::Alive => {}
+            ManagedChildCheck::Stopped => return DrainOwner::Stopped,
+            ManagedChildCheck::Unknown(error) => {
+                return DrainOwner::Unconfirmed {
+                    child_unknown: true,
+                    error,
+                };
+            }
+        }
+        let health = self.instance_health();
+        match self.check_managed_child(managed_pid) {
+            ManagedChildCheck::Alive => {}
+            ManagedChildCheck::Stopped => return DrainOwner::Stopped,
+            ManagedChildCheck::Unknown(error) => {
+                return DrainOwner::Unconfirmed {
+                    child_unknown: true,
+                    error,
+                };
+            }
+        }
+        match health {
+            Ok(()) => {
+                if self.child.is_none()
+                    && self.token.is_some()
+                    && matches!(self.state, GatewayState::HealthTimeout { .. })
+                {
+                    self.state = GatewayState::Running {
+                        ownership: Ownership::Attached,
+                    };
+                }
+                DrainOwner::Confirmed
+            }
+            Err(error) => {
+                if self.has_attachment() {
+                    self.unconfirmed_attachment();
+                }
+                DrainOwner::Unconfirmed {
+                    child_unknown: false,
+                    error: format!("无法确认当前请求已经结束：旧端口未通过本机网关校验（{error}）"),
+                }
+            }
+        }
+    }
+
+    fn confirm_drain_owner_with_retry(
+        &mut self,
+        lease_remaining: &mut Duration,
+        managed_pid: Option<u32>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> DrainOwner {
+        // A probe can fail transiently after Wait acquired the lease. Retry only
+        // inside the server-side lease window so a known owner can be cancelled;
+        // an unknown instance never receives a management header.
+        let mut last_unconfirmed = None;
+        loop {
+            if cancelled() {
+                return last_unconfirmed.unwrap_or_else(|| DrainOwner::Unconfirmed {
+                    child_unknown: true,
+                    error: "已取消端口切换".to_string(),
+                });
+            }
+            match self.confirm_drain_owner(managed_pid) {
+                DrainOwner::Confirmed => return DrainOwner::Confirmed,
+                DrainOwner::Stopped => return DrainOwner::Stopped,
+                DrainOwner::Unconfirmed {
+                    child_unknown: true,
+                    error,
+                } => {
+                    return DrainOwner::Unconfirmed {
+                        child_unknown: true,
+                        error,
+                    };
+                }
+                DrainOwner::Unconfirmed {
+                    child_unknown,
+                    error,
+                } => {
+                    if cancelled() || lease_remaining.is_zero() {
+                        return DrainOwner::Unconfirmed {
+                            child_unknown,
+                            error,
+                        };
+                    }
+                    let step = DRAIN_POLL_INTERVAL.min(*lease_remaining);
+                    self.sleeper.sleep(step);
+                    *lease_remaining = lease_remaining.saturating_sub(step);
+                    if cancelled() || lease_remaining.is_zero() {
+                        return DrainOwner::Unconfirmed {
+                            child_unknown,
+                            error,
+                        };
+                    }
+                    last_unconfirmed = Some(DrainOwner::Unconfirmed {
+                        child_unknown,
+                        error,
+                    });
+                }
+            }
+        }
+    }
+
     fn drain_before_switch(
         &mut self,
         new_port: u16,
         progress: &mut dyn FnMut(PortSwitchProgress),
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), DrainFailure> {
+        self.status_revision.advance();
         let base = self.base_url();
         if self.child.is_none() && self.http.listener_down(&base) {
             self.state = GatewayState::Stopped;
             progress(PortSwitchProgress::Switching);
             return Ok(());
         }
-        if let Some(child) = self.child.as_mut() {
-            if child.try_wait()?.is_some() {
-                self.child = None;
-                self.state = GatewayState::Stopped;
-                progress(PortSwitchProgress::Switching);
-                return Ok(());
-            }
-        }
+        let managed_pid = match self.child.as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.mark_managed_child_stopped();
+                    progress(PortSwitchProgress::Switching);
+                    return Ok(());
+                }
+                Ok(None) => Some(child.id()),
+                Err(error) => {
+                    return Err(DrainFailure::Unconfirmed(format!(
+                        "排空状态未确认：无法读取托管网关进程状态（{error}）"
+                    )));
+                }
+            },
+            None => None,
+        };
         let token = self
             .token
             .clone()
-            .map(Ok)
-            .unwrap_or_else(|| load_control_token(&self.paths.control_token))?;
+            .ok_or_else(|| DrainFailure::BeforeStop("控制令牌不可用".to_string()))?;
         let mut entropy = [0u8; 16];
         getrandom::getrandom(&mut entropy)
-            .map_err(|error| format!("创建端口切换租约失败：{error}"))?;
+            .map_err(|error| DrainFailure::BeforeStop(format!("创建端口切换租约失败：{error}")))?;
         let lease = entropy
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         let started = Instant::now();
         let mut previous = None;
+        let mut lease_remaining = None;
         let result = loop {
             if cancelled() {
                 break Err("已取消端口切换".to_string());
@@ -1445,45 +1965,291 @@ impl GatewaySupervisor {
             if started.elapsed() >= DRAIN_TIMEOUT {
                 break Err("等候当前模型请求结束超时，旧端口继续服务".to_string());
             }
+            match self.confirm_drain_owner(managed_pid) {
+                DrainOwner::Confirmed => {}
+                DrainOwner::Stopped => {
+                    self.mark_managed_child_stopped();
+                    progress(PortSwitchProgress::Switching);
+                    return Ok(());
+                }
+                DrainOwner::Unconfirmed {
+                    child_unknown,
+                    error,
+                } => {
+                    if let Some(remaining) = lease_remaining.as_mut() {
+                        match self.confirm_drain_owner_with_retry(remaining, managed_pid, cancelled)
+                        {
+                            DrainOwner::Confirmed => {
+                                match self.check_managed_child(managed_pid) {
+                                    ManagedChildCheck::Alive => {}
+                                    ManagedChildCheck::Stopped => {
+                                        self.mark_managed_child_stopped();
+                                        progress(PortSwitchProgress::Switching);
+                                        return Ok(());
+                                    }
+                                    ManagedChildCheck::Unknown(child_error) => {
+                                        return Err(DrainFailure::Unconfirmed(
+                                            unconfirmed_drain_reason(
+                                                "旧网关已取得排空租约，但无法确认其归属",
+                                                &child_error,
+                                            ),
+                                        ));
+                                    }
+                                }
+                                match self.http.port_switch_drain(
+                                    &base,
+                                    &token,
+                                    &lease,
+                                    DrainAction::Cancel,
+                                ) {
+                                    Ok(0) => return Err(DrainFailure::BeforeStop(error)),
+                                    Ok(_) => {
+                                        return Err(DrainFailure::Unconfirmed(
+                                            unconfirmed_drain_reason(
+                                                "旧网关可能仍在排空，取消排空未返回预期状态",
+                                                "网关未返回 accepting",
+                                            ),
+                                        ));
+                                    }
+                                    Err(cancel_error) => {
+                                        return Err(DrainFailure::Unconfirmed(
+                                            unconfirmed_drain_reason(
+                                                "旧网关可能仍在排空，取消排空未获确认",
+                                                &cancel_error,
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                            DrainOwner::Stopped => {
+                                self.mark_managed_child_stopped();
+                                progress(PortSwitchProgress::Switching);
+                                return Ok(());
+                            }
+                            DrainOwner::Unconfirmed {
+                                error: retry_error, ..
+                            } => {
+                                return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
+                                    "旧网关已取得排空租约，但无法确认其归属",
+                                    &retry_error,
+                                )));
+                            }
+                        }
+                    }
+                    if child_unknown {
+                        return Err(DrainFailure::Unconfirmed(format!(
+                            "排空状态未确认：{error}"
+                        )));
+                    }
+                    return Err(DrainFailure::BeforeStop(error));
+                }
+            }
+            if cancelled() {
+                break Err("已取消端口切换".to_string());
+            }
+            match self.check_managed_child(managed_pid) {
+                ManagedChildCheck::Alive => {}
+                ManagedChildCheck::Stopped => {
+                    self.mark_managed_child_stopped();
+                    progress(PortSwitchProgress::Switching);
+                    return Ok(());
+                }
+                ManagedChildCheck::Unknown(child_error) => {
+                    return Err(DrainFailure::Unconfirmed(if lease_remaining.is_some() {
+                        unconfirmed_drain_reason(
+                            "旧网关已取得排空租约，但无法确认其归属",
+                            &child_error,
+                        )
+                    } else {
+                        format!("排空状态未确认：{child_error}")
+                    }));
+                }
+            }
             match self
                 .http
                 .port_switch_drain(&base, &token, &lease, DrainAction::Wait)
             {
-                Ok(0) => break port_available(new_port),
+                Ok(0) => {
+                    lease_remaining = Some(DRAIN_LEASE_TTL);
+                    break port_available(new_port);
+                }
                 Ok(in_flight) => {
+                    lease_remaining = Some(DRAIN_LEASE_TTL);
                     if previous != Some(in_flight) {
                         previous = Some(in_flight);
                         progress(PortSwitchProgress::Waiting { in_flight });
                     }
                     self.sleeper.sleep(DRAIN_POLL_INTERVAL);
+                    if let Some(remaining) = lease_remaining.as_mut() {
+                        *remaining = remaining.saturating_sub(DRAIN_POLL_INTERVAL);
+                    }
                 }
                 Err(error) => break Err(format!("无法确认当前请求已经结束：{error}")),
             }
         };
-        if result.is_err() || cancelled() {
-            let _ = self
-                .http
-                .port_switch_drain(&base, &token, &lease, DrainAction::Cancel);
-            return Err(result.err().unwrap_or_else(|| "已取消端口切换".to_string()));
+        if result.is_ok() && !cancelled() {
+            progress(PortSwitchProgress::Switching);
         }
-        progress(PortSwitchProgress::Switching);
+        // Recheck after the progress callback and immediately before sending
+        // either action. Even cancelling a lease sends the control token.
+        match self.confirm_drain_owner(managed_pid) {
+            DrainOwner::Confirmed => {}
+            DrainOwner::Stopped => {
+                self.mark_managed_child_stopped();
+                progress(PortSwitchProgress::Switching);
+                return Ok(());
+            }
+            DrainOwner::Unconfirmed {
+                child_unknown,
+                error,
+            } => {
+                if let Some(remaining) = lease_remaining.as_mut() {
+                    match self.confirm_drain_owner_with_retry(remaining, managed_pid, cancelled) {
+                        DrainOwner::Confirmed => {}
+                        DrainOwner::Stopped => {
+                            self.mark_managed_child_stopped();
+                            progress(PortSwitchProgress::Switching);
+                            return Ok(());
+                        }
+                        DrainOwner::Unconfirmed {
+                            error: retry_error, ..
+                        } => {
+                            return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
+                                "旧网关已取得排空租约，但无法确认其归属",
+                                &retry_error,
+                            )));
+                        }
+                    }
+                } else if child_unknown {
+                    return Err(DrainFailure::Unconfirmed(format!(
+                        "排空状态未确认：{error}"
+                    )));
+                } else {
+                    return Err(DrainFailure::BeforeStop(error));
+                }
+            }
+        }
+        if result.is_err() || cancelled() {
+            let reason = result.err().unwrap_or_else(|| "已取消端口切换".to_string());
+            match self.check_managed_child(managed_pid) {
+                ManagedChildCheck::Alive => {}
+                ManagedChildCheck::Stopped => {
+                    self.mark_managed_child_stopped();
+                    progress(PortSwitchProgress::Switching);
+                    return Ok(());
+                }
+                ManagedChildCheck::Unknown(child_error) => {
+                    return Err(DrainFailure::Unconfirmed(if lease_remaining.is_some() {
+                        unconfirmed_drain_reason(
+                            "旧网关已取得排空租约，但无法确认其归属",
+                            &child_error,
+                        )
+                    } else {
+                        format!("排空状态未确认：{child_error}")
+                    }));
+                }
+            }
+            match self
+                .http
+                .port_switch_drain(&base, &token, &lease, DrainAction::Cancel)
+            {
+                Ok(0) => {}
+                Ok(_) => {
+                    return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
+                        "旧网关可能仍在排空，取消排空未返回预期状态",
+                        "网关未返回 accepting",
+                    )));
+                }
+                Err(cancel_error) => {
+                    return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
+                        "旧网关可能仍在排空，取消排空未获确认",
+                        &cancel_error,
+                    )));
+                }
+            }
+            return Err(DrainFailure::BeforeStop(reason));
+        }
+        match self.check_managed_child(managed_pid) {
+            ManagedChildCheck::Alive => {}
+            ManagedChildCheck::Stopped => {
+                self.mark_managed_child_stopped();
+                progress(PortSwitchProgress::Switching);
+                return Ok(());
+            }
+            ManagedChildCheck::Unknown(child_error) => {
+                return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
+                    "旧网关已取得排空租约，但无法确认其归属",
+                    &child_error,
+                )));
+            }
+        }
         let commit = self
             .http
             .port_switch_drain(&base, &token, &lease, DrainAction::Commit);
-        if commit.is_err() {
-            // The server might have committed before the reply was lost. A
-            // committed lease cannot be cancelled. Check actual termination
-            // and never force-kill after an ambiguous response.
-            let _ = self
-                .http
-                .port_switch_drain(&base, &token, &lease, DrainAction::Cancel);
+        if let Err(commit_error) = commit {
+            // A lost reply can mean that the previous listener already stopped.
+            // Never send cleanup to a replacement, or force-kill on ambiguity.
+            match self.confirm_drain_owner(managed_pid) {
+                DrainOwner::Confirmed => {
+                    match self.check_managed_child(managed_pid) {
+                        ManagedChildCheck::Alive => {}
+                        ManagedChildCheck::Stopped => {
+                            self.mark_managed_child_stopped();
+                            return Ok(());
+                        }
+                        ManagedChildCheck::Unknown(child_error) => {
+                            return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
+                                "旧网关已取得排空租约，但无法确认其归属",
+                                &child_error,
+                            )));
+                        }
+                    }
+                    match self
+                        .http
+                        .port_switch_drain(&base, &token, &lease, DrainAction::Cancel)
+                    {
+                        Ok(0) => {
+                            return Err(DrainFailure::BeforeStop(format!(
+                                "端口切换提交未确认，已取消排空：{commit_error}"
+                            )));
+                        }
+                        Ok(_) | Err(_) => {}
+                    }
+                }
+                DrainOwner::Stopped => {
+                    self.mark_managed_child_stopped();
+                    return Ok(());
+                }
+                DrainOwner::Unconfirmed {
+                    child_unknown: true,
+                    error,
+                } => {
+                    return Err(DrainFailure::Unconfirmed(format!("停止未确认：{error}")));
+                }
+                DrainOwner::Unconfirmed { .. } => {}
+            }
+            // A lost Commit reply is ambiguous: observe the listener or managed
+            // child with a bounded stop wait and never send Cancel to an
+            // instance whose ownership could not be confirmed.
+            let stopped =
+                self.wait_until_stopped(StopReason::PortSwitch, Some(commit_error), false);
+            return if matches!(stopped.state, GatewayState::Stopped) {
+                Ok(())
+            } else {
+                Err(DrainFailure::Unconfirmed(format!(
+                    "停止未确认：{}",
+                    stopped.state.detail()
+                )))
+            };
         }
-        let committed = commit.is_ok();
-        let stopped = self.wait_until_stopped(StopReason::PortSwitch, commit.err(), committed);
+        let stopped = self.wait_until_stopped(StopReason::PortSwitch, None, true);
         if matches!(stopped.state, GatewayState::Stopped) {
             Ok(())
         } else {
-            Err(format!("停止旧实例失败：{}", stopped.state.detail()))
+            Err(DrainFailure::Unconfirmed(format!(
+                "停止未确认：{}",
+                stopped.state.detail()
+            )))
         }
     }
 
@@ -1495,6 +2261,7 @@ impl GatewaySupervisor {
         config_restore: Result<(), String>,
         progress: &mut dyn FnMut(PortSwitchProgress),
     ) -> PortSwitch {
+        self.status_revision.advance();
         progress(PortSwitchProgress::Restoring);
         if let Some(child) = self.child.as_mut() {
             // The listener can close before its process exits. Keep ownership
@@ -1620,7 +2387,8 @@ impl GatewaySupervisor {
     }
 }
 
-pub(crate) fn desktop_port_reserved(port: u16) -> bool {
+/// Returns whether `port` is reserved for the desktop app or its production roles.
+pub fn desktop_port_reserved(port: u16) -> bool {
     matches!(
         port,
         0 | 5173 | 5901 | 8000..=8009 | 8090..=8119 | 8300..=8399 | 18096
@@ -1652,3 +2420,4 @@ mod protection;
 pub(crate) use protection::Drain;
 
 pub(crate) mod change;
+pub mod update;

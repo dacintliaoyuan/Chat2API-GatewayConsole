@@ -13,7 +13,7 @@ use chrono::{DateTime, Duration, FixedOffset, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use um_console::local_um::{
     desktop_requests, desktop_trend, um_logs, um_maintenance, um_request_logs, um_requests,
-    um_today, um_trend,
+    um_today, um_trend, scoped_requests, scoped_trend, RequestSource,
 };
 use um_console::operations::OperationsReader;
 
@@ -100,6 +100,107 @@ fn ledger_on(
     path
 }
 
+fn write_ledger_rows(
+    temp: &um_test_harness::TempDataDir,
+    rows: &[Value],
+) -> std::path::PathBuf {
+    let path = temp.path().join("usage-chat2api.jsonl");
+    fs::write(
+        &path,
+        rows.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .expect("write ledger");
+    path
+}
+
+fn exact(value: i64) -> Value {
+    json!({"kind": "exact", "value": value})
+}
+
+fn usage_row(
+    time: &str,
+    model: &str,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    status: &str,
+    request_id: &str,
+    request_source: Option<&str>,
+) -> Value {
+    let mut row = json!({
+        "time": time,
+        "model": model,
+        "status": status,
+        "request_id": request_id,
+        "usage_source": "upstream",
+    });
+    if let Some(input_tokens) = input_tokens {
+        row["input_tokens"] = json!(input_tokens);
+    }
+    if let Some(output_tokens) = output_tokens {
+        row["output_tokens"] = json!(output_tokens);
+    }
+    if let Some(request_source) = request_source {
+        row["request_source"] = json!(request_source);
+    }
+    row
+}
+
+fn console_for(ledger: &std::path::Path) -> Value {
+    um_requests(ledger, "today", None, "all", "", None, 60, now()).expect("console page")
+}
+
+fn desktop_for(
+    ledger: &std::path::Path,
+    model: Option<&str>,
+    result: &str,
+    limit: i64,
+) -> Value {
+    desktop_requests(ledger, "today", model, result, "", None, limit, now())
+        .expect("desktop page")
+}
+
+fn scoped_for(
+    ledger: &std::path::Path,
+    model: Option<&str>,
+    result: &str,
+    source: RequestSource,
+    limit: i64,
+) -> Value {
+    scoped_requests(ledger, "today", model, result, "", None, limit, now(), source)
+        .expect("scoped page")
+}
+
+fn bucket_for<'a>(payload: &'a Value, label: &str) -> &'a Value {
+    payload["buckets"]
+        .as_array()
+        .expect("buckets")
+        .iter()
+        .find(|bucket| bucket["label"] == json!(label))
+        .expect("bucket label")
+}
+
+fn row_total(row: &Value) -> i64 {
+    row["input"]["value"].as_i64().expect("row input")
+        + row["output"]["value"].as_i64().expect("row output")
+}
+
+fn assert_summary(payload: &Value, total: i64, requests: i64) {
+    assert_eq!(payload["summary"]["tokens"]["total"], exact(total));
+    assert_eq!(
+        payload["summary"]["requests"]["recorded"],
+        exact(requests)
+    );
+}
+
+fn assert_bucket(payload: &Value, label: &str, total: i64, requests: i64) {
+    let bucket = bucket_for(payload, label);
+    assert_eq!(bucket["tokens"], exact(total));
+    assert_eq!(bucket["requests"], exact(requests));
+}
+
 #[test]
 fn today_reads_logical_requests_and_keeps_retry_consumption() {
     let temp = temp();
@@ -150,6 +251,340 @@ fn today_reads_logical_requests_and_keeps_retry_consumption() {
     assert_eq!(payload["coverage"]["logical_records"], json!(2));
     assert_eq!(payload["coverage"]["retry_records"], json!(1));
     assert_eq!(payload["timezone"], json!("Asia/Shanghai"));
+}
+
+#[test]
+fn attached_retry_cost_matches_today_row_summary_and_bucket() {
+    let temp = temp();
+    let ledger = ledger(&temp);
+    let rows = fs::read_to_string(&ledger).expect("read ledger");
+    fs::write(
+        &ledger,
+        rows.lines().take(2).collect::<Vec<_>>().join("\n"),
+    )
+    .expect("write two-row ledger");
+
+    let today = um_today(&ledger, now());
+    let console = console_for(&ledger);
+    let desktop = desktop_for(&ledger, None, "all", 60);
+    let row = &desktop["page"]["rows"][0];
+    let totals = json!({
+        "today": today["today"]["tokens"]["total"]["value"],
+        "row": row_total(row),
+        "summary": desktop["summary"]["tokens"]["total"]["value"],
+        "bucket": bucket_for(&desktop, "10:00")["tokens"]["value"],
+    });
+
+    assert_eq!(console["page"], desktop["page"]);
+    assert_eq!(row["retries"].as_array().map(Vec::len), Some(1));
+    assert_eq!(today["today"]["requests"]["recorded"], exact(1));
+    assert_summary(&desktop, 125, 1);
+    assert_bucket(&desktop, "10:00", 125, 1);
+    assert_eq!(
+        totals,
+        json!({"today": 125, "row": 125, "summary": 125, "bucket": 125})
+    );
+}
+
+#[test]
+fn retry_cost_follows_filters_and_covers_the_whole_page() {
+    let temp = temp();
+    let request_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let request_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let ledger = write_ledger_rows(
+        &temp,
+        &[
+            usage_row(
+                "2026-11-17T10:00:00+08:00",
+                "m1",
+                Some(100),
+                Some(20),
+                "ok",
+                request_a,
+                Some("daily"),
+            ),
+            usage_row(
+                "2026-11-17T10:00:05+08:00",
+                "m1",
+                Some(5),
+                Some(0),
+                "upstream_transient_retried",
+                request_a,
+                Some("daily"),
+            ),
+            usage_row(
+                "2026-11-17T10:10:00+08:00",
+                "m2",
+                Some(40),
+                Some(4),
+                "ok",
+                request_b,
+                Some("speed_test"),
+            ),
+            usage_row(
+                "2026-11-17T10:10:05+08:00",
+                "m2",
+                Some(7),
+                Some(0),
+                "upstream_transient_retried",
+                request_b,
+                Some("speed_test"),
+            ),
+        ],
+    );
+
+    let all = desktop_for(&ledger, None, "all", 1);
+    assert_eq!(all["page"]["rows"].as_array().map(Vec::len), Some(1));
+    assert!(all["page"]["earlier"].is_string());
+    assert_summary(&all, 176, 2);
+    assert_eq!(all["splitModels"], json!(["m1", "m2"]));
+    assert_bucket(&all, "10:00", 176, 2);
+
+    let filtered = desktop_for(&ledger, Some("m1"), "success", 1);
+    assert_summary(&filtered, 125, 1);
+    assert_eq!(
+        filtered["modelSpeeds"][0]["output"],
+        exact(20)
+    );
+
+    let retried = scoped_for(&ledger, Some("m1"), "retried", RequestSource::All, 1);
+    assert_summary(&retried, 125, 1);
+
+    for (source, total) in [
+        (RequestSource::Daily, 125),
+        (RequestSource::Test, 51),
+    ] {
+        let requests = scoped_for(&ledger, None, "all", source, 1);
+        assert_summary(&requests, total, 1);
+        let trend = scoped_trend(&ledger, "today", now(), source).expect("scoped trend");
+        assert_eq!(trend["total"]["tokens"], exact(total));
+        assert_eq!(trend["total"]["requests"], exact(1));
+    }
+}
+
+#[test]
+fn retries_attach_in_reverse_order_and_include_every_attempt_once() {
+    let temp = temp();
+    let request_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let ledger = write_ledger_rows(
+        &temp,
+        &[
+            usage_row(
+                "2026-11-17T10:00:05+08:00",
+                "m1",
+                Some(5),
+                Some(0),
+                "upstream_transient_retried",
+                request_id,
+                None,
+            ),
+            usage_row(
+                "2026-11-17T10:00:00+08:00",
+                "m1",
+                Some(100),
+                Some(20),
+                "ok",
+                request_id,
+                None,
+            ),
+            usage_row(
+                "2026-11-17T10:00:07+08:00",
+                "m1",
+                Some(7),
+                Some(0),
+                "upstream_transient_retried",
+                request_id,
+                None,
+            ),
+        ],
+    );
+
+    let console = console_for(&ledger);
+    let desktop = desktop_for(&ledger, None, "all", 60);
+    let today = um_today(&ledger, now());
+    let trend = desktop_trend(&ledger, "today", now()).expect("desktop trend");
+    let row = &desktop["page"]["rows"][0];
+    let totals = json!({
+        "console": row_total(&console["page"]["rows"][0]),
+        "row": row_total(row),
+        "today": today["today"]["tokens"]["total"]["value"],
+        "summary": desktop["summary"]["tokens"]["total"]["value"],
+        "bucket": bucket_for(&desktop, "10:00")["tokens"]["value"],
+        "trend": trend["total"]["tokens"]["value"],
+    });
+
+    assert_eq!(row["retries"].as_array().map(Vec::len), Some(2));
+    assert_summary(&desktop, 132, 1);
+    assert_eq!(
+        desktop["page"]["coverage"]["unattached_retries"],
+        json!(0)
+    );
+    assert_bucket(&desktop, "10:00", 132, 1);
+    assert_eq!(
+        totals,
+        json!({
+            "console": 132,
+            "row": 132,
+            "today": 132,
+            "summary": 132,
+            "bucket": 132,
+            "trend": 132,
+        })
+    );
+}
+
+#[test]
+fn same_id_logical_rows_count_each_physical_retry_once_in_analytics() {
+    let temp = temp();
+    let request_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let ledger = write_ledger_rows(
+        &temp,
+        &[
+            usage_row(
+                "2026-11-17T10:00:00+08:00",
+                "m1",
+                Some(100),
+                Some(20),
+                "ok",
+                request_id,
+                Some("daily"),
+            ),
+            usage_row(
+                "2026-11-17T11:05:00+08:00",
+                "m1",
+                Some(5),
+                Some(0),
+                "upstream_transient_retried",
+                request_id,
+                Some("daily"),
+            ),
+            usage_row(
+                "2026-11-17T09:10:00+08:00",
+                "m1",
+                Some(40),
+                Some(4),
+                "ok",
+                request_id,
+                Some("daily"),
+            ),
+        ],
+    );
+
+    let console = console_for(&ledger);
+    let console_rows = console["page"]["rows"].as_array().expect("console rows");
+    assert_eq!(console_rows.len(), 2);
+    assert!(console_rows
+        .iter()
+        .all(|row| row["retries"].as_array().map(Vec::len) == Some(1)));
+
+    let desktop = scoped_for(&ledger, Some("m1"), "all", RequestSource::Daily, 1);
+    assert_eq!(desktop["page"]["rows"].as_array().map(Vec::len), Some(1));
+    assert!(desktop["page"]["earlier"].is_string());
+    assert_summary(&desktop, 169, 2);
+    assert_eq!(
+        desktop["modelSpeeds"][0]["requests"],
+        exact(2)
+    );
+    assert_eq!(
+        desktop["modelSpeeds"][0]["output"],
+        exact(24)
+    );
+
+    assert_bucket(&desktop, "10:00", 120, 1);
+    assert_bucket(&desktop, "09:00", 44, 1);
+    assert_bucket(&desktop, "11:00", 5, 0);
+    let first = bucket_for(&desktop, "10:00");
+    let second = bucket_for(&desktop, "09:00");
+    let retry = bucket_for(&desktop, "11:00");
+    assert_eq!(
+        first["tokens"]["value"].as_i64().expect("first tokens")
+            + second["tokens"]["value"].as_i64().expect("second tokens")
+            + retry["tokens"]["value"].as_i64().expect("retry tokens"),
+        169
+    );
+}
+
+#[test]
+fn retry_unknown_tokens_stay_unknown_while_explicit_zero_stays_exact() {
+    let temp = temp();
+    let request_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let request_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let ledger = write_ledger_rows(
+        &temp,
+        &[
+            usage_row(
+                "2026-11-17T10:00:00+08:00",
+                "m1",
+                Some(100),
+                Some(20),
+                "ok",
+                request_a,
+                None,
+            ),
+            usage_row(
+                "2026-11-17T10:00:05+08:00",
+                "m1",
+                Some(5),
+                None,
+                "upstream_transient_retried",
+                request_a,
+                None,
+            ),
+            usage_row(
+                "2026-11-17T10:00:07+08:00",
+                "m1",
+                None,
+                Some(7),
+                "upstream_transient_retried",
+                request_a,
+                None,
+            ),
+            usage_row(
+                "2026-11-17T10:20:00+08:00",
+                "mzero",
+                Some(0),
+                Some(0),
+                "ok",
+                request_b,
+                None,
+            ),
+        ],
+    );
+
+    let unknown = desktop_for(&ledger, Some("m1"), "success", 60);
+    let bucket = bucket_for(&unknown, "10:00");
+    assert_eq!(
+        unknown["summary"]["tokens"]["input"]["kind"],
+        json!("atLeast")
+    );
+    assert_eq!(unknown["summary"]["tokens"]["input"]["value"], json!(105));
+    assert_eq!(
+        unknown["summary"]["tokens"]["output"]["kind"],
+        json!("atLeast")
+    );
+    assert_eq!(unknown["summary"]["tokens"]["output"]["value"], json!(27));
+    assert_eq!(
+        unknown["summary"]["tokens"]["total"]["kind"],
+        json!("atLeast")
+    );
+    assert_eq!(unknown["summary"]["tokens"]["total"]["value"], json!(132));
+    assert_eq!(
+        bucket["tokens"]["kind"],
+        unknown["summary"]["tokens"]["total"]["kind"]
+    );
+    assert_eq!(
+        bucket["tokens"]["value"],
+        unknown["summary"]["tokens"]["total"]["value"]
+    );
+    assert_eq!(unknown["summary"]["requests"]["recorded"], exact(1));
+
+    let zero = desktop_for(&ledger, Some("mzero"), "success", 60);
+    assert_summary(&zero, 0, 1);
+    assert_eq!(
+        zero["modelSpeeds"][0]["output"],
+        exact(0)
+    );
+    assert_bucket(&zero, "10:00", 0, 1);
 }
 
 #[test]

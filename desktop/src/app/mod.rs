@@ -3,6 +3,7 @@
 
 pub mod components;
 mod evidence;
+mod gateway_poll;
 mod login;
 pub mod notify;
 pub mod pages;
@@ -14,7 +15,7 @@ pub mod theme;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -22,12 +23,12 @@ use gpui_kit::{
     Subscription, Window,
 };
 
-use crate::account::{AuthAdmin as _, AuthStatus, HttpAuthAdmin};
+use crate::account::{AuthState, AuthStatus};
 use crate::config::{self, RequestResult, SidebarMode, TimeRange};
 use crate::shell::{ShellAction, ShellEvent, ShellState};
 use pages::{HelpPage, LogsPage, ModelsPage, OverviewPage, Page, RequestsPage, SettingsPage};
-use services::Services;
-use shell::Sidebar;
+use services::{GatewayInstanceIdentity, Services};
+use shell::{RailMotion, Sidebar};
 
 /// A request-page preset used by the overview failure signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +40,7 @@ pub struct RequestPreset {
 /// One appearance change the settings page made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsEvent {
+    ViewUpdate,
     /// The saved default rail mode changed.
     SidebarMode(SidebarMode),
     /// A theme, accent or transparency change needs a shell re-render.
@@ -56,19 +58,26 @@ pub struct ConsoleApp {
     login: Option<login::Dialog>,
     paused_login: Option<login::Dialog>,
     login_result: Option<String>,
-    signed_in: bool,
+    // None only while the initial local session is being checked.
+    account_state: Option<AuthState>,
+    // Once a private status read has settled, public health can no longer
+    // replace it, even if the private read could not confirm a session.
+    auth_polled: bool,
     pub(super) auth_status: Option<AuthStatus>,
+    auth_instance: Option<GatewayInstanceIdentity>,
     login_generation: u64,
     account_menu: bool,
+    account_focus: gpui_kit::FocusHandle,
     page_changed: Option<std::time::Instant>,
-    rail_changed: Option<std::time::Instant>,
+    rail: RailMotion,
     rail_width: f32,
-    resizing_rail: bool,
+    rail_grab: Option<f32>,
     dismissed_login_round: Option<u64>,
     sidebar_collapsed: bool,
     popup: Option<status::Popup>,
     save_error: Option<String>,
     tray_error: Option<String>,
+    update_notice: Option<&'static str>,
     trail: Vec<evidence::Visit>,
     pages: Vec<AnyView>,
     _overview: gpui_kit::Entity<OverviewPage>,
@@ -90,9 +99,25 @@ pub struct ConsoleApp {
 }
 
 impl ConsoleApp {
+    /// 更新回退或清理失败时，仍需立即启动网关、允许用户继续使用应用。
+    pub fn show_update_notice(&mut self, text: &'static str, cx: &mut Context<Self>) {
+        self.update_notice = Some(text);
+        cx.notify();
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>, services: Arc<Services>) -> Self {
         let config = services.config_snapshot();
         theme::apply_appearance(&config, window, cx);
+        // GPUI Kit 在应用视图构造完成后才挂载 Root。清除组件默认的不透明底色，
+        // 由 console-root 单独绘制一层材质，浮窗、卡片和对话框保留各自背景。
+        window.defer(cx, |window, cx| {
+            if let Some(root) = window.root::<gpui_kit::base::Root>().flatten() {
+                root.update(cx, |root, cx| {
+                    root.style().background = Some(gpui_kit::transparent_black().into());
+                    cx.notify();
+                });
+            }
+        });
 
         let overview = cx.new(|cx| OverviewPage::new(cx, services.clone()));
         let requests = cx.new(|cx| RequestsPage::new(cx, services.clone()));
@@ -112,25 +137,40 @@ impl ConsoleApp {
         ];
 
         let sidebar_collapsed = config.settings.sidebar == crate::config::SidebarMode::IconsOnly;
+        let account_state = match services
+            .gateway
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
+        {
+            crate::gateway::GatewayState::Starting
+            | crate::gateway::GatewayState::Running { .. } => None,
+            crate::gateway::GatewayState::Stopped => Some(AuthState::NeedsLogin),
+            _ => Some(AuthState::Unknown),
+        };
         let mut app = Self {
             login: None,
             paused_login: None,
             login_result: None,
-            signed_in: false,
+            account_state,
+            auth_polled: false,
             auth_status: None,
+            auth_instance: None,
             login_generation: 0,
             account_menu: false,
+            account_focus: cx.focus_handle(),
             services,
             page: Page::Overview,
             page_changed: None,
-            rail_changed: None,
+            rail: RailMotion::new(!sidebar_collapsed),
             rail_width: theme::SIDEBAR_EXPANDED_WIDTH,
-            resizing_rail: false,
+            rail_grab: None,
             dismissed_login_round: None,
             sidebar_collapsed,
             popup: None,
             save_error: None,
             tray_error: None,
+            update_notice: None,
             trail: Vec::new(),
             pages,
             _overview: overview.clone(),
@@ -163,12 +203,28 @@ impl ConsoleApp {
             &overview,
             window,
             |this, _, event: &pages::overview::PageEvent, window, cx| match event {
+                pages::overview::PageEvent::InitialAuth(state) => {
+                    // The first current overview can settle the sidebar before the
+                    // notification poll. A foreground login or later poll owns it after that.
+                    // An untouched first-run prompt can be skipped at any time.
+                    // Its presence alone does not make the health answer stale.
+                    if this.login.as_ref().is_none_or(login::Dialog::is_idle_intro)
+                        && !this.auth_polled
+                        && this.auth_status.is_none()
+                        && matches!(this.account_state, None | Some(AuthState::Unknown))
+                    {
+                        this.account_state = Some(*state);
+                        this.auth_instance = this.services.gateway_instance_identity();
+                        cx.notify();
+                    }
+                }
                 pages::overview::PageEvent::AccountChanged => {
                     this.paused_login = None;
                     this.dismissed_login_round = None;
                     this.login_generation = this.login_generation.wrapping_add(1);
                     this.auth_status = None;
-                    this.signed_in = true;
+                    this.auth_instance = None;
+                    this.account_state = Some(AuthState::Valid);
                     this.login_result = Some("已切换到核验通过的新账号".into());
                     this.settings.update(cx, |page, cx| page.refresh_now(cx));
                     cx.notify();
@@ -178,7 +234,9 @@ impl ConsoleApp {
                     this.dismissed_login_round = None;
                     this.login_generation = this.login_generation.wrapping_add(1);
                     this.auth_status = None;
-                    this.signed_in = false;
+                    this.auth_instance = None;
+                    this.account_state = Some(AuthState::NeedsLogin);
+                    this.account_menu = false;
                     this.login_result = Some("已退出本实例的 UM 登录".into());
                     this.settings.update(cx, |page, cx| page.refresh_now(cx));
                     cx.notify();
@@ -220,7 +278,11 @@ impl ConsoleApp {
         let settings_events = cx.subscribe_in(
             &settings_page,
             window,
-            |this, _, event: &SettingsEvent, _window, cx| {
+            |this, _, event: &SettingsEvent, window, cx| {
+                if matches!(event, SettingsEvent::ViewUpdate) {
+                    this.set_page_inner(Page::Settings, cx);
+                    return;
+                }
                 if let SettingsEvent::Imported { requests, history } = *event {
                     this.requests
                         .update(cx, |page, cx| page.apply_import(requests, cx));
@@ -260,9 +322,21 @@ impl ConsoleApp {
                     cx.notify();
                     return;
                 }
-                theme::apply_metrics(&this.services.config_snapshot(), _window, cx);
+                this.rail_grab = None;
+                theme::apply_metrics(&this.services.config_snapshot(), window, cx);
                 if let SettingsEvent::SidebarMode(mode) = event {
                     this.sidebar_collapsed = *mode == SidebarMode::IconsOnly;
+                    let effective = shell::effective_collapsed(
+                        this.sidebar_collapsed,
+                        window.viewport_size().width,
+                    );
+                    this.rail.cancel(!effective);
+                } else if !theme::motion_enabled(cx) {
+                    let effective = shell::effective_collapsed(
+                        this.sidebar_collapsed,
+                        window.viewport_size().width,
+                    );
+                    this.rail.cancel(!effective);
                 }
                 cx.notify();
             },
@@ -294,7 +368,9 @@ impl ConsoleApp {
             if let Some(this) = weak.upgrade() {
                 this.update(cx, |this, cx| {
                     let config = this.services.config_snapshot();
-                    if config.theme == crate::config::ThemeMode::System {
+                    if config.theme == crate::config::ThemeMode::System
+                        || config.settings.accent == crate::config::AccentMode::System
+                    {
                         theme::apply_appearance(&config, window, cx);
                     }
                 });
@@ -305,6 +381,9 @@ impl ConsoleApp {
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     this.conceal_password(window, cx);
+                    if this.rail_grab.take().is_some() {
+                        cx.notify();
+                    }
                 }
             }));
 
@@ -405,8 +484,9 @@ impl ConsoleApp {
 
     fn toggle_sidebar_inner(&mut self, cx: &mut Context<Self>) {
         let mut config = self.services.config_snapshot();
-        self.rail_changed = Some(std::time::Instant::now());
         self.sidebar_collapsed = !self.sidebar_collapsed;
+        self.rail
+            .begin(!self.sidebar_collapsed, std::time::Instant::now());
         config.settings.sidebar = if self.sidebar_collapsed {
             SidebarMode::IconsOnly
         } else {
@@ -534,6 +614,11 @@ impl ConsoleApp {
     }
 
     fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.read(cx).installation_pending() {
+            self.handle_shell_event(ShellEvent::TrayShow, window, cx);
+            window.activate_window();
+            return;
+        }
         if self.shell.quitting() {
             return;
         }
@@ -553,20 +638,59 @@ impl ConsoleApp {
         paused: bool,
         cx: &mut Context<Self>,
     ) -> Option<notify::Notification> {
-        let recovered = self
-            .auth_status
-            .as_ref()
-            .is_some_and(|old| old.state == crate::account::AuthState::LoggingIn)
+        let instance = self.services.gateway_instance_identity();
+        self.handle_auth_notification_for_instance(auth, instance.as_ref(), paused, cx)
+    }
+
+    fn handle_auth_notification_for_instance(
+        &mut self,
+        auth: &AuthStatus,
+        instance: Option<&GatewayInstanceIdentity>,
+        paused: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<notify::Notification> {
+        if let Some(instance) = instance {
+            if self.services.gateway_instance_identity().as_ref() != Some(instance) {
+                self.clear_auth_if_from_instance(Some(instance), cx);
+                return None;
+            }
+        }
+        let current_instance = instance
+            .cloned()
+            .or_else(|| self.services.gateway_instance_identity());
+        let same_instance = match (self.auth_instance.as_ref(), current_instance.as_ref()) {
+            (Some(old), Some(current)) => old.same_instance(current),
+            (None, None) => true,
+            _ => false,
+        };
+        let recovered = same_instance
+            && self
+                .auth_status
+                .as_ref()
+                .is_some_and(|old| old.state == crate::account::AuthState::LoggingIn)
             && auth.state == crate::account::AuthState::Valid;
         if recovered && paused {
             self.post_notice("auth_restored", "UM 已自动恢复", "登录核验通过", cx);
         }
+        self.auth_polled = true;
         self.auth_status = Some(auth.clone());
-        self.signed_in = auth.state == crate::account::AuthState::Valid;
-        self.settings
-            .update(cx, |page, cx| page.accept_status(auth, cx));
+        self.auth_instance = current_instance.clone();
+        self.account_state = Some(auth.state);
+        if auth.state != AuthState::Valid {
+            self.account_menu = false;
+        }
+        if let Some(instance) = current_instance.as_ref() {
+            self.settings
+                .update(cx, |page, cx| page.accept_status(auth, instance, cx));
+        }
         cx.notify();
-        let notification = self.notifications.update(auth, paused)?;
+        let notification = self.notifications.update_for_instance(
+            auth,
+            current_instance
+                .as_ref()
+                .map(GatewayInstanceIdentity::binding),
+            paused,
+        )?;
         let kind = match notification.tag {
             "um-desktop-duo-wait" => "duo",
             "um-password" => "password",
@@ -589,6 +713,34 @@ impl ConsoleApp {
         }
         cx.show_system_notification(system);
         Some(notification)
+    }
+
+    fn clear_auth_if_from_instance(
+        &mut self,
+        source: Option<&GatewayInstanceIdentity>,
+        cx: &mut Context<Self>,
+    ) {
+        let current_instance = self.services.gateway_instance_identity();
+        let current_target_failed = match (source, current_instance.as_ref()) {
+            (Some(source), Some(current)) => source.same_instance(current),
+            _ => false,
+        };
+        let same_instance = match (self.auth_instance.as_ref(), source) {
+            (Some(current), Some(source)) => current.same_instance(source),
+            // 初次启动时网关尚未运行，保留引导状态。只有确实存在先前
+            // 的认证信息时，失败才会将它变成未知。
+            (None, None) => self.auth_status.is_some(),
+            (Some(_), None) => current_instance.is_none(),
+            _ => false,
+        };
+        if same_instance || current_target_failed {
+            self.auth_status = None;
+            self.auth_polled = true;
+            self.account_state = Some(AuthState::Unknown);
+            self.account_menu = false;
+            self.auth_instance = None;
+            cx.notify();
+        }
     }
 
     #[cfg(windows)]
@@ -636,8 +788,7 @@ impl ConsoleApp {
                     if let Some(status) = guard.as_mut().and_then(|sup| sup.monitor_exit(enabled)) {
                         let restored =
                             matches!(status.state, crate::gateway::GatewayState::Running { .. });
-                        *owned.gateway.lock().unwrap_or_else(|e| e.into_inner()) = status;
-                        owned.bump_refresh();
+                        owned.publish_gateway_status(status);
                         return restored;
                     }
                     false
@@ -649,60 +800,45 @@ impl ConsoleApp {
                 });
             }
             let generation = entity.update(cx, |app, _| app.login_generation);
-            let token = match services.control_token() {
-                Ok(token) => token,
-                Err(_) => {
-                    #[cfg(windows)]
-                    entity.update(cx, |app, cx| app.update_tray_status(None, None, cx));
-                    continue;
-                }
-            };
-            let base = services.base_url();
-            let base_at_read = base.clone();
-            let auth = HttpAuthAdmin::new();
             let check_failures = services
                 .config_snapshot()
                 .settings
                 .notifications
                 .allows("request_failed");
-            let ledger = services.paths.usage_log.clone();
-            let (read, health, failure) = cx
-                .background_spawn(async move {
-                    use crate::overview::Probe as _;
-                    let auth = auth.read_status(&base, &token);
-                    let health = crate::overview::HttpProbe::new()
-                        .get_json(&format!("{base}/health"))
-                        .ok();
-                    let failure = if check_failures {
-                        crate::tail::read_tail(&ledger, 65536)
-                            .ok()
-                            .and_then(|lines| lines.lines().rev().find_map(notify::failed_request))
-                    } else {
-                        None
-                    };
-                    (auth, health, failure)
-                })
+            let read_services = Arc::clone(&services);
+            let read = cx
+                .background_spawn(async move { gateway_poll::read(&read_services, check_failures) })
                 .await;
             let _ = entity.update(cx, |app, cx| {
-                if app.login_generation != generation || services.base_url() != base_at_read {
+                if app.login_generation != generation {
                     return;
                 }
+                let target = gateway_poll::current_target(&services, &read).cloned();
+                let auth = target.as_ref().and_then(|_| read.auth.as_ref());
+                let health = target.as_ref().and_then(|_| read.health.as_ref());
                 // A foreground login owns its own form and messages. The tray
                 // still needs current status when that form is hidden.
                 #[cfg(windows)]
-                app.update_tray_status(read.as_ref().ok(), health.as_ref(), cx);
+                app.update_tray_status(auth.and_then(|read| read.as_ref().ok()), health, cx);
                 if app.login.is_some() {
                     return;
                 }
-                app.observe_service(health.as_ref(), failure, cx);
-                match read {
-                    Ok(status) => {
-                        app.handle_auth_notification(&status, services.paused(), cx);
+                app.observe_service(health, read.failure, cx);
+                match (target.as_ref(), auth) {
+                    (Some(target), Some(Ok(status))) => {
+                        app.handle_auth_notification_for_instance(
+                            status,
+                            Some(target.identity()),
+                            services.paused(),
+                            cx,
+                        );
                     }
-                    Err(_) => {
-                        app.auth_status = None;
-                        app.signed_in = false;
-                        cx.notify();
+                    (None, _) | (_, Some(Err(_))) | (_, None) => {
+                        let source = target
+                            .as_ref()
+                            .map(|target| target.identity().clone())
+                            .or_else(|| read.source.clone());
+                        app.clear_auth_if_from_instance(source.as_ref(), cx);
                     }
                 }
             });
@@ -819,6 +955,9 @@ impl ConsoleApp {
                         use crate::maintenance::Action;
                         app.handle_shell_event(ShellEvent::TrayShow, window, cx);
                         window.activate_window();
+                        if app.settings.read(cx).installation_pending() {
+                            return;
+                        }
                         match flag {
                             crate::tray::SETTINGS => app.set_page_inner(Page::Settings, cx),
                             crate::tray::LOGIN => app.open_recovery(window, cx),
@@ -879,7 +1018,7 @@ impl Render for ConsoleApp {
         let collapsed = self.effective_collapsed(window);
         let forced = shell::effective_collapsed(false, window.viewport_size().width);
         if collapsed {
-            self.resizing_rail = false;
+            self.rail_grab = None;
         }
         let min_width = f32::from(theme::metric(cx, 160., 160.));
         let min_max_width = f32::from(theme::metric(cx, 180., 180.));
@@ -888,7 +1027,24 @@ impl Render for ConsoleApp {
             (f32::from(window.viewport_size().width) - 620.).clamp(min_max_width, max_cap);
         let rail_width = self.rail_width.clamp(min_width, max_width);
         let opacity = theme::progress(self.page_changed, 150, window, cx);
-        let rail = theme::progress(self.rail_changed, 180, window, cx);
+        let expanded = !collapsed;
+        let eased = if self.rail.is_animating()
+            && !forced
+            && self.rail_grab.is_none()
+            && theme::motion_enabled(cx)
+        {
+            Some(theme::progress(
+                self.rail.started(),
+                shell::RAIL_TRANSITION_MS,
+                window,
+                cx,
+            ))
+        } else {
+            None
+        };
+        let rail = self.rail.frame(expanded, eased);
+        let rail_edge =
+            shell::rail_width_at(shell::sidebar_width(true), gpui_kit::px(rail_width), rail);
         let config = self.services.config_snapshot();
         let surface = theme::shell_surface(&config, cx);
         let weak = cx.entity().downgrade();
@@ -929,41 +1085,12 @@ impl Render for ConsoleApp {
             .min_w_0()
             .min_h_0()
             .bg(surface)
-            .when(self.resizing_rail, |root| {
+            .when(self.rail_grab.is_some(), |root| {
                 root.cursor(gpui_kit::CursorStyle::ResizeLeftRight)
             })
-            .on_mouse_move(
-                cx.listener(move |app, event: &gpui_kit::MouseMoveEvent, _, cx| {
-                    if !app.resizing_rail {
-                        return;
-                    }
-                    if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
-                        app.resizing_rail = false;
-                        cx.notify();
-                        return;
-                    }
-                    let width = f32::from(event.position.x).clamp(min_width, max_width);
-                    if (app.rail_width - width).abs() >= 1. {
-                        app.rail_width = width;
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_up(
-                gpui_kit::MouseButton::Left,
-                cx.listener(|app, _, _, cx| {
-                    if app.resizing_rail {
-                        app.resizing_rail = false;
-                        cx.notify();
-                    }
-                }),
-            )
             .child(shell::render_title_bar(
-                collapsed,
-                forced,
-                surface,
+                gpui_kit::transparent_black(),
                 window.is_maximized(),
-                on_toggle,
                 on_close,
                 cx,
             ))
@@ -998,6 +1125,40 @@ impl Render for ConsoleApp {
                     .w_full()
                     .flex_1()
                     .min_h_0()
+                    .children(pages::SettingsPage::update_banner(
+                        &self.settings,
+                        self.page == Page::Settings,
+                        cx,
+                    ))
+                    .when_some(self.update_notice, |root, message| {
+                        root.child(
+                            h_flex()
+                                .id("update-restored-notice")
+                                .test_support()
+                                .aria_label(message)
+                                .w_full()
+                                .flex_shrink_0()
+                                .gap_2()
+                                .px_3()
+                                .py_1()
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child(div().flex_1().min_w_0().text_sm().child(message))
+                                .child(
+                                    gpui_kit::component::button::Button::new(
+                                        "dismiss-update-notice",
+                                    )
+                                    .compact()
+                                    .label("知道了")
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.update_notice = None;
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        )
+                    })
                     .children(pages::SettingsPage::capture_banner(&self.settings, cx))
                     .children(self.login_banner(cx))
                     .when(!self.trail.is_empty(), |root| {
@@ -1017,48 +1178,37 @@ impl Render for ConsoleApp {
                             .min_h_0()
                             .w_full()
                             .items_stretch()
+                            .relative()
                             .child(
-                                Sidebar::new(self.page, collapsed, surface)
-                                    .transition(rail)
+                                Sidebar::new(self.page, collapsed, gpui_kit::transparent_black())
+                                    .expansion(rail)
                                     .expanded_width(rail_width)
+                                    .when(!forced, |sidebar| sidebar.on_toggle(on_toggle))
                                     .on_select(on_select)
                                     .account(self.account_entry(collapsed, cx)),
                             )
-                            .when(!collapsed, |row| {
-                                row.child(
-                                    div()
-                                        .id("sidebar-resize")
-                                        .test_support()
-                                        .aria_label("调整侧栏宽度")
-                                        .w(gpui_kit::px(5.))
-                                        .ml(gpui_kit::px(-5.))
-                                        .h_full()
-                                        .flex_shrink_0()
-                                        .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
-                                        .hover(|s| s.bg(cx.theme().primary.opacity(0.40)))
-                                        .on_mouse_down(
-                                            gpui_kit::MouseButton::Left,
-                                            cx.listener(|app, _, _, cx| {
-                                                app.resizing_rail = true;
-                                                cx.notify();
-                                                cx.stop_propagation();
-                                            }),
-                                        ),
-                                )
-                            })
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .min_h_0()
-                                    .bg(surface)
+                                    .relative()
                                     .opacity(opacity)
                                     .child(
                                         self.trail.last().map(|v| v.view.clone()).unwrap_or_else(
                                             || self.pages[self.page.index()].clone(),
                                         ),
                                     ),
-                            ),
+                            )
+                            .when(!collapsed, |row| {
+                                row.child(shell::resize::grip(
+                                    rail_edge,
+                                    min_width,
+                                    max_width,
+                                    self.rail_grab.is_some(),
+                                    cx,
+                                ))
+                            }),
                     )
                     .child(self.status_bar(config.settings.auto_refresh, window, cx))
                     .children(self.status_popup(cx))
@@ -1091,11 +1241,33 @@ impl Render for ConsoleApp {
                         )
                     })
                     .when(self.account_menu, |root| {
-                        root.child(self.render_account_menu(cx))
+                        // Keep the scrim behind the panel and above the whole
+                        // content area through mouse-up. The title bar stays usable.
+                        root.child(
+                            div()
+                                .id("account-dismiss")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.account_menu = false;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }))
+                                .on_mouse_down_out(cx.listener(|app, _, _, cx| {
+                                    app.account_menu = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(self.render_account_menu(cx))
                     })
                     .when_some(self.login.as_ref(), |root, dialog| {
                         root.child(dialog.render(window, cx))
-                    }),
+                    })
+                    .children(pages::SettingsPage::installation_overlay(
+                        &self.settings,
+                        cx,
+                    )),
             )
     }
 }

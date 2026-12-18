@@ -1,5 +1,6 @@
 use super::*;
-use gpui_kit::component::Selectable as _;
+use crate::app::shell::indicator::Indicator;
+use gpui_kit::component::button::ButtonCustomVariant;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Category {
@@ -25,6 +26,10 @@ pub(super) struct Navigation {
 }
 
 impl Navigation {
+    pub(super) fn reset_content_scroll(&self) {
+        self.scroll.set_offset(Default::default());
+    }
+
     pub(super) fn new(cx: &App) -> Self {
         Self {
             active: None,
@@ -48,7 +53,14 @@ const CATEGORIES: [(Category, &str, &str); 8] = [
 ];
 
 impl SettingsPage {
-    fn categories(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn categories(
+        &self,
+        narrow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let marker = Indicator::default();
+        let active = self.navigation.active.unwrap_or(General);
         let mut list = v_flex()
             .id("settings-categories")
             .test_support()
@@ -69,56 +81,118 @@ impl SettingsPage {
                 Advanced => IconName::File,
                 About => IconName::Info,
             };
-            let content = h_flex()
-                .id(format!("{id}-content"))
-                .test_support()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .child(Icon::from(icon).size(px(16.)).flex_shrink_0())
-                .child(div().flex_1().min_w_0().truncate().child(title))
-                .when(narrow, |row| {
-                    row.child(
-                        Icon::from(IconName::ChevronRight)
-                            .size(px(16.))
-                            .text_color(cx.theme().muted_foreground),
-                    )
+            let muted = cx.theme().muted_foreground;
+            let selected = !narrow && active == category;
+            let (hover, pressed) = theme::nav_interaction_surfaces(cx.theme(), selected);
+            let foreground = cx.theme().foreground;
+            let variant = ButtonCustomVariant::new(cx)
+                .foreground(if selected { foreground } else { muted })
+                .hover_foreground(foreground)
+                .hover(hover)
+                .active(pressed);
+            let content =
+                crate::app::components::inline_action(format!("{id}-glyph"), icon, move |glyph| {
+                    h_flex()
+                        .id(format!("{id}-content"))
+                        .test_support()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(glyph.size(px(16.)).flex_shrink_0())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .when(selected, |label| label.font_semibold())
+                                .child(title),
+                        )
+                        .when(narrow, |row| {
+                            row.child(
+                                Icon::from(IconName::ChevronRight)
+                                    .size(px(16.))
+                                    .text_color(muted),
+                            )
+                        })
                 });
+            let row = Button::new(id)
+                .compact()
+                .track_focus(&self.navigation.buttons[category as usize])
+                .w_full()
+                .when(!narrow, |btn| {
+                    btn.custom(variant)
+                        .toggled(selected)
+                        .rounded(px(4.))
+                        .px(px(8.))
+                        .h(theme::metric(cx, 34., 30.))
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(9.))
+                        .items_center()
+                        .when(!narrow, |line| {
+                            line.child(div().w(px(3.)).h(px(16.)).flex_shrink_0().when(
+                                selected,
+                                |slot| {
+                                    slot.child(
+                                        div()
+                                            .id("settings-nav-indicator")
+                                            .test_support()
+                                            .size_full()
+                                            .child(
+                                                marker.slot(theme::nav_indicator_color(cx.theme())),
+                                            ),
+                                    )
+                                },
+                            ))
+                        })
+                        .child(content),
+                )
+                .accessibility_label(title)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.navigation.active.unwrap_or(General) != category {
+                        this.navigation.scroll.set_offset(Default::default());
+                    }
+                    this.navigation.active = Some(category);
+                    if category == About {
+                        this.updates.dismiss_banner();
+                    }
+                    if category == Data {
+                        this.refresh_inventory(cx);
+                    } else {
+                        this.cancel_purge();
+                    }
+                    if narrow {
+                        this.navigation.back.focus(window, cx);
+                    }
+                    cx.notify();
+                }));
             list = list.child(
-                Button::new(id)
-                    .when(!narrow, |btn| btn.ghost())
-                    .compact()
-                    .track_focus(&self.navigation.buttons[category as usize])
-                    .selected(!narrow && self.navigation.active.unwrap_or(General) == category)
+                div()
                     .w_full()
-                    .child(content)
-                    .accessibility_label(title)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.navigation.active.unwrap_or(General) != category {
-                            this.navigation.scroll.set_offset(Default::default());
-                        }
-                        this.navigation.active = Some(category);
-                        if category == Data {
-                            this.refresh_inventory(cx);
-                        } else {
-                            this.cancel_purge();
-                        }
-                        if narrow {
-                            this.navigation.back.focus(window, cx);
-                        }
-                        cx.notify();
-                    })),
+                    .flex_shrink_0()
+                    .rounded(px(4.))
+                    .when(selected, |row| {
+                        row.bg(theme::nav_selected_surface(cx.theme()))
+                    })
+                    .child(row),
             );
         }
         v_flex()
             .relative()
+            .overflow_hidden()
             .when(narrow, |rail| rail.flex_1().w_full())
             .when(!narrow, |rail| {
                 rail.w(theme::metric(cx, 158., 158.)).flex_shrink_0()
             })
             .min_h_0()
             .child(list)
+            .when(!narrow, |rail| {
+                rail.child(marker.overlay("settings-category-marker", active, window, cx))
+            })
             .child(crate::app::components::scroll_rail(
                 "settings-categories-rail",
                 &self.navigation.categories_scroll,
@@ -139,48 +213,59 @@ impl SettingsPage {
                     .w_full()
                     .gap_2();
                 for (index, (key, title, _)) in config::NOTICES.iter().enumerate() {
-                    items = items.child(
-                        h_flex()
-                            .w_full()
-                            .p_3()
-                            .justify_between()
-                            .items_center()
-                            .child(*title)
-                            .child(
-                                Switch::new(format!("notify-{key}"))
-                                    .accessibility_label(*title)
-                                    .checked(settings.0[index])
-                                    .disabled(index != 0 && !settings.0[0])
-                                    .on_change(cx.listener(move |page, value, _, cx| {
-                                        let mut cfg = page.services.config_snapshot();
-                                        cfg.settings.notifications.0[index] = *value;
-                                        page.preference_status = Some(save_message(
-                                            "通知偏好已更新",
-                                            page.services.save_config(&cfg),
-                                        ));
-                                        cx.notify();
-                                    })),
-                            ),
-                    );
+                    let (icon, hint) = match *key {
+                        "enabled" => (IconName::Bell, "关闭后保留各项通知的选择。"),
+                        "duo" | "manual" | "password" | "auth_restored" => (IconName::User, ""),
+                        "batch" => (IconName::Bot, ""),
+                        "request_failed" => (IconName::ChartPie, ""),
+                        _ => (IconName::Globe, ""),
+                    };
+                    items = items.child(setting_row_card(
+                        format!("notify-row-{key}"),
+                        icon,
+                        title,
+                        hint,
+                        Switch::new(format!("notify-{key}"))
+                            .accessibility_label(*title)
+                            .checked(settings.0[index])
+                            .disabled(index != 0 && !settings.0[0])
+                            .on_change(cx.listener(move |page, value, _, cx| {
+                                let mut cfg = page.services.config_snapshot();
+                                cfg.settings.notifications.0[index] = *value;
+                                page.preference_status = Some(save_message(
+                                    "通知偏好已更新",
+                                    page.services.save_config(&cfg),
+                                ));
+                                cx.notify();
+                            })),
+                        cx,
+                    ));
                 }
                 items.into_any_element()
             }
             Data => self.data_card(cx).into_any_element(),
             Advanced => self.paths_card(cx).into_any_element(),
-            About => setting_row_card(
-                "settings-about-row",
-                IconName::Info,
-                "AI 网关控制台",
-                "桌面版版本",
-                div()
-                    .id("settings-version")
-                    .test_support()
-                    .aria_label(env!("CARGO_PKG_VERSION"))
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .child(env!("CARGO_PKG_VERSION")),
-                cx,
-            )
-            .into_any_element(),
+            About => v_flex()
+                .gap(px(6.))
+                .id("settings-about-brand")
+                .test_support()
+                .aria_label("UM2API")
+                .w_full()
+                .child(setting_row_card(
+                    "settings-about-row",
+                    IconName::Info,
+                    "UM2API",
+                    "当前版本",
+                    div()
+                        .id("settings-version")
+                        .test_support()
+                        .aria_label(env!("CARGO_PKG_VERSION"))
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .child(env!("CARGO_PKG_VERSION")),
+                    cx,
+                ))
+                .child(self.update_rows(cx))
+                .into_any_element(),
         };
         v_flex()
             .relative()
@@ -214,7 +299,7 @@ impl SettingsPage {
 
     pub(super) fn settings_body(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let narrow = window.viewport_size().width
@@ -235,11 +320,11 @@ impl SettingsPage {
             .pt_2();
         if !narrow {
             return body
-                .child(self.categories(false, cx))
+                .child(self.categories(false, window, cx))
                 .child(self.category_rows(cx));
         }
         let Some(active) = self.navigation.active else {
-            return body.child(self.categories(true, cx));
+            return body.child(self.categories(true, window, cx));
         };
         body = body.flex_col().gap_2().on_key_down(cx.listener(
             |this, event: &gpui_kit::KeyDownEvent, window, cx| {
@@ -256,17 +341,18 @@ impl SettingsPage {
             h_flex()
                 .items_center()
                 .gap_2()
-                .child(
+                .child(crate::app::components::text_icon_button(
+                    "settings-back",
+                    IconName::ChevronLeft,
                     Button::new("settings-back")
                         .ghost()
                         .compact()
-                        .icon(IconName::ChevronLeft)
                         .label("返回分类")
                         .track_focus(&self.navigation.back)
                         .on_click(
                             cx.listener(|this, _, window, cx| this.back_to_categories(window, cx)),
                         ),
-                )
+                ))
                 .child(div().font_semibold().child(CATEGORIES[active as usize].2)),
         )
         .child(self.category_rows(cx))

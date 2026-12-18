@@ -12,6 +12,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -55,6 +57,58 @@ class QuickGateManifestTests(unittest.TestCase):
             f"tests.{name}" for name in _MODULE_REF.findall(branch)
         )]
         self.assertEqual(expected, result.stdout.splitlines())
+
+
+class ReleaseGateTests(unittest.TestCase):
+    def _run(self, changes=None, *args):
+        with tempfile.TemporaryDirectory() as root:
+            script = Path(root) / "scripts" / "check_release_tests.py"
+            script.parent.mkdir()
+            shutil.copyfile(ROOT / "scripts" / script.name, script)
+            for directory, names in (
+                ("packaging/windows", ("build_release", "installer_version", "release_version")),
+                ("tools", ("collect_rust_notices", "sign_update")),
+            ):
+                path = Path(root) / directory
+                path.mkdir(parents=True)
+                for name in names:
+                    body = (changes or {}).get(name, "pass")
+                    if body is not None:
+                        (path / f"test_{name}.py").write_text(
+                            f"import unittest\nclass Check(unittest.TestCase):\n"
+                            f"    def test_run(self):\n        {body}\n", encoding="utf-8"
+                        )
+            return subprocess.run(
+                [sys.executable, str(script), *args], cwd=root,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env={**os.environ, "PYTHONUTF8": "1"}, timeout=30,
+            )
+
+    def test_full_gate_runs_both_discovery_roots_and_keeps_quick_lightweight(self):
+        entry = "python scripts/check_release_tests.py"
+        full = CHECK_SCRIPT.read_text(encoding="utf-8").split("--full)", 1)[1].split(";;", 1)[0]
+        self.assertIn(f"run {entry}", full)
+        self.assertNotIn(entry, _quick_branch())
+        completed = self._run()
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("Ran 5 tests", completed.stderr)
+
+    def test_a_failure_in_either_directory_fails_the_gate(self):
+        for name in ("sign_update", "installer_version"):
+            with self.subTest(name=name):
+                result = self._run({name: "self.fail('fixture fault')"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("fixture fault", result.stderr)
+
+    def test_a_missing_release_module_cannot_silently_disappear(self):
+        result = self._run({"sign_update": None})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("test_sign_update", result.stderr)
+
+    def test_the_windows_release_gate_does_not_accept_skipped_tests(self):
+        result = self._run({"installer_version": "self.skipTest('no compiler')"}, "--require-windows")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Windows", result.stderr)
 
 
 if __name__ == "__main__":

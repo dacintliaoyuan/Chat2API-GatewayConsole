@@ -14,8 +14,9 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use support::{
-    parse_raw_response, sse_payloads, start_chat_gateway, wait_jsonl, ChatAttempt, ChatChunk,
-    ChatStub, ClientRequest, StreamingClient, TempDir, SHARE_SECRET,
+    assert_upstream_usage, parse_raw_response, read_jsonl, sse_payloads, start_chat_gateway,
+    wait_jsonl, ChatAttempt, ChatChunk, ChatSignal, ChatStub, ClientRequest, StreamingClient,
+    TempDir, SHARE_SECRET,
 };
 
 fn event(name: &str, payload: Value) -> Vec<u8> {
@@ -561,6 +562,76 @@ fn a_post_commit_error_chunk_yields_a_failed_response() {
     assert_eq!(rows[0]["status"], json!("upstream_stream_error"));
 }
 
+fn tracked_gateway(stub: &ChatStub, temp: &TempDir) -> (support::Gateway, std::path::PathBuf) {
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway = start_chat_gateway(stub, temp, true, |config| {
+        config.usage_log = Some(ledger.clone());
+        config.request_total = Duration::from_secs(5);
+        config.first_byte_timeout = Duration::from_secs(2);
+        config.socket_silence_timeout = Duration::from_secs(2);
+        config.max_fast_retries = 0;
+        config.max_slow_retries = 0;
+        config.max_physical_attempts = 1;
+    });
+    (gateway, ledger)
+}
+
+#[test]
+fn a_post_commit_chat_error_settles_observed_upstream_usage() {
+    let temp = TempDir::new("um-rust-responses-chat-error-usage-");
+    let stub = ChatStub::start();
+    stub.push(ChatAttempt::Sse {
+        chunks: vec![
+            ChatChunk::now(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n"
+                    .to_vec(),
+            ),
+            ChatChunk::now(b"data: {\"error\":{\"message\":\"boom\"}}\n\n".to_vec()),
+        ],
+        hold: Duration::ZERO,
+    });
+    let (gateway, ledger) = tracked_gateway(&stub, &temp);
+    let raw = start_stream(&gateway);
+    let (status, _, body) = parse_raw_response(&raw);
+    assert_eq!(status, 200);
+    let events = event_payloads(&body);
+    assert_eq!(
+        events.last().map(|(name, _)| name.as_str()),
+        Some("response.failed")
+    );
+    let rows = read_jsonl(&ledger);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], json!("upstream_stream_error"));
+    assert_upstream_usage(&rows[0], 11, 7);
+}
+
+#[test]
+fn a_pre_commit_chat_error_settles_observed_upstream_usage() {
+    let temp = TempDir::new("um-rust-responses-chat-precommit-usage-");
+    let stub = ChatStub::start();
+    stub.push(ChatAttempt::Sse {
+        chunks: vec![
+            ChatChunk::now(
+                b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n"
+                    .to_vec(),
+            ),
+            ChatChunk::now(b"data: {\"error\":{\"message\":\"boom\"}}\n\n".to_vec()),
+        ],
+        hold: Duration::ZERO,
+    });
+    let (gateway, ledger) = tracked_gateway(&stub, &temp);
+    let response = support::client_request(gateway.addr, &request()).expect("pre-commit error");
+    assert_eq!(response.status, 502);
+    assert_eq!(
+        response.json()["error"]["detail"]["reason"],
+        json!("upstream_stream_error")
+    );
+    let rows = read_jsonl(&ledger);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], json!("upstream_stream_error"));
+    assert_upstream_usage(&rows[0], 11, 7);
+}
+
 #[test]
 fn an_error_chunk_before_the_200_is_502() {
     let temp = TempDir::new("um-rust-responses-error-chunk-precommit-");
@@ -594,6 +665,13 @@ fn an_error_chunk_before_the_200_is_502() {
 }
 
 fn anthropic_events() -> Vec<Vec<u8>> {
+    anthropic_events_with_usage(
+        json!({"input_tokens": 7, "output_tokens": 0}),
+        json!({"output_tokens": 2}),
+    )
+}
+
+fn anthropic_events_with_usage(start_usage: Value, delta_usage: Value) -> Vec<Vec<u8>> {
     vec![
         event(
             "message_start",
@@ -603,7 +681,7 @@ fn anthropic_events() -> Vec<Vec<u8>> {
                     "id": "msg_1", "type": "message", "role": "assistant",
                     "model": "m", "content": [], "stop_reason": null,
                     "stop_sequence": null,
-                    "usage": {"input_tokens": 7, "output_tokens": 0},
+                    "usage": start_usage,
                 },
             }),
         ),
@@ -647,10 +725,41 @@ fn anthropic_events() -> Vec<Vec<u8>> {
             "message_delta",
             json!({"type": "message_delta",
                    "delta": {"stop_reason": "end_turn", "stop_sequence": null},
-                   "usage": {"output_tokens": 2}}),
+                   "usage": delta_usage}),
         ),
         event("message_stop", json!({"type": "message_stop"})),
     ]
+}
+
+fn cached_anthropic_events() -> Vec<Vec<u8>> {
+    anthropic_events_with_usage(
+        json!({
+            "input_tokens": 7,
+            "output_tokens": 0,
+            "cache_read_input_tokens": 1000,
+            "cache_creation_input_tokens": 20,
+        }),
+        json!({"output_tokens": 2}),
+    )
+}
+
+fn messages_error_event() -> Vec<u8> {
+    event(
+        "error",
+        json!({"type": "error", "error": {"type": "overloaded", "message": "overloaded"}}),
+    )
+}
+
+fn assert_cached_upstream_usage(
+    row: &Value,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_input_tokens: u64,
+) {
+    assert_upstream_usage(row, input_tokens, output_tokens);
+    assert_eq!(row["cached_input_tokens"], json!(cached_input_tokens));
+    assert_eq!(row["cache_report_status"], json!("reported"));
+    assert_eq!(row["total_tokens"], json!(input_tokens + output_tokens));
 }
 
 fn image_request() -> ClientRequest {
@@ -925,6 +1034,132 @@ fn a_post_commit_error_event_yields_a_failed_response() {
     assert_eq!(stub.attempts(), 1, "a committed stream is never retried");
 }
 
+fn messages_error_row(events: Vec<Vec<u8>>, pre_commit: bool) -> Value {
+    let temp = TempDir::new("um-rust-responses-messages-cached-error-");
+    let stub = ChatStub::start();
+    // Before commitment only message_start and message_delta reach the adapter.
+    let chunks = if pre_commit {
+        vec![events[0].clone(), events[8].clone()]
+    } else {
+        events.into_iter().take(9).collect()
+    };
+    let mut chunks: Vec<ChatChunk> = chunks.into_iter().map(ChatChunk::now).collect();
+    chunks.push(ChatChunk::now(messages_error_event()));
+    stub.push(ChatAttempt::Sse {
+        chunks,
+        hold: Duration::ZERO,
+    });
+    let (gateway, ledger) = tracked_gateway(&stub, &temp);
+    if pre_commit {
+        let response = support::client_request(gateway.addr, &image_request())
+            .expect("pre-commit cached messages error");
+        assert_eq!(response.status, 502);
+        let body = response.json();
+        assert_eq!(body["error"]["type"], json!("upstream_error"));
+        assert_eq!(body["error"]["code"], json!("upstream_stream_error"));
+        assert_eq!(
+            body["error"]["detail"]["reason"],
+            json!("upstream_stream_error")
+        );
+    } else {
+        let mut client =
+            StreamingClient::send(gateway.addr, &image_request()).expect("stream request");
+        let raw = client.read_all(Duration::from_secs(5)).expect("read SSE");
+        let (status, _, body) = parse_raw_response(&raw);
+        assert_eq!(status, 200);
+        let events = event_payloads(&body);
+        let last = events.last().expect("terminal event");
+        assert_eq!(last.0, "response.failed");
+        assert_eq!(
+            last.1["response"]["error"]["code"],
+            json!("upstream_stream_error")
+        );
+        assert_eq!(
+            last.1["response"]["error"]["detail"]["reason"],
+            json!("upstream_stream_error")
+        );
+    }
+    let mut rows = read_jsonl(&ledger);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], json!("upstream_stream_error"));
+    rows.remove(0)
+}
+
+#[test]
+fn a_post_commit_messages_error_settles_observed_upstream_usage() {
+    let row = messages_error_row(anthropic_events(), false);
+    assert_upstream_usage(&row, 7, 2);
+    assert_eq!(row["cached_input_tokens"], json!(0));
+    assert_eq!(row["cache_report_status"], json!("unreported"));
+}
+
+#[test]
+fn a_pre_commit_messages_error_settles_observed_upstream_usage() {
+    let row = messages_error_row(anthropic_events(), true);
+    assert_upstream_usage(&row, 7, 2);
+    assert_eq!(row["cached_input_tokens"], json!(0));
+    assert_eq!(row["cache_report_status"], json!("unreported"));
+}
+
+#[test]
+fn messages_error_preserves_cached_usage_before_and_after_commit() {
+    for pre_commit in [true, false] {
+        let row = messages_error_row(cached_anthropic_events(), pre_commit);
+        assert_cached_upstream_usage(&row, 1027, 2, 1000);
+    }
+}
+
+#[test]
+fn messages_error_keeps_missing_usage_partial_and_distinguishes_zero_cache() {
+    let no_output = anthropic_events_with_usage(
+        json!({"input_tokens": 7, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 20}),
+        json!({}),
+    );
+    let row = messages_error_row(no_output, true);
+    assert_eq!(row["usage_source"], json!("partial"));
+    assert_eq!(row["estimated"], json!(false));
+    assert_eq!(row["input_tokens"], json!(1027));
+    assert_eq!(row["cached_input_tokens"], json!(1000));
+    assert_eq!(row["cache_report_status"], json!("reported"));
+    assert_eq!(row["total_tokens"], json!(1027));
+
+    let zero_cache = anthropic_events_with_usage(
+        json!({"input_tokens": 7, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 20}),
+        json!({"output_tokens": 2}),
+    );
+    let row = messages_error_row(zero_cache, true);
+    assert_cached_upstream_usage(&row, 27, 2, 0);
+    assert_eq!(row["estimated"], json!(false));
+}
+
+#[test]
+fn a_client_disconnect_settles_cached_messages_usage() {
+    let temp = TempDir::new("um-rust-responses-messages-cached-cancel-");
+    let stub = ChatStub::start();
+    let events = cached_anthropic_events();
+    stub.push(ChatAttempt::Sse {
+        chunks: [0, 1, 8, 2]
+            .into_iter()
+            .map(|index| events[index].clone())
+            .map(ChatChunk::now)
+            .collect(),
+        hold: Duration::from_secs(2),
+    });
+    let (gateway, ledger) = tracked_gateway(&stub, &temp);
+    let mut client = StreamingClient::send(gateway.addr, &image_request()).expect("stream request");
+    let raw = client
+        .read_until_contains(b"event: response.output_text.delta", Duration::from_secs(2))
+        .expect("committed delta");
+    assert!(raw
+        .windows(b"event: response.output_text.delta".len())
+        .any(|window| window == b"event: response.output_text.delta"));
+    client.abort().expect("cancel client");
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(3));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], json!("client_disconnected"));
+    assert_cached_upstream_usage(&rows[0], 1027, 2, 1000);
+}
+
 #[test]
 fn an_error_event_before_the_200_is_502() {
     let temp = TempDir::new("um-rust-responses-message-error-precommit-");
@@ -1084,4 +1319,388 @@ fn a_terminal_only_messages_stream_does_not_record_a_first_token() {
         rows[0].get("first_token_ms").is_none(),
         "a terminal-only messages stream never produced substantive output"
     );
+}
+
+#[test]
+fn a_delivered_response_failed_is_not_overwritten_by_unread_half_close() {
+    let temp = TempDir::new("um-rust-responses-delivered-error-");
+    let stub = ChatStub::start();
+    let delivered = ChatSignal::new();
+    stub.push(ChatAttempt::SignaledSse {
+        chunks: vec![
+            ChatChunk::now(chat_events()[0].clone()),
+            ChatChunk::now(b"data: {\"error\":{\"message\":\"boom\"}}\n\n".to_vec()),
+        ],
+        signal: delivered.clone(),
+        hold: Duration::from_secs(2),
+    });
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway = start_chat_gateway(&stub, &temp, true, |config| {
+        config.usage_log = Some(ledger.clone());
+        config.request_total = Duration::from_secs(5);
+        config.first_byte_timeout = Duration::from_secs(2);
+        config.socket_silence_timeout = Duration::from_secs(2);
+        config.max_fast_retries = 0;
+        config.max_slow_retries = 0;
+    });
+    let mut client =
+        StreamingClient::send(gateway.addr, &request()).expect("streaming request");
+    let raw = client
+        .read_until_contains(b"event: response.failed", Duration::from_secs(2))
+        .expect("delivered failure event");
+    assert!(delivered.wait(Duration::from_secs(2)));
+    assert!(
+        raw.windows(b"event: response.failed".len())
+            .any(|window| window == b"event: response.failed"),
+        "the client must receive the failure event"
+    );
+    let _ = client.write_all(b"extra request bytes");
+    let _ = client.shutdown_write();
+
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], json!("upstream_stream_error"));
+    assert_eq!(rows[0]["protocol"], json!("responses"));
+    assert_eq!(stub.attempts(), 1);
+}
+
+#[test]
+fn a_delivered_response_completed_is_not_overwritten_by_unread_half_close() {
+    let temp = TempDir::new("um-rust-responses-delivered-completed-");
+    let stub = ChatStub::start();
+    let delivered = ChatSignal::new();
+    stub.push(ChatAttempt::SignaledSse {
+        chunks: chat_events().into_iter().map(ChatChunk::now).collect(),
+        signal: delivered.clone(),
+        hold: Duration::from_secs(2),
+    });
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway = start_chat_gateway(&stub, &temp, true, |config| {
+        config.usage_log = Some(ledger.clone());
+        config.request_total = Duration::from_secs(5);
+        config.first_byte_timeout = Duration::from_secs(2);
+        config.socket_silence_timeout = Duration::from_secs(2);
+        config.max_fast_retries = 0;
+        config.max_slow_retries = 0;
+    });
+    let mut client =
+        StreamingClient::send(gateway.addr, &request()).expect("streaming request");
+    let raw = client
+        .read_until_contains(b"event: response.completed", Duration::from_secs(2))
+        .expect("delivered terminal event");
+    assert!(delivered.wait(Duration::from_secs(2)));
+    assert!(
+        raw.windows(b"event: response.completed".len())
+            .any(|window| window == b"event: response.completed"),
+        "the client must receive the successful terminal frame"
+    );
+    let _ = client.write_all(b"extra request bytes");
+    let _ = client.shutdown_write();
+
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], json!("ok"));
+    assert_eq!(rows[0]["protocol"], json!("responses"));
+    assert_eq!(stub.attempts(), 1);
+}
+
+fn run_stream_usage(chunks: Vec<Vec<u8>>, via_messages: bool) -> (Vec<(String, Value)>, Value) {
+    let temp = TempDir::new("um-rust-responses-stream-usage-");
+    let stub = ChatStub::start();
+    stub.push(ChatAttempt::Sse {
+        chunks: chunks.into_iter().map(ChatChunk::now).collect(),
+        hold: Duration::ZERO,
+    });
+    let (gateway, ledger) = tracked_gateway(&stub, &temp);
+    let request = if via_messages {
+        image_request()
+    } else {
+        request()
+    };
+    let mut client = StreamingClient::send(gateway.addr, &request).expect("stream request");
+    let raw = client.read_all(Duration::from_secs(5)).expect("read SSE");
+    let events = event_payloads(&raw);
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1);
+    (events, rows[0].clone())
+}
+
+#[test]
+fn a_chat_stream_without_usage_keeps_the_local_estimate() {
+    let chunks = vec![
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"TEST_OK\"},\"finish_reason\":null}]}\n\n"
+            .to_vec(),
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+            .to_vec(),
+        b"data: [DONE]\n\n".to_vec(),
+    ];
+    let (events, row) = run_stream_usage(chunks, false);
+    let completed = &payload_for(&events, "response.completed")["response"];
+    assert_eq!(
+        completed["usage"],
+        json!({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}),
+        "the client-facing usage shape stays unchanged"
+    );
+    assert_eq!(row["status"], json!("ok"));
+    assert_eq!(row["stream"], json!(true));
+    assert_eq!(row["protocol"], json!("responses"));
+    assert_eq!(row["input_tokens"], json!(5));
+    assert_eq!(row["output_tokens"], json!(1));
+    assert_eq!(row["total_tokens"], json!(6));
+    assert_eq!(row["cached_input_tokens"], json!(0));
+    assert_eq!(row["cache_report_status"], json!("unreported"));
+    assert_eq!(row["estimated"], json!(true));
+    assert_eq!(row["usage_source"], json!("estimated"));
+    assert!(row["first_token_ms"].as_u64().is_some());
+}
+
+#[test]
+fn a_chat_stream_merges_segmented_and_duplicate_usage_snapshots() {
+    let segmented = vec![
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":10}}\n\n"
+            .to_vec(),
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":5}}\n\n"
+            .to_vec(),
+        b"data: [DONE]\n\n".to_vec(),
+    ];
+    let (_, row) = run_stream_usage(segmented, false);
+    assert_eq!(row["status"], json!("ok"));
+    assert_eq!(row["input_tokens"], json!(10));
+    assert_eq!(row["output_tokens"], json!(5));
+    assert_eq!(row["total_tokens"], json!(15));
+    assert_eq!(row["cached_input_tokens"], json!(0));
+    assert_eq!(row["cache_report_status"], json!("unreported"));
+    assert_eq!(row["estimated"], json!(false));
+    assert_eq!(row["usage_source"], json!("upstream"));
+
+    let duplicate_without_cache = vec![
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n\n"
+            .to_vec(),
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":6,\"total_tokens\":18}}\n\n"
+            .to_vec(),
+        b"data: [DONE]\n\n".to_vec(),
+    ];
+    let (_, row) = run_stream_usage(duplicate_without_cache, false);
+    assert_eq!(row["input_tokens"], json!(12));
+    assert_eq!(row["output_tokens"], json!(6));
+    assert_eq!(row["total_tokens"], json!(18));
+    assert_eq!(row["cached_input_tokens"], json!(3));
+    assert_eq!(row["cache_report_status"], json!("reported"));
+    assert_eq!(row["estimated"], json!(false));
+    assert_eq!(row["usage_source"], json!("upstream"));
+
+    let duplicate_with_zero_cache = vec![
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n\n"
+            .to_vec(),
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":6,\"total_tokens\":18,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n"
+            .to_vec(),
+        b"data: [DONE]\n\n".to_vec(),
+    ];
+    let (_, row) = run_stream_usage(duplicate_with_zero_cache, false);
+    assert_eq!(row["cached_input_tokens"], json!(0));
+    assert_eq!(row["cache_report_status"], json!("reported"));
+}
+
+#[test]
+fn a_chat_stream_preserves_partial_and_explicit_zero_usage() {
+    let partial = vec![
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10}}\n\n"
+            .to_vec(),
+        b"data: [DONE]\n\n".to_vec(),
+    ];
+    let (_, row) = run_stream_usage(partial, false);
+    assert_eq!(row["status"], json!("ok"));
+    assert_eq!(row["input_tokens"], json!(10));
+    assert_eq!(row["output_tokens"], json!(1));
+    assert_eq!(row["total_tokens"], json!(11));
+    assert_eq!(row["estimated"], json!(false));
+    assert_eq!(row["usage_source"], json!("partial"));
+
+    let explicit_zero = vec![
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":0,\"total_tokens\":10}}\n\n"
+            .to_vec(),
+        b"data: [DONE]\n\n".to_vec(),
+    ];
+    let (_, row) = run_stream_usage(explicit_zero, false);
+    assert_eq!(row["status"], json!("ok"));
+    assert_eq!(row["input_tokens"], json!(10));
+    assert_eq!(row["output_tokens"], json!(0));
+    assert_eq!(row["total_tokens"], json!(10));
+    assert_eq!(row["estimated"], json!(false));
+    assert_eq!(row["usage_source"], json!("upstream"));
+}
+
+#[test]
+fn an_incomplete_chat_stream_without_usage_keeps_the_local_estimate() {
+    let chunks = vec![
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"length\"}]}\n\n"
+            .to_vec(),
+        b"data: [DONE]\n\n".to_vec(),
+    ];
+    let (events, row) = run_stream_usage(chunks, false);
+    let last = events.last().expect("terminal event");
+    assert_eq!(last.0, "response.incomplete");
+    assert_eq!(
+        last.1["response"]["usage"],
+        json!({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+    );
+    assert_eq!(row["status"], json!("incomplete"));
+    assert_eq!(row["input_tokens"], json!(5));
+    assert_eq!(row["output_tokens"], json!(1));
+    assert_eq!(row["total_tokens"], json!(6));
+    assert_eq!(row["estimated"], json!(true));
+    assert_eq!(row["usage_source"], json!("estimated"));
+}
+
+#[test]
+fn a_messages_stream_without_usage_keeps_the_local_estimate() {
+    let events = anthropic_events_with_usage(json!({}), json!({}));
+    let (events, row) = run_stream_usage(events, true);
+    let completed = &payload_for(&events, "response.completed")["response"];
+    assert_eq!(
+        completed["usage"],
+        json!({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+    );
+    assert_eq!(row["status"], json!("ok"));
+    assert_eq!(row["stream"], json!(true));
+    assert_eq!(row["protocol"], json!("responses"));
+    assert_eq!(row["input_tokens"], json!(15));
+    assert_eq!(row["output_tokens"], json!(3));
+    assert_eq!(row["total_tokens"], json!(18));
+    assert_eq!(row["cached_input_tokens"], json!(0));
+    assert_eq!(row["cache_report_status"], json!("unreported"));
+    assert_eq!(row["estimated"], json!(true));
+    assert_eq!(row["usage_source"], json!("estimated"));
+}
+
+#[test]
+fn messages_stream_settles_only_observed_usage_and_cache_state() {
+    let full = run_stream_usage(cached_anthropic_events(), true).1;
+    assert_cached_upstream_usage(&full, 1027, 2, 1000);
+    assert_eq!(full["estimated"], json!(false));
+
+    let missing_cache = run_stream_usage(anthropic_events(), true).1;
+    assert_upstream_usage(&missing_cache, 7, 2);
+    assert_eq!(missing_cache["cached_input_tokens"], json!(0));
+    assert_eq!(missing_cache["cache_report_status"], json!("unreported"));
+
+    let zero_cache_events = anthropic_events_with_usage(
+        json!({
+            "input_tokens": 7,
+            "output_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 20,
+        }),
+        json!({"output_tokens": 2}),
+    );
+    let zero_cache = run_stream_usage(zero_cache_events, true).1;
+    assert_cached_upstream_usage(&zero_cache, 27, 2, 0);
+    assert_eq!(zero_cache["estimated"], json!(false));
+
+    let partial_events = anthropic_events_with_usage(
+        json!({
+            "input_tokens": 7,
+            "cache_read_input_tokens": 1000,
+            "cache_creation_input_tokens": 20,
+        }),
+        json!({}),
+    );
+    let partial = run_stream_usage(partial_events, true).1;
+    assert_eq!(partial["status"], json!("ok"));
+    assert_eq!(partial["input_tokens"], json!(1027));
+    assert_eq!(partial["output_tokens"], json!(3));
+    assert_eq!(partial["total_tokens"], json!(1030));
+    assert_eq!(partial["cached_input_tokens"], json!(1000));
+    assert_eq!(partial["cache_report_status"], json!("reported"));
+    assert_eq!(partial["estimated"], json!(false));
+    assert_eq!(partial["usage_source"], json!("partial"));
+
+    let multi_segment = vec![
+        event(
+            "message_start",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1", "type": "message", "role": "assistant",
+                    "model": "m", "content": [], "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": {
+                        "input_tokens": 7,
+                        "output_tokens": 0,
+                        "cache_read_input_tokens": 1000,
+                        "cache_creation_input_tokens": 20,
+                    },
+                },
+            }),
+        ),
+        event(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "text", "text": ""}}),
+        ),
+        event(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "text_delta", "text": "hello"}}),
+        ),
+        event(
+            "message_delta",
+            json!({"type": "message_delta",
+                   "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                   "usage": {"output_tokens": 2}}),
+        ),
+        event(
+            "message_delta",
+            json!({"type": "message_delta",
+                   "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                   "usage": {"output_tokens": 3}}),
+        ),
+        event("message_stop", json!({"type": "message_stop"})),
+    ];
+    let multi_segment = run_stream_usage(multi_segment, true).1;
+    assert_cached_upstream_usage(&multi_segment, 1027, 3, 1000);
+    assert_eq!(multi_segment["estimated"], json!(false));
+}
+
+#[test]
+fn an_incomplete_messages_stream_without_usage_keeps_the_local_estimate() {
+    let events = vec![
+        event(
+            "message_start",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1", "type": "message", "role": "assistant",
+                    "model": "m", "content": [], "stop_reason": null,
+                    "stop_sequence": null, "usage": {},
+                },
+            }),
+        ),
+        event(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "text", "text": ""}}),
+        ),
+        event(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "text_delta", "text": "hello"}}),
+        ),
+        event(
+            "message_delta",
+            json!({"type": "message_delta",
+                   "delta": {"stop_reason": "max_tokens", "stop_sequence": null},
+                   "usage": {}}),
+        ),
+        event("message_stop", json!({"type": "message_stop"})),
+    ];
+    let (events, row) = run_stream_usage(events, true);
+    let last = events.last().expect("terminal event");
+    assert_eq!(last.0, "response.incomplete");
+    assert_eq!(row["status"], json!("incomplete"));
+    assert_eq!(row["input_tokens"], json!(15));
+    assert_eq!(row["output_tokens"], json!(1));
+    assert_eq!(row["total_tokens"], json!(16));
+    assert_eq!(row["estimated"], json!(true));
+    assert_eq!(row["usage_source"], json!("estimated"));
 }

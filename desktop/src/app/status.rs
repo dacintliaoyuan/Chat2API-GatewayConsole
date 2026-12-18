@@ -121,8 +121,8 @@ impl ConsoleApp {
                                 stamp
                             }),
                     )
-                    .child(
-                        h_flex()
+                    .child({
+                        let item = h_flex()
                             .id("status-bar-refresh-toggle")
                             .test_support()
                             .aria_label(label.clone())
@@ -141,14 +141,13 @@ impl ConsoleApp {
                                     .test_support()
                                     .aria_label(caption.clone())
                                     .child(caption),
-                            )
-                            .child(
-                                gpui_kit::component::Icon::from(
-                                    gpui_kit::component::IconName::ChevronUp,
-                                )
-                                .size(px(14.)),
-                            ),
-                    ),
+                            );
+                        super::components::inline_action(
+                            "status-bar-refresh-toggle",
+                            gpui_kit::component::IconName::ChevronUp,
+                            move |icon| item.child(icon.size(px(14.))),
+                        )
+                    }),
             )
     }
 

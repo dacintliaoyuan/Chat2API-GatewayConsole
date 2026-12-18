@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use support::{
     parse_raw_response, start_chat_gateway, ChatAttempt, ChatChunk, ChatStub, ClientRequest,
-    StreamingClient, TempDir, SHARE_SECRET,
+    ChatSignal, StreamingClient, TempDir, SHARE_SECRET, wait_jsonl,
 };
 
 fn request() -> ClientRequest {
@@ -485,4 +485,96 @@ fn a_message_delta_stop_reason_is_not_a_terminal_event() {
     let (status, _, body) = parse_raw_response(&raw);
     assert_eq!(status, 200);
     assert_eq!(body, all.concat());
+}
+
+#[test]
+fn a_delivered_error_event_is_not_overwritten_by_unread_half_close() {
+    let temp = TempDir::new("um-rust-messages-delivered-error-");
+    let stub = ChatStub::start();
+    let delivered = ChatSignal::new();
+    let mut chunks: Vec<ChatChunk> = official_events()
+        .into_iter()
+        .take(4)
+        .map(ChatChunk::now)
+        .collect();
+    chunks.push(ChatChunk::now(event(
+        "error",
+        json!({
+            "type": "error",
+            "error": {"type": "overloaded_error", "message": "overloaded"},
+        }),
+    )));
+    stub.push(ChatAttempt::SignaledSse {
+        chunks,
+        signal: delivered.clone(),
+        hold: Duration::from_secs(2),
+    });
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway = start_chat_gateway(&stub, &temp, true, |config| {
+        config.usage_log = Some(ledger.clone());
+        config.first_byte_timeout = Duration::from_secs(2);
+        config.socket_silence_timeout = Duration::from_secs(2);
+        config.request_total = Duration::from_secs(5);
+        config.max_fast_retries = 0;
+        config.max_slow_retries = 0;
+    });
+    let mut client =
+        StreamingClient::send(gateway.addr, &request()).expect("streaming request");
+    let raw = client
+        .read_until_contains(b"event: error", Duration::from_secs(2))
+        .expect("delivered error event");
+    assert!(delivered.wait(Duration::from_secs(2)));
+    assert!(
+        raw.windows(b"event: error".len())
+            .any(|window| window == b"event: error"),
+        "the client must receive the error event"
+    );
+    let _ = client.write_all(b"extra request bytes");
+    let _ = client.shutdown_write();
+
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], json!("upstream_stream_error"));
+    assert_eq!(rows[0]["protocol"], json!("messages"));
+    assert_eq!(stub.attempts(), 1);
+}
+
+#[test]
+fn a_delivered_message_stop_is_not_overwritten_by_unread_half_close() {
+    let temp = TempDir::new("um-rust-messages-delivered-stop-");
+    let stub = ChatStub::start();
+    let delivered = ChatSignal::new();
+    stub.push(ChatAttempt::SignaledSse {
+        chunks: official_events().into_iter().map(ChatChunk::now).collect(),
+        signal: delivered.clone(),
+        hold: Duration::from_secs(2),
+    });
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway = start_chat_gateway(&stub, &temp, true, |config| {
+        config.usage_log = Some(ledger.clone());
+        config.first_byte_timeout = Duration::from_secs(2);
+        config.socket_silence_timeout = Duration::from_secs(2);
+        config.request_total = Duration::from_secs(5);
+        config.max_fast_retries = 0;
+        config.max_slow_retries = 0;
+    });
+    let mut client =
+        StreamingClient::send(gateway.addr, &request()).expect("streaming request");
+    let raw = client
+        .read_until_contains(b"event: message_stop", Duration::from_secs(2))
+        .expect("delivered terminal event");
+    assert!(delivered.wait(Duration::from_secs(2)));
+    assert!(
+        raw.windows(b"event: message_stop".len())
+            .any(|window| window == b"event: message_stop"),
+        "the client must receive the successful terminal frame"
+    );
+    let _ = client.write_all(b"extra request bytes");
+    let _ = client.shutdown_write();
+
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], json!("ok"));
+    assert_eq!(rows[0]["protocol"], json!("messages"));
+    assert_eq!(stub.attempts(), 1);
 }

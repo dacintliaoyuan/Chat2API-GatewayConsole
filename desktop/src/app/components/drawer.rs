@@ -30,6 +30,17 @@ pub struct Drawer {
 }
 
 impl Drawer {
+    pub(crate) const EXIT_MS: u64 = 200;
+
+    // The exit timer, rendering and hit testing must share the executor clock.
+    pub(crate) fn exit_progress(start: std::time::Instant, window: &mut Window, cx: &App) -> f32 {
+        let elapsed = cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(start);
+        crate::app::theme::elapsed_progress(elapsed, Self::EXIT_MS, window, cx)
+    }
+
     pub fn opened(mut self, at: std::time::Instant, exit: Option<std::time::Instant>) -> Self {
         self.opened = Some(at);
         self.exit = exit;
@@ -68,8 +79,8 @@ impl ParentElement for Drawer {
 
 impl RenderOnce for Drawer {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let t = if self.exit.is_some() {
-            1. - crate::app::theme::progress(self.exit, 200, _window, cx)
+        let t = if let Some(start) = self.exit {
+            1. - Self::exit_progress(start, _window, cx)
         } else {
             crate::app::theme::progress(self.opened, 200, _window, cx)
         };
@@ -91,7 +102,12 @@ impl RenderOnce for Drawer {
                     .inset_0()
                     .bg(gpui_kit::black().opacity(0.28 * t))
                     .when(self.exit.is_none(), |s| {
-                        s.on_click(move |event, window, cx| on_overlay_close(event, window, cx))
+                        // Block hit testing before the underlying table can select a row.
+                        // Once dismissed, the next click belongs to the page.
+                        s.occlude().on_click(move |event, window, cx| {
+                            cx.stop_propagation();
+                            on_overlay_close(event, window, cx);
+                        })
                     }),
             )
             .child(

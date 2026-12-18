@@ -96,3 +96,16 @@ fn startup_command_quotes_exe_and_uses_tray_mode() {
         r#""C:/demo app/app.exe" --tray"#
     );
 }
+
+#[test]
+fn app_identity_mutex_title_and_login_entry_use_um2api_names() {
+    assert_eq!(um_desktop::instance::APP_ID, "UM2API");
+    assert_eq!(um_desktop::instance::APP_MUTEX, r"Local\UM2API");
+    assert_eq!(um_desktop::instance::WINDOW_TITLE, "UM2API");
+    assert_eq!(um_desktop::launch_at_login::VALUE_NAME, "UM2API");
+    assert_ne!(um_desktop::instance::APP_MUTEX, r"Local\Chat2API-UmDesktop");
+    assert_ne!(
+        um_desktop::launch_at_login::VALUE_NAME,
+        "Chat2API UmDesktop"
+    );
+}

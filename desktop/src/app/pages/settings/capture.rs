@@ -317,7 +317,7 @@ impl SettingsPage {
     pub(super) fn capture_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let state = &self.capture;
         let label = state.label();
-        let mut choices = h_flex().gap_1().items_center().flex_wrap();
+        let mut choices = crate::app::components::segmented::Segmented::new("capture-duration");
         for n in CAPTURE_DURATIONS_MINUTES {
             let button = Button::new(format!("capture-{n}"))
                 .compact()
@@ -329,11 +329,12 @@ impl SettingsPage {
                         cx.notify();
                     }
                 }));
-            choices = choices.child(if n == state.minutes {
-                button.primary()
-            } else {
-                button.ghost()
-            });
+            choices = choices.item(
+                format!("capture-{n}-control"),
+                format!("{n} 分钟"),
+                n == state.minutes,
+                button,
+            );
         }
         let toggle = Button::new("capture-toggle")
             .compact()

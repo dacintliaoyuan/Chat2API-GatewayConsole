@@ -238,16 +238,17 @@ impl RenderOnce for ProbePanel {
                     .flex_wrap()
                     .gap_1()
                     .child(self.mode)
-                    .child(
+                    .child(super::text_icon_button(
+                        "models-history-toggle",
+                        if history_expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        },
                         Button::new("models-history-toggle")
                             .ghost()
                             .small()
                             .compact()
-                            .icon(if history_expanded {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
                             .label("历史")
                             .accessibility_label(if history_expanded {
                                 "收起测试历史"
@@ -259,7 +260,7 @@ impl RenderOnce for ProbePanel {
                                     action(window, cx);
                                 }
                             }),
-                    ),
+                    )),
             )
             .child(
                 h_flex()

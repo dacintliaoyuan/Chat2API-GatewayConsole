@@ -8,9 +8,7 @@
 //! being ported is `chat2api.Handler._chat` and `_UpstreamStream`.
 
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::thread;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
@@ -58,6 +56,9 @@ pub enum ChatResult {
     /// The route wrote the response itself; `close` ends the connection and
     /// `failed` marks an in-band error as a final failure for the event log.
     Written { close: bool, failed: bool },
+    /// The client disconnected. Before commit no response was written; after
+    /// commit the open stream ended without being treated as a route failure.
+    ClientDisconnected,
 }
 
 impl ChatResult {
@@ -220,6 +221,27 @@ impl ChatContext<'_, '_> {
     }
 }
 
+fn finish_unwritten_chat_shutdown(context: &ChatContext<'_, '_>) -> Option<ChatResult> {
+    context
+        .dispatch
+        .shutdown_requested()
+        .then(|| context.dispatch.unwritten_chat_shutdown_result())
+}
+
+fn unwritten_shutdown_overrides(
+    context: &ChatContext<'_, '_>,
+    committed: bool,
+    status: StreamStatus,
+) -> bool {
+    !committed
+        && status != StreamStatus::UpstreamStreamError
+        && context.dispatch.shutdown_requested()
+}
+
+fn finish_json_response(context: &ChatContext<'_, '_>, response: Response) -> ChatResult {
+    finish_unwritten_chat_shutdown(context).unwrap_or(ChatResult::Response(response))
+}
+
 fn post_chat_attempt(
     context: &ChatContext<'_, '_>,
     body: &Map<String, Value>,
@@ -335,6 +357,9 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
     let mut auth_wait_budget = AuthWaitBudget::new(context.state.config.auth_wait_budget());
     let limits = RetryLimits::from_config(&context.state.config);
     loop {
+        if let Some(result) = finish_unwritten_chat_shutdown(context) {
+            return result;
+        }
         if Instant::now() >= context.deadline {
             return ChatResult::Response(last.deadline_error().response());
         }
@@ -357,9 +382,18 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
             Err(PostError::Admission(result)) => {
                 stats.tries -= 1;
                 stats.physical_attempts -= 1;
+                if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                    return result;
+                }
+                if matches!(result, ChatResult::ClientDisconnected) {
+                    return finish_json_client_disconnected(context);
+                }
                 return result;
             }
             Err(PostError::Transport(failure)) => {
+                if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                    return result;
+                }
                 context.state.proxy.observe_business_failure(None);
                 last.record_transport(failure);
                 if let Some(plan) = retry_state.plan(
@@ -368,8 +402,20 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
                     context.deadline,
                     attempt_elapsed,
                 ) {
-                    if !retry::sleep_with_deadline(plan.delay, context.deadline) {
-                        return ChatResult::Response(last.deadline_error().response());
+                    match context.dispatch.wait_retry(plan.delay, context.deadline) {
+                        retry::WaitOutcome::Elapsed => {}
+                        retry::WaitOutcome::ClientDisconnected => {
+                            return finish_json_client_disconnected(context);
+                        }
+                        retry::WaitOutcome::Shutdown => {
+                            return context.dispatch.unwritten_chat_shutdown_result();
+                        }
+                        retry::WaitOutcome::Deadline => {
+                            if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                                return result;
+                            }
+                            return ChatResult::Response(last.deadline_error().response());
+                        }
                     }
                     continue;
                 }
@@ -388,7 +434,10 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
             continue;
         }
         if status != 200 {
-            match reauth::handle_non_success(
+            if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                return result;
+            }
+            let action = reauth::handle_non_success(
                 context.state,
                 context.dispatch,
                 &mut retry_state,
@@ -398,33 +447,58 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
                 context.deadline,
                 &mut auth_wait_budget,
                 &credential,
-            ) {
+            );
+            if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                return result;
+            }
+            match action {
                 StatusAction::Retry => continue,
+                StatusAction::ClientDisconnected => {
+                    if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                        return result;
+                    }
+                    return finish_json_client_disconnected(context);
+                }
+                StatusAction::Shutdown => {
+                    return context.dispatch.unwritten_chat_shutdown_result();
+                }
                 StatusAction::Final { error, .. } => {
+                    if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                        return result;
+                    }
                     return ChatResult::Response(error.response());
                 }
             }
         }
+        if let Some(result) = finish_unwritten_chat_shutdown(context) {
+            return result;
+        }
         let raw = match response.body.read_all() {
             Ok(raw) => raw,
             Err(_) => {
-                return ChatResult::Response(
+                return finish_json_response(
+                    context,
                     GatewayError::new(502, "Upstream returned invalid JSON", "JSONDecodeError")
                         .response(),
                 )
             }
         };
+        if let Some(result) = finish_unwritten_chat_shutdown(context) {
+            return result;
+        }
         let data: Value = match serde_json::from_slice(&raw) {
             Ok(data) => data,
             Err(_) => {
-                return ChatResult::Response(
+                return finish_json_response(
+                    context,
                     GatewayError::new(502, "Upstream returned invalid JSON", "JSONDecodeError")
                         .response(),
                 )
             }
         };
         let Value::Object(data) = data else {
-            return ChatResult::Response(
+            return finish_json_response(
+                context,
                 GatewayError::new(
                     502,
                     "Upstream returned an invalid JSON shape",
@@ -433,8 +507,12 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
                 .response(),
             );
         };
+        if let Some(result) = finish_unwritten_chat_shutdown(context) {
+            return result;
+        }
         if let Some(reason) = explicit_error_reason(&Value::Object(data.clone())) {
-            return ChatResult::Response(
+            return finish_json_response(
+                context,
                 GatewayError::new(502, "Upstream request failed", "upstream_explicit_error")
                     .with_detail(json!({
                         "reason": "upstream_explicit_error",
@@ -452,6 +530,9 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
             .and_then(Value::as_str)
             .map(estimate_tokens)
             .unwrap_or(0);
+        if let Some(result) = finish_unwritten_chat_shutdown(context) {
+            return result;
+        }
         context.record(UsageRecord {
             model: context.model,
             stream: false,
@@ -484,6 +565,32 @@ fn forward_json_inner(context: &ChatContext<'_, '_>, stats: &mut AttemptStats) -
         response = response.with_header("Content-Type", "application/json; charset=utf-8");
         return ChatResult::Response(response);
     }
+}
+
+fn finish_json_client_disconnected(context: &ChatContext<'_, '_>) -> ChatResult {
+    context.record(UsageRecord {
+        model: context.model,
+        stream: false,
+        started_at: context.started_at,
+        usage: None,
+        input_estimate: if context.dispatch.sent_any() {
+            context.input_estimate
+        } else {
+            0
+        },
+        output_estimate: 0,
+        status: "client_disconnected",
+        protocol: Some("chat"),
+        key_id: context.key_id,
+        request_id: crate::ledger::request_id(
+            context.request_id,
+            context.http_request_id,
+            context.state.config.desktop_instance,
+        ),
+        attribution: context.attribution,
+        first_token_ms: None,
+    });
+    ChatResult::ClientDisconnected
 }
 
 fn log_final_failure(context: &ChatContext<'_, '_>, stats: &AttemptStats, result: &ChatResult) {
@@ -546,6 +653,9 @@ fn forward_stream_inner(
     let mut compat_retry_used = false;
     let mut upstream_body = context.upstream_body.clone();
     loop {
+        if let Some(result) = finish_unwritten_chat_shutdown(context) {
+            return result;
+        }
         if Instant::now() >= context.deadline {
             return ChatResult::Response(last.deadline_error().response());
         }
@@ -568,9 +678,18 @@ fn forward_stream_inner(
             Err(PostError::Admission(result)) => {
                 stats.tries -= 1;
                 stats.physical_attempts -= 1;
+                if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                    return result;
+                }
+                if matches!(result, ChatResult::ClientDisconnected) {
+                    return finish_client_disconnected(context, recorded_final);
+                }
                 return result;
             }
             Err(PostError::Transport(failure)) => {
+                if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                    return result;
+                }
                 context.state.proxy.observe_business_failure(None);
                 last.record_transport(failure);
                 if let Some(plan) = retry_state.plan(
@@ -579,8 +698,20 @@ fn forward_stream_inner(
                     context.deadline,
                     attempt_elapsed,
                 ) {
-                    if !retry::sleep_with_deadline(plan.delay, context.deadline) {
-                        return ChatResult::Response(last.deadline_error().response());
+                    match context.dispatch.wait_retry(plan.delay, context.deadline) {
+                        retry::WaitOutcome::Elapsed => {}
+                        retry::WaitOutcome::ClientDisconnected => {
+                            return finish_client_disconnected(context, recorded_final);
+                        }
+                        retry::WaitOutcome::Shutdown => {
+                            return context.dispatch.unwritten_chat_shutdown_result();
+                        }
+                        retry::WaitOutcome::Deadline => {
+                            if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                                return result;
+                            }
+                            return ChatResult::Response(last.deadline_error().response());
+                        }
                     }
                     continue;
                 }
@@ -598,7 +729,10 @@ fn forward_stream_inner(
             continue;
         }
         if response.status != 200 {
-            match reauth::handle_non_success(
+            if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                return result;
+            }
+            let action = reauth::handle_non_success(
                 context.state,
                 context.dispatch,
                 &mut retry_state,
@@ -608,9 +742,25 @@ fn forward_stream_inner(
                 context.deadline,
                 &mut auth_wait_budget,
                 &credential,
-            ) {
+            );
+            if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                return result;
+            }
+            match action {
                 StatusAction::Retry => continue,
+                StatusAction::ClientDisconnected => {
+                    if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                        return result;
+                    }
+                    return finish_client_disconnected(context, recorded_final);
+                }
+                StatusAction::Shutdown => {
+                    return context.dispatch.unwritten_chat_shutdown_result();
+                }
                 StatusAction::Final { error, .. } => {
+                    if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                        return result;
+                    }
                     return ChatResult::Response(error.response());
                 }
             }
@@ -622,6 +772,11 @@ fn forward_stream_inner(
             &response.headers,
         );
         let outcome = consume_stream(context, stream, response.body);
+        if outcome.unwritten_shutdown
+            || unwritten_shutdown_overrides(context, outcome.committed, outcome.status)
+        {
+            return context.dispatch.unwritten_chat_shutdown_result();
+        }
         if let Some(diagnostic) = diagnostic {
             diagnostic.record(ModelStreamEnd {
                 protocol: ModelStreamProtocol::Chat,
@@ -635,12 +790,12 @@ fn forward_stream_inner(
             });
         }
         if outcome.status == StreamStatus::ClientDisconnected {
-            record_stream_usage(context, &outcome);
-            *recorded_final = true;
-            return ChatResult::Written {
-                close: true,
-                failed: false,
-            };
+            return finish_stream_outcome(
+                context,
+                &outcome,
+                ChatResult::ClientDisconnected,
+                recorded_final,
+            );
         }
         if !outcome.committed
             && matches!(
@@ -677,33 +832,49 @@ fn forward_stream_inner(
                         first_token_ms: None,
                     });
                 }
-                if !retry::sleep_with_deadline(plan.delay, context.deadline) {
-                    return ChatResult::Response(last.deadline_error().response());
+                match context.dispatch.wait_retry(plan.delay, context.deadline) {
+                    retry::WaitOutcome::Elapsed => {}
+                    retry::WaitOutcome::ClientDisconnected => {
+                        return finish_client_disconnected(context, recorded_final);
+                    }
+                    retry::WaitOutcome::Shutdown => {
+                        return context.dispatch.unwritten_chat_shutdown_result();
+                    }
+                    retry::WaitOutcome::Deadline => {
+                        if let Some(result) = finish_unwritten_chat_shutdown(context) {
+                            return result;
+                        }
+                        return ChatResult::Response(last.deadline_error().response());
+                    }
                 }
                 continue;
             }
         }
-        if outcome.committed {
-            if !outcome.status.is_success() {
-                write_stream_error(
-                    stream,
-                    outcome.status,
-                    &outcome,
-                    context.http_request_id,
-                    context,
-                );
+        if !outcome.committed && !outcome.status.is_success() {
+            if outcome.status == StreamStatus::UpstreamStreamError {
+                context.dispatch.mark_explicit_stream_error_response();
             }
-        } else if !outcome.status.is_success() {
-            record_stream_usage(context, &outcome);
-            *recorded_final = true;
-            return ChatResult::Response(stream_error_response(&outcome, context.http_request_id));
+            return finish_stream_outcome(
+                context,
+                &outcome,
+                ChatResult::Response(stream_error_response(&outcome, context.http_request_id)),
+                recorded_final,
+            );
         }
-        record_stream_usage(context, &outcome);
-        *recorded_final = true;
-        return ChatResult::Written {
-            close: true,
-            failed: outcome.committed && !outcome.status.is_success(),
+        let result = if outcome.committed && !outcome.status.is_success() {
+            write_stream_error_result(
+                stream,
+                &outcome,
+                context.http_request_id,
+                || context.dispatch.mark_delivery_failed(),
+            )
+        } else {
+            ChatResult::Written {
+                close: true,
+                failed: false,
+            }
         };
+        return finish_stream_outcome(context, &outcome, result, recorded_final);
     }
 }
 
@@ -722,6 +893,7 @@ struct SseState {
     status: StreamStatus,
     exception: Option<&'static str>,
     explicit_reason: Option<String>,
+    unwritten_shutdown: bool,
 }
 
 impl SseState {
@@ -741,6 +913,7 @@ impl SseState {
             status: StreamStatus::Ok,
             exception: None,
             explicit_reason: None,
+            unwritten_shutdown: false,
         }
     }
 }
@@ -759,6 +932,7 @@ struct StreamOutcome {
     exception: Option<&'static str>,
     explicit_reason: Option<String>,
     elapsed: Duration,
+    unwritten_shutdown: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -813,17 +987,24 @@ enum EventAction {
     Stop(StreamStatus),
 }
 
+fn peer_disconnected(stream: &TcpStream) -> bool {
+    crate::http::peer_disconnected_nonblocking_preserving_timeout(stream)
+}
+
 fn consume_stream(
     context: &ChatContext<'_, '_>,
     stream: &mut TcpStream,
     body: UpstreamBody,
 ) -> StreamOutcome {
-    let watcher = ClientWatcher::start(stream);
     let reader = StreamReader::start(body);
     let mut state = SseState::new();
     let first_byte_deadline = context.dispatch.first_deadline(context.deadline);
     loop {
-        if watcher.as_ref().is_some_and(ClientWatcher::disconnected) {
+        if unwritten_shutdown_overrides(context, state.committed, state.status) {
+            state.unwritten_shutdown = true;
+            break;
+        }
+        if peer_disconnected(stream) {
             state.status = StreamStatus::ClientDisconnected;
             break;
         }
@@ -838,19 +1019,14 @@ fn consume_stream(
         match reader.next_item(Duration::from_millis(50)) {
             NextItem::Timeout => continue,
             NextItem::End => {
-                if !state.event_raw.is_empty() {
-                    if let EventAction::Stop(status) =
-                        process_event(stream, context, &mut state, false)
-                    {
-                        state.status = status;
-                    }
-                }
-                if state.status.is_success() && !state.done_seen {
-                    state.status = StreamStatus::UpstreamEofWithoutDone;
-                }
+                state.status = finish_upstream_end(stream, context, &mut state);
                 break;
             }
             NextItem::Error(error) => {
+                if unwritten_shutdown_overrides(context, state.committed, state.status) {
+                    state.unwritten_shutdown = true;
+                    break;
+                }
                 state.status = if error.timed_out && !state.committed {
                     StreamStatus::UpstreamFirstByteTimeout
                 } else if error.timed_out && Instant::now() >= context.deadline {
@@ -895,7 +1071,36 @@ fn consume_stream(
         exception: state.exception,
         explicit_reason: state.explicit_reason,
         elapsed: context.started_at.elapsed(),
+        unwritten_shutdown: state.unwritten_shutdown,
     }
+}
+
+fn finish_upstream_end(
+    stream: &mut TcpStream,
+    context: &ChatContext<'_, '_>,
+    state: &mut SseState,
+) -> StreamStatus {
+    if !state.event_raw.is_empty() {
+        if let EventAction::Stop(status) = process_event(stream, context, state, false) {
+            return status;
+        }
+    }
+    if state.unwritten_shutdown {
+        return state.status;
+    }
+    if unwritten_shutdown_overrides(context, state.committed, state.status) {
+        state.unwritten_shutdown = true;
+        return state.status;
+    }
+    if state.status.is_success() {
+        if peer_disconnected(stream) {
+            return StreamStatus::ClientDisconnected;
+        }
+        if !state.done_seen {
+            return StreamStatus::UpstreamEofWithoutDone;
+        }
+    }
+    state.status
 }
 
 fn process_event(
@@ -924,8 +1129,13 @@ fn process_event(
             context.state.proxy.observe_explicit_outage(&payload);
             state.data_lines += data_lines.len() as u64;
             state.explicit_reason = Some(reason);
-            return EventAction::Stop(StreamStatus::UpstreamStreamError);
+            state.status = StreamStatus::UpstreamStreamError;
+            return EventAction::Stop(state.status);
         }
+    }
+    if unwritten_shutdown_overrides(context, state.committed, state.status) {
+        state.unwritten_shutdown = true;
+        return EventAction::Stop(state.status);
     }
     let mut substantive = false;
     let mut has_output = false;
@@ -995,6 +1205,9 @@ fn process_event(
             return EventAction::Stop(StreamStatus::UpstreamMissingFinishReason);
         }
         if state.committed {
+            if peer_disconnected(stream) {
+                return EventAction::Stop(StreamStatus::ClientDisconnected);
+            }
             if write_chunk(stream, &raw).is_err() {
                 context.dispatch.capture_write_failed();
                 return EventAction::Stop(StreamStatus::ClientDisconnected);
@@ -1004,8 +1217,24 @@ fn process_event(
         return EventAction::Stop(StreamStatus::Ok);
     }
     if substantive {
-        if !state.committed && !commit(stream, context, state) {
+        if unwritten_shutdown_overrides(context, state.committed, state.status) {
+            state.unwritten_shutdown = true;
+            return EventAction::Stop(state.status);
+        }
+        if peer_disconnected(stream) {
             return EventAction::Stop(StreamStatus::ClientDisconnected);
+        }
+        if !state.committed {
+            match commit(stream, context, state) {
+                CommitOutcome::Committed => {}
+                CommitOutcome::WriteFailed => {
+                    return EventAction::Stop(StreamStatus::ClientDisconnected);
+                }
+                CommitOutcome::Shutdown => {
+                    state.unwritten_shutdown = true;
+                    return EventAction::Stop(state.status);
+                }
+            }
         }
         if write_chunk(stream, &raw).is_err() {
             context.dispatch.capture_write_failed();
@@ -1018,6 +1247,9 @@ fn process_event(
         return EventAction::Continue;
     }
     if state.committed {
+        if peer_disconnected(stream) {
+            return EventAction::Stop(StreamStatus::ClientDisconnected);
+        }
         if write_chunk(stream, &raw).is_err() {
             context.dispatch.capture_write_failed();
             return EventAction::Stop(StreamStatus::ClientDisconnected);
@@ -1032,7 +1264,20 @@ fn process_event(
     EventAction::Continue
 }
 
-fn commit(stream: &mut TcpStream, context: &ChatContext<'_, '_>, state: &mut SseState) -> bool {
+enum CommitOutcome {
+    Committed,
+    WriteFailed,
+    Shutdown,
+}
+
+fn commit(
+    stream: &mut TcpStream,
+    context: &ChatContext<'_, '_>,
+    state: &mut SseState,
+) -> CommitOutcome {
+    if context.dispatch.shutdown_requested() {
+        return CommitOutcome::Shutdown;
+    }
     state.committed = true;
     let mut headers = vec![
         ("Content-Type".to_string(), SSE_CONTENT_TYPE.to_string()),
@@ -1048,15 +1293,15 @@ fn commit(stream: &mut TcpStream, context: &ChatContext<'_, '_>, state: &mut Sse
     }
     if write_response_head(stream, 200, &headers).is_err() {
         context.dispatch.capture_write_failed();
-        return false;
+        return CommitOutcome::WriteFailed;
     }
     let staged = std::mem::take(&mut state.staged);
     if write_chunk(stream, &staged).is_err() {
         context.dispatch.capture_write_failed();
-        return false;
+        return CommitOutcome::WriteFailed;
     }
     context.dispatch.capture_stream_event(&staged);
-    true
+    CommitOutcome::Committed
 }
 
 fn record_stream_usage(context: &ChatContext<'_, '_>, outcome: &StreamOutcome) {
@@ -1093,7 +1338,13 @@ fn record_stream_usage(context: &ChatContext<'_, '_>, outcome: &StreamOutcome) {
         stream: true,
         started_at: context.started_at,
         usage: outcome.usage.as_ref(),
-        input_estimate: context.input_estimate,
+        input_estimate: if outcome.status == StreamStatus::ClientDisconnected
+            && !context.dispatch.sent_any()
+        {
+            0
+        } else {
+            context.input_estimate
+        },
         output_estimate: out_est,
         status: outcome.status.reason(),
         protocol: Some("chat"),
@@ -1108,6 +1359,45 @@ fn record_stream_usage(context: &ChatContext<'_, '_>, outcome: &StreamOutcome) {
     });
 }
 
+fn finish_client_disconnected(
+    context: &ChatContext<'_, '_>,
+    recorded_final: &mut bool,
+) -> ChatResult {
+    let outcome = StreamOutcome {
+        committed: false,
+        output: StreamOutputTiming::default(),
+        body_end: BodyEndEvidence::default(),
+        finish_reason_seen: false,
+        done_seen: false,
+        status: StreamStatus::ClientDisconnected,
+        usage: None,
+        completion_chars: 0,
+        reasoning_chars: 0,
+        data_lines: 0,
+        exception: None,
+        explicit_reason: None,
+        elapsed: context.started_at.elapsed(),
+        unwritten_shutdown: false,
+    };
+    finish_stream_outcome(
+        context,
+        &outcome,
+        ChatResult::ClientDisconnected,
+        recorded_final,
+    )
+}
+
+fn finish_stream_outcome(
+    context: &ChatContext<'_, '_>,
+    outcome: &StreamOutcome,
+    result: ChatResult,
+    recorded_final: &mut bool,
+) -> ChatResult {
+    record_stream_usage(context, outcome);
+    *recorded_final = true;
+    result
+}
+
 fn stream_error_response(outcome: &StreamOutcome, request_id: &str) -> Response {
     let error = match outcome.status {
         StreamStatus::UpstreamFirstByteTimeout => GatewayError::upstream_timeout(),
@@ -1119,24 +1409,43 @@ fn stream_error_response(outcome: &StreamOutcome, request_id: &str) -> Response 
         .response()
 }
 
-fn write_stream_error(
+fn write_stream_error_result(
     stream: &mut TcpStream,
-    status: StreamStatus,
     outcome: &StreamOutcome,
     request_id: &str,
-    context: &ChatContext<'_, '_>,
-) {
-    let payload = json!({"error": GatewayError::new(502, status.message(), status.reason())
+    on_delivery_failed: impl FnOnce(),
+) -> ChatResult {
+    // Business failure and delivery are separate: never send a synthetic
+    // frame to a peer whose cancellation we can already observe.
+    if peer_disconnected(stream) || write_stream_error_event(stream, outcome, request_id).is_err() {
+        on_delivery_failed();
+    }
+    ChatResult::Written {
+        close: true,
+        failed: true,
+    }
+}
+
+fn write_stream_error_event(
+    stream: &mut TcpStream,
+    outcome: &StreamOutcome,
+    request_id: &str,
+) -> std::io::Result<()> {
+    let payload = json!({
+        "error": GatewayError::new(
+            502,
+            outcome.status.message(),
+            outcome.status.reason()
+        )
         .with_detail(stream_error_detail(outcome, request_id))
-        .object()});
+        .object()
+    });
     let raw = serde_json::to_vec(&payload).unwrap_or_default();
     let mut event = Vec::new();
     event.extend_from_slice(b"data: ");
     event.extend_from_slice(&raw);
     event.extend_from_slice(b"\n\n");
-    if write_chunk(stream, &event).is_err() {
-        context.dispatch.capture_write_failed();
-    }
+    write_chunk(stream, &event)
 }
 
 fn stream_error_detail(outcome: &StreamOutcome, request_id: &str) -> Value {
@@ -1227,48 +1536,512 @@ pub(crate) fn random_request_id() -> String {
         .collect()
 }
 
-pub(crate) struct ClientWatcher {
-    flag: Arc<AtomicBool>,
-    done: Arc<AtomicBool>,
+#[cfg(test)]
+fn failed_stream_outcome() -> StreamOutcome {
+    StreamOutcome {
+        committed: true,
+        output: StreamOutputTiming::default(),
+        body_end: BodyEndEvidence::default(),
+        finish_reason_seen: false,
+        done_seen: false,
+        status: StreamStatus::UpstreamEofWithoutDone,
+        usage: None,
+        completion_chars: 1,
+        reasoning_chars: 0,
+        data_lines: 1,
+        exception: None,
+        explicit_reason: None,
+        elapsed: Duration::ZERO,
+        unwritten_shutdown: false,
+    }
 }
 
-impl ClientWatcher {
-    pub(crate) fn start(stream: &TcpStream) -> Option<Self> {
-        let clone = stream.try_clone().ok()?;
-        let _ = clone.set_read_timeout(Some(Duration::from_millis(100)));
-        let flag = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
-        let worker_flag = Arc::clone(&flag);
-        let worker_done = Arc::clone(&done);
-        thread::spawn(move || {
-            let mut byte = [0u8; 1];
-            while !worker_done.load(Ordering::SeqCst) {
-                match clone.peek(&mut byte) {
-                    Ok(0) => {
-                        worker_flag.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                    Ok(_) => thread::sleep(Duration::from_millis(20)),
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::WouldBlock
-                            || error.kind() == std::io::ErrorKind::TimedOut => {}
-                    Err(_) => {
-                        worker_flag.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                }
+#[cfg(test)]
+pub(crate) fn write_failed_stream_error_for_test(
+    stream: &mut TcpStream,
+    request_id: &str,
+    on_delivery_failed: impl FnOnce(),
+) -> ChatResult {
+    let outcome = failed_stream_outcome();
+    write_stream_error_result(stream, &outcome, request_id, on_delivery_failed)
+}
+
+#[cfg(test)]
+pub(crate) mod stream_test_support {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::thread;
+
+    pub(crate) fn test_state() -> Arc<AppState> {
+        let mut config = crate::config::GatewayConfig::default();
+        config.upstream_base_url = "http://127.0.0.1:9".to_string();
+        let proxy = Arc::new(crate::readonly::ProxyState::new(&config).expect("proxy state"));
+        Arc::new(AppState {
+            config: config.clone(),
+            ledger: Arc::clone(&proxy.ledger),
+            event_log: Arc::clone(&proxy.event_log),
+            proxy,
+            gate: None,
+            control_token: None,
+            local_api_key: config.local_api_key.clone(),
+            require_local_api_key: false,
+            reauth: Arc::new(crate::reauth::ReauthenticationService::new(
+                Arc::new(crate::reauth::MissingLoginProvider),
+                crate::reauth::ReauthLimits::from_config(&config),
+            )),
+            login: None,
+            watch: Arc::new(crate::watch::WatchStatus::new()),
+            shutdown_request: Arc::new(AtomicBool::new(false)),
+            capture: None,
+            desktop_drain: None,
+        })
+    }
+
+    pub(crate) fn test_request(path: &str) -> Request {
+        Request {
+            method: "POST".to_string(),
+            target: path.to_string(),
+            headers: crate::http::Headers::default(),
+            body: crate::http::BodyRead::Complete(b"{}".to_vec()),
+            peer_ip: "127.0.0.1".parse().expect("peer ip"),
+            request_id: "request-id".to_string(),
+        }
+    }
+
+    pub(crate) fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("listener address");
+        let peer = TcpStream::connect(addr).expect("client stream");
+        let (stream, _) = listener.accept().expect("gateway stream");
+        (stream, peer)
+    }
+
+    pub(crate) fn half_close_with_unread_bytes(stream: &TcpStream, mut peer: &TcpStream) {
+        peer.write_all(b"unread").expect("write unread bytes");
+        half_close_peer(stream, peer);
+    }
+
+    pub(crate) fn half_close_peer(stream: &TcpStream, peer: &TcpStream) {
+        peer.shutdown(Shutdown::Write).expect("half-close client");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !crate::http::peer_disconnected_nonblocking_preserving_timeout(stream) {
+            assert!(
+                Instant::now() < deadline,
+                "client half-close was not observed before the deadline"
+            );
+            thread::yield_now();
+        }
+    }
+
+    pub(crate) fn assert_no_peer_bytes(peer: &mut TcpStream) {
+        peer.set_nonblocking(true).expect("nonblocking peer");
+        let mut buffer = [0u8; 256];
+        match peer.read(&mut buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(0) => panic!("unexpected peer EOF"),
+            Ok(read) => panic!(
+                "unexpected bytes after client cancellation: {}",
+                String::from_utf8_lossy(&buffer[..read])
+            ),
+            Err(error) => panic!("unexpected peer read error: {error}"),
+        }
+    }
+
+    pub(crate) fn read_peer_available(peer: &mut TcpStream) -> Vec<u8> {
+        // A single TCP read may contain only the chunk length. Wait for the
+        // end of the event before simulating a disconnect after delivery.
+        peer.set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("peer read timeout");
+        let mut raw = Vec::new();
+        let mut buffer = [0u8; 512];
+        while !raw.windows(2).any(|bytes| bytes == b"\n\n") {
+            let n = peer.read(&mut buffer).expect("read delivered event");
+            assert_ne!(n, 0, "unexpected EOF before the delivered event");
+            raw.extend_from_slice(&buffer[..n]);
+        }
+        raw
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stream_test_support::*;
+    use super::*;
+    use std::io::Read;
+    use std::net::{Shutdown, TcpListener};
+
+    fn test_context<'a, 'dispatch>(
+        state: &'a AppState,
+        dispatch: &'a crate::server::ModelDispatch<'dispatch>,
+    ) -> ChatContext<'a, 'dispatch> {
+        ChatContext {
+            source: "daily",
+            state,
+            dispatch,
+            model: "fixture-model",
+            started_at: Instant::now(),
+            deadline: Instant::now() + Duration::from_secs(5),
+            input_estimate: 0,
+            key_id: None,
+            request_id: None,
+            http_request_id: "request-id",
+            attribution: "absent",
+            upstream_body: Map::new(),
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn error_event_write_failure_marks_delivery_but_keeps_business_result() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+
+        let outcome = failed_stream_outcome();
+        let mut delivery_failed = false;
+        let result = write_stream_error_result(
+            &mut stream,
+            &outcome,
+            "request-id",
+            || delivery_failed = true,
+        );
+        assert!(matches!(
+            result,
+            ChatResult::Written {
+                close: true,
+                failed: true
             }
-        });
-        Some(Self { flag, done })
+        ));
+        assert!(delivery_failed, "the actual write result must mark delivery");
+        assert_eq!(
+            result.final_failure_status().as_deref(),
+            Some("stream_error"),
+            "transport failure must not overwrite the upstream business failure"
+        );
+        assert_eq!(
+            outcome.status,
+            StreamStatus::UpstreamEofWithoutDone,
+            "delivery failure must not overwrite the observed upstream failure"
+        );
     }
 
-    pub(crate) fn disconnected(&self) -> bool {
-        self.flag.load(Ordering::SeqCst)
+    #[test]
+    fn synthetic_chat_error_skips_a_closed_peer_without_changing_the_failure() {
+        for status in [
+            StreamStatus::UpstreamStreamError,
+            StreamStatus::UpstreamReadError,
+            StreamStatus::UpstreamEofWithoutDone,
+        ] {
+            let (mut stream, mut peer) = loopback_pair();
+            half_close_with_unread_bytes(&stream, &peer);
+            let outcome = StreamOutcome {
+                status,
+                ..failed_stream_outcome()
+            };
+            let mut delivery_failed = false;
+            let result = write_stream_error_result(&mut stream, &outcome, "request-id", || {
+                delivery_failed = true;
+            });
+            assert_no_peer_bytes(&mut peer);
+            assert!(delivery_failed);
+            assert_eq!(outcome.status, status);
+            assert_eq!(
+                result.final_failure_status().as_deref(),
+                Some("stream_error")
+            );
+        }
     }
-}
 
-impl Drop for ClientWatcher {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::SeqCst);
+    #[test]
+    fn delivered_error_event_keeps_the_business_failure_result() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let outcome = failed_stream_outcome();
+        let mut delivery_failed = false;
+        let result = write_stream_error_result(
+            &mut stream,
+            &outcome,
+            "request-id",
+            || delivery_failed = true,
+        );
+        stream.shutdown(Shutdown::Write).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).unwrap();
+        assert!(
+            raw.windows(b"upstream_eof_without_done".len())
+                .any(|window| window == b"upstream_eof_without_done"),
+            "the peer must receive the business error event"
+        );
+        assert!(matches!(
+            result,
+            ChatResult::Written {
+                close: true,
+                failed: true
+            }
+        ));
+        assert!(!delivery_failed, "a delivered error is not a write failure");
+        assert_eq!(
+            result.final_failure_status().as_deref(),
+            Some("stream_error")
+        );
+    }
+
+    #[test]
+    fn ordinary_client_disconnect_has_no_summary_status() {
+        assert_eq!(ChatResult::ClientDisconnected.final_failure_status(), None);
+    }
+
+    #[test]
+    fn done_before_blank_separator_is_cancelled_after_client_half_close() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request("/v1/chat/completions");
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        half_close_peer(&stream, &peer);
+        let mut sse = SseState::new();
+        sse.committed = true;
+        sse.saw_finish_reason = true;
+        sse.event_lines.push("data: [DONE]".to_string());
+        sse.event_raw.extend_from_slice(b"data: [DONE]\n\n");
+
+        let action = process_event(&mut stream, &context, &mut sse, true);
+        assert!(matches!(
+            action,
+            EventAction::Stop(StreamStatus::ClientDisconnected)
+        ));
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn normal_content_is_not_written_after_client_half_close() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request("/v1/chat/completions");
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        half_close_peer(&stream, &peer);
+        let mut sse = SseState::new();
+        sse.committed = true;
+        let event = b"data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":null}]}\n\n";
+        sse.event_lines.push(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":null}]}"
+                .to_string(),
+        );
+        sse.event_raw.extend_from_slice(event);
+
+        let action = process_event(&mut stream, &context, &mut sse, true);
+        assert!(matches!(
+            action,
+            EventAction::Stop(StreamStatus::ClientDisconnected)
+        ));
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn buffered_done_at_upstream_end_is_cancelled_after_client_half_close() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request("/v1/chat/completions");
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        half_close_peer(&stream, &peer);
+        let mut sse = SseState::new();
+        sse.committed = true;
+        sse.saw_finish_reason = true;
+        sse.event_lines.push("data: [DONE]".to_string());
+        sse.event_raw.extend_from_slice(b"data: [DONE]\n");
+
+        let status = finish_upstream_end(&mut stream, &context, &mut sse);
+        assert_eq!(status, StreamStatus::ClientDisconnected);
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn upstream_end_without_done_is_cancelled_after_client_half_close() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request("/v1/chat/completions");
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        half_close_peer(&stream, &peer);
+        let mut sse = SseState::new();
+        sse.committed = true;
+
+        let status = finish_upstream_end(&mut stream, &context, &mut sse);
+        assert_eq!(status, StreamStatus::ClientDisconnected);
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn explicit_upstream_error_is_not_masked_by_client_half_close() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request("/v1/chat/completions");
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        half_close_peer(&stream, &peer);
+        let mut sse = SseState::new();
+        sse.committed = true;
+        sse.event_lines.push(
+            "data: {\"error\":{\"message\":\"upstream boom\"}}".to_string(),
+        );
+        sse.event_raw
+            .extend_from_slice(b"data: {\"error\":{\"message\":\"upstream boom\"}}\n");
+
+        let status = finish_upstream_end(&mut stream, &context, &mut sse);
+        assert_eq!(status, StreamStatus::UpstreamStreamError);
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn explicit_upstream_error_is_not_masked_by_shutdown() {
+        let state = test_state();
+        let (mut stream, _peer) = loopback_pair();
+        let request = test_request("/v1/chat/completions");
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        state.shutdown_request.store(true, Ordering::SeqCst);
+        let mut sse = SseState::new();
+        sse.event_lines.push(
+            "data: {\"error\":{\"message\":\"upstream boom\"}}".to_string(),
+        );
+        sse.event_raw
+            .extend_from_slice(b"data: {\"error\":{\"message\":\"upstream boom\"}}\n");
+
+        let action = process_event(&mut stream, &context, &mut sse, true);
+        assert!(matches!(
+            action,
+            EventAction::Stop(StreamStatus::UpstreamStreamError)
+        ));
+        assert_eq!(sse.explicit_reason.as_deref(), Some("upstream boom"));
+        assert!(!sse.unwritten_shutdown);
+    }
+
+    #[test]
+    fn buffered_explicit_upstream_error_is_not_masked_by_shutdown() {
+        let state = test_state();
+        let (mut stream, _peer) = loopback_pair();
+        let request = test_request("/v1/chat/completions");
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        state.shutdown_request.store(true, Ordering::SeqCst);
+        let mut sse = SseState::new();
+        sse.event_lines.push(
+            "data: {\"error\":{\"message\":\"upstream boom\"}}".to_string(),
+        );
+        sse.event_raw
+            .extend_from_slice(b"data: {\"error\":{\"message\":\"upstream boom\"}}\n");
+
+        let status = finish_upstream_end(&mut stream, &context, &mut sse);
+        assert_eq!(status, StreamStatus::UpstreamStreamError);
+        assert_eq!(sse.explicit_reason.as_deref(), Some("upstream boom"));
+        assert!(!sse.unwritten_shutdown);
+    }
+
+    #[test]
+    fn explicit_stream_error_outcome_is_not_overridden_by_shutdown() {
+        let state = test_state();
+        let (stream, _peer) = loopback_pair();
+        let request = test_request("/v1/chat/completions");
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        state.shutdown_request.store(true, Ordering::SeqCst);
+
+        assert!(!unwritten_shutdown_overrides(
+            &context,
+            false,
+            StreamStatus::UpstreamStreamError
+        ));
+        assert!(unwritten_shutdown_overrides(
+            &context,
+            false,
+            StreamStatus::UpstreamEofWithoutDone
+        ));
+        assert!(!unwritten_shutdown_overrides(
+            &context,
+            true,
+            StreamStatus::UpstreamStreamError
+        ));
+    }
+
+    #[test]
+    fn shutdown_still_precedes_an_unwritten_substantive_event() {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request("/v1/chat/completions");
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        state.shutdown_request.store(true, Ordering::SeqCst);
+        let mut sse = SseState::new();
+        sse.event_lines.push(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"late\"},\"finish_reason\":null}]}"
+                .to_string(),
+        );
+        sse.event_raw.extend_from_slice(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"},\"finish_reason\":null}]}\n",
+        );
+
+        let action = process_event(&mut stream, &context, &mut sse, true);
+        assert!(matches!(action, EventAction::Stop(StreamStatus::Ok)));
+        assert!(sse.unwritten_shutdown);
+        assert_no_peer_bytes(&mut peer);
+    }
+
+    #[test]
+    fn delivered_done_stays_ok_when_client_closes_after_receiving_it() {
+        for extra in [false, true] {
+            delivered_done_then_closed(extra);
+        }
+    }
+
+    fn delivered_done_then_closed(extra: bool) {
+        let state = test_state();
+        let (mut stream, mut peer) = loopback_pair();
+        let request = test_request("/v1/chat/completions");
+        let dispatch = crate::server::ModelDispatch::new(&state, &request, &stream);
+        let context = test_context(&state, &dispatch);
+        let mut sse = SseState::new();
+        sse.committed = true;
+        sse.saw_finish_reason = true;
+        sse.event_lines.push("data: [DONE]".to_string());
+        sse.event_raw.extend_from_slice(b"data: [DONE]\n\n");
+
+        let action = process_event(&mut stream, &context, &mut sse, true);
+        let status = match action {
+            EventAction::Stop(status) => status,
+            EventAction::Continue => sse.status,
+        };
+        assert_eq!(status, StreamStatus::Ok);
+
+        peer.set_nonblocking(true).expect("nonblocking peer");
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 256];
+        loop {
+            match peer.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => raw.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("read delivered terminal frame: {error}"),
+            }
+        }
+        assert!(raw
+            .windows(b"data: [DONE]\n\n".len())
+            .any(|window| window == b"data: [DONE]\n\n"));
+        if extra {
+            half_close_with_unread_bytes(&stream, &peer);
+        } else {
+            peer.shutdown(Shutdown::Write).expect("close client");
+        }
+        assert!(!dispatch.delivery_failed());
+        assert_eq!(status, StreamStatus::Ok);
     }
 }

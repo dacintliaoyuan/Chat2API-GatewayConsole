@@ -46,10 +46,7 @@ impl Sample {
             output: None,
             result: String::new(),
         };
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout(Duration::from_secs(90))
-            .build();
+        let agent = crate::local_http::agent(Duration::from_secs(90));
         let request = agent
             .post(&format!("{base}/v1/chat/completions"))
             .set("X-Admin-Control", token.expose())
@@ -62,18 +59,7 @@ impl Sample {
         let start = Instant::now();
         sample.result = match request.send_json(body) {
             Ok(response) | Err(ureq::Error::Status(_, response)) => sample.consume(response, start),
-            Err(ureq::Error::Transport(error)) => {
-                use std::error::Error;
-                if error
-                    .source()
-                    .and_then(|e| e.downcast_ref::<io::Error>())
-                    .is_some_and(is_timeout)
-                {
-                    "超时".into()
-                } else {
-                    "失败 · 连接异常".into()
-                }
-            }
+            Err(ureq::Error::Transport(error)) => transport_result(&error),
         };
         sample.total_ms = start.elapsed().as_secs_f64() * 1000.;
         sample
@@ -86,6 +72,7 @@ impl Sample {
             .map(str::to_owned);
         match response.status() {
             200 => (),
+            status @ 300..=399 => return crate::local_http::redirect_error(status),
             408 | 504 => return "超时".into(),
             code => return format!("失败 · HTTP {code}"),
         }
@@ -93,8 +80,15 @@ impl Sample {
         for line in BufReader::new(response.into_reader().take(4 * 1024 * 1024)).lines() {
             let line = match line {
                 Ok(line) => line,
-                Err(e) if is_timeout(&e) => return "超时".into(),
-                Err(_) => return "失败 · 流读取中断".into(),
+                Err(error) => {
+                    return match crate::local_http::body_io_error(&error) {
+                        crate::local_http::BodyReadError::Timeout => "超时",
+                        crate::local_http::BodyReadError::Truncated => "失败 · 流读取截断",
+                        crate::local_http::BodyReadError::Interrupted
+                        | crate::local_http::BodyReadError::InvalidJson => "失败 · 流读取中断",
+                    }
+                    .into()
+                }
             };
             if let Some(data) = line.strip_prefix("data:") {
                 event.push_str(data.trim_start());
@@ -117,7 +111,13 @@ impl Sample {
             event.clear();
             if let Some(error) = chunk.get("error").filter(|e| !e.is_null()) {
                 let code = error["code"].as_str().unwrap_or_default();
-                return if code.contains("timeout") || code.contains("deadline") {
+                return if matches!(
+                    code,
+                    "upstream_timeout"
+                        | "upstream_first_byte_timeout"
+                        | "request_deadline_exceeded"
+                        | "request_timeout"
+                ) {
                     "超时"
                 } else {
                     "失败 · 流错误"
@@ -208,8 +208,7 @@ impl Sample {
 
     fn save(&self, path: &Path) -> io::Result<()> {
         let _retention =
-            um_gateway::retention_lock::RetentionLock::acquire(path)
-                .map_err(io::Error::other)?;
+            um_gateway::retention_lock::RetentionLock::acquire(path).map_err(io::Error::other)?;
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         let mut data = serde_json::to_vec(self)?;
         data.push(b'\n');
@@ -222,11 +221,16 @@ fn rate(output: Option<u64>, ms: f64) -> Option<f64> {
     (ms > 0. && tokens > 0).then(|| tokens as f64 * 1000. / ms)
 }
 
-fn is_timeout(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-    )
+fn transport_result(error: &ureq::Transport) -> String {
+    match crate::local_http::transport_error(error) {
+        crate::local_http::TransportError::UnconfirmedInstance => {
+            crate::local_http::UnconfirmedInstance.to_string()
+        }
+        crate::local_http::TransportError::Timeout => "超时".into(),
+        crate::local_http::TransportError::Refused => "失败 · 连接被拒绝".into(),
+        crate::local_http::TransportError::Interrupted => "失败 · 连接中断".into(),
+        crate::local_http::TransportError::Other => "失败 · 连接异常".into(),
+    }
 }
 
 #[derive(Default)]
@@ -341,5 +345,118 @@ impl ModelsPage {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn transport_error(
+        kind: io::ErrorKind,
+        inner: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> ureq::Transport {
+        match ureq::Error::from(io::Error::new(kind, inner)) {
+            ureq::Error::Transport(error) => error,
+            other => panic!("expected transport error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unconfirmed_instance_marker_is_not_reported_as_timeout_or_connection_failure() {
+        let error = transport_error(
+            io::ErrorKind::PermissionDenied,
+            crate::local_http::UnconfirmedInstance,
+        );
+        let result = transport_result(&error);
+        assert_eq!(result, crate::local_http::UnconfirmedInstance.to_string());
+        for leaked in ["超时", "失败", "连接", "PermissionDenied", "Network Error"] {
+            assert!(!result.contains(leaked), "{leaked} leaked in {result}");
+        }
+    }
+
+    #[test]
+    fn transport_errors_keep_timeout_refusal_interruption_and_ordinary_labels() {
+        let timeout = transport_error(io::ErrorKind::TimedOut, "fixture-timeout-secret");
+        assert_eq!(transport_result(&timeout), "超时");
+        let would_block = transport_error(io::ErrorKind::WouldBlock, "fixture-would-block-secret");
+        assert_eq!(transport_result(&would_block), "超时");
+        let permission =
+            transport_error(io::ErrorKind::PermissionDenied, "fixture-permission-secret");
+        assert_eq!(transport_result(&permission), "失败 · 连接异常");
+        let refused = transport_error(io::ErrorKind::ConnectionRefused, "fixture-refused-secret");
+        assert_eq!(transport_result(&refused), "失败 · 连接被拒绝");
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::BrokenPipe,
+        ] {
+            let error = transport_error(kind, "fixture-interrupted-secret");
+            assert_eq!(transport_result(&error), "失败 · 连接中断", "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn redirect_statuses_are_rejected_instead_of_success_or_ordinary_http_failure() {
+        for status in [300, 301, 302, 303, 304, 307, 308, 399] {
+            let mut sample = Sample {
+                model: "fixture-model".into(),
+                standard: false,
+                report: None,
+                time: "2026-01-01 00:00:00".into(),
+                request_id: None,
+                first_ms: None,
+                total_ms: 0.,
+                output: None,
+                result: String::new(),
+            };
+            let response = ureq::Response::new(status, "Redirect", "").unwrap();
+            let result = sample.consume(response, Instant::now());
+            assert_eq!(result, format!("已拒绝重定向（HTTP {status}）"));
+            assert!(!result.contains("失败 · HTTP"), "{result}");
+            assert_ne!(result, "成功");
+        }
+    }
+
+    #[test]
+    fn stream_error_codes_use_exact_timeout_allowlist() {
+        let sample = || Sample {
+            model: "fixture-model".into(),
+            standard: false,
+            report: None,
+            time: "2026-01-01 00:00:00".into(),
+            request_id: None,
+            first_ms: None,
+            total_ms: 0.,
+            output: None,
+            result: String::new(),
+        };
+        for code in [
+            "upstream_timeout",
+            "upstream_first_byte_timeout",
+            "request_deadline_exceeded",
+            "request_timeout",
+        ] {
+            let mut sample = sample();
+            let body = format!("data: {{\"error\":{{\"code\":\"{code}\"}}}}\n\n");
+            let response = ureq::Response::new(200, "OK", body.as_str()).unwrap();
+            assert_eq!(sample.consume(response, Instant::now()), "超时", "{code}");
+        }
+        for code in [
+            "upstream_stream_error",
+            "timeout",
+            "custom_timeout",
+            "request_deadline_exceeded_extra",
+        ] {
+            let mut sample = sample();
+            let body = format!("data: {{\"error\":{{\"code\":\"{code}\"}}}}\n\n");
+            let response = ureq::Response::new(200, "OK", body.as_str()).unwrap();
+            assert_eq!(
+                sample.consume(response, Instant::now()),
+                "失败 · 流错误",
+                "{code}"
+            );
+        }
     }
 }

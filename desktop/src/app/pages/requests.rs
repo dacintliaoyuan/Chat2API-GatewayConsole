@@ -23,18 +23,19 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::v_flex;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::{ActiveTheme as _, IconName};
+use gpui_kit::component::{ActiveTheme as _, IconName, Size as ComponentSize};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, linear_color_stop, linear_gradient, point, px, AnyElement, App, Context, Div, Entity,
-    IntoElement, ParentElement, Render, ScrollHandle, SharedString, Stateful, Styled, Subscription,
-    Task, Window,
+    div, linear_color_stop, linear_gradient, point, px, AnyElement, App, Bounds, Context, Div,
+    Entity, HitboxBehavior, IntoElement, ParentElement, Pixels, Point, Render, ScrollEvent,
+    ScrollHandle, SharedString, Stateful, Styled, Subscription, Task, Window,
 };
 
 use crate::app::components::{
     copy_button::CopyButton, drawer::Drawer, export_button, icon_button, kpi_card::KpiCard,
     page_header::PageHeader, refresh_button, section_card::SectionCard,
+    selectable::SelectableNotice,
 };
 use crate::app::services::Services;
 use crate::app::theme;
@@ -43,9 +44,9 @@ use crate::config::RequestResult;
 use crate::overview::Tone;
 use crate::usage::{
     export_request_rows_with_cancel, export_requests_csv_with_cancel, read_request_logs,
-    request_detail, Coverage, MetricCard, ModelSpeed, Range, RequestChart, RequestDetailRead,
-    RequestFilters, RequestLogs, RequestNav, RequestPage, RequestRead, RequestReadOutcome,
-    RequestRow, RequestSummary,
+    request_detail, request_id_is_linkable, Coverage, MetricCard, ModelSpeed, Range, RequestChart,
+    RequestDetailRead, RequestFilters, RequestLogs, RequestNav, RequestPage, RequestRead,
+    RequestReadOutcome, RequestRow, RequestSummary,
 };
 use gpui_kit::base::Disableable as _;
 
@@ -71,6 +72,7 @@ struct DetailState {
     opened: std::time::Instant,
     read: Arc<RequestDetailRead>,
     logs: Option<RequestLogs>,
+    logs_read: Option<Arc<()>>,
     captured: capture::Detail,
     copy: Option<Entity<CopyButton>>,
     diagnostic: Entity<CopyButton>,
@@ -343,6 +345,38 @@ const RESULTS: [(RequestResult, &str, &str); 8] = [
     (RequestResult::Cancelled, "已取消", "cancelled"),
     (RequestResult::Unknown, "未知", "unknown"),
 ];
+
+fn table_wheel_handoff(
+    inner_bounds: Bounds<Pixels>,
+    inner_offset: Point<Pixels>,
+    inner_max: Point<Pixels>,
+    outer_offset: Point<Pixels>,
+    outer_max: Point<Pixels>,
+    pointer: Point<Pixels>,
+    delta: Point<Pixels>,
+) -> Option<Point<Pixels>> {
+    if delta.x.abs() >= delta.y.abs() {
+        return None;
+    }
+    if !inner_bounds.contains(&pointer) {
+        return None;
+    }
+    let inner_max_y = inner_max.y.max(px(0.));
+    let inner_y = inner_offset.y.clamp(-inner_max_y, px(0.));
+    if (inner_y + delta.y).clamp(-inner_max_y, px(0.)) != inner_y {
+        return None;
+    }
+    let outer_max_y = outer_max.y.max(px(0.));
+    let outer_y = outer_offset.y.clamp(-outer_max_y, px(0.));
+    let next_y = (outer_y + delta.y).clamp(-outer_max_y, px(0.));
+    if next_y == outer_y {
+        return None;
+    }
+    Some(Point {
+        x: outer_offset.x,
+        y: next_y,
+    })
+}
 
 pub struct RequestsPage {
     services: Arc<Services>,
@@ -617,6 +651,24 @@ impl RequestsPage {
             .map(|logs| logs.lines.join("\n"))
     }
 
+    pub fn detail_log_message(&self) -> Option<&str> {
+        self.detail
+            .as_ref()
+            .and_then(|detail| detail.logs.as_ref())
+            .map(|logs| logs.message.as_str())
+    }
+
+    pub fn detail_logs_loading(&self) -> bool {
+        self.detail
+            .as_ref()
+            .is_some_and(|detail| detail.logs_read.is_some())
+    }
+
+    pub fn detail_diagnostic_text(&self, cx: &App) -> Option<String> {
+        let diagnostic = self.detail.as_ref()?.diagnostic.clone();
+        Some(diagnostic.read(cx).text().to_string())
+    }
+
     /// Exports every request of the displayed filter, not only the loaded page.
     /// The read and the write run off the UI thread; the status line reports the
     /// real count or the reason the export was refused.
@@ -711,6 +763,7 @@ impl RequestsPage {
             opened: std::time::Instant::now(),
             read: Arc::clone(&read),
             logs: None,
+            logs_read: None,
             captured: Default::default(),
             diagnostic: cx.new(|cx| {
                 CopyButton::new(
@@ -722,17 +775,60 @@ impl RequestsPage {
             }),
             copy,
         });
+        self.start_detail_log_read(read, cx);
+        cx.notify();
+    }
+
+    pub fn reread_detail_logs(&mut self, cx: &mut Context<Self>) {
+        let Some(read) = self.detail.as_ref().map(|detail| Arc::clone(&detail.read)) else {
+            return;
+        };
+        self.start_detail_log_read(read, cx);
+    }
+
+    fn start_detail_log_read(&mut self, read: Arc<RequestDetailRead>, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.as_mut() else {
+            return;
+        };
+        if !self.sources.nav.accepts_detail(&read)
+            || !Arc::ptr_eq(&detail.read, &read)
+            || detail.logs_read.is_some()
+        {
+            return;
+        }
+        let request_id = read.row.request_id.clone();
+        if !request_id_is_linkable(request_id.as_deref()) {
+            let logs =
+                read_request_logs(&self.sources.history_log, request_id.as_deref(), self.now);
+            detail.diagnostic.update(cx, |button, cx| {
+                button.set_text(diagnostic_report(&read.row, Some(&logs)), cx)
+            });
+            detail.logs = Some(logs);
+            cx.notify();
+            return;
+        }
+        let operation = Arc::new(());
+        detail.logs_read = Some(operation.clone());
+        if let Some(previous) = detail.logs.as_ref() {
+            detail.logs = Some(previous.as_previous_loading());
+        }
+        let diagnostic = detail.diagnostic.clone();
+        let display = detail.logs.clone();
+        diagnostic.update(cx, |button, cx| {
+            button.set_text(diagnostic_report(&read.row, display.as_ref()), cx)
+        });
         let log = self.sources.history_log.clone();
-        let log_request_id = request_id.clone();
         let now = self.now;
         cx.spawn(async move |this, cx| {
             let logs = cx
                 .background_spawn(
-                    async move { read_request_logs(&log, log_request_id.as_deref(), now) },
+                    async move { read_request_logs(&log, request_id.as_deref(), now) },
                 )
                 .await;
-            this.update(cx, |this, cx| this.apply_detail_logs(&read, logs, cx))
-                .ok();
+            this.update(cx, |this, cx| {
+                this.apply_detail_logs(&read, &operation, logs, cx)
+            })
+            .ok();
         })
         .detach();
         cx.notify();
@@ -744,17 +840,19 @@ impl RequestsPage {
         self.leaving = self
             .detail
             .take()
-            .map(|detail| (std::time::Instant::now(), detail));
-        if self.leaving.is_some() {
+            .map(|detail| (cx.background_executor().now(), detail));
+        if let Some((started, _)) = &self.leaving {
+            let started = *started;
+            let timer = cx
+                .background_executor()
+                .timer(Duration::from_millis(Drawer::EXIT_MS));
             cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(200))
-                    .await;
+                timer.await;
                 let _ = this.update(cx, |page, cx| {
                     if page
                         .leaving
                         .as_ref()
-                        .is_some_and(|(start, _)| start.elapsed().as_millis() >= 200)
+                        .is_some_and(|(start, _)| *start == started)
                     {
                         page.leaving = None;
                         cx.notify();
@@ -853,22 +951,38 @@ impl RequestsPage {
 
     fn apply_detail_logs(
         &mut self,
-        read: &RequestDetailRead,
+        read: &Arc<RequestDetailRead>,
+        operation: &Arc<()>,
         logs: RequestLogs,
         cx: &mut Context<Self>,
     ) {
         let Some(detail) = self.detail.as_mut() else {
             return;
         };
-        if !self.sources.nav.accepts_detail(read) {
+        if !self.sources.nav.accepts_detail(read)
+            || !Arc::ptr_eq(&detail.read, read)
+            || !detail
+                .logs_read
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, operation))
+        {
             // The drawer closed or moved to another request after this read
             // started; the old request's events are dropped.
             return;
         }
+        detail.logs_read = None;
+        let previous = detail.logs.clone();
+        let display = if logs.state == crate::usage::RequestLogsState::Failed {
+            previous
+                .map(|previous| previous.as_previous_after_failure(&logs.message))
+                .or(Some(logs))
+        } else {
+            Some(logs)
+        };
         detail.diagnostic.update(cx, |button, cx| {
-            button.set_text(diagnostic_report(&read.row, Some(&logs)), cx)
+            button.set_text(diagnostic_report(&read.row, display.as_ref()), cx)
         });
-        detail.logs = Some(logs);
+        detail.logs = display;
         cx.notify();
     }
 
@@ -1232,7 +1346,7 @@ impl RequestsPage {
         section.into_any_element()
     }
 
-    fn table_card(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn table_card(&self, covered: bool, cx: &mut Context<Self>) -> AnyElement {
         let rows = self.sources.nav.rows();
         let status_text = format!("本页 {} 条", rows.len());
         let state_label = match self.query {
@@ -1304,17 +1418,71 @@ impl RequestsPage {
         if rows.is_empty() {
             card = card.child(self.empty_state(cx));
         } else if let Some(table) = &self.table {
+            let outer = self.scroll_handle.clone();
+            let table_for_canvas = table.clone();
             card = card.child(
                 div()
                     .id("requests-table")
                     .test_support()
+                    .relative()
                     .h(px(320.))
                     .w_full()
+                    .child(
+                        gpui_kit::canvas(
+                            |bounds, window, _| {
+                                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                            },
+                            move |_, hitbox, window, cx| {
+                                // A covered table must never forward scroll to the page,
+                                // even before the drawer panel has finished sliding in.
+                                if covered {
+                                    return;
+                                }
+                                let view = window.current_view();
+                                let inner = table_for_canvas
+                                    .read(cx)
+                                    .vertical_scroll_handle
+                                    .0
+                                    .borrow()
+                                    .base_handle
+                                    .clone();
+                                let outer = outer.clone();
+                                window.on_mouse_event(
+                                    move |event: &ScrollEvent, phase, window, cx| {
+                                        if !phase.capture() || !hitbox.should_handle_scroll(window)
+                                        {
+                                            return;
+                                        }
+                                        let delta = event.delta.pixel_delta(window.line_height());
+                                        if let Some(offset) = table_wheel_handoff(
+                                            inner.bounds(),
+                                            inner.offset(),
+                                            inner.max_offset(),
+                                            outer.offset(),
+                                            outer.max_offset(),
+                                            event.position,
+                                            delta,
+                                        ) {
+                                            outer.set_offset(offset);
+                                            cx.notify(view);
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                );
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .child(
                         DataTable::new(table)
                             .stripe(true)
                             .bordered(false)
                             .scroll_bounce(false)
+                            // Match render_tr's existing 34 px rows in the virtual
+                            // list as well. Its 32 px default shortens the scroll range.
+                            .with_size(ComponentSize::Size(px(34.)))
+                            .header_row_height(px(32.))
                             .accessibility_label("请求列表"),
                     ),
             );
@@ -1428,12 +1596,54 @@ impl RequestsPage {
             .into_any_element()
     }
 
+    fn detail_logs_header(
+        &self,
+        detail: &DetailState,
+        row: &RequestRow,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut header = h_flex()
+            .flex_wrap()
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .id("requests-drawer-logs-label")
+                    .test_support()
+                    .aria_label(label.clone())
+                    .text_sm()
+                    .font_medium()
+                    .child(label),
+            );
+        let can_reread = request_id_is_linkable(row.request_id.as_deref())
+            && detail.logs.as_ref().map_or(true, RequestLogs::can_reread);
+        if can_reread {
+            header = header.child(
+                Button::new("requests-detail-logs-reload")
+                    .small()
+                    .compact()
+                    .label(if detail.logs_read.is_some() {
+                        "读取中…"
+                    } else {
+                        "重新读取"
+                    })
+                    .disabled(detail.logs_read.is_some())
+                    .on_click(cx.listener(|page, _, _, cx| {
+                        page.reread_detail_logs(cx);
+                    })),
+            );
+        }
+        header
+    }
+
     fn drawer(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (detail, id, exit) = if let Some(detail) = &self.detail {
             (detail, "requests-drawer", None)
         } else {
             let (start, detail) = self.leaving.as_ref()?;
-            if crate::app::theme::progress(Some(*start), 200, window, cx) >= 1. {
+            if Drawer::exit_progress(*start, window, cx) >= 1. {
                 return None;
             }
             (detail, "requests-drawer-leaving", Some(*start))
@@ -1473,7 +1683,11 @@ impl RequestsPage {
         if let Some(copy) = &detail.copy {
             id_row = id_row.child(copy.clone());
         }
-        if let Some(id) = row.request_id.clone().filter(|v| !v.is_empty()) {
+        if let Some(id) = row
+            .request_id
+            .clone()
+            .filter(|id| request_id_is_linkable(Some(id.as_str())))
+        {
             children.push(
                 Button::new("request-related-logs")
                     .compact()
@@ -1500,8 +1714,12 @@ impl RequestsPage {
                 .id("requests-drawer-logs")
                 .test_support()
                 .gap_2()
+                .child(self.detail_logs_header(detail, row, detail_view.log_label.clone(), cx))
                 .child(
                     div()
+                        .id("requests-drawer-logs-message")
+                        .test_support()
+                        .aria_label(logs.message.clone())
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(logs.message.clone()),
@@ -1518,11 +1736,15 @@ impl RequestsPage {
                 .id("requests-drawer-logs")
                 .test_support()
                 .gap_2()
+                .child(self.detail_logs_header(detail, row, detail_view.log_label.clone(), cx))
                 .child(
                     div()
+                        .id("requests-drawer-logs-message")
+                        .test_support()
+                        .aria_label(detail_view.log_note.clone())
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("正在读取关联运行日志…"),
+                        .child(detail_view.log_note),
                 ),
         };
         if exit.is_none() {
@@ -1561,10 +1783,17 @@ fn diagnostic_report(row: &RequestRow, logs: Option<&RequestLogs>) -> String {
             .map(|v| v.len().to_string())
             .unwrap_or_else(|| "未知".into())
     );
-    if let Some(logs) = logs {
-        for line in &logs.lines {
-            report.push('\n');
-            report.push_str(&clean(line));
+    match logs {
+        Some(logs) => {
+            report.push_str("\n原始日志：");
+            report.push_str(&clean(&logs.message));
+            for line in &logs.lines {
+                report.push('\n');
+                report.push_str(&clean(line));
+            }
+        }
+        None => {
+            report.push_str("\n原始日志：正在读取关联运行日志…");
         }
     }
     report
@@ -1580,6 +1809,208 @@ fn empty_page() -> RequestPage {
         model_speeds: Vec::new(),
         chart: RequestChart::default(),
         models: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::size;
+
+    fn bounds() -> Bounds<Pixels> {
+        Bounds::new(point(px(100.), px(200.)), size(px(400.), px(300.)))
+    }
+
+    #[test]
+    fn wheel_handoff_moves_outer_only_at_the_matching_inner_edge() {
+        let inside = point(px(200.), px(300.));
+        let inner_max = point(px(0.), px(600.));
+        let outer_max = point(px(0.), px(200.));
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                point(px(0.), px(0.)),
+                inner_max,
+                point(px(0.), px(-40.)),
+                outer_max,
+                inside,
+                point(px(0.), px(60.)),
+            ),
+            Some(point(px(0.), px(0.)))
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                point(px(0.), px(-600.)),
+                inner_max,
+                point(px(0.), px(-40.)),
+                outer_max,
+                inside,
+                point(px(0.), px(-60.)),
+            ),
+            Some(point(px(0.), px(-100.)))
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                point(px(0.), px(-600.)),
+                inner_max,
+                point(px(0.), px(-180.)),
+                outer_max,
+                inside,
+                point(px(0.), px(-60.)),
+            ),
+            Some(point(px(0.), px(-200.)))
+        );
+    }
+
+    #[test]
+    fn wheel_handoff_leaves_inner_movement_including_a_large_step_to_the_edge() {
+        let inside = point(px(200.), px(300.));
+        let inner_max = point(px(0.), px(600.));
+        let outer_max = point(px(0.), px(200.));
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                point(px(0.), px(0.)),
+                inner_max,
+                point(px(0.), px(-40.)),
+                outer_max,
+                inside,
+                point(px(0.), px(-6000.)),
+            ),
+            None
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                point(px(0.), px(-600.)),
+                inner_max,
+                point(px(0.), px(-40.)),
+                outer_max,
+                inside,
+                point(px(0.), px(6000.)),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn wheel_handoff_ignores_horizontal_zero_immobile_outside_and_overscroll() {
+        let inside = point(px(200.), px(300.));
+        let at_bottom = point(px(0.), px(-600.));
+        let inner_max = point(px(0.), px(600.));
+        let outer = point(px(-24.), px(-40.));
+        let outer_max = point(px(0.), px(200.));
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                at_bottom,
+                inner_max,
+                outer,
+                outer_max,
+                inside,
+                point(px(30.), px(-30.)),
+            ),
+            None,
+            "正好斜向时不是竖向为主"
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                at_bottom,
+                inner_max,
+                outer,
+                outer_max,
+                inside,
+                point(px(-80.), px(-20.)),
+            ),
+            None
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                at_bottom,
+                inner_max,
+                outer,
+                outer_max,
+                inside,
+                point(px(0.), px(0.)),
+            ),
+            None
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                at_bottom,
+                inner_max,
+                outer,
+                outer_max,
+                inside,
+                point(px(-80.), px(0.)),
+            ),
+            None
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                at_bottom,
+                inner_max,
+                point(px(0.), px(0.)),
+                outer_max,
+                inside,
+                point(px(0.), px(60.)),
+            ),
+            None
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                at_bottom,
+                inner_max,
+                point(px(0.), px(-200.)),
+                outer_max,
+                inside,
+                point(px(0.), px(-60.)),
+            ),
+            None
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                at_bottom,
+                inner_max,
+                outer,
+                outer_max,
+                point(px(50.), px(300.)),
+                point(px(0.), px(-60.)),
+            ),
+            None
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                point(px(0.), px(0.)),
+                point(px(0.), px(0.)),
+                outer,
+                outer_max,
+                inside,
+                point(px(0.), px(-60.)),
+            ),
+            Some(point(px(-24.), px(-100.)))
+        );
+        assert_eq!(
+            table_wheel_handoff(
+                bounds(),
+                point(px(0.), px(-660.)),
+                inner_max,
+                outer,
+                outer_max,
+                inside,
+                point(px(0.), px(-60.)),
+            ),
+            Some(point(px(-24.), px(-100.)))
+        );
     }
 }
 
@@ -1607,30 +2038,65 @@ impl Render for RequestsPage {
         let narrow = window.viewport_size().width < crate::app::theme::metric(cx, 840., 840.);
         let kpis = self.kpi_row(narrow);
         let analysis = self.analysis_card(narrow, cx);
-        let table = self.table_card(cx);
+        // The rendered drawer owns the wheel until its final frame, including exit.
+        let drawer = self.drawer(window, cx);
+        let table = self.table_card(drawer.is_some(), cx);
         let notice = self.notice.clone();
 
         let body = v_flex()
             .w_full()
             .gap_3()
             .when_some(notice, |this, notice| {
-                this.child(
-                    div()
-                        .id("requests-notice")
-                        .test_support()
-                        .aria_label(notice.clone())
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(notice),
-                )
+                this.child(SelectableNotice::new(
+                    "requests-notice",
+                    notice,
+                    cx.theme().muted_foreground,
+                ))
             })
             .child(filters)
             .child(SectionCard::new("requests-summary", "所选范围").child(kpis))
             .child(analysis)
             .child(table);
+        // The table takes vertical wheel input in capture, before bubble.
+        // Register our listener first without taking pointer clicks.
+        let shield = drawer.as_ref().map(|_| {
+            // During exit the panel still scrolls, even though it no longer
+            // occludes pointer events. Forward only the content area's wheel.
+            let leaving = self
+                .leaving
+                .as_ref()
+                .map(|(_, detail)| detail.scroll.clone());
+            gpui_kit::canvas(
+                |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                move |_, hitbox, window, _| {
+                    let view = window.current_view();
+                    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                        if !phase.capture() || !hitbox.should_handle_scroll(window) {
+                            return;
+                        }
+                        if let Some(handle) = leaving
+                            .as_ref()
+                            .filter(|h| h.bounds().contains(&event.position))
+                        {
+                            let mut pos = handle.offset();
+                            let delta = event.delta.pixel_delta(window.line_height());
+                            pos.y =
+                                (pos.y + delta.y).clamp(-handle.max_offset().y.max(px(0.)), px(0.));
+                            handle.set_offset(pos);
+                            cx.notify(view);
+                        }
+                        cx.stop_propagation();
+                    });
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full()
+        });
         let mut root =
             v_flex()
                 .id("page-requests")
+                .children(shield)
                 .test_support()
                 .aria_label("请求诊断")
                 .relative()
@@ -1668,7 +2134,7 @@ impl Render for RequestsPage {
                             &self.scroll_handle,
                         )),
                 );
-        if let Some(drawer) = self.drawer(window, cx) {
+        if let Some(drawer) = drawer {
             root = root.child(drawer);
         }
         root

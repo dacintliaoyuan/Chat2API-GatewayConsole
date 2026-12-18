@@ -5,7 +5,8 @@
 //! operation records for maintenance. Unknown values stay explicit readings; a
 //! missing ledger is never folded into a real zero.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 
 use chrono::{FixedOffset, TimeZone};
@@ -15,6 +16,9 @@ use sha2::{Digest, Sha256};
 use crate::local_summary::{day_start_ms, parse_ts_ms};
 use crate::operations::OperationsReader;
 use um_gateway::login::history::{read_records, sanitize_reason, LoginRoundRecord};
+
+mod overview;
+pub use overview::{desktop_overview, DesktopOverview};
 
 pub const UM_LEDGER_SOURCE: &str = "chat2api";
 pub const UM_WINDOWS: [&str; 5] = ["today", "24h", "7d", "30d", "all"];
@@ -462,11 +466,18 @@ pub fn read_ledger(path: &Path) -> LedgerRead {
     if !metadata.is_file() {
         return ledger_read_error("ledger not a file".to_string());
     }
-    if offset > 0 {
-        if let Err(error) = file.seek(SeekFrom::Start(offset)) {
+    let skip_partial_line = if offset > 0 {
+        if let Err(error) = file.seek(SeekFrom::Start(offset - 1)) {
             return ledger_read_error(error.to_string());
         }
-    }
+        let mut byte = [0u8; 1];
+        if let Err(error) = file.read_exact(&mut byte) {
+            return ledger_read_error(error.to_string());
+        }
+        byte[0] != b'\n'
+    } else {
+        false
+    };
     // Bound the snapshot to its observed length even while a writer appends.
     let mut data = Vec::new();
     if let Err(error) = file.take(size - offset).read_to_end(&mut data) {
@@ -474,13 +485,14 @@ pub fn read_ledger(path: &Path) -> LedgerRead {
     }
     let text = String::from_utf8_lossy(&data);
     let mut lines = text.lines();
-    let mut events = Vec::new();
-    let mut bad_lines = 0usize;
-    if truncated {
-        // Drop the first partial line of a tail-only read.
+    if skip_partial_line {
+        // Drop the first partial line when the window begins inside a record.
         let _ = lines.next();
     }
-    for line in lines {
+    let mut events = Vec::new();
+    let mut bad_lines = 0usize;
+    let mut omitted_valid_record = false;
+    for line in lines.rev() {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -489,16 +501,20 @@ pub fn read_ledger(path: &Path) -> LedgerRead {
             bad_lines += 1;
             continue;
         };
-        events.push(event_from_record(&record));
+        if events.len() < UM_LEDGER_RECORD_LIMIT {
+            events.push(event_from_record(&record));
+        } else {
+            omitted_valid_record = true;
+        }
     }
     let mut errors = Vec::new();
     if bad_lines > 0 {
         errors.push(json!({"type": "malformed_lines", "bad_lines": bad_lines}));
     }
-    if events.len() > UM_LEDGER_RECORD_LIMIT {
-        events.drain(0..events.len() - UM_LEDGER_RECORD_LIMIT);
+    if omitted_valid_record {
         truncated = true;
     }
+    events.reverse();
     events.sort_by(|left, right| {
         left.ms
             .unwrap_or(0.0)
@@ -1077,23 +1093,30 @@ fn cache_hit_rate_reading(events: &[&Event]) -> Reading {
 
 /// One summary block over every request matching the current filters, not just
 /// the visible page.
-fn requests_summary(filtered: &[&Event]) -> Value {
-    let durations:Vec<_>=filtered.iter().filter_map(|e|e.duration_ms.filter(|ms|*ms>0)).collect();
+#[derive(Default)]
+struct RequestAnalytics<'a> {
+    logical: Vec<&'a Event>,
+    retries: Vec<&'a Event>,
+}
+
+fn requests_summary(analytics: &RequestAnalytics<'_>) -> Value {
+    let logical = &analytics.logical;
+    let durations:Vec<_>=logical.iter().filter_map(|e|e.duration_ms.filter(|ms|*ms>0)).collect();
     let average=(!durations.is_empty()).then(||(durations.iter().map(|v|*v as f64).sum::<f64>()/durations.len() as f64).round() as i64);
-    let input = sum_readings(
-        &filtered
-            .iter()
-            .map(|event| token_reading(event, "input"))
-            .collect::<Vec<_>>(),
-    );
-    let output = sum_readings(
-        &filtered
-            .iter()
-            .map(|event| token_reading(event, "output"))
-            .collect::<Vec<_>>(),
-    );
+    let token_sum = |side: &str| {
+        sum_readings(
+            &analytics
+                .logical
+                .iter()
+                .chain(analytics.retries.iter())
+                .map(|event| token_reading(event, side))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let input = token_sum("input");
+    let output = token_sum("output");
     let total = sum_readings(&[input.clone(), output.clone()]);
-    let (recorded, failed, counts) = requests_reading(filtered);
+    let (recorded, failed, counts) = requests_reading(logical);
     json!({
         "tokens": {
             "total": total.to_json(),
@@ -1106,43 +1129,46 @@ fn requests_summary(filtered: &[&Event]) -> Value {
             "counts": counts,
         },
         "averageDurationMs":average,"durationSamples":durations.len(),
-        "cache": {"hitRate": cache_hit_rate_reading(filtered).to_json(),
-            "read":sum_readings(&filtered.iter().map(|e| cache_reading(e)).collect::<Vec<_>>()).to_json()},
-        "speed": speed_payload(filtered, "所选时间没有请求"),
-        "firstTokenMs": first_token_reading(filtered).to_json(),
+        "cache": {"hitRate": cache_hit_rate_reading(logical).to_json(),
+            "read":sum_readings(&logical.iter().map(|e| cache_reading(e)).collect::<Vec<_>>()).to_json()},
+        "speed": speed_payload(logical, "所选时间没有请求"),
+        "firstTokenMs": first_token_reading(logical).to_json(),
     })
 }
 
 /// Per-model output speed, output tokens and first-token latency over the whole
 /// filtered set.
-fn model_speeds(filtered: &[&Event]) -> Value {
-    let mut names: BTreeSet<String> = BTreeSet::new();
-    for event in filtered {
-        names.insert(event.model.clone());
+fn model_speeds(analytics: &RequestAnalytics<'_>) -> Value {
+    let mut grouped: BTreeMap<String, RequestModelUsage<'_>> = BTreeMap::new();
+    for event in &analytics.logical {
+        let group = grouped.entry(event.model.clone()).or_default();
+        group.logical.push(event);
+        group.events.push(event);
+    }
+    for retry in &analytics.retries {
+        if let Some(group) = grouped.get_mut(&retry.model) {
+            group.events.push(retry);
+        }
     }
     let mut rows = Vec::new();
-    for model in names {
-        let events: Vec<&Event> = filtered
-            .iter()
-            .copied()
-            .filter(|event| event.model == model)
-            .collect();
+    for (model, usage) in grouped {
         let output = sum_readings(
-            &events
+            &usage
+                .events
                 .iter()
                 .map(|event| token_reading(event, "output"))
                 .collect::<Vec<_>>(),
         );
-        let speed = speed_payload(&events, "该模型没有请求")
+        let speed = speed_payload(&usage.logical, "该模型没有请求")
             .get("value")
             .cloned()
             .unwrap_or(Value::Null);
         rows.push(json!({
             "model": model,
-            "requests": Reading::exact_int(events.len() as i64).to_json(),
+            "requests": Reading::exact_int(usage.logical.len() as i64).to_json(),
             "output": output.to_json(),
             "speed": speed,
-            "firstTokenMs": first_token_reading(&events).to_json(),
+            "firstTokenMs": first_token_reading(&usage.logical).to_json(),
         }));
     }
     rows.sort_by(|left, right| {
@@ -1155,11 +1181,36 @@ fn model_speeds(filtered: &[&Event]) -> Value {
     Value::Array(rows)
 }
 
+#[derive(Clone, Default)]
+struct RequestModelUsage<'a> {
+    events: Vec<&'a Event>,
+    logical: Vec<&'a Event>,
+}
+
+#[derive(Clone, Default)]
+struct RequestBucketUsage<'a> {
+    events: Vec<&'a Event>,
+    logical: Vec<&'a Event>,
+    models: BTreeMap<String, RequestModelUsage<'a>>,
+}
+
+fn request_bucket_index(
+    event: &Event,
+    start: f64,
+    end: f64,
+    step: f64,
+) -> Option<usize> {
+    event
+        .ms
+        .filter(|at| start <= *at && *at < end)
+        .map(|at| ((at - start) / step) as usize)
+}
+
 /// Time buckets for the request chart: hourly for today/24h, daily otherwise.
 /// `all` starts at the earliest matching day so the bucket count stays
 /// proportional to the ledger.
 fn request_buckets(
-    filtered: &[&Event],
+    analytics: &RequestAnalytics<'_>,
     window: &str,
     now_ms: f64,
 ) -> (Vec<Value>, Vec<String>) {
@@ -1174,7 +1225,13 @@ fn request_buckets(
             .first()
             .and_then(|day| day_start_ms(day))
             .unwrap_or(now_ms);
-        let earliest = filtered.iter().filter_map(|event| event.ms).reduce(f64::min);
+        let earliest = analytics
+            .logical
+            .iter()
+            .chain(analytics.retries.iter())
+            .copied()
+            .filter_map(|event| event.ms)
+            .reduce(f64::min);
         earliest
             .and_then(|ms| beijing_day(Some(ms)))
             .and_then(|day| day_start_ms(&day))
@@ -1184,18 +1241,34 @@ fn request_buckets(
         start
     };
     let count = (((end - start) / step).ceil() as usize).max(1);
-    let mut groups: Vec<Vec<&Event>> = vec![Vec::new(); count];
-    for event in filtered {
-        if let Some(at) = event.ms.filter(|at| start <= *at && *at < end) {
-            let index = ((at - start) / step) as usize;
+    let mut groups = vec![RequestBucketUsage::default(); count];
+    let mut models = BTreeSet::new();
+    for event in &analytics.logical {
+        models.insert(event.model.clone());
+        if let Some(index) = request_bucket_index(event, start, end, step) {
             if let Some(group) = groups.get_mut(index) {
-                group.push(event);
+                group.events.push(event);
+                group.logical.push(event);
+                let model = group.models.entry(event.model.clone()).or_default();
+                model.logical.push(event);
+                model.events.push(event);
             }
         }
     }
-    let mut models: BTreeSet<String> = BTreeSet::new();
-    for event in filtered {
-        models.insert(event.model.clone());
+    for retry in &analytics.retries {
+        if let Some(index) = request_bucket_index(retry, start, end, step) {
+            if let Some(group) = groups.get_mut(index) {
+                group.events.push(retry);
+                if models.contains(&retry.model) {
+                    group
+                        .models
+                        .entry(retry.model.clone())
+                        .or_default()
+                        .events
+                        .push(retry);
+                }
+            }
+        }
     }
     let mut buckets = Vec::with_capacity(count);
     for (index, group) in groups.iter().enumerate() {
@@ -1206,32 +1279,24 @@ fn request_buckets(
             beijing_day(Some(start + index as f64 * step)).unwrap_or_default()
         };
         let mut by_model = Vec::new();
-        for model in &models {
-            let events: Vec<&Event> = group
-                .iter()
-                .copied()
-                .filter(|event| event.model == *model)
-                .collect();
-            if events.is_empty() {
-                continue;
-            }
+        for (model, usage) in &group.models {
             by_model.push(json!({
                 "model": model,
                 "tokens": sum_readings(
-                    &events.iter().map(|event| total_reading(event)).collect::<Vec<_>>()
+                    &usage.events.iter().map(|event| total_reading(event)).collect::<Vec<_>>()
                 ).to_json(),
-                "requests": Reading::exact_int(events.len() as i64).to_json(),
-                "speed": speed_payload(&events, "该时段没有请求")
+                "requests": Reading::exact_int(usage.logical.len() as i64).to_json(),
+                "speed": speed_payload(&usage.logical, "该时段没有请求")
                     .get("value").cloned().unwrap_or(Value::Null),
             }));
         }
         buckets.push(json!({
             "label": label,
             "tokens": sum_readings(
-                &group.iter().map(|event| total_reading(event)).collect::<Vec<_>>()
+                &group.events.iter().map(|event| total_reading(event)).collect::<Vec<_>>()
             ).to_json(),
-            "requests": Reading::exact_int(group.len() as i64).to_json(),
-            "speed": speed_payload(group, "该时段没有请求")
+            "requests": Reading::exact_int(group.logical.len() as i64).to_json(),
+            "speed": speed_payload(&group.logical, "该时段没有请求")
                 .get("value").cloned().unwrap_or(Value::Null),
             "models": by_model,
         }));
@@ -1458,6 +1523,43 @@ fn trend_bucket(events: &[&Event], logical: &[&Event]) -> Value {
     })
 }
 
+fn trend_model_name(model: &str) -> &str {
+    if model.trim().is_empty() {
+        "unknown"
+    } else {
+        model
+    }
+}
+
+fn trend_models(events: &[&Event]) -> Vec<Value> {
+    let mut grouped: BTreeMap<&str, Vec<&Event>> = BTreeMap::new();
+    for event in events {
+        grouped
+            .entry(trend_model_name(&event.model))
+            .or_default()
+            .push(*event);
+    }
+    grouped
+        .into_iter()
+        .map(|(model, model_events)| {
+            let tokens = sum_readings(
+                &model_events
+                    .iter()
+                    .map(|event| total_reading(event))
+                    .collect::<Vec<_>>(),
+            );
+            let requests = Reading::exact_int(
+                model_events.iter().filter(|event| !is_retry(event)).count() as i64,
+            );
+            json!({
+                "model": model,
+                "tokens": tokens.to_json(),
+                "requests": requests.to_json(),
+            })
+        })
+        .collect()
+}
+
 fn merge_buckets(buckets: &[Value]) -> Value {
     let mut tokens = Vec::new();
     let mut requests = Vec::new();
@@ -1575,6 +1677,13 @@ impl RequestSource {
     pub const CHOICES:[(Self,&'static str,&'static str);3]=[
         (Self::All,"all","全部用量"),(Self::Daily,"daily","日常调用"),(Self::Test,"test","测试用量")
     ];
+    fn matches(self,event:&Event)->bool {
+        match self {
+            Self::All=>true,
+            Self::Daily=>event.request_source.as_deref()==Some("daily"),
+            Self::Test=>matches!(event.request_source.as_deref(),Some("speed_test"|"context_probe")),
+        }
+    }
     fn read_usage(self,path:&Path)->LedgerRead {
         let mut read=self.read(path);
         read.events.retain(Event::visible_in_usage);
@@ -1587,11 +1696,7 @@ impl RequestSource {
     }
     fn read(self,path:&Path)->LedgerRead {
         let mut read=read_ledger(path);
-        read.events.retain(|e|match self{
-            Self::All=>true,
-            Self::Daily=>e.request_source.as_deref()==Some("daily"),
-            Self::Test=>matches!(e.request_source.as_deref(),Some("speed_test"|"context_probe")),
-        });
+        read.events.retain(|e|self.matches(e));
         read
     }
 }
@@ -1608,14 +1713,28 @@ impl Event {
 pub fn desktop_trend(ledger: &Path, range: &str, now_ms: f64) -> Result<Value, UmQueryError> {
     scoped_trend(ledger,range,now_ms,RequestSource::All)
 }
-pub fn scoped_trend(ledger:&Path,range:&str,now_ms:f64,source:RequestSource)->Result<Value,UmQueryError>{
+fn validate_usage_query(range:&str,now_ms:f64)->Result<(),UmQueryError>{
     if !matches!(range, "today" | "24h" | "7d" | "30d" | "all") || !now_ms.is_finite() {
         return Err(UmQueryError(
             "invalid desktop usage range or time".to_string(),
         ));
     }
+    Ok(())
+}
+pub fn scoped_trend(ledger:&Path,range:&str,now_ms:f64,source:RequestSource)->Result<Value,UmQueryError>{
+    validate_usage_query(range, now_ms)?;
     let read = source.read_usage(ledger);
     let (status, note) = ledger_status(&read);
+    desktop_trend_value(read.events.iter(), status, &note, range, now_ms)
+}
+
+fn desktop_trend_value<'a>(
+    events: impl Iterator<Item = &'a Event> + Clone,
+    status: &'static str,
+    note: &str,
+    range: &str,
+    now_ms: f64,
+) -> Result<Value, UmQueryError> {
     let hourly = range == "today" || range == "24h";
     let step = if hourly { 3_600_000.0 } else { 86_400_000.0 };
     let (start, end) = if range == "all" {
@@ -1623,9 +1742,8 @@ pub fn scoped_trend(ledger:&Path,range:&str,now_ms:f64,source:RequestSource)->Re
             .first()
             .and_then(|day| day_start_ms(day))
             .unwrap_or(now_ms);
-        let earliest = read
-            .events
-            .iter()
+        let earliest = events
+            .clone()
             .filter_map(|event| event.ms)
             .reduce(f64::min);
         let start = earliest
@@ -1645,14 +1763,14 @@ pub fn scoped_trend(ledger:&Path,range:&str,now_ms:f64,source:RequestSource)->Re
     };
     let mut groups = vec![Vec::new(); count];
     let mut scanned = 0;
-    for event in &read.events {
+    for event in events {
         if let Some(at) = event.ms.filter(|at| start <= *at && *at < end) {
             groups[((at - start) / step) as usize].push(event);
             scanned += 1;
         }
     }
     let mut buckets = Vec::with_capacity(count);
-    for (index, events) in groups.iter().enumerate() {
+    for (index, group_events) in groups.iter().enumerate() {
         let label = if hourly {
             beijing_hour(Some(start + index as f64 * step))
                 .unwrap_or_else(|| format!("{index:02}:00"))
@@ -1660,12 +1778,13 @@ pub fn scoped_trend(ledger:&Path,range:&str,now_ms:f64,source:RequestSource)->Re
             beijing_day(Some(start + index as f64 * step)).unwrap_or_default()
         };
         let mut bucket = if matches!(status, "missing" | "unavailable") {
-            let missing = Reading::missing(&note).to_json();
-            json!({ "tokens": missing, "requests": missing })
+            let missing = Reading::missing(note).to_json();
+            json!({ "tokens": missing, "requests": missing, "models": [] })
         } else {
             json!({
-                "tokens": sum_readings(&events.iter().map(|event| total_reading(event)).collect::<Vec<_>>()).to_json(),
-                "requests": Reading::exact_int(events.iter().filter(|event| !is_retry(event)).count() as i64).to_json(),
+                "tokens": sum_readings(&group_events.iter().map(|event| total_reading(event)).collect::<Vec<_>>()).to_json(),
+                "requests": Reading::exact_int(group_events.iter().filter(|event| !is_retry(event)).count() as i64).to_json(),
+                "models": if group_events.is_empty() { Vec::new() } else { trend_models(group_events) },
             })
         };
         bucket["label"] = json!(label);
@@ -1674,9 +1793,14 @@ pub fn scoped_trend(ledger:&Path,range:&str,now_ms:f64,source:RequestSource)->Re
     let mut total = merge_buckets(&buckets);
     if status == "partial" {
         for bucket in &mut buckets {
-            mark_trend_bucket(bucket, &note);
+            mark_trend_bucket(bucket, note);
+            if let Some(models) = bucket.get_mut("models").and_then(Value::as_array_mut) {
+                for model in models {
+                    mark_trend_bucket(model, note);
+                }
+            }
         }
-        mark_trend_bucket(&mut total, &note);
+        mark_trend_bucket(&mut total, note);
     }
     Ok(json!({
         "range": range,
@@ -1900,24 +2024,86 @@ fn um_log_row(category: &str, parsed: &ParsedLogLine, occurrence: usize) -> Valu
     })
 }
 
+fn push_json_field(json: &mut Vec<u8>, first: bool, key: &str) {
+    if !first {
+        json.extend_from_slice(b", ");
+    }
+    json.push(b'"');
+    json.extend_from_slice(key.as_bytes());
+    json.extend_from_slice(b"\": ");
+}
+
+fn push_json_i64(json: &mut Vec<u8>, value: Option<i64>) {
+    serde_json::to_writer(&mut *json, &value).expect("writing JSON to a byte buffer cannot fail");
+}
+
+fn push_json_f64(json: &mut Vec<u8>, value: Option<f64>) {
+    serde_json::to_writer(&mut *json, &value).expect("writing JSON to a byte buffer cannot fail");
+}
+
+fn push_json_bool(json: &mut Vec<u8>, value: bool) {
+    serde_json::to_writer(&mut *json, &value).expect("writing JSON to a byte buffer cannot fail");
+}
+
+fn push_json_string(json: &mut Vec<u8>, value: &str) {
+    serde_json::to_writer(&mut *json, value).expect("writing JSON to a byte buffer cannot fail");
+}
+
+fn push_json_optional_string(json: &mut Vec<u8>, value: Option<&str>) {
+    serde_json::to_writer(&mut *json, &value).expect("writing JSON to a byte buffer cannot fail");
+}
+
+fn push_json_status(json: &mut Vec<u8>, status: Option<&Value>) {
+    match status {
+        Some(Value::String(text)) => push_json_string(json, text),
+        Some(status) => json.extend_from_slice(python_json(status).as_bytes()),
+        None => json.extend_from_slice(b"null"),
+    }
+}
+
 fn row_digest(event: &Event) -> String {
-    let payload = json!({
-        "time": event.ms,
-        "model": event.model,
-        "status": event.status,
-        "input": event.input_tokens,
-        "output": event.output_tokens,
-        "cache": event.cache_tokens,
-        "cache_report_status": event.cache_report_status,
-        "reasoning": event.reasoning_tokens,
-        "duration": event.duration_ms,
-        "request_id": event.request_id,
-        "usage_source": event.usage_source,
-        "estimated": event.estimated,
-    });
+    let mut json = Vec::with_capacity(
+        256 + event.model.len()
+            + event.cache_report_status.as_ref().map_or(0, String::len)
+            + event.request_id.as_ref().map_or(0, String::len)
+            + event.usage_source.as_ref().map_or(0, String::len),
+    );
+    json.push(b'{');
+    push_json_field(&mut json, true, "cache");
+    push_json_i64(&mut json, event.cache_tokens);
+    push_json_field(&mut json, false, "cache_report_status");
+    push_json_optional_string(&mut json, event.cache_report_status.as_deref());
+    push_json_field(&mut json, false, "duration");
+    push_json_i64(&mut json, event.duration_ms);
+    push_json_field(&mut json, false, "estimated");
+    push_json_bool(&mut json, event.estimated);
+    push_json_field(&mut json, false, "input");
+    push_json_i64(&mut json, event.input_tokens);
+    push_json_field(&mut json, false, "model");
+    push_json_string(&mut json, &event.model);
+    push_json_field(&mut json, false, "output");
+    push_json_i64(&mut json, event.output_tokens);
+    push_json_field(&mut json, false, "reasoning");
+    push_json_i64(&mut json, event.reasoning_tokens);
+    push_json_field(&mut json, false, "request_id");
+    push_json_optional_string(&mut json, event.request_id.as_deref());
+    push_json_field(&mut json, false, "status");
+    push_json_status(&mut json, event.status.as_ref());
+    push_json_field(&mut json, false, "time");
+    push_json_f64(&mut json, event.ms);
+    push_json_field(&mut json, false, "usage_source");
+    push_json_optional_string(&mut json, event.usage_source.as_deref());
+    json.push(b'}');
     let mut hasher = Sha256::new();
-    hasher.update(python_json(&payload).as_bytes());
-    format!("{:x}", hasher.finalize())[..16].to_string()
+    hasher.update(&json);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = hasher.finalize();
+    let mut rendered = String::with_capacity(16);
+    for byte in &digest[..8] {
+        rendered.push(HEX[(byte >> 4) as usize] as char);
+        rendered.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    rendered
 }
 
 fn python_json(value: &Value) -> String {
@@ -1948,16 +2134,155 @@ fn python_json(value: &Value) -> String {
     }
 }
 
-fn occurrence_keys(events: &[&Event]) -> HashMap<usize, String> {
+fn request_order_key(at: i64, key: &str) -> (Reverse<i64>, &str) {
+    (Reverse(at), key)
+}
+
+struct RequestPageCandidate<'a> {
+    event: &'a Event,
+    at: i64,
+    key: String,
+}
+
+impl RequestPageCandidate<'_> {
+    fn order_key(&self) -> (Reverse<i64>, &str) {
+        request_order_key(self.at, &self.key)
+    }
+}
+
+impl PartialEq for RequestPageCandidate<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.order_key() == other.order_key()
+    }
+}
+
+impl Eq for RequestPageCandidate<'_> {}
+
+impl PartialOrd for RequestPageCandidate<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RequestPageCandidate<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.order_key().cmp(&other.order_key())
+    }
+}
+
+struct RequestPageSelection<'a> {
+    items: Vec<RequestPageCandidate<'a>>,
+    earlier: Option<(i64, String)>,
+}
+
+fn visit_request_candidates<'a>(
+    logical: &[&'a Event],
+    mut include: impl FnMut(&'a Event) -> bool,
+    mut visit: impl FnMut(RequestPageCandidate<'a>),
+) {
     let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut keys = HashMap::new();
-    for (index, event) in events.iter().enumerate() {
+    for &event in logical {
         let digest = row_digest(event);
         let occurrence = *counts.get(&digest).unwrap_or(&0);
-        counts.insert(digest.clone(), occurrence + 1);
-        keys.insert(index, format!("chat2api:{digest}:{occurrence}"));
+        let key = include(event).then(|| format!("chat2api:{digest}:{occurrence}"));
+        counts.insert(digest, occurrence + 1);
+        let Some(key) = key else {
+            continue;
+        };
+        let at = event.ms.map(|ms| ms.floor() as i64).unwrap_or(0);
+        visit(RequestPageCandidate { event, at, key });
     }
-    keys
+}
+
+fn select_request_page<'a>(
+    logical: &[&'a Event],
+    cursor: Option<&(i64, String)>,
+    limit: usize,
+    include: impl FnMut(&'a Event) -> bool,
+) -> RequestPageSelection<'a> {
+    debug_assert!(limit > 0);
+    let capacity = limit.saturating_add(1);
+    let mut items = BinaryHeap::with_capacity(capacity);
+    visit_request_candidates(logical, include, |candidate| {
+        if cursor.is_some_and(|(cursor_at, cursor_key)| {
+            candidate.order_key() <= request_order_key(*cursor_at, cursor_key)
+        }) {
+            return;
+        }
+        if items.len() < capacity {
+            items.push(candidate);
+        } else if let Some(mut worst) = items.peek_mut() {
+            if candidate.order_key() < worst.order_key() {
+                *worst = candidate;
+            }
+        }
+    });
+    let mut items = items.into_sorted_vec();
+    let earlier = if items.len() > limit {
+        let last = &items[limit - 1];
+        Some((last.at, last.key.clone()))
+    } else {
+        None
+    };
+    items.truncate(limit);
+    RequestPageSelection { items, earlier }
+}
+
+#[cfg(test)]
+mod request_page_selection_tests {
+    use super::*;
+
+    fn event(ms: i64, request_id: String) -> Event {
+        Event {
+            ms: Some(ms as f64),
+            model: "m1".to_string(),
+            input_tokens: Some(1),
+            output_tokens: Some(1),
+            duration_ms: Some(1000),
+            duration_state: DurationState::Ok,
+            first_token_ms: Some(100),
+            stream: Some(true),
+            request_source: Some("daily".to_string()),
+            desktop_retained: None,
+            desktop_trace: Vec::new(),
+            status: Some(json!("ok")),
+            cache_tokens: Some(0),
+            reasoning_tokens: Some(0),
+            cache_report_status: Some("reported".to_string()),
+            request_id: Some(request_id),
+            usage_source: Some("upstream".to_string()),
+            estimated: false,
+        }
+    }
+
+    #[test]
+    fn selection_returns_only_the_requested_page_candidates() {
+        let events: Vec<Event> = (0..100)
+            .map(|index| event(index, format!("{index:032x}")))
+            .collect();
+        let logical: Vec<&Event> = events.iter().collect();
+
+        let page = select_request_page(&logical, None, 7, |_| true);
+
+        assert_eq!(page.items.len(), 7);
+        assert!(page.earlier.is_some());
+    }
+
+    #[test]
+    fn cursor_comparison_covers_the_full_signed_range() {
+        let events = [event(0, "0".repeat(32))];
+        let logical: Vec<&Event> = events.iter().collect();
+        let minimum = (i64::MIN, String::new());
+        let maximum = (i64::MAX, String::new());
+
+        let before_minimum =
+            select_request_page(&logical, Some(&minimum), 7, |_| true);
+        let before_maximum =
+            select_request_page(&logical, Some(&maximum), 7, |_| true);
+
+        assert!(before_minimum.items.is_empty());
+        assert_eq!(before_maximum.items.len(), 1);
+    }
 }
 
 fn retry_map(events: &[Event]) -> HashMap<String, Vec<&Event>> {
@@ -1985,7 +2310,7 @@ fn retry_note(event: &Event) -> String {
     )
 }
 
-fn request_row(event: &Event, key: String, retries: &[&Event]) -> Value {
+fn request_row(event: &Event, key: &str, retries: &[&Event]) -> Value {
     let (result, result_note, http_status) = result_of(event);
     let mut all = vec![event];
     all.extend(retries.iter().copied());
@@ -2069,6 +2394,19 @@ fn request_row(event: &Event, key: String, retries: &[&Event]) -> Value {
         "error": error,
         "status": event.status.as_ref().and_then(Value::as_str),
     })
+}
+
+fn request_candidate_row(
+    candidate: &RequestPageCandidate<'_>,
+    retry_map: &HashMap<String, Vec<&Event>>,
+) -> Value {
+    let event_request_id = valid_request_id(candidate.event.request_id.as_deref());
+    let attached = event_request_id
+        .as_ref()
+        .and_then(|id| retry_map.get(id))
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    request_row(candidate.event, &candidate.key, attached)
 }
 
 fn decode_cursor(cursor: &str) -> Result<(i64, String), UmQueryError> {
@@ -2197,18 +2535,25 @@ pub fn scoped_requests(
     read_request_page(ledger,window,model,result,search,cursor,limit,now_ms,true,source)
 }
 
-fn read_request_page(
-    ledger: &Path,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestExportCoverage {
+    Complete,
+    Missing,
+    Partial(String),
+    Unavailable(String),
+}
+
+#[derive(Debug)]
+pub enum RequestExportError<E> {
+    Query(UmQueryError),
+    Visit(E),
+}
+
+fn validate_request_query(
     window: &str,
-    model: Option<&str>,
     result: &str,
-    search: &str,
-    cursor: Option<&str>,
-    limit: i64,
-    now_ms: f64,
     desktop_analytics: bool,
-    source: RequestSource,
-) -> Result<Value, UmQueryError> {
+) -> Result<bool, UmQueryError> {
     if !UM_WINDOWS.contains(&window) {
         return Err(UmQueryError(format!(
             "invalid window {window:?}: expected one of {}",
@@ -2222,20 +2567,203 @@ fn read_request_page(
             UM_RESULTS.join(", ")
         )));
     }
+    Ok(retried)
+}
+
+fn mask_none_output_placeholders(read: &mut LedgerRead) {
+    // 与 token_reading 一致，none 行的 0 是占位值。桌面汇总、图表和单条
+    // 请求共用这份读视图。保留耗时和请求数，有输出读数才参与速度计算。
+    for event in &mut read.events {
+        if event.usage_source.as_deref() == Some("none") {
+            event.output_tokens = None;
+        }
+    }
+}
+
+fn read_request_snapshot(
+    ledger: &Path,
+    desktop_analytics: bool,
+    source: RequestSource,
+) -> (LedgerRead, &'static str, String) {
+    let mut read = source.read_requests(ledger);
+    if desktop_analytics {
+        mask_none_output_placeholders(&mut read);
+    }
+    let (status, note) = ledger_status(&read);
+    (read, status, note)
+}
+
+fn window_request_events<'a>(read: &'a LedgerRead, start: f64, end: f64) -> Vec<&'a Event> {
+    read.events
+        .iter()
+        .filter(|event| event.ms.is_some_and(|ms| start <= ms && ms < end))
+        .collect()
+}
+
+struct RequestFilter<'a> {
+    model: Option<&'a str>,
+    result: &'a str,
+    retried: bool,
+    search_lower: Option<&'a str>,
+    retry_map: &'a HashMap<String, Vec<&'a Event>>,
+}
+
+impl RequestFilter<'_> {
+    fn includes(&self, event: &Event) -> bool {
+        if self.model.is_some_and(|model| event.model != model) {
+            return false;
+        }
+        let result_details = (!self.retried && self.result != "all" || self.search_lower.is_some())
+            .then(|| result_of(event));
+        if !self.retried && self.result != "all" {
+            match result_details.as_ref() {
+                Some((row_result, _, _)) if *row_result == self.result => {}
+                _ => return false,
+            }
+        }
+        let event_request_id = if self.retried || self.search_lower.is_some() {
+            valid_request_id(event.request_id.as_deref())
+        } else {
+            None
+        };
+        if self.retried {
+            let attached = event_request_id
+                .as_ref()
+                .and_then(|id| self.retry_map.get(id));
+            if attached.is_none_or(Vec::is_empty)
+                && !event.desktop_trace.iter().any(|(_, stage)| stage == "retry")
+            {
+                return false;
+            }
+        }
+        if let Some(search_lower) = self.search_lower {
+            let haystack = format!(
+                "{} {} {} {}",
+                event.model,
+                event.status.as_ref().and_then(Value::as_str).unwrap_or(""),
+                event_request_id.as_deref().unwrap_or(""),
+                result_details
+                    .as_ref()
+                    .map(|(_, row_note, _)| row_note.as_str())
+                    .unwrap_or("")
+            );
+            if !haystack.to_lowercase().contains(search_lower) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub fn visit_request_export_rows<E>(
+    ledger: &Path,
+    window: &str,
+    model: Option<&str>,
+    result: &str,
+    search: &str,
+    now_ms: f64,
+    source: RequestSource,
+    mut visit: impl FnMut(Value) -> Result<(), E>,
+) -> Result<RequestExportCoverage, RequestExportError<E>> {
+    let retried = validate_request_query(window, result, true)
+        .map_err(RequestExportError::Query)?;
+    let search: String = search.chars().take(UM_MAX_SEARCH_CHARS).collect();
+    let (read, status, note) = read_request_snapshot(ledger, true, source);
+    match status {
+        "missing" => return Ok(RequestExportCoverage::Missing),
+        "unavailable" => return Ok(RequestExportCoverage::Unavailable(note)),
+        "partial" => return Ok(RequestExportCoverage::Partial(note)),
+        _ => {}
+    }
+    let (start, end, _) = window_bounds(window, now_ms)
+        .map_err(RequestExportError::Query)?;
+    let events = window_request_events(&read, start, end);
+    let logical: Vec<&Event> = events
+        .into_iter()
+        .filter(|event| !is_retry(event))
+        .collect();
+    let retry_map = retry_map(&read.events);
+    let search_lower = (!search.is_empty()).then(|| search.to_lowercase());
+    let filter = RequestFilter {
+        model,
+        result,
+        retried,
+        search_lower: search_lower.as_deref(),
+        retry_map: &retry_map,
+    };
+    let mut candidates = Vec::new();
+    visit_request_candidates(
+        &logical,
+        |event| filter.includes(event),
+        |candidate| candidates.push(candidate),
+    );
+    drop(logical);
+    candidates.sort();
+    for candidate in &candidates {
+        let row = request_candidate_row(candidate, &retry_map);
+        visit(row).map_err(RequestExportError::Visit)?;
+    }
+    Ok(RequestExportCoverage::Complete)
+}
+
+fn missing_request_summary(note: &str) -> Value {
+    let missing = Reading::missing(note);
+    json!({
+        "tokens": {
+            "total": missing.to_json(),
+            "input": missing.to_json(),
+            "output": missing.to_json(),
+        },
+        "requests": {
+            "recorded": missing.to_json(),
+            "failed": missing.to_json(),
+            "counts": {},
+        },
+        "cache": {"hitRate": missing.to_json()},
+        "speed": {"value": missing.to_json(), "basis": "whole_request", "samples": 0},
+        "firstTokenMs": missing.to_json(),
+    })
+}
+
+fn request_analytics<'a>(
+    logical: Vec<&'a Event>,
+    retries: &[&'a Event],
+) -> RequestAnalytics<'a> {
+    let selected_ids = logical
+        .iter()
+        .filter_map(|event| valid_request_id(event.request_id.as_deref()))
+        .collect::<BTreeSet<_>>();
+    let analytics_retries = retries
+        .iter()
+        .copied()
+        .filter(|event| {
+            valid_request_id(event.request_id.as_deref())
+                .is_some_and(|id| selected_ids.contains(&id))
+        })
+        .collect();
+    RequestAnalytics {
+        logical,
+        retries: analytics_retries,
+    }
+}
+
+fn read_request_page(
+    ledger: &Path,
+    window: &str,
+    model: Option<&str>,
+    result: &str,
+    search: &str,
+    cursor: Option<&str>,
+    limit: i64,
+    now_ms: f64,
+    desktop_analytics: bool,
+    source: RequestSource,
+) -> Result<Value, UmQueryError> {
+    let retried = validate_request_query(window, result, desktop_analytics)?;
     let search: String = search.chars().take(UM_MAX_SEARCH_CHARS).collect();
     let limit = limit.clamp(1, UM_MAX_PAGE);
     let cursor_at_key = cursor.map(decode_cursor).transpose()?;
-    let mut read = source.read_requests(ledger);
-    if desktop_analytics {
-        // 与 token_reading 一致，none 行的 0 是占位值。桌面汇总、图表和单条
-        // 请求共用这份读视图。保留耗时和请求数，有输出读数才参与速度计算。
-        for event in &mut read.events {
-            if event.usage_source.as_deref() == Some("none") {
-                event.output_tokens = None;
-            }
-        }
-    }
-    let (status, note) = ledger_status(&read);
+    let (read, status, note) = read_request_snapshot(ledger, desktop_analytics, source);
     let (start, end, label) = window_bounds(window, now_ms)?;
     let scope = if window == "all" {
         "全部时间的 UM 账本（chat2api）".to_string()
@@ -2266,38 +2794,18 @@ fn read_request_page(
             "checked_epoch": (now_ms / 1000.0).floor() as i64,
         });
         if desktop_analytics {
-            let missing = Reading::missing(&note);
-            payload["summary"] = json!({
-                "tokens": {
-                    "total": missing.to_json(),
-                    "input": missing.to_json(),
-                    "output": missing.to_json(),
-                },
-                "requests": {
-                    "recorded": missing.to_json(),
-                    "failed": missing.to_json(),
-                    "counts": {},
-                },
-                "cache": {"hitRate": missing.to_json()},
-                "speed": {"value": missing.to_json(), "basis": "whole_request", "samples": 0},
-                "firstTokenMs": missing.to_json(),
-            });
+            payload["summary"] = missing_request_summary(&note);
             for key in ["modelSpeeds", "buckets", "splitModels"] {
                 payload[key] = json!([]);
             }
         }
         return Ok(payload);
     }
-    let events: Vec<&Event> = read
-        .events
-        .iter()
-        .filter(|event| event.ms.is_some_and(|ms| start <= ms && ms < end))
-        .collect();
+    let events = window_request_events(&read, start, end);
     let undated = read.events.iter().filter(|event| event.ms.is_none()).count();
     let retries: Vec<&Event> = events.iter().copied().filter(|event| is_retry(event)).collect();
     let logical: Vec<&Event> = events.iter().copied().filter(|event| !is_retry(event)).collect();
     let retry_map = retry_map(&read.events);
-    let keys = occurrence_keys(&logical);
     let logical_ids: BTreeSet<String> = logical
         .iter()
         .filter_map(|event| valid_request_id(event.request_id.as_deref()))
@@ -2309,74 +2817,33 @@ fn read_request_page(
                 .is_none_or(|id| !logical_ids.contains(&id))
         })
         .count();
-    let mut rows = Vec::new();
     let mut filtered: Vec<&Event> = Vec::new();
-    for (index, event) in logical.iter().enumerate() {
-        let (row_result, row_note, _http) = result_of(event);
-        if model.is_some_and(|model| event.model != model) {
-            continue;
-        }
-        if !retried && result != "all" && row_result != result {
-            continue;
-        }
-        let event_request_id = valid_request_id(event.request_id.as_deref());
-        let attached = event_request_id
-            .as_ref()
-            .and_then(|id| retry_map.get(id))
-            .cloned()
-            .unwrap_or_default();
-        if retried && attached.is_empty()
-            && !event.desktop_trace.iter().any(|(_, stage)| stage == "retry")
-        {
-            continue;
-        }
-        if !search.is_empty() {
-            let haystack = format!(
-                "{} {} {} {}",
-                event.model,
-                event.status.as_ref().and_then(Value::as_str).unwrap_or(""),
-                event_request_id.as_deref().unwrap_or(""),
-                row_note
-            );
-            if !haystack.to_lowercase().contains(&search.to_lowercase()) {
-                continue;
-            }
-        }
-        let key = keys.get(&index).cloned().unwrap_or_default();
-        if desktop_analytics {
-            filtered.push(*event);
-        }
-        rows.push(request_row(event, key, &attached));
-    }
-    rows.sort_by(|left, right| {
-        let left_at = left.get("at").and_then(Value::as_i64).unwrap_or(0);
-        let right_at = right.get("at").and_then(Value::as_i64).unwrap_or(0);
-        right_at
-            .cmp(&left_at)
-            .then_with(|| {
-                left.get("key")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .cmp(right.get("key").and_then(Value::as_str).unwrap_or(""))
-            })
-    });
-    if let Some((cursor_at, cursor_key)) = cursor_at_key {
-        rows.retain(|row| {
-            let at = row.get("at").and_then(Value::as_i64).unwrap_or(0);
-            let key = row.get("key").and_then(Value::as_str).unwrap_or("");
-            (-at, key) > (-cursor_at, cursor_key.as_str())
-        });
-    }
-    let earlier = if rows.len() > limit as usize {
-        let last = &rows[limit as usize - 1];
-        Some(encode_cursor(
-            last.get("at").and_then(Value::as_i64).unwrap_or(0),
-            last.get("key").and_then(Value::as_str).unwrap_or(""),
-        ))
-    } else {
-        None
+    let search_lower = (!search.is_empty()).then(|| search.to_lowercase());
+    let filter = RequestFilter {
+        model,
+        result,
+        retried,
+        search_lower: search_lower.as_deref(),
+        retry_map: &retry_map,
     };
-    rows.truncate(limit as usize);
+    let selection = select_request_page(
+        &logical,
+        cursor_at_key.as_ref(),
+        limit as usize,
+        |event| {
+            let included = filter.includes(event);
+            if included && desktop_analytics {
+                filtered.push(event);
+            }
+            included
+        },
+    );
+    let RequestPageSelection { items, earlier } = selection;
+    let earlier = earlier.map(|(at, key)| encode_cursor(at, &key));
+    let rows = items
+        .into_iter()
+        .map(|candidate| request_candidate_row(&candidate, &retry_map))
+        .collect::<Vec<_>>();
     let mut models: Vec<String> = events.iter().map(|event| event.model.clone()).collect();
     models.sort();
     models.dedup();
@@ -2404,9 +2871,10 @@ fn read_request_page(
         "checked_epoch": (now_ms / 1000.0).floor() as i64,
     });
     if desktop_analytics {
-        let (buckets, split_models) = request_buckets(&filtered, window, now_ms);
-        payload["summary"] = requests_summary(&filtered);
-        payload["modelSpeeds"] = model_speeds(&filtered);
+        let analytics = request_analytics(filtered, &retries);
+        let (buckets, split_models) = request_buckets(&analytics, window, now_ms);
+        payload["summary"] = requests_summary(&analytics);
+        payload["modelSpeeds"] = model_speeds(&analytics);
         payload["buckets"] = json!(buckets);
         payload["splitModels"] = json!(split_models);
     }

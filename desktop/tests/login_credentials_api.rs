@@ -19,8 +19,9 @@ use um_desktop::gateway::ControlToken;
 use um_gateway::{
     config::{GatewayConfig, Role},
     login::{
-        BrowserUnavailable, ControlObservation, CredentialField, CredentialProbe, CredentialVerdict,
-        LaunchRequest, LoginBrowser, LoginBrowserFactory, LoginFailure, LoginPage, VisibleTarget,
+        BrowserUnavailable, ControlObservation, CredentialField, CredentialProbe,
+        CredentialVerdict, LaunchRequest, LoginBrowser, LoginBrowserFactory, LoginFailure,
+        LoginPage, VisibleTarget,
     },
     GatewayServer, ServerHandle,
 };
@@ -274,13 +275,24 @@ fn gateway_at(
         ..GatewayConfig::default()
     };
     config.candidate = true;
-    let server = GatewayServer::start_with_login(
-        config,
-        Arc::new(Factory(page)),
-        Arc::new(ValidProbe),
-    )
-    .unwrap();
+    let server =
+        GatewayServer::start_with_login(config, Arc::new(Factory(page)), Arc::new(ValidProbe))
+            .unwrap();
     (server, HttpAuthAdmin::new(), control)
+}
+
+// Saved credentials belong to an automatic round. An explicit visible
+// round leaves the form to the user even when a password is available.
+fn start_saved_round(base: &str, control: &ControlToken) {
+    let response = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(Duration::from_secs(3))
+        .build()
+        .post(&format!("{base}/admin/auth/login"))
+        .set("X-Admin-Control", control.expose())
+        .send_json(serde_json::json!({"visible":false}))
+        .unwrap();
+    assert_eq!(response.status(), 202);
 }
 
 fn wait_valid(
@@ -294,7 +306,10 @@ fn wait_valid(
         if status.state == um_desktop::account::AuthState::Valid {
             return status;
         }
-        assert!(Instant::now() < deadline, "login did not verify: {status:?}");
+        assert!(
+            Instant::now() < deadline,
+            "login did not verify: {status:?}"
+        );
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -325,19 +340,11 @@ fn remembered_credentials_apply_to_the_next_round_in_the_same_process() {
         password: "fixture-next-password".to_string(),
     };
     let path = temp.path().join("credentials.json");
-    sync_verified_login_credentials(
-        &admin,
-        &base,
-        &control,
-        first_round,
-        &path,
-        Some(&next),
-    )
-    .unwrap();
+    sync_verified_login_credentials(&admin, &base, &control, first_round, &path, Some(&next))
+        .unwrap();
 
     page.reset("second-token");
-    prepare_manual_login_display(&temp);
-    admin.submit(&base, &control, None).unwrap();
+    start_saved_round(&base, &control);
     let second_round = wait_valid(&admin, &base, &control).round.unwrap();
     assert!(second_round > first_round);
     assert_eq!(
@@ -366,15 +373,17 @@ fn clearing_remembered_credentials_stops_the_next_round_from_reusing_old_passwor
     let path = temp.path().join("credentials.json");
     sync_verified_login_credentials(&admin, &base, &control, first_round, &path, None).unwrap();
     page.reset("unused-token");
-    prepare_manual_login_display(&temp);
-    admin.submit(&base, &control, None).unwrap();
+    start_saved_round(&base, &control);
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let status = admin.read_status(&base, &control).unwrap();
         if status.manual_reason.as_deref() == Some("umpass_prefill_missing") {
             break;
         }
-        assert!(Instant::now() < deadline, "clear did not take effect: {status:?}");
+        assert!(
+            Instant::now() < deadline,
+            "clear did not take effect: {status:?}"
+        );
         thread::sleep(Duration::from_millis(10));
     }
     assert!(page.fills().is_empty());
@@ -444,12 +453,20 @@ fn cancel_round_cannot_cancel_a_newer_round() {
         if status.round.is_some_and(|round| round > first_round) {
             break status.round.unwrap();
         }
-        assert!(Instant::now() < deadline, "second round did not start: {status:?}");
+        assert!(
+            Instant::now() < deadline,
+            "second round did not start: {status:?}"
+        );
         thread::sleep(Duration::from_millis(10));
     };
 
-    let error = admin.cancel_round(&base, &control, first_round).unwrap_err();
-    assert!(error.contains("409") && error.contains("login_round_stale"), "{error}");
+    let error = admin
+        .cancel_round(&base, &control, first_round)
+        .unwrap_err();
+    assert!(
+        error.contains("409") && error.contains("login_round_stale"),
+        "{error}"
+    );
     let status = admin.read_status(&base, &control).unwrap();
     assert_eq!(status.round, Some(second_round));
     assert_eq!(status.state, um_desktop::account::AuthState::LoggingIn);
@@ -461,7 +478,10 @@ fn cancel_round_cannot_cancel_a_newer_round() {
         if status.state == um_desktop::account::AuthState::Cancelled {
             break;
         }
-        assert!(Instant::now() < deadline, "exact round was not cancelled: {status:?}");
+        assert!(
+            Instant::now() < deadline,
+            "exact round was not cancelled: {status:?}"
+        );
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -593,11 +613,12 @@ fn credential_sync_does_not_interrupt_an_in_flight_model_request() {
 
     let request_base = base.clone();
     let request = thread::spawn(move || {
-        match ureq::post(&format!("{request_base}/v1/chat/completions"))
-            .send_json(serde_json::json!({
+        match ureq::post(&format!("{request_base}/v1/chat/completions")).send_json(
+            serde_json::json!({
                 "model": "fixture-model",
                 "messages": [{"role": "user", "content": "fixture"}]
-            })) {
+            }),
+        ) {
             Ok(response) => response,
             Err(ureq::Error::Status(_, response)) => {
                 panic!(
@@ -628,6 +649,9 @@ fn credential_sync_does_not_interrupt_an_in_flight_model_request() {
 
     let response = request.join().unwrap();
     assert_eq!(response.status(), 200);
-    assert_eq!(response.into_json::<serde_json::Value>().unwrap()["id"], "fixture");
+    assert_eq!(
+        response.into_json::<serde_json::Value>().unwrap()["id"],
+        "fixture"
+    );
     upstream.join().unwrap();
 }

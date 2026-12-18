@@ -28,6 +28,21 @@ if ($LASTEXITCODE) { throw '普通构建验收失败' }
 
 [启动脚本](../../scripts/check_desktop_native.py)在 `tmp/desktop-native/run-*` 内创建独立的本地数据、漫游数据和合成账号资料。脚本先启动本轮 7998 网关，连接随机端口上的回环上游，再打开 App。[窗口检查](../../scripts/desktop_tray_probe.ps1)等待首段流式响应后，核对关闭按钮的原生命中、原生关闭、托盘恢复和普通点击。窗口隐藏后只移除本实例的图标，等待它重新注册，恢复原窗口后再放行末段和结束标志，最后从托盘退出。
 
+### 区分收起、退出与端口占用
+
+原生验收在启动前、窗口显示、收起到托盘、明确退出后分别保存 `Preflight.json`、`Running.json`、`Tray.json`、`Finished.json`。对相关计划任务和当前用户 Run 启动项只保存名称与定义的摘要，另记任务状态、上次执行时间、返回码和下次执行时间。未变更启动偏好时，各阶段定义应一致。不得为通过验收而禁用或删除既有守护任务。
+
+- 收起后必须保留原窗口所属进程和原网关的 7998 监听，进行中的回环请求仍应收到完整结尾。
+- 从托盘明确退出后，检查两个子进程正常结束、互斥量消失、无进程继续引用本轮实例目录，并对 7998 进行独占绑定与监听。退出计时包含托盘探测程序启动及菜单操作。
+- Gateway 专项在启动前和测试程序退出后检查 7997、7998、7999。摘要中的 `rebound_ports` 应包含三个端口，需同时核对 `test_exit` 和 `unmet`。只看没有 LISTEN 会漏掉已绑定的出站连接；仅有 TIME_WAIT 时以实际重绑为准。
+- 既有 8000/8001 属于另一套监督路径。若端口冲突，记录状态和归属，保留无关程序。
+
+已配置本机每分钟守护任务的环境可追加以下验收。脚本在退出检查完成后最多观察 90 秒，等到下一轮自然执行结束并核对返回码，再查进程、启动项、端口和 `AfterWatch.json`。任务状态与结果由两个系统调用读取，遇到[正在执行的返回值](https://learn.microsoft.com/en-us/windows/win32/taskschd/task-scheduler-error-and-success-constants)会继续等，不提前判定成功或失败。没有此任务的环境使用上面的普通命令即可。
+
+```powershell
+python -X utf8 scripts/check_desktop_native.py --app "$target/debug/um-desktop.exe" --gateway $gateway --watch-cycle
+```
+
 ### 模拟托盘持续不可用
 
 在普通构建通过后，用同一会话和相同版本的网关再跑一轮。先确认当前检出版本，下面的[副本构建脚本](../../scripts/build_desktop_tray_fixture.py)只取已提交的 `HEAD`，未提交的改动不在内。

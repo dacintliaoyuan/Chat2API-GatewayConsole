@@ -147,6 +147,7 @@ fn many_concurrent_aggregate_readers_are_not_refused() {
                     response.status
                 }
                 ChatResult::Written { .. } => 0,
+                ChatResult::ClientDisconnected => 0,
             }
         }));
     }

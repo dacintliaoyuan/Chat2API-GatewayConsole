@@ -170,6 +170,8 @@ impl OverviewPage {
                                 None,
                             );
                         };
+                        let before = sup.status();
+                        let mut replaced = false;
                         let outcome = (|| {
                             let before_stop = || {
                                 if op == Operation::Change && !matches!(mode, Mode::Check) {
@@ -210,6 +212,7 @@ impl OverviewPage {
                                     .and_then(|c| Arc::try_unwrap(c).ok())
                                     .ok_or("候选账号不可用")?;
                                 let account = next.account().to_owned();
+                                replaced = true;
                                 let (saved, cleanup) = sup.install_candidate(next)?;
                                 services.set_session_name(Some(account));
                                 services.set_credentials(
@@ -225,6 +228,7 @@ impl OverviewPage {
                                 services.set_credentials(LoadOutcome::Missing);
                             }
                             if matches!(op, Operation::Restart | Operation::SignOut) {
+                                replaced = true;
                                 let status = sup.start_or_attach();
                                 if !matches!(status.state, GatewayState::Running { .. }) {
                                     return Err(status.state.detail());
@@ -232,7 +236,10 @@ impl OverviewPage {
                             }
                             Ok(0)
                         })();
-                        *services.gateway.lock().unwrap_or_else(|e| e.into_inner()) = sup.status();
+                        let after = sup.status();
+                        if replaced || after != before {
+                            services.publish_gateway_status(after.clone());
+                        }
                         (lease, outcome, candidate)
                     })
                     .await;

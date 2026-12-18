@@ -6,6 +6,9 @@
 
 mod common;
 
+#[path = "common/desktop_identity.rs"]
+mod desktop_identity;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,8 +18,8 @@ use common::TempDir;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    px, size, AnyWindowHandle, AppContext as _, Context, Entity, TestAppContext, VisualTestContext,
-    Window,
+    point, px, size, AnyWindowHandle, AppContext as _, Bounds, Context, Entity, InputEvent as _,
+    Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, Window,
 };
 use serde_json::{json, Value};
 
@@ -157,6 +160,695 @@ fn click(window: &mut VisualTestContext, id: &'static str) {
     window.update(|window, cx| window.render_frame(cx));
 }
 
+fn notice_span(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    text: &str,
+    start: usize,
+    end: usize,
+) -> (Point<Pixels>, Point<Pixels>, usize) {
+    let mut style = window.text_style();
+    style.font_size = gpui_kit::rems(0.75).into();
+    let font_size = style.font_size.to_pixels(window.rem_size());
+    let runs = vec![style.to_run(text.len())];
+    let wrapped = window
+        .text_system()
+        .shape_text(
+            text.to_owned().into(),
+            font_size,
+            &runs,
+            Some(bounds.size.width),
+            None,
+        )
+        .expect("shape export notice");
+    let rows = wrapped[0].wrap_boundaries().len() + 1;
+    let line_height = bounds.size.height / rows as f32;
+    let start = wrapped[0]
+        .position_for_index(start, line_height)
+        .expect("notice start");
+    let end = wrapped[0]
+        .position_for_index(end, line_height)
+        .expect("notice end");
+    (
+        point(
+            bounds.left() + start.x + px(0.5),
+            bounds.top() + start.y + line_height / 2.,
+        ),
+        point(
+            bounds.left() + end.x - px(0.5),
+            bounds.top() + end.y + line_height / 2.,
+        ),
+        rows,
+    )
+}
+
+fn scroll_at(window: &mut VisualTestContext, position: Point<Pixels>, delta: ScrollDelta) {
+    window.update(|window, cx| {
+        window.dispatch_event(
+            ScrollEvent {
+                position,
+                delta,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    });
+}
+
+fn write_many_requests(ledger: &Path, count: usize) {
+    let now = noon_ms();
+    let rows = (0..count)
+        .map(|index| {
+            ledger_row(
+                &beijing(now, index as i64 + 1),
+                "fixture-model",
+                "ok",
+                &format!("{:032x}", index + 1),
+            )
+        })
+        .collect::<Vec<_>>();
+    write_rows(ledger, &rows);
+}
+
+fn table_top(window: &mut VisualTestContext) -> Pixels {
+    window.update(|window, _| window.find("requests-table").bounds().top())
+}
+
+fn table_body_center(window: &mut VisualTestContext) -> Point<Pixels> {
+    let bounds = window.update(|window, _| window.find("requests-table").bounds());
+    point(bounds.center().x, bounds.top() + px(160.))
+}
+
+fn row_offset_in_table(window: &mut VisualTestContext, row: usize) -> Pixels {
+    window.update(|window, _| window.find(format!("requests-row-{row}")).bounds().top())
+        - table_top(window)
+}
+
+fn cell_left_in_table(window: &mut VisualTestContext, row: usize, col: usize) -> Pixels {
+    window.update(|window, _| {
+        window
+            .find(format!("requests-cell-{row}-{col}"))
+            .bounds()
+            .left()
+    }) - window.update(|window, _| window.find("requests-table").bounds().left())
+}
+
+fn open_table_page(
+    cx: &mut TestAppContext,
+    dir: &TempDir,
+    height: f32,
+    rows: usize,
+) -> (VisualTestContext, Entity<RequestsPage>) {
+    let services = services(dir);
+    let data = sources(dir);
+    write_many_requests(&data.ledger, rows);
+    let (mut window, page, handle) = open_page(cx, services, data);
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(1060.), px(height)));
+    refresh(&mut window, &page);
+    render(&mut window);
+    (window, page)
+}
+
+#[gpui_kit::test]
+fn request_table_hands_vertical_wheel_to_the_page_at_its_bottom_edge(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-wheel-bottom");
+    let (mut window, _page) = open_table_page(cx, &dir, 900., 60);
+
+    let initial_top = table_top(&mut window);
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-120.))),
+    );
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        initial_top,
+        "内层滚动到边界前不应带动外层"
+    );
+    assert!(
+        window.update(|window, _| window.find("requests-row-55").visible()),
+        "超大步后内层应到达底部"
+    );
+
+    let row_before = row_offset_in_table(&mut window, 55);
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-60.))),
+    );
+    let after_top = table_top(&mut window);
+    assert_eq!(
+        after_top,
+        initial_top - px(60.),
+        "内层已到底时，竖向滚轮应转给外层页面"
+    );
+    assert_eq!(
+        row_offset_in_table(&mut window, 55),
+        row_before,
+        "同一事件不应同时滚动内层与外层"
+    );
+}
+
+#[gpui_kit::test]
+fn request_table_hands_vertical_wheel_to_the_page_at_its_top_edge(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-wheel-top");
+    let (mut window, _page) = open_table_page(cx, &dir, 900., 60);
+
+    let initial_top = table_top(&mut window);
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+    );
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-60.))),
+    );
+    assert_eq!(table_top(&mut window), initial_top - px(60.));
+
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(5000.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        initial_top - px(60.),
+        "内层还能向上滚动时不应带动外层"
+    );
+    assert!(window.update(|window, _| window.find("requests-row-0").visible()));
+    let row_before = row_offset_in_table(&mut window, 0);
+
+    let line_height = window.update(|window, _| window.line_height());
+    let lines = (px(60.) / line_height).ceil();
+    let center = table_body_center(&mut window);
+    scroll_at(&mut window, center, ScrollDelta::Lines(point(0., lines)));
+    assert_eq!(
+        table_top(&mut window),
+        initial_top,
+        "内层已在顶部时，竖向滚轮应转给外层页面"
+    );
+    assert_eq!(
+        row_offset_in_table(&mut window, 0),
+        row_before,
+        "同一事件不应同时滚动内层与外层"
+    );
+
+    let center = table_body_center(&mut window);
+    scroll_at(&mut window, center, ScrollDelta::Lines(point(0., lines)));
+    assert_eq!(
+        table_top(&mut window),
+        initial_top,
+        "外层已在顶部时不得过界"
+    );
+    assert_eq!(row_offset_in_table(&mut window, 0), row_before);
+}
+
+#[gpui_kit::test]
+fn request_table_keeps_a_large_wheel_step_inside_until_it_reaches_the_edge(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-wheel-large");
+    let (mut window, _page) = open_table_page(cx, &dir, 900., 60);
+
+    let initial_top = table_top(&mut window);
+    let summary = window.update(|window, _| window.find("requests-summary").bounds().center());
+    scroll_at(
+        &mut window,
+        summary,
+        ScrollDelta::Pixels(point(px(0.), px(-60.))),
+    );
+    let outer_top = table_top(&mut window);
+    assert_eq!(outer_top, initial_top - px(60.));
+
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        outer_top,
+        "大步到达内层边界时只让内层滚"
+    );
+    assert!(window.update(|window, _| window.find("requests-row-55").visible()));
+
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(5000.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        outer_top,
+        "大步回到内层顶部时只让内层滚"
+    );
+    assert!(window.update(|window, _| window.find("requests-row-0").visible()));
+}
+
+#[gpui_kit::test]
+fn request_table_keeps_horizontal_and_zero_vertical_wheel_out_of_the_page(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-wheel-horizontal");
+    let (mut window, _page) = open_table_page(cx, &dir, 900., 60);
+
+    let table_bounds = window.update(|window, _| window.find("requests-table").bounds());
+    let header = point(table_bounds.center().x, table_bounds.top() + px(16.));
+    scroll_at(
+        &mut window,
+        header,
+        ScrollDelta::Pixels(point(px(0.), px(-60.))),
+    );
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+    );
+    let outer_top = table_top(&mut window);
+    let row_offset = row_offset_in_table(&mut window, 55);
+    let cell_left = cell_left_in_table(&mut window, 55, 7);
+
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(-40.), px(-10.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        outer_top,
+        "横向为主的滚轮不得转给外层"
+    );
+    assert_eq!(
+        row_offset_in_table(&mut window, 55),
+        row_offset,
+        "横向为主的滚轮不得改动内层纵向偏移"
+    );
+    assert_eq!(
+        cell_left_in_table(&mut window, 55, 7),
+        cell_left - px(40.),
+        "横向滚动偏移不得丢失"
+    );
+
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(-20.), px(0.))),
+    );
+    assert_eq!(table_top(&mut window), outer_top, "无竖量时不得转给外层");
+    assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+    assert_eq!(
+        cell_left_in_table(&mut window, 55, 7),
+        cell_left - px(60.),
+        "纯水平滚动偏移不得丢失"
+    );
+
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(0.))),
+    );
+    assert_eq!(table_top(&mut window), outer_top);
+    assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+    assert_eq!(cell_left_in_table(&mut window, 55, 7), cell_left - px(60.));
+}
+
+#[gpui_kit::test]
+fn request_table_does_not_hand_off_when_the_page_cannot_move(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-wheel-immobile");
+    let (mut window, _page) = open_table_page(cx, &dir, 900., 60);
+
+    let initial_top = table_top(&mut window);
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(60.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        initial_top,
+        "内层和外层都在顶部时不得过界"
+    );
+    assert_eq!(row_offset_in_table(&mut window, 0), px(32.));
+
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+    );
+    let table_bounds = window.update(|window, _| window.find("requests-table").bounds());
+    let header = point(table_bounds.center().x, table_bounds.top() + px(16.));
+    scroll_at(
+        &mut window,
+        header,
+        ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+    );
+    let outer_top = table_top(&mut window);
+    let row_offset = row_offset_in_table(&mut window, 55);
+
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-60.))),
+    );
+    assert_eq!(table_top(&mut window), outer_top, "外层已到底时不得过界");
+    assert_eq!(
+        row_offset_in_table(&mut window, 55),
+        row_offset,
+        "外层已到底时内层不得被带动"
+    );
+}
+
+#[gpui_kit::test]
+fn request_table_does_not_hijack_wheel_over_the_header_or_outside_it(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-wheel-outside");
+    let (mut window, _page) = open_table_page(cx, &dir, 900., 60);
+
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+    );
+    let initial_top = table_top(&mut window);
+    let row_offset = row_offset_in_table(&mut window, 55);
+
+    let table_bounds = window.update(|window, _| window.find("requests-table").bounds());
+    let header = point(table_bounds.center().x, table_bounds.top() + px(16.));
+    scroll_at(
+        &mut window,
+        header,
+        ScrollDelta::Pixels(point(px(0.), px(-40.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        initial_top - px(40.),
+        "表头不在可滚动主体内，应由外层正常滚动"
+    );
+    assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+
+    let summary = window.update(|window, _| window.find("requests-summary").bounds().center());
+    scroll_at(
+        &mut window,
+        summary,
+        ScrollDelta::Pixels(point(px(0.), px(-40.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        initial_top - px(80.),
+        "表格外部区域应由外层正常滚动"
+    );
+    assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+}
+
+#[gpui_kit::test]
+fn request_table_does_not_hijack_wheel_under_the_detail_drawer(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-wheel-drawer");
+    let (mut window, _page) = open_table_page(cx, &dir, 900., 60);
+
+    let table_bounds = window.update(|window, _| window.find("requests-table").bounds());
+    let header = point(table_bounds.center().x, table_bounds.top() + px(16.));
+    scroll_at(
+        &mut window,
+        header,
+        ScrollDelta::Pixels(point(px(0.), px(-40.))),
+    );
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+    );
+    click(&mut window, "requests-row-55");
+    render(&mut window);
+    assert!(window.update(|window, _| window.find("requests-drawer").visible()));
+
+    let drawer_id = window.update(|window, _| {
+        window
+            .find("requests-drawer-request-id")
+            .bounds()
+            .center()
+            .x
+    });
+    let drawer_bounds = window.update(|window, _| window.find("requests-drawer").bounds());
+    let table_bounds = window.update(|window, _| window.find("requests-table").bounds());
+    let overlap = point(drawer_id, table_bounds.top() + px(160.));
+    assert!(drawer_bounds.contains(&overlap), "测试点必须在抽屉内");
+    assert!(table_bounds.contains(&overlap), "测试点必须与表格主体重叠");
+    let outer_top = table_top(&mut window);
+    let row_offset = row_offset_in_table(&mut window, 55);
+    scroll_at(
+        &mut window,
+        overlap,
+        ScrollDelta::Pixels(point(px(0.), px(-40.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        outer_top,
+        "抽屉遮盖表格时不得把滚轮转给外层"
+    );
+    assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+
+    let shade = point(table_bounds.left() + px(40.), overlap.y);
+    assert!(table_bounds.contains(&shade) && drawer_bounds.contains(&shade));
+    assert!(shade.x < drawer_bounds.right() - px(430.));
+    scroll_at(
+        &mut window,
+        shade,
+        ScrollDelta::Pixels(point(px(0.), px(-40.))),
+    );
+    assert_eq!(table_top(&mut window), outer_top, "遮罩下不能滚动页面");
+    assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+
+    click(&mut window, "requests-drawer-close");
+    render(&mut window);
+    assert!(window.update(|w, _| w.find("requests-drawer-leaving").visible()));
+    scroll_at(
+        &mut window,
+        shade,
+        ScrollDelta::Pixels(point(px(0.), px(-40.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        outer_top,
+        "抽屉退场时遮罩仍可见，不能把滚轮转给外层"
+    );
+    assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+
+    // Test the reverse direction on its own exit frame. Finish the first
+    // animation before reopening the row, even on a slow test machine.
+    window.cx.update(|cx| cx.set_reduce_motion(true));
+    render(&mut window);
+    assert!(window.update(|w, _| w.try_find("requests-drawer-leaving").is_none()));
+    click(&mut window, "requests-row-55");
+    render(&mut window);
+    assert!(window.update(|w, _| w.find("requests-drawer").visible()));
+    window.cx.update(|cx| cx.set_reduce_motion(false));
+    click(&mut window, "requests-drawer-close");
+    render(&mut window);
+    assert!(window.update(|w, _| w.find("requests-drawer-leaving").visible()));
+    scroll_at(
+        &mut window,
+        shade,
+        ScrollDelta::Pixels(point(px(0.), px(40.))),
+    );
+    assert_eq!(row_offset_in_table(&mut window, 55), row_offset);
+    assert_eq!(table_top(&mut window), outer_top);
+
+    window.cx.update(|cx| cx.set_reduce_motion(true));
+    render(&mut window);
+    assert!(window.update(|w, _| w.try_find("requests-drawer-leaving").is_none()));
+    scroll_at(
+        &mut window,
+        shade,
+        ScrollDelta::Pixels(point(px(0.), px(-40.))),
+    );
+    assert!(table_top(&mut window) < outer_top, "退场结束应立即恢复转交");
+}
+
+#[gpui_kit::test]
+fn drawer_keeps_its_own_wheel_while_leaving_without_scrolling_the_background(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-wheel-exit");
+    let data = sources(&dir);
+    write_many_requests(&data.ledger, 3);
+    let (mut window, page, handle) = open_page(cx, services(&dir), data);
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(1060.), px(900.)));
+    refresh(&mut window, &page);
+    render(&mut window);
+    click(&mut window, "requests-row-1");
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(1060.), px(410.)));
+    render(&mut window);
+    let id_top = |window: &mut VisualTestContext| {
+        window.update(|w, _| w.find("requests-drawer-request-id").bounds().top())
+    };
+    let over_detail = window.update(|w, _| {
+        let bounds = w.find("requests-drawer").bounds();
+        point(bounds.right() - px(170.), bounds.center().y)
+    });
+    let delta = || ScrollDelta::Pixels(point(px(0.), px(-28.)));
+    let initial = id_top(&mut window);
+    let outer = table_top(&mut window);
+    scroll_at(&mut window, over_detail, delta());
+    assert!(id_top(&mut window) < initial, "面板在展开时须可滚动");
+    assert_eq!(table_top(&mut window), outer);
+
+    click(&mut window, "requests-drawer-close");
+    render(&mut window);
+    let leaving = id_top(&mut window);
+    window
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(100));
+    let background = table_top(&mut window);
+    scroll_at(&mut window, over_detail, delta());
+    assert!(window.update(|w, _| w.find("requests-drawer-leaving").visible()));
+    assert_eq!(table_top(&mut window), background);
+    assert!(id_top(&mut window) < leaving, "退场期间仍可滚动可见面板");
+}
+
+#[gpui_kit::test]
+fn short_table_stays_in_place_below_the_drawer_and_its_exit(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-short-table-drawer");
+    let (mut window, _) = open_table_page(cx, &dir, 900., 3);
+    let table = window.update(|w, _| w.find("requests-table").bounds());
+    let header = point(table.center().x, table.top() + px(16.));
+    scroll_at(
+        &mut window,
+        header,
+        ScrollDelta::Pixels(point(px(0.), px(-40.))),
+    );
+    click(&mut window, "requests-row-1");
+    render(&mut window);
+    let bounds = window.update(|w, _| w.find("requests-table").bounds());
+    let drawer = window.update(|w, _| w.find("requests-drawer").bounds());
+    let shade = point(bounds.left() + px(40.), bounds.top() + px(81.));
+    assert!(bounds.contains(&shade) && drawer.contains(&shade));
+    assert!(shade.x < drawer.right() - px(430.));
+    let before = table_top(&mut window);
+    let delta = || ScrollDelta::Pixels(point(px(0.), px(-35.)));
+    scroll_at(&mut window, shade, delta());
+    assert_eq!(before, table_top(&mut window), "短表打开抽屉后不可滚动背景");
+    click(&mut window, "requests-drawer-close");
+    render(&mut window);
+    assert!(window.update(|w, _| w.find("requests-drawer-leaving").visible()));
+    scroll_at(&mut window, shade, delta());
+    assert_eq!(before, table_top(&mut window), "短表抽屉退场中不可滚动背景");
+    window
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(100));
+    render(&mut window);
+    assert!(window.update(|w, _| w.find("requests-drawer-leaving").visible()));
+    window
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(100));
+    render(&mut window);
+    assert!(window.update(|w, _| w.try_find("requests-drawer-leaving").is_none()));
+    scroll_at(&mut window, shade, delta());
+    assert!(
+        table_top(&mut window) < before,
+        "短表抽屉退场后应能滚动背景"
+    );
+}
+
+#[gpui_kit::test]
+fn the_request_rows_and_the_virtual_list_use_the_same_pitch(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-row-height");
+    let (mut window, _) = open_table_page(cx, &dir, 900., 60);
+    window.update(|w, _| {
+        let a = w.find("requests-row-0").bounds();
+        let b = w.find("requests-row-1").bounds();
+        assert_eq!(a.size.height, px(34.));
+        assert_eq!(b.top() - a.top(), a.size.height);
+    });
+}
+
+#[gpui_kit::test]
+fn request_table_empty_state_leaves_the_page_scrolling(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-wheel-empty");
+    let (mut window, _page) = open_table_page(cx, &dir, 600., 0);
+    assert!(
+        window.update(|window, _| window.try_find("requests-table").is_none()),
+        "空表不渲染表格主体"
+    );
+    let summary_top = |window: &mut VisualTestContext| {
+        window.update(|window, _| window.find("requests-summary").bounds().top())
+    };
+    let before = summary_top(&mut window);
+    scroll_at(
+        &mut window,
+        point(px(530.), px(320.)),
+        ScrollDelta::Pixels(point(px(0.), px(-40.))),
+    );
+    assert_eq!(
+        summary_top(&mut window),
+        before - px(40.),
+        "空表时外层页面应正常滚动"
+    );
+}
+
+#[gpui_kit::test]
+fn request_table_without_inner_overflow_still_scrolls_the_page(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-table-wheel-short");
+    let (mut window, _page) = open_table_page(cx, &dir, 900., 3);
+    assert!(window.update(|window, _| window.find("requests-table").visible()));
+
+    let initial_top = table_top(&mut window);
+    let row_before = row_offset_in_table(&mut window, 0);
+    let center = table_body_center(&mut window);
+    scroll_at(
+        &mut window,
+        center,
+        ScrollDelta::Pixels(point(px(0.), px(-60.))),
+    );
+    assert_eq!(
+        table_top(&mut window),
+        initial_top - px(60.),
+        "内层没有可滚动内容时，竖向滚轮应转给外层页面"
+    );
+    assert_eq!(row_offset_in_table(&mut window, 0), row_before);
+}
+
 #[gpui_kit::test]
 fn an_interleaved_filter_keeps_the_old_list_and_pauses_paging(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
@@ -292,6 +984,55 @@ fn a_failed_read_keeps_the_last_result_and_retry_recovers(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn drawer_scrim_consumes_the_full_click_before_the_next_row_can_open(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-page-scrim");
+    let sources = sources(&dir);
+    write_rows(
+        &sources.ledger,
+        &[
+            ledger_row(&beijing(noon_ms(), 1), "alpha", "ok", REQUEST_A),
+            ledger_row(&beijing(noon_ms(), 2), "beta", "ok", REQUEST_B),
+        ],
+    );
+    let (mut window, page, _) = open_page(cx, services(&dir), sources);
+    refresh(&mut window, &page);
+    let (a, b, filters) = window.update(|w, cx| {
+        (
+            w.find("requests-cell-0-0").bounds().center(),
+            w.find("requests-cell-1-0").bounds().center(),
+            page.read(cx).filters().clone(),
+        )
+    });
+    window.simulate_click(a, Default::default());
+    render(&mut window);
+    let inside = window.update(|w, cx| {
+        assert_eq!(page.read(cx).detail_request_id(), Some(REQUEST_A));
+        w.find("requests-drawer-request-id").bounds().center()
+    });
+    window.simulate_click(inside, Default::default());
+    render(&mut window);
+    window.update(|_, cx| assert_eq!(page.read(cx).detail_request_id(), Some(REQUEST_A)));
+
+    // Use the row's coordinates so both phases hit the real overlapping layers.
+    // Dispatching directly to the overlay would bypass hit testing.
+    window.simulate_mouse_down(b, gpui_kit::MouseButton::Left, Default::default());
+    render(&mut window);
+    window.update(|_, cx| assert_eq!(page.read(cx).detail_request_id(), Some(REQUEST_A)));
+    window.simulate_mouse_up(b, gpui_kit::MouseButton::Left, Default::default());
+    render(&mut window);
+    window.update(|w, cx| {
+        assert_eq!(page.read(cx).detail_request_id(), None);
+        assert!(w.try_find("requests-drawer").is_none());
+        assert_eq!(page.read(cx).filters(), &filters);
+        assert_eq!(w.find("requests-cell-1-0").bounds().center(), b);
+    });
+    window.simulate_click(b, Default::default());
+    render(&mut window);
+    window.update(|_, cx| assert_eq!(page.read(cx).detail_request_id(), Some(REQUEST_B)));
+}
+
+#[gpui_kit::test]
 fn reopening_details_drops_late_logs_for_an_earlier_request(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("requests-page-detail");
@@ -324,6 +1065,18 @@ fn reopening_details_drops_late_logs_for_an_earlier_request(cx: &mut TestAppCont
     click(&mut window, "requests-row-0");
     click(&mut window, "requests-drawer-close");
     click(&mut window, "requests-row-1");
+    window.update(|window, cx| {
+        assert_eq!(
+            window.find("requests-detail-logs-reload").label(),
+            Some("读取中…")
+        );
+        assert_eq!(
+            window.find("requests-detail-logs-reload").disabled(),
+            Some(true)
+        );
+        assert!(page.read(cx).detail_logs_loading());
+        assert!(page.read(cx).detail_log_text().is_none());
+    });
     window.cx.run_until_parked();
     window.update(|window, cx| window.render_frame(cx));
 
@@ -347,6 +1100,7 @@ fn reopening_details_drops_late_logs_for_an_earlier_request(cx: &mut TestAppCont
             !logs.contains("alpha-event"),
             "an earlier request's late logs reached the drawer: {logs}"
         );
+        assert!(!page.read(cx).detail_logs_loading());
     });
 
     click(&mut window, "requests-drawer-close");
@@ -355,6 +1109,543 @@ fn reopening_details_drops_late_logs_for_an_earlier_request(cx: &mut TestAppCont
             .try_find("requests-drawer")
             .map_or(true, |drawer| !drawer.visible()));
         assert_eq!(page.read(cx).filters().range, Range::Today);
+    });
+}
+
+#[gpui_kit::test]
+fn a_missing_log_can_be_read_again_in_the_same_detail(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-page-reread-missing-log");
+    let services = services(&dir);
+    let sources = sources(&dir);
+    let ledger = sources.ledger.clone();
+    let log = sources.history_log.clone();
+    let now = noon_ms();
+    write_rows(
+        &ledger,
+        &[ledger_row(
+            &beijing(now, 1),
+            "fixture-model",
+            "ok",
+            REQUEST_A,
+        )],
+    );
+    let (mut window, page, _) = open_page(cx, services, sources);
+    refresh(&mut window, &page);
+
+    click(&mut window, "requests-row-0");
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, _cx| {
+        assert!(
+            window.find("requests-drawer-logs").visible(),
+            "the detail keeps its log section visible"
+        );
+        assert!(
+            window.try_find("request-related-logs").is_some(),
+            "a valid request keeps the log jump"
+        );
+        assert!(
+            window.try_find("requests-detail-logs-reload").is_some(),
+            "a missing log offers an in-place reread"
+        );
+    });
+
+    write_log(
+        &log,
+        &[log_row(&beijing(now, 1), REQUEST_A, "recovered-event")],
+    );
+    click(&mut window, "requests-detail-logs-reload");
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|_window, cx| {
+        let logs = page
+            .read(cx)
+            .detail_log_text()
+            .expect("the same detail read the newly generated log");
+        assert!(logs.contains("recovered-event"), "{logs}");
+    });
+}
+
+#[gpui_kit::test]
+fn request_details_without_an_id_do_not_offer_a_reread(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-page-unlinkable-log");
+    let services = services(&dir);
+    let sources = sources(&dir);
+    let ledger = sources.ledger.clone();
+    let now = noon_ms();
+    let mut missing_id = ledger_row(&beijing(now, 1), "fixture-model", "ok", REQUEST_A);
+    missing_id["request_id"] = Value::Null;
+    missing_id["requestId"] = Value::Null;
+    write_rows(&ledger, &[missing_id]);
+    let (mut window, page, _) = open_page(cx, services, sources);
+    refresh(&mut window, &page);
+
+    click(&mut window, "requests-row-0");
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, cx| {
+        let message = window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(
+            message.contains("没有可关联"),
+            "request id {:?}, message {message:?}",
+            page.read(cx).detail_request_id()
+        );
+        assert!(window.try_find("request-related-logs").is_none());
+        assert!(window.try_find("requests-detail-logs-reload").is_none());
+        assert!(!page.read(cx).detail_logs_loading());
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert!(diagnostic.contains(&message), "{diagnostic}");
+    });
+}
+
+#[gpui_kit::test]
+fn malformed_request_ids_do_not_offer_or_start_linked_logs(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-page-invalid-log-id");
+    let services = services(&dir);
+    let mut sources = sources(&dir);
+    let now = noon_ms();
+    write_rows(
+        &sources.ledger,
+        &[ledger_row(
+            &beijing(now, 1),
+            "fixture-model",
+            "ok",
+            REQUEST_A,
+        )],
+    );
+    let mut nav = RequestNav::default();
+    let read = nav.query(
+        um_desktop::usage::RequestFilters {
+            source: Default::default(),
+            range: Range::Today,
+            model: String::new(),
+            result: 0,
+            keyword: String::new(),
+        },
+        now,
+    );
+    let mut page = read.load(&sources.ledger);
+    page.rows[0].request_id = Some("not-a-request-id".into());
+    assert!(nav.finish(&read, page).is_some());
+    sources.nav = nav;
+
+    let (mut window, page, _) = open_page(cx, services, sources);
+    render(&mut window);
+    click(&mut window, "requests-row-0");
+    window.cx.run_until_parked();
+    render(&mut window);
+    window.update(|window, cx| {
+        let message = window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(message.contains("格式无效"), "{message}");
+        assert_eq!(page.read(cx).detail_log_message(), Some(message.as_str()));
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert!(diagnostic.contains(&message), "{diagnostic}");
+        assert!(!diagnostic.contains("正在读取"), "{diagnostic}");
+        assert!(window.try_find("request-related-logs").is_none());
+        assert!(window.try_find("requests-detail-logs-reload").is_none());
+        assert!(!page.read(cx).detail_logs_loading());
+    });
+}
+
+#[gpui_kit::test]
+fn reopening_the_same_request_starts_a_fresh_log_read(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-page-same-request-reread");
+    let services = services(&dir);
+    let sources = sources(&dir);
+    let ledger = sources.ledger.clone();
+    let log = sources.history_log.clone();
+    let now = noon_ms();
+    write_rows(
+        &ledger,
+        &[ledger_row(
+            &beijing(now, 1),
+            "fixture-model",
+            "ok",
+            REQUEST_A,
+        )],
+    );
+    write_log(&log, &[log_row(&beijing(now, 1), REQUEST_A, "first-event")]);
+    let (mut window, page, _) = open_page(cx, services, sources);
+    refresh(&mut window, &page);
+    click(&mut window, "requests-row-0");
+    window.cx.run_until_parked();
+    render(&mut window);
+    window.update(|_, cx| {
+        assert!(page
+            .read(cx)
+            .detail_log_text()
+            .unwrap()
+            .contains("first-event"));
+    });
+
+    click(&mut window, "requests-drawer-close");
+    write_log(
+        &log,
+        &[log_row(&beijing(now, 1), REQUEST_A, "second-event")],
+    );
+    click(&mut window, "requests-row-0");
+    window.update(|window, cx| {
+        assert_eq!(
+            window.find("requests-detail-logs-reload").label(),
+            Some("读取中…")
+        );
+        assert_eq!(
+            window.find("requests-detail-logs-reload").disabled(),
+            Some(true)
+        );
+        assert!(page.read(cx).detail_logs_loading());
+        assert!(page.read(cx).detail_log_text().is_none());
+        assert!(page.read(cx).detail_log_message().is_none());
+    });
+    window.cx.run_until_parked();
+    render(&mut window);
+    window.update(|window, cx| {
+        assert!(!page.read(cx).detail_logs_loading());
+        let logs = page.read(cx).detail_log_text().unwrap();
+        assert!(logs.contains("second-event"), "{logs}");
+        assert!(!logs.contains("first-event"), "{logs}");
+        let message = window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(message.contains("读取到 1 条匹配记录"), "{message}");
+        assert_eq!(page.read(cx).detail_log_message(), Some(message.as_str()));
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert!(diagnostic.contains(&message), "{diagnostic}");
+        assert!(diagnostic.contains("second-event"), "{diagnostic}");
+        assert!(!diagnostic.contains("first-event"), "{diagnostic}");
+    });
+}
+
+#[gpui_kit::test]
+fn reread_keeps_previous_rows_marked_stale_and_recovers_after_failure(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-page-reread-failure");
+    let services = services(&dir);
+    let sources = sources(&dir);
+    let ledger = sources.ledger.clone();
+    let log = sources.history_log.clone();
+    let now = noon_ms();
+    write_rows(
+        &ledger,
+        &[ledger_row(
+            &beijing(now, 1),
+            "fixture-model",
+            "ok",
+            REQUEST_A,
+        )],
+    );
+    std::fs::write(
+        &log,
+        format!(
+            "{}\n{{\"broken\":\n",
+            log_row(&beijing(now, 1), REQUEST_A, "first-event")
+        ),
+    )
+    .unwrap();
+    let (mut window, page, _) = open_page(cx, services, sources);
+    refresh(&mut window, &page);
+    click(&mut window, "requests-row-0");
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, cx| {
+        assert!(window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .contains("读取到 1 条可确认的匹配记录"));
+        assert!(window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .contains("1 条完整记录无法解析"));
+        assert!(page
+            .read(cx)
+            .detail_log_text()
+            .unwrap()
+            .contains("first-event"));
+        assert!(page
+            .read(cx)
+            .detail_diagnostic_text(cx)
+            .unwrap()
+            .contains("first-event"));
+    });
+    let rows_before = window.update(|_, cx| page.read(cx).rows().to_vec());
+
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    click(&mut window, "requests-detail-logs-reload");
+    window.update(|window, cx| {
+        assert_eq!(
+            window.find("requests-detail-logs-reload").label(),
+            Some("读取中…")
+        );
+        assert_eq!(
+            window.find("requests-detail-logs-reload").disabled(),
+            Some(true)
+        );
+        let logs = page
+            .read(cx)
+            .detail_log_text()
+            .expect("the previous rows stay visible");
+        assert!(logs.contains("first-event"), "{logs}");
+        assert!(page
+            .read(cx)
+            .detail_log_message()
+            .unwrap()
+            .contains("上次数据"));
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert!(diagnostic.contains("正在重新读取"), "{diagnostic}");
+        assert!(diagnostic.contains("first-event"), "{diagnostic}");
+        assert_eq!(page.read(cx).rows(), rows_before.as_slice());
+        assert!(page.read(cx).detail_logs_loading());
+    });
+
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, cx| {
+        assert!(window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .contains("上次数据"));
+        assert!(page
+            .read(cx)
+            .detail_log_message()
+            .unwrap()
+            .contains("本次重新读取失败"));
+        assert!(page
+            .read(cx)
+            .detail_log_message()
+            .unwrap()
+            .contains("不是文件"));
+        assert!(page
+            .read(cx)
+            .detail_log_message()
+            .unwrap()
+            .contains("上次数据"));
+        assert!(page
+            .read(cx)
+            .detail_log_message()
+            .unwrap()
+            .contains("部分损坏"));
+        let message = page.read(cx).detail_log_message().unwrap().to_owned();
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert!(diagnostic.contains(&message), "{diagnostic}");
+        assert!(diagnostic.contains("本次重新读取失败"), "{diagnostic}");
+        assert!(diagnostic.contains("部分损坏"), "{diagnostic}");
+        assert!(diagnostic.contains("first-event"), "{diagnostic}");
+        assert!(
+            !diagnostic.contains(&dir.path().display().to_string()),
+            "the diagnostic copy must not include the instance path: {diagnostic}"
+        );
+        assert_eq!(page.read(cx).rows(), rows_before.as_slice());
+    });
+
+    // A second failure must preserve the original Partial state from the last
+    // successful read instead of treating its own Failed state as the last data.
+    click(&mut window, "requests-detail-logs-reload");
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, cx| {
+        let message = window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert_eq!(message.matches("本次重新读取失败").count(), 1, "{message}");
+        assert_eq!(message.matches("上次数据").count(), 1, "{message}");
+        assert_eq!(message.matches("部分损坏").count(), 1, "{message}");
+        assert_eq!(message.matches("1 条完整记录").count(), 1, "{message}");
+        assert_eq!(page.read(cx).detail_log_message(), Some(message.as_str()));
+
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert_eq!(
+            diagnostic.matches("本次重新读取失败").count(),
+            1,
+            "{diagnostic}"
+        );
+        assert_eq!(diagnostic.matches("上次数据").count(), 1, "{diagnostic}");
+        assert_eq!(diagnostic.matches("部分损坏").count(), 1, "{diagnostic}");
+        assert_eq!(
+            diagnostic.matches("1 条完整记录").count(),
+            1,
+            "{diagnostic}"
+        );
+        assert!(diagnostic.contains("first-event"), "{diagnostic}");
+        assert!(
+            !diagnostic.contains(&dir.path().display().to_string()),
+            "the diagnostic copy must not include the instance path: {diagnostic}"
+        );
+        assert_eq!(page.read(cx).rows(), rows_before.as_slice());
+    });
+
+    std::fs::remove_dir(&log).unwrap();
+    write_log(
+        &log,
+        &[log_row(&beijing(now, 1), REQUEST_A, "second-event")],
+    );
+    click(&mut window, "requests-detail-logs-reload");
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, cx| {
+        assert!(window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .contains("读取到 1 条匹配记录"));
+        let logs = page.read(cx).detail_log_text().unwrap();
+        assert!(logs.contains("second-event"), "{logs}");
+        assert!(!logs.contains("first-event"), "{logs}");
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert!(diagnostic.contains("second-event"), "{diagnostic}");
+        assert!(!diagnostic.contains("first-event"), "{diagnostic}");
+        assert!(!diagnostic.contains("上次数据"), "{diagnostic}");
+        assert!(!diagnostic.contains("部分损坏"), "{diagnostic}");
+        let message = window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(!message.contains("上次数据"), "{message}");
+        assert!(!message.contains("部分损坏"), "{message}");
+        assert!(diagnostic.contains(&message), "{diagnostic}");
+        assert_eq!(
+            window.find("requests-drawer-logs-label").label(),
+            Some("原始日志（1 条）")
+        );
+        assert_eq!(page.read(cx).rows(), rows_before.as_slice());
+    });
+}
+
+#[gpui_kit::test]
+fn rereading_empty_logs_keeps_the_empty_outcome_without_claiming_old_rows(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-page-reread-empty-log");
+    let services = services(&dir);
+    let sources = sources(&dir);
+    let ledger = sources.ledger.clone();
+    let log = sources.history_log.clone();
+    let now = noon_ms();
+    write_rows(
+        &ledger,
+        &[ledger_row(
+            &beijing(now, 1),
+            "fixture-model",
+            "ok",
+            REQUEST_A,
+        )],
+    );
+    std::fs::write(&log, "").unwrap();
+    let (mut window, page, _) = open_page(cx, services, sources);
+    refresh(&mut window, &page);
+    click(&mut window, "requests-row-0");
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, cx| {
+        let message = window
+            .find("requests-drawer-logs-message")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(message.contains("还没有完整记录"), "{message}");
+        assert_eq!(
+            window.find("requests-drawer-logs-label").label(),
+            Some("原始日志（0 条）")
+        );
+        assert_eq!(page.read(cx).detail_log_text().as_deref(), Some(""));
+    });
+
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    click(&mut window, "requests-detail-logs-reload");
+    window.update(|window, cx| {
+        assert_eq!(
+            window.find("requests-detail-logs-reload").label(),
+            Some("读取中…")
+        );
+        assert!(page.read(cx).detail_logs_loading());
+        let message = page.read(cx).detail_log_message().unwrap().to_owned();
+        assert!(message.contains("正在重新读取"), "{message}");
+        assert!(message.contains("空文件"), "{message}");
+        assert!(message.contains("没有可显示的旧行"), "{message}");
+        assert!(
+            !message.contains("上次数据") && !message.contains("仍显示"),
+            "{message}"
+        );
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert!(diagnostic.contains(&message), "{diagnostic}");
+        assert!(!diagnostic.contains("上次数据"), "{diagnostic}");
+    });
+
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, cx| {
+        let message = page.read(cx).detail_log_message().unwrap().to_owned();
+        assert!(message.contains("本次重新读取失败"), "{message}");
+        assert!(message.contains("不是文件"), "{message}");
+        assert!(message.contains("空文件"), "{message}");
+        assert!(message.contains("没有可显示的旧行"), "{message}");
+        assert!(
+            !message.contains("上次数据") && !message.contains("仍显示"),
+            "{message}"
+        );
+        assert_eq!(
+            window.find("requests-drawer-logs-label").label(),
+            Some("原始日志")
+        );
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert!(diagnostic.contains(&message), "{diagnostic}");
+        assert!(!diagnostic.contains("上次数据"), "{diagnostic}");
+        assert!(
+            !diagnostic.contains(&dir.path().display().to_string()),
+            "the diagnostic copy must not include the instance path: {diagnostic}"
+        );
+    });
+
+    click(&mut window, "requests-detail-logs-reload");
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|_, cx| {
+        let message = page.read(cx).detail_log_message().unwrap().to_owned();
+        assert_eq!(message.matches("本次重新读取失败").count(), 1, "{message}");
+        assert_eq!(message.matches("不是文件").count(), 1, "{message}");
+        assert_eq!(message.matches("空文件").count(), 1, "{message}");
+        assert_eq!(message.matches("没有可显示的旧行").count(), 1, "{message}");
+        assert!(!message.contains("上次数据"), "{message}");
+    });
+
+    std::fs::remove_dir(&log).unwrap();
+    write_log(
+        &log,
+        &[log_row(&beijing(now, 1), REQUEST_A, "recovered-event")],
+    );
+    click(&mut window, "requests-detail-logs-reload");
+    window.cx.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|_, cx| {
+        let message = page.read(cx).detail_log_message().unwrap().to_owned();
+        assert!(message.contains("读取到 1 条匹配记录"), "{message}");
+        assert!(!message.contains("上次数据"), "{message}");
+        assert!(!message.contains("本次重新读取失败"), "{message}");
+        let logs = page.read(cx).detail_log_text().unwrap();
+        assert!(logs.contains("recovered-event"), "{logs}");
+        let diagnostic = page.read(cx).detail_diagnostic_text(cx).unwrap();
+        assert!(diagnostic.contains("recovered-event"), "{diagnostic}");
+        assert!(!diagnostic.contains("上次数据"), "{diagnostic}");
     });
 }
 
@@ -525,6 +1816,35 @@ fn kpis_mark_failures_in_the_error_tone_and_the_chart_collapses(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn partial_ledger_failed_lower_bound_keeps_kpi_muted(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-page-partial-failed");
+    let data = sources(&dir);
+    let now = noon_ms();
+    let mut unknown_status = ledger_row(&beijing(now, 1), "alpha", "ok", REQUEST_A);
+    unknown_status["status"] = Value::Null;
+    std::fs::create_dir_all(data.ledger.parent().unwrap()).unwrap();
+    std::fs::write(&data.ledger, format!("{unknown_status}\n{{broken\n")).unwrap();
+
+    let (mut window, page, _) = open_page(cx, services(&dir), data);
+    refresh(&mut window, &page);
+    window.update(|window, cx| {
+        let cards = page.read(cx).kpi_cards();
+        assert_eq!(cards[1].label, "失败请求");
+        assert_eq!(cards[1].value, "≥ 0");
+        assert_eq!(cards[1].detail, "失败 ≥ 0 · 共 1");
+        assert_eq!(
+            cards[1].detail_tone, 0,
+            "a zero lower bound must keep the neutral card tone"
+        );
+        assert_eq!(
+            window.find("requests-kpi-failed").description(),
+            Some("失败 ≥ 0 · 共 1")
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn auto_refresh_off_stops_refreshing_and_re_enabling_resumes(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = TempDir::new("requests-refresh-off");
@@ -662,6 +1982,169 @@ fn export_csv_writes_every_page_of_the_current_filter(cx: &mut TestAppContext) {
             window.find("requests-notice").label()
         );
     });
+}
+
+#[gpui_kit::test]
+fn request_export_notice_path_can_be_selected_and_copied_with_ctrl_c(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-notice-copy");
+    let export_dir = dir.path().join("导出 目录 [诊断](1)").join(
+        "很长的目录名称 用于验证长路径软换行 和 精确复制文件路径 包含中文 空格 方括号 圆括号",
+    );
+    std::fs::create_dir_all(&export_dir).unwrap();
+    let services = services(&dir);
+    let mut config = services.config_snapshot();
+    config.settings.export_dir = Some(export_dir.clone());
+    services.store_config(&config);
+    let sources = sources(&dir);
+    let rows = (0..78)
+        .map(|index| {
+            ledger_row(
+                &beijing(noon_ms(), index + 1),
+                "fixture-model",
+                "ok",
+                &format!("{:032x}", index + 1),
+            )
+        })
+        .collect::<Vec<_>>();
+    write_rows(&sources.ledger, &rows);
+    // Force wrapping even with short temporary roots and narrow fallback fonts.
+    let (mut window, page, handle) = open_page(cx, services, sources);
+    window
+        .cx
+        .simulate_window_resize(handle, size(px(540.), px(1800.)));
+    refresh(&mut window, &page);
+
+    click(&mut window, "requests-export");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    let exported = export_dir.join("requests.csv");
+    let expected_path = exported.display().to_string();
+    let expected_notice = format!("已导出当前筛选 78 条请求到 {expected_path}");
+    let (notice_bounds, label) = window.update(|window, _| {
+        let notice = window.find("requests-notice");
+        (notice.bounds(), notice.label().map(str::to_owned))
+    });
+    assert_eq!(label.as_deref(), Some(expected_notice.as_str()));
+    assert_eq!(
+        window.update(|_, cx| { cx.read_from_clipboard().and_then(|item| item.text()) }),
+        None,
+        "导出成功提示不能自动复制"
+    );
+    #[cfg(windows)]
+    assert!(expected_path.contains('\\'), "{expected_path}");
+
+    let path_start = expected_notice
+        .find(&expected_path)
+        .expect("notice contains the exported path");
+    let path_end = path_start + expected_path.len();
+    let (start, end, rows) = window.update(|window, _| {
+        notice_span(
+            window,
+            notice_bounds,
+            &expected_notice,
+            path_start,
+            path_end,
+        )
+    });
+    assert!(rows > 1, "长路径应在提示中软换行");
+
+    window.update(|window, cx| window.drag(start, end, cx));
+    let selected =
+        window.update(|window, cx| gpui_kit::base::TextSelection::selected_text(window, cx));
+    assert_eq!(selected, expected_path);
+
+    let (selected, copied) = window.update(|window, cx| {
+        window.press("ctrl-c", cx);
+        (
+            gpui_kit::base::TextSelection::selected_text(window, cx),
+            cx.read_from_clipboard().and_then(|item| item.text()),
+        )
+    });
+    assert_eq!(selected, expected_path);
+    assert_eq!(copied, Some(expected_path.clone()));
+    window.update(|window, _| {
+        let notice = window.find("requests-notice");
+        assert!(notice.value().is_none(), "提示不能变成输入框");
+    });
+    window.update(|window, cx| window.input("不可编辑", cx));
+    render(&mut window);
+    window.update(|window, _| {
+        assert_eq!(
+            window.find("requests-notice").label(),
+            Some(expected_notice.as_str())
+        );
+    });
+    assert_eq!(
+        window.update(|_, cx| { cx.read_from_clipboard().and_then(|item| item.text()) }),
+        Some(expected_path)
+    );
+}
+
+#[gpui_kit::test]
+fn updated_request_notice_does_not_copy_the_previous_selection(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("requests-notice-update");
+    let export_dir = dir.path().join("旧导出 目录 [一](1)");
+    std::fs::create_dir_all(&export_dir).unwrap();
+    let services = services(&dir);
+    let mut config = services.config_snapshot();
+    config.settings.export_dir = Some(export_dir.clone());
+    services.store_config(&config);
+    let sources = sources(&dir);
+    write_rows(
+        &sources.ledger,
+        &[ledger_row(&beijing(noon_ms(), 1), "alpha", "ok", REQUEST_A)],
+    );
+    let (mut window, page, _) = open_page(cx, services, sources);
+    refresh(&mut window, &page);
+
+    click(&mut window, "requests-export");
+    window.cx.run_until_parked();
+    render(&mut window);
+
+    let old_path = export_dir.join("requests.csv").display().to_string();
+    let (notice_bounds, notice_label) = window.update(|window, _| {
+        let notice = window.find("requests-notice");
+        (notice.bounds(), notice.label().map(str::to_owned))
+    });
+    let old_notice = notice_label.expect("request export notice");
+    let old_start = old_notice.find(&old_path).expect("old path in notice");
+    let old_end = old_start + old_path.len();
+    let (start, end, _) = window
+        .update(|window, _| notice_span(window, notice_bounds, &old_notice, old_start, old_end));
+    window.update(|window, cx| window.drag(start, end, cx));
+    assert_eq!(
+        window.update(|window, cx| { gpui_kit::base::TextSelection::selected_text(window, cx) }),
+        old_path
+    );
+
+    page.update(cx, |page, cx| page.toggle_chart(cx));
+    render(&mut window);
+
+    let updated =
+        window.update(|window, _| window.find("requests-notice").label().map(str::to_owned));
+    assert_eq!(
+        updated.as_deref(),
+        Some("图表已切换，本次选择未保存。无法定位配置文件")
+    );
+    assert!(!updated.unwrap().contains(&old_path));
+    assert_eq!(
+        window.update(|window, cx| { gpui_kit::base::TextSelection::selected_text(window, cx) }),
+        "",
+        "更新提示后不应保留旧选区"
+    );
+
+    window.update(|_, cx| {
+        um_desktop::clipboard::write_in_app("sentinel", cx).unwrap();
+    });
+    window.update(|window, cx| window.press("ctrl-c", cx));
+    assert_eq!(
+        window.update(|_, cx| { cx.read_from_clipboard().and_then(|item| item.text()) }),
+        Some("sentinel".to_string()),
+        "更新提示后不能复制上一次选区"
+    );
 }
 
 #[gpui_kit::test]
@@ -817,6 +2300,75 @@ fn narrow_diagnostics_keep_per_model_readings_under_their_own_label(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn filtering_requests_updates_readings_without_flashing_the_card_background(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::ActiveTheme as _;
+    use um_desktop::{app::theme, config::ThemeMode, overview::Tone};
+
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("request-metric-refresh");
+    let data = sources(&dir);
+    let mut failed = ledger_row(
+        &beijing(noon_ms(), 3),
+        "alpha",
+        "upstream_unavailable",
+        REQUEST_B,
+    );
+    failed["duration_ms"] = json!(7100);
+    write_rows(
+        &data.ledger,
+        &[
+            ledger_row(&beijing(noon_ms(), 1), "alpha", "ok", REQUEST_A),
+            ledger_row(
+                &beijing(noon_ms(), 2),
+                "alpha",
+                "ok",
+                "cccccccccccccccccccccccccccccccc",
+            ),
+            failed,
+        ],
+    );
+    let (mut window, page, _) = open_page(cx, services(&dir), data);
+    refresh(&mut window, &page);
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        window.update(|w, cx| theme::apply_theme_mode(mode, Some(w), cx));
+        render(&mut window);
+        for (result, total, failures, duration) in [
+            ("requests-result-failed", "1", "1", "7100 ms"),
+            ("requests-result-success", "2", "0", "1000 ms"),
+        ] {
+            click(&mut window, "requests-result-menu");
+            click(&mut window, result);
+            render(&mut window);
+            window.update(|w, cx| {
+                let cards = page.read(cx).kpi_cards();
+                assert_eq!(cards[0].value, total);
+                assert_eq!(cards[1].value, failures);
+                assert_eq!(cards[2].value, duration);
+                let quads = w.painted_quads();
+                for key in ["requests", "failed", "duration", "first-token", "speed"] {
+                    let bounds = w
+                        .find(format!("requests-kpi-{key}"))
+                        .bounds()
+                        .scale(w.scale_factor());
+                    let color = quads
+                        .iter()
+                        .find(|quad| quad.bounds == bounds)
+                        .and_then(|quad| quad.background.as_solid());
+                    let expected = if key == "failed" && failures != "0" {
+                        theme::heat_tint(Tone::Bad, cx.theme())
+                    } else {
+                        cx.theme().background.opacity(0.45)
+                    };
+                    assert_eq!(color, Some(expected), "{mode:?} / {result} / {key}");
+                }
+            });
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn diagnostics_metrics_cover_the_whole_filter_and_ignore_missing_durations(
     cx: &mut TestAppContext,
 ) {
@@ -935,8 +2487,30 @@ fn request_source_distinguishes_unmarked_rows_from_daily_and_tests(cx: &mut Test
     }
 }
 
-#[gpui_kit::test]
-fn temporary_body_is_explicit_and_deletion_needs_confirmation(cx: &mut TestAppContext) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureLogInterleave {
+    None,
+    ShowBody,
+    ConfirmDelete,
+}
+
+fn click_capture_action(
+    w: &mut VisualTestContext,
+    page: &Entity<RequestsPage>,
+    action: &'static str,
+    interleave: CaptureLogInterleave,
+    target: CaptureLogInterleave,
+) {
+    w.update(|window, cx| {
+        window.click(action, cx);
+        if interleave == target {
+            page.update(cx, |page, cx| page.reread_detail_logs(cx));
+        }
+    });
+    render(w);
+}
+
+fn temporary_body_privacy(cx: &mut TestAppContext, interleave: CaptureLogInterleave) {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -950,14 +2524,15 @@ fn temporary_body_is_explicit_and_deletion_needs_confirmation(cx: &mut TestAppCo
         &sources.ledger,
         &[ledger_row(&beijing(now, 1), "alpha", "ok", REQUEST_A)],
     );
-    um_desktop::gateway::ensure_control_token(&services.paths.control_token).unwrap();
+    let control = um_desktop::gateway::ensure_control_token(&services.paths.control_token).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     services.set_port(listener.local_addr().unwrap().port());
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let worker = std::thread::spawn(move || {
         for (index, method) in ["GET", "DELETE", "GET", "GET"].into_iter().enumerate() {
-            let mut stream = listener.accept().unwrap().0;
+            desktop_identity::prove(&listener, control.expose());
+            let mut stream = desktop_identity::accept(&listener);
             stream
                 .set_read_timeout(Some(Duration::from_secs(4)))
                 .unwrap();
@@ -1001,8 +2576,13 @@ fn temporary_body_is_explicit_and_deletion_needs_confirmation(cx: &mut TestAppCo
     click(&mut w, "requests-row-0");
     render(&mut w);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    click(&mut w, "request-show-body");
-    render(&mut w);
+    click_capture_action(
+        &mut w,
+        &page,
+        "request-show-body",
+        interleave,
+        CaptureLogInterleave::ShowBody,
+    );
     w.update(|w, _| {
         let text = w.find("request-body-text").label().unwrap().to_owned();
         assert!(text.contains("合成问题") && text.contains("合成片段"));
@@ -1016,8 +2596,13 @@ fn temporary_body_is_explicit_and_deletion_needs_confirmation(cx: &mut TestAppCo
     click(&mut w, "request-cancel-delete");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     click(&mut w, "request-delete-body");
-    click(&mut w, "request-confirm-delete");
-    render(&mut w);
+    click_capture_action(
+        &mut w,
+        &page,
+        "request-confirm-delete",
+        interleave,
+        CaptureLogInterleave::ConfirmDelete,
+    );
     w.update(|w, _| {
         assert!(w.try_find("request-body-text").is_none());
         assert!(w
@@ -1039,6 +2624,21 @@ fn temporary_body_is_explicit_and_deletion_needs_confirmation(cx: &mut TestAppCo
     }
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     worker.join().unwrap();
+}
+
+#[gpui_kit::test]
+fn temporary_body_is_explicit_and_deletion_needs_confirmation(cx: &mut TestAppContext) {
+    temporary_body_privacy(cx, CaptureLogInterleave::None);
+}
+
+#[gpui_kit::test]
+fn body_read_survives_a_log_reread_in_the_same_frame(cx: &mut TestAppContext) {
+    temporary_body_privacy(cx, CaptureLogInterleave::ShowBody);
+}
+
+#[gpui_kit::test]
+fn body_deletion_survives_a_log_reread_in_the_same_frame(cx: &mut TestAppContext) {
+    temporary_body_privacy(cx, CaptureLogInterleave::ConfirmDelete);
 }
 
 #[gpui_kit::test]

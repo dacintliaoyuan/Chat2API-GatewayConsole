@@ -1,13 +1,21 @@
-//! Saved desktop settings: `%LOCALAPPDATA%\Chat2API\desktop.json`.
+//! Saved desktop settings: `%LOCALAPPDATA%\UM2API\desktop.json` for installed
+//! builds, or `<exe_dir>/data/desktop.json` for portable builds.
 //!
 //! Stores the instance's model API port, whether first-run login was deferred,
 //! the theme and the page filters that must survive a restart.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
 use crate::retention::RetentionConfig;
+
+mod appearance;
+pub mod update;
+
+pub(crate) use appearance::{format_rgb, is_local_absolute_path, parse_rgb};
+pub use appearance::{BackgroundTint, DarkStyle, Look, Material};
 
 pub const DEFAULT_MODEL_API_PORT: u16 = 7999;
 pub const MODEL_API_HOST: &str = "127.0.0.1";
@@ -536,6 +544,7 @@ pub struct Settings {
     /// The primary accent color: the theme's restrained default, or the Windows
     /// accent color when the platform provides one.
     pub accent: AccentMode,
+    pub look: Look,
     /// Whether the app is registered to start with Windows.
     pub launch_at_login: bool,
     /// Where the usage CSV export is written. `None` means
@@ -643,27 +652,135 @@ impl Default for DesktopConfig {
     }
 }
 
-/// `%LOCALAPPDATA%\Chat2API` on Windows. The caller supplies the root so tests
-/// never touch the real user profile.
+/// The installed data directory under the caller-supplied local app data root.
 pub fn config_dir(local_app_data: &Path) -> PathBuf {
-    local_app_data.join("Chat2API")
+    local_app_data.join(APP_DATA_DIR_NAME)
 }
 
 pub fn config_path(local_app_data: &Path) -> PathBuf {
-    config_dir(local_app_data).join("desktop.json")
+    config_dir(local_app_data).join(CONFIG_FILE_NAME)
 }
 
-/// `%LOCALAPPDATA%\Chat2API`.
+pub const APP_DATA_DIR_NAME: &str = "UM2API";
+pub const PORTABLE_FLAG_FILE: &str = "portable.flag";
+pub const CONFIG_FILE_NAME: &str = "desktop.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataRootMode {
+    Installed,
+    Portable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataLocation {
+    pub mode: DataRootMode,
+    pub app_data_root: PathBuf,
+    pub config_path: PathBuf,
+}
+
+fn executable_dir(exe: &Path) -> Result<&Path, String> {
+    if !exe.is_absolute() || exe.file_name().is_none() {
+        return Err("当前程序路径不是有效的绝对文件路径，无法定位应用数据目录".to_string());
+    }
+    exe.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| "当前程序路径缺少所在目录，无法定位应用数据目录".to_string())
+}
+
+/// Resolves the one data location used by both installed and portable builds.
+///
+/// Installed builds use `%LOCALAPPDATA%\UM2API`. Portable builds are selected
+/// only by a regular `portable.flag` beside the current executable and use
+/// `<exe_dir>/data` without requiring `LOCALAPPDATA`. The legacy `Chat2API`
+/// directory is never probed or used.
+pub fn resolve_data_location(
+    exe: &Path,
+    local_app_data: Option<&OsStr>,
+) -> Result<DataLocation, String> {
+    let exe_dir = executable_dir(exe)?;
+    let portable_flag = exe_dir.join(PORTABLE_FLAG_FILE);
+    let mode = match std::fs::symlink_metadata(&portable_flag) {
+        Ok(metadata) => {
+            let file_type = metadata.file_type();
+            if file_type.is_symlink() {
+                return Err(format!(
+                    "便携标记 {PORTABLE_FLAG_FILE} 不能是文件链接，无法定位应用数据目录"
+                ));
+            }
+            if !file_type.is_file() {
+                return Err(format!(
+                    "便携标记 {PORTABLE_FLAG_FILE} 不是普通文件，无法定位应用数据目录"
+                ));
+            }
+            DataRootMode::Portable
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DataRootMode::Installed,
+        Err(error) => {
+            return Err(format!(
+                "无法读取便携标记 {PORTABLE_FLAG_FILE}，无法定位应用数据目录：{error}"
+            ));
+        }
+    };
+    let app_data_root = match mode {
+        DataRootMode::Portable => exe_dir.join("data"),
+        DataRootMode::Installed => {
+            let local = local_app_data
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "LOCALAPPDATA 未设置，无法定位 UM2API 应用数据目录".to_string())?;
+            let local_path = Path::new(local);
+            if !local_path.is_absolute() {
+                return Err("LOCALAPPDATA 不是绝对路径，无法定位 UM2API 应用数据目录".to_string());
+            }
+            config_dir(local_path)
+        }
+    };
+    Ok(DataLocation {
+        mode,
+        config_path: app_data_root.join(CONFIG_FILE_NAME),
+        app_data_root,
+    })
+}
+
+/// Resolves the data location and ensures its root directory exists before any
+/// config, credential or gateway side effects begin.
+pub fn prepare_data_location(
+    exe: &Path,
+    local_app_data: Option<&OsStr>,
+) -> Result<DataLocation, String> {
+    let location = resolve_data_location(exe, local_app_data)?;
+    std::fs::create_dir_all(&location.app_data_root)
+        .map_err(|error| format!("无法创建 UM2API 应用数据目录：{error}"))?;
+    let metadata = std::fs::symlink_metadata(&location.app_data_root)
+        .map_err(|error| format!("无法确认 UM2API 应用数据目录：{error}"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err("UM2API 数据目录不能是链接。请使用独立的本地文件夹。".into());
+        }
+    }
+    if !metadata.is_dir() {
+        return Err("UM2API 应用数据目录不是目录".to_string());
+    }
+    Ok(location)
+}
+
+fn current_data_location() -> Result<DataLocation, String> {
+    let exe = std::env::current_exe().map_err(|error| format!("无法定位当前程序：{error}"))?;
+    let local = std::env::var_os("LOCALAPPDATA");
+    resolve_data_location(&exe, local.as_deref())
+}
+
+/// The unified data root of the current executable.
 pub fn app_data_root() -> Result<PathBuf, String> {
-    let local = std::env::var_os("LOCALAPPDATA")
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "LOCALAPPDATA 未设置，无法定位应用数据目录".to_string())?;
-    Ok(config_dir(Path::new(&local)))
+    current_data_location().map(|location| location.app_data_root)
 }
 
-/// `%LOCALAPPDATA%\Chat2API\desktop.json`.
+/// The settings file under the unified data root.
 pub fn default_config_path() -> Result<PathBuf, String> {
-    Ok(app_data_root()?.join("desktop.json"))
+    current_data_location().map(|location| location.config_path)
 }
 
 pub fn model_api_bind(config: &DesktopConfig) -> String {
@@ -920,6 +1037,7 @@ fn parse_settings(body: &Value) -> (Settings, Vec<String>) {
             None => warnings.push(invalid_setting("accent", "unified 或 system", "unified")),
         }
     }
+    parse_look(body, &mut settings.look, &mut warnings);
     if let Some(raw) = body.get("gateway_limits") {
         match serde_json::from_value::<um_gateway::config::DesktopLimits>(raw.clone()) {
             Ok(limits) if limits.validate().is_ok() => settings.gateway_limits = limits,
@@ -980,6 +1098,79 @@ fn invalid_setting(field: &str, expected: &str, default: &str) -> String {
     format!("配置 {field} 无效（需要 {expected}），已使用默认值 {default}")
 }
 
+fn parse_look(body: &Value, look: &mut Look, warnings: &mut Vec<String>) {
+    let Some(value) = body.get("look") else {
+        return;
+    };
+    let Some(values) = value.as_object() else {
+        warnings.push(invalid_setting("look", "对象", "默认外观"));
+        return;
+    };
+    if let Some(value) = values.get("dark") {
+        match value.as_str().and_then(DarkStyle::parse) {
+            Some(parsed) => look.dark = parsed,
+            None => warnings.push(invalid_setting("look.dark", "gray 或 black", "gray")),
+        }
+    }
+    if let Some(value) = values.get("material") {
+        match value.as_str().and_then(Material::parse) {
+            Some(parsed) => look.material = parsed,
+            None => warnings.push(invalid_setting(
+                "look.material",
+                "mica、mica_alt、acrylic 或 solid",
+                "mica",
+            )),
+        }
+    }
+    if let Some(value) = values.get("tint") {
+        match value.as_str().and_then(BackgroundTint::parse) {
+            Some(parsed) => look.tint = parsed,
+            None => warnings.push(invalid_setting(
+                "look.tint",
+                "default、accent、paper、white 或 #RRGGBB",
+                "default",
+            )),
+        }
+    }
+    if let Some(value) = values.get("accent_rgb") {
+        match value {
+            Value::Null => look.accent_rgb = None,
+            Value::String(text) => match parse_rgb(text) {
+                Some(rgb) => look.accent_rgb = Some(rgb),
+                None => warnings.push(invalid_setting(
+                    "look.accent_rgb",
+                    "#RRGGBB 或 null",
+                    "默认",
+                )),
+            },
+            _ => warnings.push(invalid_setting(
+                "look.accent_rgb",
+                "#RRGGBB 或 null",
+                "默认",
+            )),
+        }
+    }
+    if let Some(value) = values.get("image") {
+        match value {
+            Value::Null => look.image = None,
+            Value::String(text) if !text.is_empty() && is_local_absolute_path(Path::new(text)) => {
+                look.image = Some(PathBuf::from(text));
+            }
+            _ => warnings.push(invalid_setting(
+                "look.image",
+                "本地绝对路径或 null",
+                "未设置",
+            )),
+        }
+    }
+    if let Some(value) = values.get("image_opacity") {
+        match value.as_u64().and_then(|value| u8::try_from(value).ok()) {
+            Some(opacity) if opacity <= 100 => look.image_opacity = opacity,
+            _ => warnings.push(invalid_setting("look.image_opacity", "0-100 的整数", "18")),
+        }
+    }
+}
+
 pub fn load_from(path: &Path) -> LoadOutcome {
     load_from_with_warnings(path).0
 }
@@ -1024,6 +1215,7 @@ pub fn write_blocker(path: &Path) -> Option<String> {
 pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
     config.settings.gateway_limits.validate()?;
     config.retention.validate()?;
+    config.settings.look.validate()?;
     if config.model_api_port == 0 {
         return Err("端口必须在 1-65535".to_string());
     }
@@ -1052,6 +1244,12 @@ pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
         "reduced_motion": settings.reduced_motion.key(),
         "reduce_transparency": settings.reduce_transparency,
         "accent": settings.accent.key(),
+        "look": {
+            "dark": settings.look.dark.key(),
+            "material": settings.look.material.key(),
+            "tint": settings.look.tint.storage(),
+            "image_opacity": settings.look.image_opacity,
+        },
         "notifications":settings.notifications.json(),
         "gateway_limits":settings.gateway_limits,
         "auto_recovery":!settings.disable_recovery,
@@ -1064,6 +1262,12 @@ pub fn save_to(path: &Path, config: &DesktopConfig) -> Result<(), String> {
     // Preserve the distinction between the default and a manual expansion.
     if let Some(collapsed) = settings.request_chart_collapsed {
         body["request_chart_collapsed"] = json!(collapsed);
+    }
+    if let Some(rgb) = settings.look.accent_rgb {
+        body["look"]["accent_rgb"] = json!(format_rgb(rgb));
+    }
+    if let Some(image) = &settings.look.image {
+        body["look"]["image"] = json!(image.to_string_lossy());
     }
     let text =
         serde_json::to_string_pretty(&body).map_err(|error| format!("序列化配置失败：{error}"))?;

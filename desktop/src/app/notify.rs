@@ -8,6 +8,7 @@
 use gpui_kit::SystemNotification;
 
 use crate::account::{self, AuthStatus};
+use crate::app::services::GatewayInstanceBinding;
 
 /// One notification the shell posts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +78,7 @@ pub fn notification_for(auth: &AuthStatus, paused: bool) -> Option<Notification>
 pub struct NotificationTracker {
     last: Option<Notification>,
     last_round: Option<u64>,
+    last_instance: Option<GatewayInstanceBinding>,
 }
 
 impl NotificationTracker {
@@ -87,10 +89,20 @@ impl NotificationTracker {
     /// Returns the notification to post, or `None` when this state was already
     /// posted or needs no operator action.
     pub fn update(&mut self, auth: &AuthStatus, paused: bool) -> Option<Notification> {
+        self.update_for_instance(auth, None, paused)
+    }
+
+    pub fn update_for_instance(
+        &mut self,
+        auth: &AuthStatus,
+        instance: Option<GatewayInstanceBinding>,
+        paused: bool,
+    ) -> Option<Notification> {
         let next = notification_for(auth, true);
-        if self.last_round != auth.round {
+        if self.last_round != auth.round || self.last_instance != instance {
             self.last = None;
             self.last_round = auth.round;
+            self.last_instance = instance;
         }
         if !paused && next.is_some() {
             return None;

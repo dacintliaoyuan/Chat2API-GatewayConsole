@@ -126,6 +126,7 @@ fn real_edge_persists_cookie_across_close_and_reopen() {
         executable: factory.resolve_browser().expect("installed Edge"),
         profile_dir: temp.path().join("isolated-profile"),
         headful: false,
+        start_minimized: false,
         display: None,
         initial_url: "about:blank".into(),
     };
@@ -158,6 +159,7 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
             executable: factory.resolve_browser().expect("installed Edge"),
             profile_dir: temp.path().join("isolated-profile"),
             headful: false,
+            start_minimized: false,
             display: None,
             initial_url: "about:blank".into(),
         })
@@ -168,15 +170,56 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
           <input id="account" value="old-fixture-account">
           <input id="password" type="password" value="old-fixture-password">
           <input id="empty">
+          <input id="hydrating" disabled>
+          <input id="disabled-filled" disabled value="fixture">
+          <input id="aria-filled" aria-disabled="true" value="fixture">
+          <input id="zero-width-filled" style="width:0;padding:0;border:none" value="fixture">
+          <input id="pending" readonly>
           <input class="duplicate" value="first"><input class="duplicate" value="second">
           <input id="locked" readonly value="read-only">
           <button id="submit">Sign in</button>
         </form>
         <input id="protected-account" type="email" value="saved-fixture@example.test">
+        <input id="committing" type="text" value="saved">
+        <input id="redrawn" type="text">
+        <input id="wrong-redraw" type="text">
+        <p id="committed-once" hidden>single replacement</p>
         <p id="protected-replaced" hidden>protected account replaced once</p>
         <p id="accepted" hidden>accepted</p>
         <p id="invalid-input" hidden>unexpected empty or synthetic input</p>
         <script>
+          // Simulate a browser committing a protected suggestion at key-up and
+          // moving the caret to the end after Ctrl+A. No extra input events allowed.
+          const committing = document.querySelector('#committing');
+          const nativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+          const match = committing.matches.bind(committing);
+          let visible = false, commits = 0;
+          Object.defineProperty(committing, 'value', {
+            get: () => visible ? nativeValue.get.call(committing) : ''
+          });
+          committing.matches = s => s === ':-webkit-autofill' ? !visible : match(s);
+          committing.addEventListener('keyup', e => {
+            if (!e.isTrusted) return;
+            visible = true;
+            committing.setSelectionRange(committing.value.length, committing.value.length);
+          });
+          committing.addEventListener('input', e => {
+            commits++;
+            document.querySelector('#committed-once').hidden =
+              !e.isTrusted || commits !== 1 || committing.value !== 'chosen';
+          });
+          document.querySelector('#redrawn').addEventListener('input', e => {
+            const field = document.createElement('input');
+            field.id = 'redrawn';
+            field.value = e.target.value;
+            e.target.replaceWith(field);
+          });
+          document.querySelector('#wrong-redraw').addEventListener('input', e => {
+            const field = document.createElement('input');
+            field.id = 'wrong-redraw';
+            field.value = 'different';
+            e.target.replaceWith(field);
+          });
           const protectedAccount = document.querySelector('#protected-account');
           const accountValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
           const nativeMatches = protectedAccount.matches.bind(protectedAccount);
@@ -240,8 +283,28 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
     page.fill(&["#protected-account"], "configured-fixture@example.test")
         .expect("replace, rather than append to, the saved account");
     assert!(page.any_visible(&["#protected-replaced"]));
+    page.fill(&["#committing"], "chosen")
+        .expect("replace after key-up");
+    assert!(page.any_visible(&["#committed-once"]));
+    assert!(page.fill(&["#wrong-redraw"], "chosen").is_err());
+    page.fill(&["#redrawn"], "chosen")
+        .expect("verify the unique replacement input");
+    assert_eq!(
+        page.credential_value(&["#redrawn"]).unwrap().as_deref(),
+        Some("chosen")
+    );
     assert_eq!(page.credential_field(&["#account"]), CredentialField::Filled);
     assert_eq!(page.credential_field(&["#empty"]), CredentialField::Empty);
+    for selector in [
+        "#hydrating",
+        "#pending",
+        "#disabled-filled",
+        "#aria-filled",
+        "#zero-width-filled",
+        "#locked",
+    ] {
+        assert_eq!(page.credential_field(&[selector]), CredentialField::Missing);
+    }
     assert_eq!(page.credential_field(&["#absent"]), CredentialField::Missing);
     assert_eq!(
         page.credential_field(&[".duplicate"]),
@@ -266,5 +329,73 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
     page.goto(&format!("data:text/html,{encoded}%20")).unwrap();
     assert!(page.click(&clicked).is_err(), "replacement page has no selected target");
     assert!(!page.any_visible(&["#accepted"]));
+    page.goto("data:text/html,%3Cinput%20id=userNameInput%3E%3Cinput%20id=passwordInput%20type=password%3E")
+        .unwrap();
+    // A replacement document with the right selectors is still not a trusted origin.
+    for selectors in [
+        um_gateway::login::UMPASS_ACCOUNT_SELECTORS.as_slice(),
+        um_gateway::login::UMPASS_PASSWORD_SELECTORS.as_slice(),
+    ] {
+        assert!(page.fill(selectors, "fixture").is_err());
+        assert_eq!(page.credential_field(selectors), CredentialField::Empty);
+    }
     browser.close().expect("close isolated browser");
+}
+
+#[test]
+#[ignore = "isolated real Edge with an interactive window"]
+fn real_edge_hides_login_form_until_confirmation() {
+    let temp = support::TempDir::new("um-quiet-form-");
+    let factory = SystemBrowserFactory;
+    let mut browser = factory.launch(&LaunchRequest {
+        executable: factory.resolve_browser().unwrap(),
+        profile_dir: temp.path().join("profile"),
+        headful: true,
+        start_minimized: true,
+        display: None,
+        initial_url: "about:blank".into(),
+    }).unwrap();
+    let page = browser.page();
+    let html = r#"<button id="entry" style="position:fixed;left:48%;top:52%" onclick="if (event.detail===0 &amp;&amp; document.hidden) this.hidden=true">Continue with UMPASS</button>
+        <input id="user"><input type="password" id="pass">
+        <span id="submitButton" tabindex="4" role="button">Sign in</span>
+        <div id="prompt" hidden>Confirm</div>
+        <script>
+        let early = !document.hidden;
+        let submitted = 0;
+        document.querySelector('#submitButton').onclick = event => {
+            submitted++;
+            if (event.detail === 0 && document.hidden && window.ready && submitted === 1)
+                document.body.id = 'submitted';
+        };
+        document.onvisibilitychange = () => {
+            if (!document.hidden && !window.ready) early = true;
+            if (!document.hidden && window.ready && !early) document.querySelector('#prompt').hidden = false;
+        };
+        document.querySelector('#pass').oninput = () => {
+            window.ready = document.hidden && !early;
+            document.body.id = window.ready ? 'quiet' : 'early';
+        };
+        </script>"#;
+    let encoded = html.bytes().map(|byte| format!("%{byte:02X}")).collect::<String>();
+    page.goto(&format!("data:text/html,{encoded}")).unwrap();
+    let entry = page.observe_controls(&["#entry"]).unwrap().target.unwrap();
+    assert!(page.activate_background_sso(&entry, "about:blank").is_err());
+    assert!(page.any_visible(&["#entry"]));
+    page.activate_background_sso(&entry, &page.url()).unwrap();
+    assert!(!page.any_visible(&["#entry"]));
+    page.fill(&["#user"], "fixture").unwrap();
+    page.fill(&["#pass"], "fixture").unwrap();
+    assert!(page.any_visible(&["body#quiet"]), "form surfaced before confirmation");
+    let submit = page.one_visible(&["span#submitButton[role=\"button\"]"]).unwrap();
+    assert!(page.submit_background_form(&submit, "about:blank").is_err());
+    page.submit_background_form(&submit, &page.url()).unwrap();
+    assert!(page.any_visible(&["body#submitted"]), "minimized custom submit was lost");
+    page.reveal_for_confirmation().unwrap();
+    for _ in 0..40 {
+        if page.any_visible(&["#prompt"]) { break; }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(page.any_visible(&["#prompt"]));
+    browser.close().unwrap();
 }

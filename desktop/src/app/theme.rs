@@ -1,11 +1,14 @@
 //! Console appearance: Argus-inspired Windows 11 Fluent palette, system-following
 //! theme, Mica or opaque fallback, and the saved sidebar/auto-refresh defaults.
 
+mod appearance;
+pub(crate) use appearance::{material_description, panel_surface};
+
 use gpui_kit::component::{Theme, ThemeMode as ComponentThemeMode};
 use gpui_kit::{App, Hsla, Rgba, Window, WindowBackgroundAppearance};
 
 use crate::config::{
-    AccentMode, AutoRefresh, DesktopConfig, MotionPreference, SidebarMode, ThemeMode,
+    AccentMode, AutoRefresh, DarkStyle, DesktopConfig, MotionPreference, SidebarMode, ThemeMode,
 };
 use crate::overview::Tone;
 
@@ -52,12 +55,27 @@ pub fn heat_tint(tone: Tone, theme: &Theme) -> Hsla {
     }
 }
 
-/// Floating selected-nav surface (crisp white card in light, elevated slate in dark).
+/// Navigation uses neutral fills. Only the position marker takes the accent.
 pub fn nav_selected_surface(theme: &Theme) -> Hsla {
     if theme.is_dark() {
-        hex(0x2b2d34)
+        hex(0x333333)
     } else {
-        hex(0xffffff)
+        hex(0xe6e6e6)
+    }
+}
+
+pub(super) fn nav_interaction_surfaces(theme: &Theme, selected: bool) -> (Hsla, Hsla) {
+    match (theme.is_dark(), selected) {
+        (true, true) => (hex(0x3b3b3b), hex(0x2e2e2e)),
+        (false, true) => (hex(0xdedede), hex(0xd6d6d6)),
+        (true, false) => (
+            gpui_kit::white().opacity(0.05),
+            gpui_kit::white().opacity(0.08),
+        ),
+        (false, false) => (
+            gpui_kit::black().opacity(0.04),
+            gpui_kit::black().opacity(0.07),
+        ),
     }
 }
 
@@ -66,24 +84,68 @@ pub fn nav_indicator_color(theme: &Theme) -> Hsla {
     theme.primary
 }
 
-/// Eight-slot model share palette anchored on the active theme's five chart
-/// slots, with three light/dark-adapted extensions kept in this single module.
-pub fn chart_palette(theme: &Theme) -> [Hsla; 8] {
-    let extra = if theme.is_dark() {
-        [hex(0xa799ee), hex(0x2dd4bf), hex(0xe58a62)]
+/// Stable by model ordinal, independent of usage rank or filtering.
+/// Fixed swatches avoid a palette search on the render thread. After the
+/// initial hues, each new swatch maximizes separation in OKLab and sRGB
+/// from the previous ones, including the grouped remainder. Dark swatches
+/// keep relative luminance between 0.18 and 0.35.
+pub(crate) fn model_color(theme: &Theme, index: Option<usize>) -> Hsla {
+    const DARK: [u32; 80] = [
+        0x5280d2, 0x42a581, 0xd67858, 0xaf54d9, 0xd95988, 0x3aa6b2, 0xcb9040, 0x239ad9, 0xc169ad,
+        0x83a64e, 0x238c23, 0xd93f23, 0x9a6977, 0x937723, 0x23af4d, 0x548554, 0x5b7e9a, 0xc485d9,
+        0xc49385, 0x77a1d2, 0xaf6246, 0x69932a, 0x9aa177, 0xd9385b, 0x238585, 0xcb3fa8, 0xaf93b6,
+        0xc47023, 0xaf9a23, 0xa8855b, 0xd962d2, 0x85709a, 0x237eb6, 0x709370, 0xbd5b69, 0x70a89a,
+        0x7069d9, 0x9a93d9, 0xa87e93, 0xd985a1, 0x7e7e54, 0x778caf, 0xa15bb6, 0xb65b8c, 0xd9387e,
+        0x3fa15b, 0x2377d9, 0xd95b46, 0x939338, 0x239362, 0x3fa8d2, 0xd2777e, 0x5baf70, 0x3f9a23,
+        0x69af38, 0xa877d9, 0x388ca1, 0x548c7e, 0xc44dc4, 0xc45431, 0xd97ec4, 0x5b9abd, 0x23afa1,
+        0x6277b6, 0x7e85d9, 0x935bd2, 0x388cc4, 0x937046, 0x9393bd, 0xa177af, 0xaf7e77, 0xb69a69,
+        0xbd69cb, 0xd95469, 0x549a9a, 0x4d8531, 0xd95bb6, 0xaf8c3f, 0xd97e31, 0x8c9362,
+    ];
+    const LIGHT_EXTRA: [u32; 72] = [
+        0xb90a9d, 0x5e570a, 0xe357d5, 0x8f3465, 0x3b3bdc, 0xb26c96, 0x0a7a0a, 0x7a8142, 0x4296c7,
+        0x7a26b9, 0x9d340a, 0xe33b81, 0x2d579d, 0x0a6550, 0xc00a5e, 0xab3bd5, 0xa48f11, 0xb273e3,
+        0x3b7a50, 0x499d7a, 0x884996, 0xdc6c73, 0xd534b2, 0x8f572d, 0x5e50b2, 0x578811, 0xb20a2d,
+        0xa46565, 0xb24281, 0x6c3be3, 0x1f81b2, 0x9d81b9, 0x346518, 0xe35ea4, 0xc0491f, 0xc04257,
+        0x115e7a, 0x961f8f, 0x1f88e3, 0x5065e3, 0xa4650a, 0x9d57b9, 0x1850c0, 0xe35034, 0x658fe3,
+        0x6581b2, 0x654981, 0xc76cc0, 0xab8850, 0x7a961f, 0x960ab2, 0xe31f57, 0xd50a81, 0x5e6c2d,
+        0x349da4, 0x816ca4, 0xa434ab, 0x9657e3, 0x9d3442, 0x0a6c9d, 0x1f57e3, 0x268f65, 0x816c11,
+        0xc7110a, 0x426cb2, 0xc050ab, 0x81965e, 0xc0816c, 0x9d7a2d, 0x579650, 0x2d7a8f, 0x1f960a,
+    ];
+    let remainder = if theme.is_dark() {
+        theme.chart_2
     } else {
-        [hex(0x7d6bd1), hex(0x0f8a85), hex(0xc26840)]
+        hex(0x64748b)
     };
-    [
-        theme.chart_1,
-        theme.chart_2,
-        theme.chart_3,
-        theme.chart_4,
-        theme.chart_5,
-        extra[0],
-        extra[1],
-        extra[2],
-    ]
+    let Some(index) = index else {
+        return remainder;
+    };
+    let slot = index % DARK.len();
+    let swatch = if theme.is_dark() {
+        hex(DARK[slot])
+    } else {
+        // Retain the five theme series and the three original extensions.
+        match slot {
+            0 => theme.chart_1,
+            1 => theme.chart_3,
+            2 => hex(0xc26840),
+            3 => theme.chart_2,
+            4 => theme.chart_5,
+            5 => hex(0x0f8a85),
+            6 => theme.chart_4,
+            7 => hex(0x7d6bd1),
+            _ => hex(LIGHT_EXTRA[slot - 8]),
+        }
+    };
+    if index < DARK.len() {
+        return swatch;
+    }
+    // Beyond the measured palette, vary the tint rather than repeating
+    // exactly or introducing a high-luminance hue on a dark background.
+    let cycle = (index / DARK.len()) as f32;
+    let mix = 0.12 + 0.23 * (cycle * 0.618034).fract();
+    gpui_kit::Rgba::from(swatch)
+        .blend(gpui_kit::Rgba::from(remainder).opacity(mix))
+        .into()
 }
 
 /// The saved appearance choices the shell consumes.
@@ -142,13 +204,17 @@ pub fn shell_background(config: &DesktopConfig) -> Hsla {
 
 /// The current-theme surface used by the title bar, sidebar and content root.
 pub fn shell_surface(config: &DesktopConfig, cx: &App) -> Hsla {
-    let base = Theme::global(cx).background;
-    if config.settings.reduce_transparency {
-        base
-    } else if Theme::global(cx).is_dark() {
-        base.opacity(0.68)
-    } else {
-        base.opacity(0.62)
+    use crate::config::Material;
+    let theme = Theme::global(cx);
+    let base = theme.background;
+    let dark = theme.is_dark();
+    match appearance::effective(config, cx) {
+        Material::Solid => base,
+        Material::Mica => base.opacity(if dark { 0.76 } else { 0.72 }),
+        Material::MicaAlt => {
+            blend(base, theme.foreground, 0.055).opacity(if dark { 0.66 } else { 0.62 })
+        }
+        Material::Acrylic => base.opacity(if dark { 0.58 } else { 0.54 }),
     }
 }
 
@@ -238,7 +304,7 @@ pub fn apply_palette(cx: &mut App) {
 
             // Multi-metric Argus chart series (cobalt, violet, emerald, amber, crimson)
             theme.chart_1 = hex(0x4da3ff);
-            theme.chart_2 = hex(0x9c7cff);
+            theme.chart_2 = hex(0x8e75c5);
             theme.chart_3 = hex(0x34d399);
             theme.chart_4 = hex(0xf59e0b);
             theme.chart_5 = hex(0xf87171);
@@ -275,11 +341,11 @@ pub fn apply_palette(cx: &mut App) {
             theme.popover_foreground = hex(0x181a1f);
 
             // Unified restrained Windows cobalt accent
-            theme.primary = hex(0x005fb8);
+            theme.primary = hex(LIGHT_PRIMARY);
             theme.primary_hover = hex(0x0052a0);
             theme.primary_active = hex(0x004485);
             theme.primary_foreground = hex(0xffffff);
-            theme.button_primary = hex(0x005fb8);
+            theme.button_primary = theme.primary;
             theme.button_primary_hover = hex(0x0052a0);
             theme.button_primary_active = hex(0x004485);
             theme.button_primary_foreground = hex(0xffffff);
@@ -389,42 +455,11 @@ pub fn system_accent_color() -> Option<Hsla> {
     None
 }
 
-/// Applies the saved accent choice.
-///
-/// `Unified` reloads the current theme's restrained cobalt accent; `System`
-/// replaces the primary and accent colors with the Windows accent when readable.
-pub fn apply_accent_mode(mode: AccentMode, window: Option<&mut Window>, cx: &mut App) {
-    match mode {
-        AccentMode::Unified => {
-            let current = Theme::global(cx).mode;
-            Theme::change(current, window, cx);
-            apply_palette(cx);
-        }
-        AccentMode::System => {
-            apply_palette(cx);
-            if let Some(color) = system_accent_color() {
-                Theme::update(cx, |theme| {
-                    theme.primary = color;
-                    theme.primary_hover = color;
-                    theme.primary_active = color;
-                    theme.button_primary = color;
-                    theme.button_primary_hover = color;
-                    theme.button_primary_active = color;
-                    theme.accent = color.opacity(if theme.is_dark() { 0.16 } else { 0.10 });
-                });
-            }
-        }
-    }
-}
-
-/// Applies the saved theme and window backdrop.
+/// Applies one consistent snapshot at startup, import and each edit.
 pub fn apply_appearance(config: &DesktopConfig, window: &mut Window, cx: &mut App) {
     apply_theme_mode(config.theme, Some(window), cx);
-    if config.settings.accent == AccentMode::System {
-        apply_accent_mode(config.settings.accent, Some(window), cx);
-    }
+    appearance::apply(config, window, cx);
     apply_metrics(config, window, cx);
-    window.set_background_appearance(window_background(config.settings.reduce_transparency));
 }
 
 /// The saved auto-refresh interval in seconds; `Off` is 0.
@@ -478,10 +513,19 @@ pub(crate) fn motion_enabled(cx: &App) -> bool {
 /// Functional transitions run only while a change is in progress.
 pub fn progress(start: Option<std::time::Instant>, ms: u64, window: &mut Window, cx: &App) -> f32 {
     let Some(start) = start else { return 1. };
+    elapsed_progress(start.elapsed(), ms, window, cx)
+}
+
+pub(crate) fn elapsed_progress(
+    elapsed: std::time::Duration,
+    ms: u64,
+    window: &mut Window,
+    cx: &App,
+) -> f32 {
     if !motion_enabled(cx) {
         return 1.;
     }
-    let t = (start.elapsed().as_secs_f32() * 1000. / ms as f32).min(1.);
+    let t = (elapsed.as_secs_f32() * 1000. / ms as f32).min(1.);
     if t < 1. {
         window.request_animation_frame();
     }
@@ -503,4 +547,142 @@ pub fn highlight(
         });
     }
     progress(state.read(cx).1, 250, window, cx) < 1.
+}
+
+const LIGHT_PRIMARY: u32 = 0x005fb8;
+
+pub(crate) const SWATCHES: [(&str, &str, u32); 9] = [
+    ("ocean", "海蓝", LIGHT_PRIMARY),
+    ("indigo", "靛蓝", 0x5a60c9),
+    ("violet", "紫色", 0x8650c7),
+    ("rose", "玫红", 0xcf307b),
+    ("red", "朱红", 0xc73b44),
+    ("honey", "琥珀", 0xc27c0e),
+    ("leaf", "草绿", 0x32863e),
+    ("teal", "青色", 0x008788),
+    ("graphite", "石墨", 0x67787d),
+];
+
+fn blend(base: Hsla, tint: Hsla, t: f32) -> Hsla {
+    let (a, b) = (Rgba::from(base), Rgba::from(tint));
+    Hsla::from(Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: 1.,
+    })
+}
+fn luminance(c: Hsla) -> f32 {
+    let c = Rgba::from(c);
+    let linear = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    linear(c.r) * 0.2126 + linear(c.g) * 0.7152 + linear(c.b) * 0.0722
+}
+fn ink(surface: Hsla) -> Hsla {
+    if luminance(surface) > 0.179 {
+        hex(0)
+    } else {
+        hex(0xffffff)
+    }
+}
+fn legible(mut color: Hsla, background: Hsla) -> Hsla {
+    let base = luminance(background);
+    let target = if base < 0.179 { 1. } else { 0. };
+    for _ in 0..100 {
+        let value = luminance(color);
+        if (value.max(base) + 0.05) / (value.min(base) + 0.05) >= 4.5 {
+            break;
+        }
+        color.l = (color.l + if target > 0. { 0.01 } else { -0.01 }).clamp(0., 1.);
+    }
+    color
+}
+
+fn palette(theme: &mut Theme, config: &DesktopConfig, custom: Option<Hsla>) {
+    let dark = theme.is_dark();
+    let look = &config.settings.look;
+    if dark && look.dark == DarkStyle::Black {
+        theme.background = hex(0x101114);
+        theme.secondary = hex(0x191b1f);
+        theme.secondary_hover = hex(0x24272d);
+        theme.secondary_active = hex(0x30333a);
+        theme.muted = theme.secondary_hover;
+        theme.button = hex(0x212327);
+        theme.button_secondary = theme.button;
+        theme.table = theme.secondary;
+        theme.popover = hex(0x202227);
+    }
+    if let Some(color) = custom {
+        let primary = legible(color, theme.secondary);
+        let text = ink(primary);
+        // Keep the same ink across pointer states. Move the background
+        // toward the end opposite the ink to preserve contrast.
+        let away = if text.l > 0.5 { hex(0) } else { hex(0xffffff) };
+        let hover = blend(primary, away, 0.08);
+        let down = blend(primary, away, 0.15);
+        theme.primary = primary;
+        theme.primary_hover = hover;
+        theme.primary_active = down;
+        theme.primary_foreground = text;
+        theme.button_primary = primary;
+        theme.button_primary_hover = hover;
+        theme.button_primary_active = down;
+        theme.button_primary_foreground = text;
+        theme.switch_thumb = text;
+        theme.accent = primary.opacity(if dark { 0.15 } else { 0.10 });
+        theme.accent_foreground = primary;
+    }
+    // 强调色只用于交互控件，保留当前主题的中性表面。
+    theme.sidebar = theme.background;
+}
+
+/// Accent preferences store RGB only. Flatten the picker's optional alpha
+/// once against the card it is previewed on, before checking text contrast.
+pub(crate) fn picker_rgb(value: Hsla, cx: &App) -> u32 {
+    rgb(blend(panel_surface(cx), value, value.a.clamp(0., 1.)))
+}
+
+pub(crate) fn rgb(value: Hsla) -> u32 {
+    let c = Rgba::from(value);
+    let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+    (byte(c.r) << 16) | (byte(c.g) << 8) | byte(c.b)
+}
+
+pub(crate) fn preview_colors(dark: bool, black: bool) -> (Hsla, Hsla, Hsla) {
+    if !dark {
+        (hex(0xf0f2f5), hex(0xffffff), hex(0x5a6370))
+    } else if black {
+        (hex(0x101114), hex(0x191b1f), hex(0xaaaaaf))
+    } else {
+        (hex(0x1c1d20), hex(0x292b30), hex(0xb8bec9))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn custom_accents_work_on_light_and_dark_surfaces() {
+        for bg in [0xfefefe, 0x222324, 0x191b1f] {
+            for col in SWATCHES
+                .iter()
+                .map(|&(_, _, rgb)| rgb)
+                .chain([0xffffff, 0x000000, 0xfffc1a, 0x787878])
+            {
+                let c = legible(hex(col), hex(bg));
+                for other in [hex(bg), ink(c)] {
+                    let (a, b) = (luminance(c), luminance(other));
+                    assert!(
+                        (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5,
+                        "{bg:x} {col:x}"
+                    );
+                }
+            }
+        }
+    }
 }

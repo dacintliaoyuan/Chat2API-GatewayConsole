@@ -1,11 +1,11 @@
 //! UM account credentials and authentication state (#125).
 //!
-//! The app owns `%LOCALAPPDATA%\Chat2API\credentials.json` (plain text, current
-//! user ACL) and hands the pair to its own gateway through
-//! `CHAT2API_UM_ACCOUNT` / `CHAT2API_UM_PASSWORD`. The gateway performs the
-//! automatic re-login; this module only stores the credentials and reads the
-//! gateway's `/admin/auth/status`. Neither the password nor the token is ever
-//! logged.
+//! The app owns `%LOCALAPPDATA%\Chat2API\credentials.json` (current-user ACL;
+//! current-user DPAPI on Windows, plain text on other platforms) and hands the
+//! pair to its own gateway through `CHAT2API_UM_ACCOUNT` /
+//! `CHAT2API_UM_PASSWORD`. The gateway performs the automatic re-login; this
+//! module only stores the credentials and reads the gateway's `/admin/auth/status`.
+//! Neither the password nor the token is ever logged.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,10 @@ use serde_json::Value;
 
 use crate::gateway::ControlToken;
 use crate::overview::Tone;
+
+mod login_progress;
+#[cfg(windows)]
+mod protection;
 
 pub const CREDENTIALS_VERSION: i64 = 1;
 pub const CREDENTIALS_FILE: &str = "credentials.json";
@@ -198,13 +202,27 @@ pub fn parse_credentials(text: &str) -> Result<Credentials, String> {
 }
 
 pub fn load_from(path: &Path) -> LoadOutcome {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match parse_credentials(&text) {
-            Ok(credentials) => LoadOutcome::Loaded(credentials),
-            Err(error) => LoadOutcome::Unusable(error),
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => LoadOutcome::Missing,
-        Err(error) => LoadOutcome::Unusable(format!("读取凭据失败：{error}")),
+    #[cfg(windows)]
+    {
+        match std::fs::read(path) {
+            Ok(bytes) => match protection::decode_credentials(&bytes) {
+                Ok(credentials) => LoadOutcome::Loaded(credentials),
+                Err(message) => LoadOutcome::Unusable(message),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => LoadOutcome::Missing,
+            Err(_) => LoadOutcome::Unusable("读取凭据文件失败，请检查访问权限后重新登录".into()),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match parse_credentials(&text) {
+                Ok(credentials) => LoadOutcome::Loaded(credentials),
+                Err(error) => LoadOutcome::Unusable(error),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => LoadOutcome::Missing,
+            Err(error) => LoadOutcome::Unusable(format!("读取凭据失败：{error}")),
+        }
     }
 }
 
@@ -214,23 +232,27 @@ pub fn load_from(path: &Path) -> LoadOutcome {
 /// with the inherited profile ACL. A failed hardening removes the temp file and
 /// reports the error instead of leaving a half-protected credential behind.
 pub fn save_to(path: &Path, credentials: &Credentials) -> Result<(), String> {
-    let validated = Credentials {
-        account: credentials.account.trim().to_string(),
-        password: credentials.password.clone(),
-    };
-    if validated.account.is_empty() {
+    if credentials.account.trim().is_empty() {
         return Err("账号不能为空".to_string());
     }
-    if validated.password.is_empty() {
+    if credentials.password.is_empty() {
         return Err("密码不能为空".to_string());
     }
-    let text = serde_json::to_string_pretty(&serde_json::json!({
-        "version": CREDENTIALS_VERSION,
-        "account": validated.account,
-        "password": validated.password,
-    }))
-    .map_err(|error| format!("序列化凭据失败：{error}"))?;
-    write_private_bytes(path, format!("{text}\n").as_bytes())
+    #[cfg(windows)]
+    {
+        let encoded = protection::encode_credentials(credentials)?;
+        write_private_bytes(path, encoded.as_bytes())
+    }
+    #[cfg(not(windows))]
+    {
+        let text = serde_json::to_string_pretty(&serde_json::json!({
+            "version": CREDENTIALS_VERSION,
+            "account": credentials.account.trim(),
+            "password": credentials.password,
+        }))
+        .map_err(|error| format!("序列化凭据失败：{error}"))?;
+        write_private_bytes(path, format!("{text}\n").as_bytes())
+    }
 }
 
 fn write_private_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -541,6 +563,7 @@ impl AuthState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthStatus {
     pub round: Option<u64>,
+    pub retry_at: Option<chrono::DateTime<chrono::Local>>,
     pub state: AuthState,
     pub label: String,
     pub error: Option<String>,
@@ -578,7 +601,11 @@ impl AuthStatus {
             .or_else(|| {
                 error
                     .as_deref()
-                    .and_then(|error| error.strip_prefix("manual_takeover_required:"))
+                    .and_then(|error| {
+                        error.strip_prefix("manual_takeover_required:").or_else(|| {
+                            (state == "failed" && error == "umpass_form_notice").then_some(error)
+                        })
+                    })
                     .map(str::to_string)
             });
         let detail = login
@@ -587,6 +614,7 @@ impl AuthStatus {
             .map(str::to_string);
         Ok(Self {
             round: body["recovery"]["round"].as_u64().filter(|v| *v > 0),
+            retry_at: login_progress::retry_at(body),
             state: AuthState::from_gateway(state),
             label,
             error,
@@ -633,6 +661,12 @@ fn text_field(value: Option<&Value>) -> Option<String> {
 pub fn manual_reason_label(reason: &str) -> String {
     match reason {
         "duo_prompt_waiting" => "等待本人确认 Duo 推送".to_string(),
+        "umpass_form_notice" => format!(
+            "{}，{}",
+            login_progress::NOTICE_TITLE,
+            login_progress::NOTICE_ACTION
+        ),
+        "umpass_mfa_required" => "UM 需要额外验证，请使用浏览器登录".to_string(),
         "umpass_prefill_missing" => "UMPASS 登录表单缺少账号或密码，需要人工补填".to_string(),
         "umpass_credentials_untrusted_origin" => {
             "登录页不是可信的 UMPASS 官方页，已暂停自动填写".to_string()
@@ -1051,7 +1085,7 @@ impl HttpAuthAdmin {
 
     pub fn with_timeout(timeout: std::time::Duration) -> Self {
         Self {
-            agent: ureq::AgentBuilder::new().timeout(timeout).build(),
+            agent: crate::local_http::agent(timeout),
         }
     }
 
@@ -1127,10 +1161,9 @@ impl HttpAuthAdmin {
             .set("X-Admin-Control", token.expose())
             .call()
             .map_err(|error| admin_error(&url, error))?;
-        let body: Value = response
-            .into_json()
-            .map_err(|error| format!("{url}: 核验结果不是有效 JSON：{error}"))?;
-        VerifyReport::parse(&body).map_err(|error| format!("{url}: {error}"))
+        let body: Value = crate::local_http::read_json(response)
+            .map_err(|error| error.message("核验结果不是有效 JSON"))?;
+        VerifyReport::parse(&body)
     }
 }
 
@@ -1192,8 +1225,8 @@ impl LoginCredentialAdmin for HttpAuthAdmin {
                 "remember": remember,
             }))
             .map_err(|error| credential_admin_error(&url, error))?;
-        let body: Value = response.into_json().map_err(|error| {
-            LoginCredentialSyncError::Gateway(format!("{url}: 预检结果不是有效 JSON：{error}"))
+        let body: Value = crate::local_http::read_json(response).map_err(|error| {
+            LoginCredentialSyncError::Gateway(error.message("预检结果不是有效 JSON"))
         })?;
         let response_round = body.get("round").and_then(Value::as_u64);
         let response_remember = body.get("remember").and_then(Value::as_bool);
@@ -1206,14 +1239,14 @@ impl LoginCredentialAdmin for HttpAuthAdmin {
             || response_round != Some(round)
             || response_remember != Some(remember)
         {
-            return Err(LoginCredentialSyncError::Gateway(format!(
-                "{url}: 预检结果与请求不一致"
-            )));
+            return Err(LoginCredentialSyncError::Gateway(
+                "预检结果与请求不一致".to_string(),
+            ));
         }
         let Some(sync_token) = sync_token else {
-            return Err(LoginCredentialSyncError::Gateway(format!(
-                "{url}: 预检结果缺少 sync_token"
-            )));
+            return Err(LoginCredentialSyncError::Gateway(
+                "预检结果缺少 sync_token".to_string(),
+            ));
         };
         Ok(LoginCredentialLease {
             round,
@@ -1254,8 +1287,8 @@ impl LoginCredentialAdmin for HttpAuthAdmin {
             .set("X-Admin-Control", token.expose())
             .send_json(body)
             .map_err(|error| credential_admin_error(&url, error))?;
-        let body: Value = response.into_json().map_err(|error| {
-            LoginCredentialSyncError::Gateway(format!("{url}: 提交结果不是有效 JSON：{error}"))
+        let body: Value = crate::local_http::read_json(response).map_err(|error| {
+            LoginCredentialSyncError::Gateway(error.message("提交结果不是有效 JSON"))
         })?;
         let round = body.get("round").and_then(Value::as_u64);
         let remembered = body.get("remember").and_then(Value::as_bool);
@@ -1263,9 +1296,9 @@ impl LoginCredentialAdmin for HttpAuthAdmin {
             || round != Some(lease.round)
             || remembered != Some(remember)
         {
-            return Err(LoginCredentialSyncError::Gateway(format!(
-                "{url}: 提交结果与请求不一致"
-            )));
+            return Err(LoginCredentialSyncError::Gateway(
+                "提交结果与请求不一致".to_string(),
+            ));
         }
         Ok(LoginCredentialCommit {
             round: lease.round,
@@ -1274,25 +1307,14 @@ impl LoginCredentialAdmin for HttpAuthAdmin {
     }
 }
 
-fn credential_admin_error(url: &str, error: ureq::Error) -> LoginCredentialSyncError {
+fn credential_admin_error(_url: &str, error: ureq::Error) -> LoginCredentialSyncError {
     match error {
         ureq::Error::Status(code, response) => {
-            let reason = response
-                .into_json::<Value>()
-                .ok()
-                .and_then(|body| {
-                    body.get("error")
-                        .and_then(|error| {
-                            error
-                                .as_object()
-                                .and_then(|error| error.get("code"))
-                                .and_then(Value::as_str)
-                                .or_else(|| error.as_str())
-                        })
-                        .map(str::to_string)
-                })
-                .filter(|reason| safe_reason(reason));
-            match (code, reason.as_deref()) {
+            if (300..400).contains(&code) {
+                return LoginCredentialSyncError::Gateway(crate::local_http::redirect_error(code));
+            }
+            let (message, reason) = crate::local_http::response_failure(code, response);
+            match (code, reason) {
                 (409, Some("login_round_stale")) => {
                     return LoginCredentialSyncError::StaleRound(
                         "登录轮次已变化，未更新运行态凭据".to_string(),
@@ -1305,17 +1327,11 @@ fn credential_admin_error(url: &str, error: ureq::Error) -> LoginCredentialSyncE
                 }
                 _ => {}
             }
-            LoginCredentialSyncError::Gateway(match reason {
-                Some(reason) => format!("{url}: 本机网关返回 HTTP {code}（{reason}）"),
-                None => format!("{url}: 本机网关返回 HTTP {code}"),
-            })
+            LoginCredentialSyncError::Gateway(message)
         }
-        ureq::Error::Transport(error) => match error.kind() {
-            ureq::ErrorKind::ConnectionFailed => {
-                LoginCredentialSyncError::Gateway(format!("{url}: 无法连接本机网关（连接被拒绝）"))
-            }
-            _ => LoginCredentialSyncError::Gateway(format!("{url}: 无法连接本机网关")),
-        },
+        ureq::Error::Transport(error) => {
+            LoginCredentialSyncError::Gateway(crate::local_http::transport_error(&error).message())
+        }
     }
 }
 
@@ -1323,52 +1339,14 @@ fn credential_admin_error(url: &str, error: ureq::Error) -> LoginCredentialSyncE
 ///
 /// Only the gateway's short error code is kept, so a response that echoes a
 /// credential cannot reach the page.
-fn admin_error(url: &str, error: ureq::Error) -> String {
-    match error {
-        ureq::Error::Status(code, response) => {
-            let detail = response
-                .into_json::<Value>()
-                .ok()
-                .and_then(|body| {
-                    body.get("error")
-                        .and_then(|error| {
-                            error
-                                .as_str()
-                                .or_else(|| error.get("code").and_then(Value::as_str))
-                        })
-                        .map(str::to_string)
-                })
-                .filter(|detail| safe_reason(detail));
-            match detail {
-                Some(detail) => format!("{url}: 本机网关返回 HTTP {code}（{detail}）"),
-                None => format!("{url}: 本机网关返回 HTTP {code}"),
-            }
-        }
-        // The transport error repeats the URL and the OS text; keep one short
-        // Chinese reason so the card stays readable.
-        ureq::Error::Transport(error) => match error.kind() {
-            ureq::ErrorKind::ConnectionFailed => {
-                format!("{url}: 无法连接本机网关（连接被拒绝）")
-            }
-            _ => format!("{url}: 无法连接本机网关"),
-        },
-    }
+fn admin_error(_url: &str, error: ureq::Error) -> String {
+    crate::local_http::request_error(_url, error)
 }
 
-/// A gateway reason code is short and contains no credential text.
-fn safe_reason(reason: &str) -> bool {
-    !reason.is_empty()
-        && reason.len() <= 120
-        && reason
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte))
-}
-
-fn parse_response(url: &str, response: ureq::Response) -> Result<AuthStatus, String> {
-    let body: Value = response
-        .into_json()
-        .map_err(|error| format!("{url}: 认证状态不是有效 JSON：{error}"))?;
-    AuthStatus::parse(&body).map_err(|error| format!("{url}: {error}"))
+fn parse_response(_url: &str, response: ureq::Response) -> Result<AuthStatus, String> {
+    let body: Value = crate::local_http::read_json(response)
+        .map_err(|error| error.message("认证状态不是有效 JSON"))?;
+    AuthStatus::parse(&body)
 }
 
 /// One status read: either the gateway's answer or why it is unavailable.
@@ -1569,9 +1547,9 @@ pub fn tray_tooltip(auth: Option<&AuthRead>, paused: bool) -> String {
         _ => "尚未登录",
     };
     if paused {
-        format!("本机控制台 · {state} · 日志已暂停")
+        format!("UM2API · {state} · 日志已暂停")
     } else {
-        format!("本机控制台 · {state}")
+        format!("UM2API · {state}")
     }
 }
 
@@ -1697,5 +1675,157 @@ mod tests {
         let debug = format!("{lease:?}");
         assert!(debug.contains("<redacted>"), "{debug}");
         assert!(!debug.contains("fixture-private-sync-token"), "{debug}");
+    }
+
+    #[test]
+    fn unconfirmed_instance_marker_is_not_reported_as_connection_failure() {
+        let url = "http://127.0.0.1:0/admin/auth/status?proof=fixture-proof-secret";
+        let marker = crate::local_http::UnconfirmedInstance.to_string();
+        let error: ureq::Error = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            crate::local_http::UnconfirmedInstance,
+        )
+        .into();
+        let reason = admin_error(url, error);
+        assert_eq!(reason, marker);
+        for leaked in [
+            "127.0.0.1",
+            "/admin/auth/status",
+            "proof",
+            "fixture-proof-secret",
+            "无法连接",
+            "连接被拒绝",
+            "超时",
+            "PermissionDenied",
+            "Network Error",
+        ] {
+            assert!(!reason.contains(leaked), "{leaked} leaked in {reason}");
+        }
+
+        let error: ureq::Error = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            crate::local_http::UnconfirmedInstance,
+        )
+        .into();
+        let sync_error = credential_admin_error(url, error);
+        assert_eq!(
+            sync_error,
+            LoginCredentialSyncError::Gateway(marker.clone())
+        );
+        let text = sync_error.to_string();
+        for leaked in [
+            "127.0.0.1",
+            "/admin/auth/status",
+            "proof",
+            "fixture-proof-secret",
+            "无法连接",
+            "连接被拒绝",
+            "超时",
+            "PermissionDenied",
+            "Network Error",
+        ] {
+            assert!(!text.contains(leaked), "{leaked} leaked in {text}");
+        }
+
+        let agent = ureq::AgentBuilder::new()
+            .middleware(|_: ureq::Request, _: ureq::MiddlewareNext<'_>| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    crate::local_http::UnconfirmedInstance,
+                )
+                .into())
+            })
+            .build();
+        let admin = HttpAuthAdmin { agent };
+        let token = ControlToken::parse(&"ab".repeat(32)).unwrap();
+        let error = admin
+            .prepare_login_credentials("http://127.0.0.1:0", &token, 7, true)
+            .expect_err("unconfirmed login credential prepare must fail");
+        assert_eq!(error, LoginCredentialSyncError::Gateway(marker.clone()));
+        let lease = LoginCredentialLease {
+            round: 7,
+            remember: true,
+            sync_token: "fixture-sync-token".to_string(),
+        };
+        let error = admin
+            .commit_login_credentials("http://127.0.0.1:0", &token, &lease, None)
+            .expect_err("unconfirmed login credential commit must fail");
+        assert_eq!(error, LoginCredentialSyncError::Gateway(marker));
+    }
+
+    #[test]
+    fn transport_errors_keep_timeout_refusal_interruption_and_ordinary_semantics() {
+        let url = "http://127.0.0.1:0/admin/auth/status?proof=fixture-proof-secret";
+        for (kind, expected) in [
+            (std::io::ErrorKind::TimedOut, "连接本机网关超时"),
+            (std::io::ErrorKind::WouldBlock, "连接本机网关超时"),
+            (
+                std::io::ErrorKind::ConnectionRefused,
+                "无法连接本机网关（连接被拒绝）",
+            ),
+            (std::io::ErrorKind::ConnectionReset, "本机网关连接中断"),
+            (std::io::ErrorKind::ConnectionAborted, "本机网关连接中断"),
+            (std::io::ErrorKind::UnexpectedEof, "本机网关连接中断"),
+            (std::io::ErrorKind::PermissionDenied, "无法连接本机网关"),
+        ] {
+            let error: ureq::Error =
+                std::io::Error::new(kind, "fixture-raw-transport-secret").into();
+            let reason = admin_error(url, error);
+            assert_eq!(reason, expected, "{kind:?}");
+            let error: ureq::Error =
+                std::io::Error::new(kind, "fixture-raw-transport-secret").into();
+            let sync_error = credential_admin_error(url, error);
+            assert_eq!(
+                sync_error,
+                LoginCredentialSyncError::Gateway(expected.to_string()),
+                "{kind:?}"
+            );
+            let text = sync_error.to_string();
+            for leaked in [
+                "127.0.0.1",
+                "/admin/auth/status",
+                "proof",
+                "fixture-proof-secret",
+                "fixture-raw-transport-secret",
+                "未能确认本机网关归属",
+                "PermissionDenied",
+                "Network Error",
+            ] {
+                assert!(!reason.contains(leaked), "{leaked} leaked in {reason}");
+                assert!(!text.contains(leaked), "{leaked} leaked in {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn http_errors_keep_status_and_admin_protocol_semantics() {
+        let url = "http://127.0.0.1:0/admin/auth/login-credentials?proof=fixture-proof-secret";
+        let response = ureq::Response::new(302, "Found", "").unwrap();
+        assert_eq!(
+            admin_error(url, ureq::Error::Status(302, response)),
+            "已拒绝重定向（HTTP 302）"
+        );
+        let response =
+            ureq::Response::new(409, "Conflict", r#"{"error":{"code":"login_round_stale"}}"#)
+                .unwrap();
+        assert_eq!(
+            credential_admin_error(url, ureq::Error::Status(409, response)),
+            LoginCredentialSyncError::StaleRound("登录轮次已变化，未更新运行态凭据".to_string())
+        );
+        let response = ureq::Response::new(
+            409,
+            "Conflict",
+            r#"{"error":{"code":"login_round_not_verified"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            credential_admin_error(url, ureq::Error::Status(409, response)),
+            LoginCredentialSyncError::RoundNotVerified("当前登录轮次尚未核验成功".to_string())
+        );
+        let response = ureq::Response::new(503, "Service Unavailable", "").unwrap();
+        let reason = admin_error(url, ureq::Error::Status(503, response));
+        assert_eq!(reason, "本机网关返回 HTTP 503");
+        assert!(!reason.contains("127.0.0.1"));
+        assert!(!reason.contains("fixture-proof-secret"));
     }
 }

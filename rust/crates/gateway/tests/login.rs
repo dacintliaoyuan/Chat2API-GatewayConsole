@@ -35,8 +35,10 @@ use support::{
 };
 
 struct FakePage {
+    control_samples: AtomicUsize,
     control_counts: Mutex<Option<(u64, u64)>>,
     page_without_entry: Mutex<Option<String>>,
+    goto_gate: Mutex<Option<Arc<AtomicBool>>>,
     url: Mutex<String>,
     token: Mutex<Option<String>>,
     reload_token: Mutex<Option<String>>,
@@ -49,16 +51,28 @@ struct FakePage {
     submit_ambiguous: AtomicBool,
     click_steps: Mutex<Vec<(String, Option<String>)>>,
     fill_calls: AtomicUsize,
+    reveals: AtomicUsize,
+    close_timeout: AtomicBool,
     fail_fill_at: AtomicUsize,
     filled_values: Mutex<Vec<String>>,
     account_prefilled: AtomicBool,
     account_value: Mutex<Option<String>>,
     password_prefilled: AtomicBool,
+    empty_fields: AtomicBool,
     autofill_protected: AtomicBool,
+    protected_reads: AtomicUsize,
     password_cleared: AtomicBool,
     reject_submit: AtomicBool,
     credential_error: AtomicBool,
+    generic_alert: AtomicBool,
+    field_rejection: AtomicBool,
+    field_rejection_after_submit: AtomicUsize,
+    mfa_visible: AtomicBool,
+    mfa_after_submit: AtomicUsize,
+    generic_alert_after_submit: AtomicUsize,
+    generic_alert_delay_polls: AtomicUsize,
     post_submit_polls_until_token: AtomicUsize,
+    token_after_submit: AtomicUsize,
     submit_calls: AtomicUsize,
     duo_manual: AtomicBool,
     catalog_ready: bool,
@@ -73,24 +87,38 @@ impl FakePage {
             closed: AtomicBool::new(false),
             wait: Duration::from_millis(5),
             drop_calls: AtomicUsize::new(0),
+            control_samples: AtomicUsize::new(0),
             control_counts: Mutex::new(None),
             page_without_entry: Mutex::new(None),
+            goto_gate: Mutex::new(None),
             reload_calls: AtomicUsize::new(0),
             unfilled_polls: AtomicUsize::new(0),
             submit_visible: AtomicBool::new(false),
             submit_ambiguous: AtomicBool::new(false),
             click_steps: Mutex::new(Vec::new()),
             fill_calls: AtomicUsize::new(0),
+            reveals: AtomicUsize::new(0),
+            close_timeout: AtomicBool::new(false),
             fail_fill_at: AtomicUsize::new(0),
             filled_values: Mutex::new(Vec::new()),
             account_prefilled: AtomicBool::new(false),
             account_value: Mutex::new(None),
             password_prefilled: AtomicBool::new(false),
+            empty_fields: AtomicBool::new(false),
             autofill_protected: AtomicBool::new(false),
+            protected_reads: AtomicUsize::new(0),
             password_cleared: AtomicBool::new(false),
             reject_submit: AtomicBool::new(false),
             credential_error: AtomicBool::new(false),
+            generic_alert: AtomicBool::new(false),
+            field_rejection: AtomicBool::new(false),
+            field_rejection_after_submit: AtomicUsize::new(0),
+            mfa_visible: AtomicBool::new(false),
+            mfa_after_submit: AtomicUsize::new(0),
+            generic_alert_after_submit: AtomicUsize::new(0),
+            generic_alert_delay_polls: AtomicUsize::new(0),
             post_submit_polls_until_token: AtomicUsize::new(0),
+            token_after_submit: AtomicUsize::new(0),
             submit_calls: AtomicUsize::new(0),
             duo_manual: AtomicBool::new(false),
             catalog_ready: false,
@@ -142,6 +170,7 @@ impl FakePage {
 impl LoginPage for FakePage {
     fn observe_controls(&self, selectors: &[&str]) -> Option<ControlObservation> {
         let target = self.one_visible(selectors);
+        self.control_samples.fetch_add(1, Ordering::SeqCst);
         let count = u64::from(target.is_some());
         let (matched, visible) = self.control_counts.lock().unwrap().unwrap_or((count, count));
         Some(ControlObservation { matched, visible, target })
@@ -177,7 +206,29 @@ impl LoginPage for FakePage {
     }
 
     fn wait(&self, duration: Duration) -> Result<(), String> {
-        if self.submit_clicks() > 0
+        let generic_after = self.generic_alert_after_submit.load(Ordering::SeqCst);
+        if generic_after > 0 && self.submit_clicks() >= generic_after {
+            let delay = self.generic_alert_delay_polls.load(Ordering::SeqCst);
+            if delay == 0 {
+                self.generic_alert.store(true, Ordering::SeqCst);
+            } else if delay == 1 {
+                self.generic_alert_delay_polls.store(0, Ordering::SeqCst);
+                self.generic_alert.store(true, Ordering::SeqCst);
+            } else {
+                self.generic_alert_delay_polls.store(delay - 1, Ordering::SeqCst);
+            }
+        }
+        let rejection_after = self.field_rejection_after_submit.load(Ordering::SeqCst);
+        if rejection_after > 0 && self.submit_clicks() >= rejection_after {
+            self.field_rejection.store(true, Ordering::SeqCst);
+        }
+        let mfa_after = self.mfa_after_submit.load(Ordering::SeqCst);
+        if mfa_after > 0 && self.submit_clicks() >= mfa_after {
+            self.mfa_visible.store(true, Ordering::SeqCst);
+        }
+        let token_after = self.token_after_submit.load(Ordering::SeqCst);
+        if (token_after == 0 || self.submit_clicks() >= token_after)
+            && self.submit_clicks() > 0
             && self.post_submit_polls_until_token.load(Ordering::SeqCst) > 0
             && self.post_submit_polls_until_token.fetch_sub(1, Ordering::SeqCst) == 1
         {
@@ -192,13 +243,38 @@ impl LoginPage for FakePage {
         Ok(())
     }
 
+    fn reveal_for_confirmation(&self) -> Result<(), String> {
+        self.reveals.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
     fn goto(&self, url: &str) -> Result<(), String> {
+        if let Some(gate) = self.goto_gate.lock().expect("goto gate").clone() {
+            while !gate.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         *self.url.lock().expect("fake url") = url.to_string();
         Ok(())
     }
 
     fn any_visible(&self, selectors: &[&str]) -> bool {
         if selectors.contains(&"#errorText") && self.credential_error.load(Ordering::SeqCst) {
+            return true;
+        }
+        if selectors.contains(&"[role=\"alert\"]")
+            && self.generic_alert.load(Ordering::SeqCst)
+        {
+            return true;
+        }
+        if (selectors.contains(&"#passwordError") || selectors.contains(&"#usernameError"))
+            && self.field_rejection.load(Ordering::SeqCst)
+        {
+            return true;
+        }
+        if selectors.contains(&"input[autocomplete=\"one-time-code\"]")
+            && self.mfa_visible.load(Ordering::SeqCst)
+        {
             return true;
         }
         selectors.contains(&"input[type=\"submit\"]")
@@ -233,7 +309,10 @@ impl LoginPage for FakePage {
         }
         if self.fill_calls.load(Ordering::SeqCst) >= 2 {
             CredentialField::Filled
+        } else if self.empty_fields.load(Ordering::SeqCst) {
+            CredentialField::Empty
         } else if self.autofill_protected.load(Ordering::SeqCst) {
+            self.protected_reads.fetch_add(1, Ordering::SeqCst);
             CredentialField::ProtectedAutofill
         } else {
             CredentialField::Missing
@@ -242,7 +321,9 @@ impl LoginPage for FakePage {
 
     fn credential_value(&self, selectors: &[&str]) -> Result<Option<String>, String> {
         if selectors.contains(&"input[name=\"UserName\"]") {
+            let token_after = self.token_after_submit.load(Ordering::SeqCst);
             if self.submit_clicks() > 0
+                && (token_after == 0 || self.submit_clicks() >= token_after)
                 && self.post_submit_polls_until_token.load(Ordering::SeqCst) > 0
             {
                 return Err("fixture execution context changed during redirect".to_string());
@@ -278,6 +359,19 @@ impl LoginPage for FakePage {
     fn click(&self, _target: &VisibleTarget) -> Result<(), String> {
         if self.url().starts_with("https://websso.um.edu.mo/") {
             self.submit_calls.fetch_add(1, Ordering::SeqCst);
+            let after = self.generic_alert_after_submit.load(Ordering::SeqCst);
+            if after > 0 && self.submit_clicks() >= after {
+                let delay = self.generic_alert_delay_polls.load(Ordering::SeqCst);
+                if delay == 0 {
+                    self.generic_alert.store(true, Ordering::SeqCst);
+                } else {
+                    self.generic_alert_delay_polls.store(delay, Ordering::SeqCst);
+                }
+            }
+            let mfa_after = self.mfa_after_submit.load(Ordering::SeqCst);
+            if mfa_after > 0 && self.submit_clicks() >= mfa_after {
+                self.mfa_visible.store(true, Ordering::SeqCst);
+            }
         }
         if self.reject_submit.load(Ordering::SeqCst)
             && self.url().starts_with("https://websso.um.edu.mo/")
@@ -321,6 +415,7 @@ impl LoginPage for FakePage {
 struct FakeFactoryState {
     page: Arc<FakePage>,
     headful_page: Mutex<Option<Arc<FakePage>>>,
+    launch_gate: Mutex<Option<Arc<AtomicBool>>>,
     requests: Mutex<Vec<LaunchRequest>>,
     cleanup_calls: AtomicUsize,
     closes: AtomicUsize,
@@ -342,6 +437,7 @@ impl FakeFactory {
             state: Arc::new(FakeFactoryState {
                 page,
                 headful_page: Mutex::new(None),
+                launch_gate: Mutex::new(None),
                 requests: Mutex::new(Vec::new()),
                 cleanup_calls: AtomicUsize::new(0),
                 closes: AtomicUsize::new(0),
@@ -368,6 +464,17 @@ impl LoginBrowserFactory for FakeFactory {
     }
 
     fn launch(&self, request: &LaunchRequest) -> Result<Box<dyn LoginBrowser>, LoginFailure> {
+        if let Some(gate) = self
+            .state
+            .launch_gate
+            .lock()
+            .expect("launch gate")
+            .clone()
+        {
+            while !gate.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         self.state
             .requests
             .lock()
@@ -401,6 +508,9 @@ impl LoginBrowser for FakeBrowser {
     fn close(&mut self) -> Result<(), String> {
         self.state.closes.fetch_add(1, Ordering::SeqCst);
         self.page.close();
+        if self.page.close_timeout.load(Ordering::SeqCst) {
+            return Err("browser_graceful_close_timeout".into());
+        }
         Ok(())
     }
 }
@@ -1605,6 +1715,562 @@ fn protected_autofill_keeps_the_window_open_with_the_clear_hint() {
     assert_eq!(page.submit_clicks(), 0);
     assert_eq!(factory.requests().len(), 1);
     assert_eq!(sink.published()[0].0, "operator-token");
+}
+
+#[test]
+#[cfg(windows)]
+fn desktop_interactive_session_survives_a_fill_failure_and_verified_close_timeout() {
+    for mode in ["fill", "timeout", "duo"] {
+        let temp = TempDir::new("um-interactive-");
+        let stub = StubUpstream::start();
+        let page = FakePage::new("http://127.0.0.1:9", None);
+        page.submit_visible.store(true, Ordering::SeqCst);
+        page.close_timeout.store(mode == "timeout", Ordering::SeqCst);
+        page.fail_fill_at.store(1, Ordering::SeqCst);
+        if mode == "duo" {
+            page.set_duo_manual(true);
+        }
+        let target = if mode == "duo" { DUO_PROMPT_URL } else { trusted_umpass_url() };
+        *page.click_steps.lock().unwrap() = vec![(target.to_string(), None)];
+        let factory = FakeFactory::new(page.clone());
+        let mut config = gateway_config(&temp, &stub);
+        config.role = Role::Local;
+        config.desktop_instance = true;
+        config.share_config = None;
+        config.login_stage_settle_timeout = Duration::from_millis(20);
+        config.login_click_observe_timeout = Duration::from_millis(20);
+        config.login_timeout = Duration::from_secs(4);
+        let server = GatewayServer::start_with_login(config, factory.clone(), ScriptedProbe::valid()).unwrap();
+        let body = if mode == "timeout" { json!({"visible":true}) } else {
+            json!({"visible":false,"account":"fixture","password":"fixture"})
+        }.to_string();
+        let started = client_request(server.addr(), &ClientRequest::post("/admin/auth/login", &body)
+            .header("X-Admin-Control", CONTROL_TOKEN).json_body(&body)).unwrap();
+        assert_eq!(started.status, 202);
+        let status = wait_for_status(&server, |s| s["state"] != "logging_in" ||
+            s["login"]["phase"] == "browser_input" || s["login"]["manual_reason"] == "duo_prompt_waiting");
+        if mode == "fill" {
+            assert_eq!(page.reveals.load(Ordering::SeqCst), 0, "填写失败不得弹出 UMPASS");
+            assert_eq!(page.submit_clicks(), 0);
+            assert_eq!(status["login"]["manual_reason"], "umpass_prefill_missing");
+            continue;
+        }
+        assert_eq!(status["state"], "logging_in", "{mode}");
+        assert!(factory.requests()[0].headful);
+        assert_eq!(factory.requests()[0].start_minimized, mode != "timeout");
+        assert_eq!(page.reveals.load(Ordering::SeqCst), usize::from(mode != "timeout"));
+        assert_eq!(page.submit_clicks(), 0);
+        page.set_duo_manual(false);
+        page.set_token(Some("fixture-approved"));
+        let result = wait_for_status(&server, |s| s["state"] != "logging_in");
+        assert_eq!(result["state"], "valid", "{mode}");
+        assert_eq!(factory.requests().len(), 1);
+        assert_eq!(factory.closes(), 1);
+    }
+}
+
+#[test]
+fn a_desktop_visible_browser_login_keeps_manual_umpass_input_and_correction_open() {
+    for (name, prefilled, notice, expected_phase, expected_form) in [
+        ("empty", false, false, "browser_input", "missing_fields"),
+        ("prefilled", true, false, "browser_input", "ready"),
+        ("notice", true, true, "browser_correction", "ready"),
+    ] {
+        let temp = TempDir::new(&format!("um-rust-desktop-manual-{name}-"));
+        let stub = StubUpstream::start();
+        let page = FakePage::new("http://127.0.0.1:9", None);
+        page.account_prefilled.store(prefilled, Ordering::SeqCst);
+        page.password_prefilled.store(prefilled, Ordering::SeqCst);
+        page.generic_alert.store(notice, Ordering::SeqCst);
+        page.submit_visible.store(true, Ordering::SeqCst);
+        *page.click_steps.lock().unwrap() =
+            vec![(trusted_umpass_url().to_string(), None)];
+        let factory = FakeFactory::new(page.clone());
+        let mut config = gateway_config(&temp, &stub);
+        config.role = Role::Local;
+        config.desktop_instance = true;
+        config.share_config = None;
+        config.login_stage_settle_timeout = Duration::from_millis(20);
+        config.login_timeout = Duration::from_secs(3);
+        let server = GatewayServer::start_with_login(config, factory.clone(), ScriptedProbe::valid())
+            .expect("start desktop login gateway");
+
+        let started = client_request(
+            server.addr(),
+            &ClientRequest::post("/admin/auth/login", &json!({"visible": true}).to_string())
+                .header("X-Admin-Control", CONTROL_TOKEN)
+                .json_body(&json!({"visible": true}).to_string()),
+        )
+        .expect("start desktop visible login");
+        assert_eq!(started.status, 202, "{}", started.json());
+        assert_eq!(started.json()["state"], json!("logging_in"));
+
+        let status = wait_for_status(&server, |status| {
+            status["login"]["phase"] == json!(expected_phase)
+        });
+        assert_eq!(status["state"], json!("logging_in"), "{status}");
+        assert_eq!(status["login"]["form"], json!(expected_form), "{status}");
+        assert_eq!(status["login"]["manual_reason"], Value::Null, "{status}");
+        assert_eq!(status["login"]["origin"], Value::Null, "{status}");
+        assert_eq!(page.fill_calls(), 0, "人工浏览器登录不得自动填写凭据");
+        assert_eq!(page.submit_clicks(), 0, "人工浏览器登录不得自动提交 UMPASS");
+        assert_eq!(factory.closes(), 0, "人工操作期间必须保持窗口打开");
+
+        page.set_token(Some("operator-token"));
+        let status = wait_for_status(&server, |status| status["state"] == json!("valid"));
+        assert_eq!(status["recovery"]["round"], json!(1), "{status}");
+        assert_eq!(factory.closes(), 1);
+    }
+}
+
+#[test]
+fn desktop_credentials_fill_ready_fields_before_the_browser_autofill_deadline() {
+    check_desktop_ready_fields(false, false);
+}
+
+#[test]
+fn desktop_credentials_wait_for_protected_autofill_before_writing() {
+    check_desktop_ready_fields(true, true);
+}
+
+#[test]
+fn stable_protected_desktop_fields_finish_before_the_twenty_second_form_deadline() {
+    check_desktop_ready_fields(true, false);
+}
+
+fn check_desktop_ready_fields(protected: bool, becomes_empty: bool) {
+    let temp = TempDir::new("um-ready-credentials-");
+    let stub = StubUpstream::start();
+    let page = FakePage::new("http://127.0.0.1:9", None);
+    page.empty_fields.store(!protected, Ordering::SeqCst);
+    page.autofill_protected.store(protected, Ordering::SeqCst);
+    page.submit_visible.store(true, Ordering::SeqCst);
+    *page.click_steps.lock().unwrap() = vec![
+        (trusted_umpass_url().to_string(), None),
+        ("http://127.0.0.1:9".to_string(), Some("fixture-verified".to_string())),
+    ];
+    let factory = FakeFactory::new(page.clone());
+    let mut config = gateway_config(&temp, &stub);
+    config.role = Role::Local;
+    config.desktop_instance = true;
+    config.share_config = None;
+    // A ready form must finish even when the autofill budget exceeds the entire round.
+    config.login_stage_settle_timeout = Duration::from_secs(20);
+    config.login_timeout = Duration::from_secs(2);
+    let server = GatewayServer::start_with_login(config, factory.clone(), ScriptedProbe::valid())
+        .expect("start desktop gateway");
+    let body = json!({"visible":false,"account":"fixture","password":"fixture-password"}).to_string();
+    let started = client_request(
+        server.addr(),
+        &ClientRequest::post("/admin/auth/login", &body)
+            .header("X-Admin-Control", CONTROL_TOKEN)
+            .json_body(&body),
+    ).unwrap();
+    assert_eq!(started.status, 202);
+    if protected && becomes_empty {
+        wait_until(|| page.protected_reads.load(Ordering::SeqCst) >= 4 || page.fill_calls() != 0);
+        assert_eq!(page.fill_calls(), 0, "浏览器仍在预填，不得覆盖");
+        page.empty_fields.store(true, Ordering::SeqCst);
+    }
+    let result = wait_for_status(&server, |s| s["state"] != "logging_in");
+    assert_eq!(result["state"], "valid", "{}", result["error"]);
+    assert_eq!(page.fill_calls(), 2);
+    assert_eq!(page.submit_clicks(), 1);
+    assert_eq!(page.reveals.load(Ordering::SeqCst), 0);
+    assert_eq!(factory.requests().len(), 1);
+}
+
+#[test]
+fn a_desktop_supplied_login_treats_a_generic_alert_as_a_form_notice() {
+    let temp = TempDir::new("um-rust-desktop-form-notice-");
+    let stub = StubUpstream::start();
+    let page = FakePage::new("http://127.0.0.1:9", None);
+    page.account_prefilled.store(true, Ordering::SeqCst);
+    page.password_prefilled.store(true, Ordering::SeqCst);
+    page.submit_visible.store(true, Ordering::SeqCst);
+    let factory = FakeFactory::new(page.clone());
+    let mut config = gateway_config(&temp, &stub);
+    config.role = Role::Local;
+    config.desktop_instance = true;
+    config.share_config = None;
+    config.login_stage_settle_timeout = Duration::from_millis(20);
+    config.login_timeout = Duration::from_secs(2);
+    let server = GatewayServer::start_with_login(config, factory.clone(), ScriptedProbe::valid())
+        .expect("start desktop supplied login gateway");
+
+    for attempt in 0..3 {
+        page.closed.store(false, Ordering::SeqCst);
+        page.set_url("http://127.0.0.1:9");
+        page.set_token(None);
+        page.generic_alert.store(false, Ordering::SeqCst);
+        *page.click_steps.lock().unwrap() =
+            vec![(trusted_umpass_url().to_string(), None)];
+        if attempt < 2 {
+            page.token_after_submit.store(attempt + 1, Ordering::SeqCst);
+            page.post_submit_polls_until_token.store(1, Ordering::SeqCst);
+        } else {
+            page.token_after_submit.store(0, Ordering::SeqCst);
+            page.post_submit_polls_until_token.store(0, Ordering::SeqCst);
+            page.generic_alert_after_submit.store(3, Ordering::SeqCst);
+        }
+
+        let started = client_request(
+            server.addr(),
+            &ClientRequest::post(
+                "/admin/auth/login",
+                &json!({
+                    "visible": false,
+                    "account": "fixture-account",
+                    "password": "fixture-password",
+                })
+                .to_string(),
+            )
+            .header("X-Admin-Control", CONTROL_TOKEN)
+            .json_body(
+                &json!({
+                    "visible": false,
+                    "account": "fixture-account",
+                    "password": "fixture-password",
+                })
+                .to_string(),
+            ),
+        )
+        .expect("start desktop supplied login");
+        assert_eq!(started.status, 202, "{}", started.json());
+        let status = wait_for_status(&server, |status| {
+            status["state"] != json!("logging_in")
+        });
+        if attempt < 2 {
+            assert_eq!(status["state"], json!("valid"), "{status}");
+        } else {
+            assert_eq!(status["state"], json!("failed"), "{status}");
+            assert_eq!(status["error"], json!("umpass_form_notice"), "{status}");
+            assert_eq!(
+                status["login"]["manual_reason"],
+                json!("umpass_form_notice"),
+                "{status}"
+            );
+            assert_eq!(
+                status["login"]["phase"],
+                json!("umpass_submitted"),
+                "{status}"
+            );
+            assert_eq!(status["login"]["submit_count"], json!(1), "{status}");
+        }
+    }
+    assert_eq!(page.submit_clicks(), 3, "通用提示后不得再次自动提交");
+
+    let refused = client_request(
+        server.addr(),
+        &ClientRequest::post(
+            "/admin/auth/login",
+            &json!({
+                "visible": false,
+                "account": "fixture-account",
+                "password": "fixture-password",
+            })
+            .to_string(),
+        )
+        .header("X-Admin-Control", CONTROL_TOKEN)
+        .json_body(
+            &json!({
+                "visible": false,
+                "account": "fixture-account",
+                "password": "fixture-password",
+            })
+            .to_string(),
+        ),
+    )
+    .expect("refused desktop login");
+    assert_eq!(refused.status, 202, "{}", refused.json());
+    let refused = refused.json();
+    assert_eq!(refused["state"], json!("needs_login"), "{refused}");
+    assert_eq!(
+        refused["error"],
+        json!("reauth_refused:global_attempt_cap"),
+        "{refused}"
+    );
+    assert_eq!(page.submit_clicks(), 3, "限频后不得继续提交");
+}
+
+#[test]
+fn a_desktop_supplied_login_notices_a_delayed_generic_alert() {
+    delayed_notice(false);
+}
+
+#[test]
+fn a_desktop_supplied_login_notices_an_alert_after_a_swallowed_click() {
+    delayed_notice(true);
+}
+
+fn delayed_notice(after_swallow: bool) {
+    let temp = TempDir::new("um-rust-desktop-delayed-form-notice-");
+    let stub = StubUpstream::start();
+    let page = FakePage::new("http://127.0.0.1:9", None);
+    page.account_prefilled.store(true, Ordering::SeqCst);
+    page.password_prefilled.store(true, Ordering::SeqCst);
+    page.submit_visible.store(true, Ordering::SeqCst);
+    if !after_swallow {
+        page.generic_alert_after_submit.store(1, Ordering::SeqCst);
+    }
+    page.generic_alert_delay_polls.store(5, Ordering::SeqCst);
+    *page.click_steps.lock().unwrap() =
+        vec![(trusted_umpass_url().to_string(), None)];
+    let factory = FakeFactory::new(page.clone());
+    let mut config = gateway_config(&temp, &stub);
+    config.role = Role::Local;
+    config.desktop_instance = true;
+    config.share_config = None;
+    config.login_stage_settle_timeout = Duration::from_millis(20);
+    config.login_click_observe_timeout = Duration::from_millis(20);
+    config.login_timeout = Duration::from_secs(2);
+    let server = GatewayServer::start_with_login(config, factory, ScriptedProbe::valid())
+        .expect("start delayed desktop notice gateway");
+
+    let _ = client_request(
+        server.addr(),
+        &ClientRequest::post(
+            "/admin/auth/login",
+            &json!({
+                "visible": false,
+                "account": "fixture-account",
+                "password": "fixture-password",
+            })
+            .to_string(),
+        )
+        .header("X-Admin-Control", CONTROL_TOKEN)
+        .json_body(
+            &json!({
+                "visible": false,
+                "account": "fixture-account",
+                "password": "fixture-password",
+            })
+            .to_string(),
+        ),
+    )
+    .expect("start delayed desktop supplied login");
+    if after_swallow {
+        wait_for_status(&server, |s| {
+            s["login"]["manual_reason"] == json!("umpass_click_swallowed")
+        });
+        page.generic_alert.store(true, Ordering::SeqCst);
+    }
+    let status = wait_for_status(&server, |status| {
+        status["state"] != json!("logging_in")
+    });
+    assert_eq!(status["state"], json!("failed"), "{status}");
+    assert_eq!(status["error"], json!("umpass_form_notice"), "{status}");
+    assert_eq!(
+        status["login"]["manual_reason"],
+        json!("umpass_form_notice"),
+        "{status}"
+    );
+    assert_eq!(
+        status["login"]["phase"],
+        json!("umpass_submitted"),
+        "{status}"
+    );
+    assert_eq!(page.submit_clicks(), 1, "延迟提示后不得再次自动提交");
+}
+
+#[test]
+fn a_desktop_supplied_login_keeps_explicit_field_rejection() {
+    let temp = TempDir::new("um-rust-desktop-field-rejection-");
+    let stub = StubUpstream::start();
+    let page = FakePage::new("http://127.0.0.1:9", None);
+    page.account_prefilled.store(true, Ordering::SeqCst);
+    page.password_prefilled.store(true, Ordering::SeqCst);
+    page.submit_visible.store(true, Ordering::SeqCst);
+    page.field_rejection_after_submit.store(1, Ordering::SeqCst);
+    *page.click_steps.lock().unwrap() =
+        vec![(trusted_umpass_url().to_string(), None)];
+    let factory = FakeFactory::new(page.clone());
+    let mut config = gateway_config(&temp, &stub);
+    config.role = Role::Local;
+    config.desktop_instance = true;
+    config.share_config = None;
+    config.login_stage_settle_timeout = Duration::from_millis(20);
+    config.login_timeout = Duration::from_secs(2);
+    let server = GatewayServer::start_with_login(config, factory, ScriptedProbe::valid())
+        .expect("start desktop field rejection gateway");
+
+    let _ = client_request(
+        server.addr(),
+        &ClientRequest::post(
+            "/admin/auth/login",
+            &json!({
+                "visible": false,
+                "account": "fixture-account",
+                "password": "fixture-password",
+            })
+            .to_string(),
+        )
+        .header("X-Admin-Control", CONTROL_TOKEN)
+        .json_body(
+            &json!({
+                "visible": false,
+                "account": "fixture-account",
+                "password": "fixture-password",
+            })
+            .to_string(),
+        ),
+    )
+    .expect("start desktop supplied login");
+    let status = wait_for_status(&server, |status| {
+        status["state"] != json!("logging_in")
+    });
+    assert_eq!(status["state"], json!("failed"), "{status}");
+    assert_eq!(
+        status["error"],
+        json!("upstream_credential_rejected"),
+        "{status}"
+    );
+    assert_eq!(
+        status["recovery"]["last_form"],
+        json!("rejected"),
+        "{status}"
+    );
+    assert_eq!(
+        status["recovery"]["last_submit_count"],
+        json!(1),
+        "{status}"
+    );
+    assert_eq!(page.submit_clicks(), 1);
+}
+
+#[test]
+fn a_desktop_form_notice_yields_to_real_mfa() {
+    let temp = TempDir::new("um-rust-desktop-form-notice-mfa-");
+    let stub = StubUpstream::start();
+    let page = FakePage::new("http://127.0.0.1:9", None);
+    page.account_prefilled.store(true, Ordering::SeqCst);
+    page.password_prefilled.store(true, Ordering::SeqCst);
+    page.submit_visible.store(true, Ordering::SeqCst);
+    page.generic_alert_after_submit.store(1, Ordering::SeqCst);
+    page.mfa_after_submit.store(1, Ordering::SeqCst);
+    *page.click_steps.lock().unwrap() =
+        vec![(trusted_umpass_url().to_string(), None)];
+    let factory = FakeFactory::new(page.clone());
+    let mut config = gateway_config(&temp, &stub);
+    config.role = Role::Local;
+    config.desktop_instance = true;
+    config.share_config = None;
+    config.login_stage_settle_timeout = Duration::from_millis(20);
+    config.login_timeout = Duration::from_secs(2);
+    let server = GatewayServer::start_with_login(config, factory, ScriptedProbe::valid())
+        .expect("start desktop MFA gateway");
+
+    let _ = client_request(
+        server.addr(),
+        &ClientRequest::post(
+            "/admin/auth/login",
+            &json!({
+                "visible": false,
+                "account": "fixture-account",
+                "password": "fixture-password",
+            })
+            .to_string(),
+        )
+        .header("X-Admin-Control", CONTROL_TOKEN)
+        .json_body(
+            &json!({
+                "visible": false,
+                "account": "fixture-account",
+                "password": "fixture-password",
+            })
+            .to_string(),
+        ),
+    )
+    .expect("start desktop supplied login");
+    let status = wait_for_status(&server, |status| {
+        status["login"]["manual_reason"] == "umpass_mfa_required"
+    });
+    assert_eq!(status["login"]["manual_reason"], json!("umpass_mfa_required"));
+    let status = wait_for_status(&server, |s| s["state"] != "logging_in");
+    assert_eq!(status["error"], json!("manual_takeover_required:umpass_mfa_required"));
+    assert_eq!(page.reveals.load(Ordering::SeqCst), 0);
+    assert_eq!(page.submit_clicks(), 1);
+}
+
+#[test]
+fn a_desktop_visible_login_publishes_real_progress_without_leaking_page_data() {
+    let temp = TempDir::new("um-rust-desktop-login-progress-");
+    let stub = StubUpstream::start();
+    let page = FakePage::new("http://127.0.0.1:9", None);
+    page.submit_visible.store(true, Ordering::SeqCst);
+    *page.click_steps.lock().unwrap() =
+        vec![(trusted_umpass_url().to_string(), None)];
+    let launch_gate = Arc::new(AtomicBool::new(false));
+    let goto_gate = Arc::new(AtomicBool::new(false));
+    *page.goto_gate.lock().unwrap() = Some(goto_gate.clone());
+    let factory = FakeFactory::new(page.clone());
+    *factory.state.launch_gate.lock().unwrap() = Some(launch_gate.clone());
+    let mut config = gateway_config(&temp, &stub);
+    config.role = Role::Local;
+    config.desktop_instance = true;
+    config.share_config = None;
+    config.login_stage_settle_timeout = Duration::from_millis(80);
+    config.login_timeout = Duration::from_secs(3);
+    let server = GatewayServer::start_with_login(config, factory.clone(), ScriptedProbe::valid())
+        .expect("start desktop progress gateway");
+
+    let started = client_request(
+        server.addr(),
+        &ClientRequest::post("/admin/auth/login", &json!({"visible": true}).to_string())
+            .header("X-Admin-Control", CONTROL_TOKEN)
+            .json_body(&json!({"visible": true}).to_string()),
+    )
+    .expect("start desktop visible login");
+    assert_eq!(started.status, 202);
+
+    let opening = wait_for_status(&server, |status| {
+        status["login"]["phase"] == json!("opening_browser")
+    });
+    assert_eq!(opening["login"]["origin"], Value::Null, "{opening}");
+    assert_eq!(opening["login"]["detail"], Value::Null, "{opening}");
+    assert_eq!(factory.requests().len(), 0);
+
+    launch_gate.store(true, Ordering::SeqCst);
+    let opening_page = wait_for_status(&server, |status| {
+        status["login"]["phase"] == json!("opening_login_page")
+    });
+    assert_eq!(opening_page["login"]["origin"], Value::Null, "{opening_page}");
+    assert_eq!(factory.requests().len(), 1);
+    assert!(factory.requests()[0].headful);
+
+    goto_gate.store(true, Ordering::SeqCst);
+    let form = wait_for_status(&server, |status| {
+        status["login"]["phase"] == json!("umpass_form")
+    });
+    assert_eq!(form["login"]["origin"], Value::Null, "{form}");
+    assert_ne!(form["login"]["phase"], json!("awaiting_duo"), "{form}");
+
+    let input = wait_for_status(&server, |status| {
+        status["login"]["phase"] == json!("browser_input")
+    });
+    assert_eq!(input["login"]["origin"], Value::Null, "{input}");
+    assert_eq!(input["login"]["detail"], Value::Null, "{input}");
+
+    page.mfa_visible.store(true, Ordering::SeqCst);
+    let mfa = wait_for_status(&server, |status| {
+        status["login"]["manual_reason"] == json!("umpass_mfa_required")
+    });
+    assert_eq!(mfa["state"], json!("logging_in"), "{mfa}");
+    assert_eq!(mfa["error"], Value::Null, "{mfa}");
+    page.mfa_visible.store(false, Ordering::SeqCst);
+    let resumed = wait_for_status(&server, |status| {
+        status["login"]["phase"] == json!("browser_input")
+            && status["login"]["manual_reason"].is_null()
+    });
+    assert_eq!(resumed["error"], Value::Null, "{resumed}");
+    assert_eq!(page.fill_calls(), 0);
+    assert_eq!(page.submit_clicks(), 0);
+    assert_eq!(factory.closes(), 0);
+
+    page.set_token(Some("operator-token"));
+    let status = wait_for_status(&server, |status| status["state"] == json!("valid"));
+    assert_eq!(status["recovery"]["round"], json!(1), "{status}");
+    assert_eq!(factory.closes(), 1);
 }
 
 #[test]
@@ -3042,6 +3708,50 @@ fn duo_timing(config: &mut LoginConfig) {
 }
 
 #[test]
+fn returning_from_duo_gives_the_landing_page_its_own_settle_window() {
+    let temp = TempDir::new("um-duo-return-");
+    let page = duo_round_page();
+    // 首次访问时按钮尚未渲染。先观察到空页面，再允许唯一的登录按钮出现。
+    page.submit_visible.store(false, Ordering::SeqCst);
+    let sink = Arc::new(FakeSink::default());
+    let settle = Duration::from_millis(400);
+    let (service, factory) = login_service_with(
+        &temp,
+        page.clone(),
+        ScriptedProbe::valid(),
+        sink.clone(),
+        |config| {
+            duo_timing(config);
+            config.stage_settle_timeout = settle;
+            config.desktop_instance = true;
+        },
+    );
+    service.start_explicit(false);
+    wait_until(|| page.control_samples.load(Ordering::SeqCst) > 0);
+    page.submit_visible.store(true, Ordering::SeqCst);
+    wait_for(&service, |s| s["login"]["phase"] == "awaiting_duo");
+    // 手机确认可能比首页的渲染预算更久。回到 UM 后，令牌比页面地址稍晚到达。
+    thread::sleep(settle);
+    page.submit_visible.store(false, Ordering::SeqCst);
+    page.set_url("http://127.0.0.1:9/after-duo");
+    let returned = wait_for(&service, |s| s["login"]["phase"] != "awaiting_duo");
+    assert_eq!(
+        returned["login"]["manual_reason"],
+        Value::Null,
+        "{returned}"
+    );
+    assert_eq!(returned["login"]["phase"], "receiving_session");
+    assert_eq!(returned["label"], "正在接收 UM 登录结果");
+    assert_eq!(returned["state"], "logging_in");
+    page.set_token(Some("duo-return-token"));
+    let status = wait_for(&service, |s| s["state"] == "valid");
+    assert_eq!(status["recovery"]["round"], 1);
+    assert_eq!(page.submit_clicks(), 1);
+    assert_eq!(factory.requests().len(), 1);
+    assert_eq!(sink.published()[0].0, "duo-return-token");
+}
+
+#[test]
 fn a_duo_auto_pass_publishes_progress_and_finishes_the_same_round() {
     let temp = TempDir::new("um-rust-duo-auto-pass-");
     let page = duo_round_page();
@@ -3218,6 +3928,43 @@ fn a_duo_manual_prompt_ends_with_the_round_timeout() {
     assert!(sink.published().is_empty());
 }
 
+#[cfg(windows)]
+#[test]
+fn desktop_watch_reveals_only_a_confirmed_duo_prompt_and_keeps_the_original_browser() {
+    for prompt in [false, true] {
+        let temp = TempDir::new("um-desktop-watch-duo-");
+        let page = duo_round_page();
+        page.set_duo_manual(prompt);
+        let sink = Arc::new(FakeSink::default());
+        let (service, factory) = login_service_with(
+            &temp, page.clone(), ScriptedProbe::valid(), sink.clone(), |config| {
+                duo_timing(config);
+                config.desktop_instance = true;
+            },
+        );
+        let watcher = service.clone();
+        let task = thread::spawn(move || watcher.reauthenticate_for(
+            Instant::now() + Duration::from_secs(4), ReauthTrigger::AuthWatch,
+        ));
+        let status = wait_for(&service, |s| {
+            s["login"]["phase"] == "awaiting_duo"
+                && (!prompt || s["login"]["manual_reason"] == "duo_prompt_waiting")
+        });
+        assert_eq!(status["recovery"]["trigger_source"], "auth_watch");
+        assert_eq!(page.reveals.load(Ordering::SeqCst), usize::from(prompt));
+        assert_eq!(factory.closes(), 0);
+        page.set_duo_manual(false);
+        page.set_token(Some("fixture-approved"));
+        let result = wait_for(&service, |s| s["state"] != "logging_in");
+        task.join().unwrap();
+        assert_eq!(result["state"], "valid");
+        assert_eq!(factory.requests().len(), 1);
+        assert_eq!(page.submit_clicks(), 1);
+        assert_eq!(page.reveals.load(Ordering::SeqCst), usize::from(prompt));
+        assert_eq!(factory.closes(), 1);
+    }
+}
+
 #[test]
 fn a_background_duo_manual_prompt_waits_for_the_visible_choice_in_the_same_round() {
     let temp = TempDir::new("um-rust-duo-background-choice-");
@@ -3327,10 +4074,11 @@ fn a_request_auth_wait_budget_keeps_the_duo_round_and_its_later_result() {
         "Duo 自动通过期间不得发布人工确认原因: {status}"
     );
 
+    let duo_return_url = stub.url();
     let page_for_auto_pass = page.clone();
     let auto_pass = thread::spawn(move || {
         thread::sleep(Duration::from_millis(500));
-        page_for_auto_pass.set_url("http://127.0.0.1:9");
+        page_for_auto_pass.set_url(&duo_return_url);
         page_for_auto_pass.set_token(Some("duo-later-token"));
     });
     let addr = server.addr();

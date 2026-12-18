@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -697,6 +697,10 @@ impl GatewayServerHandle {
     pub fn state(&self) -> std::sync::Arc<um_gateway::AppState> {
         self.inner.state()
     }
+
+    pub fn shutdown(&mut self) {
+        self.inner.shutdown();
+    }
 }
 
 impl Drop for GatewayServerHandle {
@@ -892,12 +896,33 @@ pub enum ChatAttempt {
         bytes: Vec<u8>,
         hold: Duration,
     },
+    SignaledRawResponse {
+        bytes: Vec<u8>,
+        signal: ChatSignal,
+        hold: Duration,
+    },
     Json {
         status: u16,
         body: Value,
     },
     Sse {
         chunks: Vec<ChatChunk>,
+        hold: Duration,
+    },
+    SignaledSse {
+        chunks: Vec<ChatChunk>,
+        signal: ChatSignal,
+        hold: Duration,
+    },
+    SignaledHeadSse {
+        chunks: Vec<ChatChunk>,
+        signal: ChatSignal,
+        hold: Duration,
+    },
+    SignaledHeadSseGate {
+        chunks: Vec<ChatChunk>,
+        headers_written: ChatSignal,
+        release: ChatSignal,
         hold: Duration,
     },
     SseChunked {
@@ -908,6 +933,13 @@ pub enum ChatAttempt {
         status: u16,
         body: String,
         retry_after: Option<String>,
+    },
+    SignaledHttpStatus {
+        status: u16,
+        body: String,
+        retry_after: Option<String>,
+        signal: ChatSignal,
+        hold: Duration,
     },
     /// A status response carrying both retry headers.
     HttpStatusWithHeaders {
@@ -931,6 +963,35 @@ pub enum ChatAttempt {
     },
 }
 
+#[derive(Clone, Debug)]
+pub struct ChatSignal {
+    state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl ChatSignal {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let (lock, changed) = &*self.state;
+        let ready = lock.lock().expect("chat signal");
+        let (ready, _) = changed
+            .wait_timeout_while(ready, timeout, |ready| !*ready)
+            .expect("chat signal wait");
+        *ready
+    }
+
+    pub fn signal(&self) {
+        let (lock, changed) = &*self.state;
+        let mut ready = lock.lock().expect("chat signal");
+        *ready = true;
+        changed.notify_all();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SeenChatRequest {
     pub path: String,
@@ -946,6 +1007,7 @@ pub struct ChatStub {
     handle: Option<JoinHandle<()>>,
     attempts: Arc<Mutex<VecDeque<ChatAttempt>>>,
     seen: Arc<Mutex<Vec<SeenChatRequest>>>,
+    request_count: Arc<(Mutex<usize>, Condvar)>,
     closed: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
 }
@@ -960,11 +1022,13 @@ impl ChatStub {
         let shutdown = Arc::new(AtomicBool::new(false));
         let attempts = Arc::new(Mutex::new(VecDeque::new()));
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let request_count = Arc::new((Mutex::new(0), Condvar::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let connections = Arc::new(AtomicUsize::new(0));
         let worker_shutdown = Arc::clone(&shutdown);
         let worker_attempts = Arc::clone(&attempts);
         let worker_seen = Arc::clone(&seen);
+        let worker_request_count = Arc::clone(&request_count);
         let worker_closed = Arc::clone(&closed);
         let worker_connections = Arc::clone(&connections);
         let handle = thread::spawn(move || {
@@ -974,10 +1038,18 @@ impl ChatStub {
                         worker_connections.fetch_add(1, Ordering::SeqCst);
                         let attempts = Arc::clone(&worker_attempts);
                         let seen = Arc::clone(&worker_seen);
+                        let request_count = Arc::clone(&worker_request_count);
                         let closed = Arc::clone(&worker_closed);
                         let shutdown = Arc::clone(&worker_shutdown);
                         thread::spawn(move || {
-                            let _ = serve_chat(stream, &attempts, &seen, &closed, &shutdown);
+                            let _ = serve_chat(
+                                stream,
+                                &attempts,
+                                &seen,
+                                &request_count,
+                                &closed,
+                                &shutdown,
+                            );
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -993,6 +1065,7 @@ impl ChatStub {
             handle: Some(handle),
             attempts,
             seen,
+            request_count,
             closed,
             connections,
         }
@@ -1016,6 +1089,15 @@ impl ChatStub {
 
     pub fn attempts(&self) -> usize {
         self.seen.lock().expect("chat seen").len()
+    }
+
+    pub fn wait_for_attempts(&self, requested: usize, timeout: Duration) -> bool {
+        let (lock, changed) = &*self.request_count;
+        let count = lock.lock().expect("chat request count");
+        let (count, _) = changed
+            .wait_timeout_while(count, timeout, |count| *count < requested)
+            .expect("chat request count wait");
+        *count >= requested
     }
 
     pub fn seen(&self) -> Vec<SeenChatRequest> {
@@ -1049,6 +1131,7 @@ fn serve_chat(
     mut stream: TcpStream,
     attempts: &Mutex<VecDeque<ChatAttempt>>,
     seen: &Mutex<Vec<SeenChatRequest>>,
+    request_count: &(Mutex<usize>, Condvar),
     closed: &AtomicBool,
     shutdown: &AtomicBool,
 ) -> std::io::Result<()> {
@@ -1108,6 +1191,12 @@ fn serve_chat(
         anthropic_beta,
         body,
     });
+    {
+        let (lock, changed) = request_count;
+        let mut count = lock.lock().expect("chat request count");
+        *count += 1;
+        changed.notify_all();
+    }
     let attempt = attempts
         .lock()
         .expect("chat attempts")
@@ -1121,6 +1210,16 @@ fn serve_chat(
             stream.write_all(&bytes)?;
             stream.flush()?;
             thread::sleep(hold);
+        }
+        ChatAttempt::SignaledRawResponse {
+            bytes,
+            signal,
+            hold,
+        } => {
+            stream.write_all(&bytes)?;
+            stream.flush()?;
+            signal.signal();
+            hold_until_peer_closes(&mut stream, hold, closed, shutdown);
         }
         ChatAttempt::Json { status, body } => {
             let raw = serde_json::to_vec(&body).unwrap_or_default();
@@ -1157,6 +1256,17 @@ fn serve_chat(
         } => {
             write_status_response(&mut stream, status, &body, retry_after.as_deref(), None)?;
         }
+        ChatAttempt::SignaledHttpStatus {
+            status,
+            body,
+            retry_after,
+            signal,
+            hold,
+        } => {
+            write_status_response(&mut stream, status, &body, retry_after.as_deref(), None)?;
+            signal.signal();
+            hold_until_peer_closes(&mut stream, hold, closed, shutdown);
+        }
         ChatAttempt::HttpStatusWithHeaders {
             status,
             body,
@@ -1172,15 +1282,59 @@ fn serve_chat(
             )?;
         }
         ChatAttempt::Sse { chunks, hold } => {
+            write_sse(&mut stream, chunks, None, hold, closed, shutdown)?;
+        }
+        ChatAttempt::SignaledSse {
+            chunks,
+            signal,
+            hold,
+        } => {
+            write_sse(
+                &mut stream,
+                chunks,
+                Some(signal),
+                hold,
+                closed,
+                shutdown,
+            )?;
+        }
+        ChatAttempt::SignaledHeadSse {
+            chunks,
+            signal,
+            hold,
+        } => {
             stream.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
                   Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
             )?;
             stream.flush()?;
+            signal.signal();
             for chunk in chunks {
                 if !chunk.delay.is_zero() {
                     thread::sleep(chunk.delay);
                 }
+                if stream.write_all(&chunk.bytes).is_err() {
+                    closed.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+                let _ = stream.flush();
+            }
+            hold_until_peer_closes(&mut stream, hold, closed, shutdown);
+        }
+        ChatAttempt::SignaledHeadSseGate {
+            chunks,
+            headers_written,
+            release,
+            hold,
+        } => {
+            stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
+                  Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            )?;
+            stream.flush()?;
+            headers_written.signal();
+            release.wait(Duration::from_secs(5));
+            for chunk in chunks {
                 if stream.write_all(&chunk.bytes).is_err() {
                     closed.store(true, Ordering::SeqCst);
                     return Ok(());
@@ -1228,6 +1382,36 @@ fn serve_chat(
             hold_until_peer_closes(&mut stream, hold, closed, shutdown);
         }
     }
+    Ok(())
+}
+
+fn write_sse(
+    stream: &mut TcpStream,
+    chunks: Vec<ChatChunk>,
+    signal: Option<ChatSignal>,
+    hold: Duration,
+    closed: &AtomicBool,
+    shutdown: &AtomicBool,
+) -> std::io::Result<()> {
+    stream.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
+          Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
+    )?;
+    stream.flush()?;
+    for chunk in chunks {
+        if !chunk.delay.is_zero() {
+            thread::sleep(chunk.delay);
+        }
+        if stream.write_all(&chunk.bytes).is_err() {
+            closed.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        let _ = stream.flush();
+    }
+    if let Some(signal) = signal {
+        signal.signal();
+    }
+    hold_until_peer_closes(stream, hold, closed, shutdown);
     Ok(())
 }
 
@@ -1338,6 +1522,19 @@ impl StreamingClient {
         }
     }
 
+    pub fn shutdown_write(&self) -> std::io::Result<()> {
+        self.stream.shutdown(Shutdown::Write)
+    }
+
+    pub fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.stream.write_all(bytes)?;
+        self.stream.flush()
+    }
+
+    pub fn abort(self) -> std::io::Result<()> {
+        set_abortive_close(&self.stream)
+    }
+
     /// Read until `needle` appears or the overall timeout expires.
     pub fn read_until(&mut self, needle: &[u8], timeout: Duration) -> std::io::Result<Vec<u8>> {
         let deadline = Instant::now() + timeout;
@@ -1356,6 +1553,23 @@ impl StreamingClient {
         }
     }
 
+    /// Read until `needle` appears and fail if the deadline returns without it.
+    pub fn read_until_contains(
+        &mut self,
+        needle: &[u8],
+        timeout: Duration,
+    ) -> std::io::Result<Vec<u8>> {
+        let raw = self.read_until(needle, timeout)?;
+        if raw.windows(needle.len()).any(|window| window == needle) {
+            Ok(raw)
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "expected protocol marker was not received",
+            ))
+        }
+    }
+
     /// Read to EOF or the overall timeout.
     pub fn read_all(&mut self, timeout: Duration) -> std::io::Result<Vec<u8>> {
         let deadline = Instant::now() + timeout;
@@ -1370,6 +1584,131 @@ impl StreamingClient {
             }
         }
         Ok(std::mem::take(&mut self.buffer))
+    }
+
+    /// Read to EOF and report whether EOF arrived before the overall timeout.
+    pub fn read_to_eof(
+        &mut self,
+        timeout: Duration,
+    ) -> std::io::Result<(Vec<u8>, bool)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            if let Some(bytes) =
+                self.read_some(remaining.min(Duration::from_millis(50)))?
+            {
+                if bytes.is_empty() {
+                    return Ok((std::mem::take(&mut self.buffer), true));
+                }
+            }
+        }
+        Ok((std::mem::take(&mut self.buffer), false))
+    }
+
+    /// Read until EOF or connection reset after the peer closes with unread data.
+    pub fn read_to_close(
+        &mut self,
+        timeout: Duration,
+    ) -> std::io::Result<(Vec<u8>, bool)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match self.read_some(remaining.min(Duration::from_millis(50))) {
+                Ok(Some(bytes)) if bytes.is_empty() => {
+                    return Ok((std::mem::take(&mut self.buffer), true));
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    return Ok((std::mem::take(&mut self.buffer), true));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((std::mem::take(&mut self.buffer), false))
+    }
+}
+
+#[cfg(windows)]
+fn set_abortive_close(stream: &TcpStream) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawSocket;
+
+    #[repr(C)]
+    struct Linger {
+        enabled: u16,
+        timeout: u16,
+    }
+
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_LINGER: i32 = 0x0080;
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(
+            socket: usize,
+            level: i32,
+            option_name: i32,
+            option_value: *const c_void,
+            option_length: i32,
+        ) -> i32;
+    }
+
+    let linger = Linger {
+        enabled: 1,
+        timeout: 0,
+    };
+    let result = unsafe {
+        setsockopt(
+            stream.as_raw_socket() as usize,
+            SOL_SOCKET,
+            SO_LINGER,
+            &linger as *const Linger as *const c_void,
+            std::mem::size_of::<Linger>() as i32,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+fn set_abortive_close(stream: &TcpStream) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    let result = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            &linger as *const libc::linger as *const libc::c_void,
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -1386,6 +1725,111 @@ pub fn start_chat_gateway(
         Some(Arc::new(UnavailableProvider)),
         configure,
     )
+}
+
+pub fn start_desktop_capture_gateway(
+    stub: &ChatStub,
+    temp: &TempDir,
+    capture_dir: PathBuf,
+    usage_log: PathBuf,
+    configure: impl FnOnce(&mut GatewayConfig),
+) -> Gateway {
+    start_chat_gateway(stub, temp, false, |config| {
+        config.role = Role::Local;
+        config.desktop_instance = true;
+        config.capture_dir = Some(capture_dir);
+        config.usage_log = Some(usage_log);
+        configure(config);
+    })
+}
+
+pub fn start_stream_gateway(
+    stub: &ChatStub,
+    temp: &TempDir,
+    usage_log: PathBuf,
+    configure: impl FnOnce(&mut GatewayConfig),
+) -> Gateway {
+    start_chat_gateway(stub, temp, true, |config| {
+        config.usage_log = Some(usage_log);
+        configure(config);
+    })
+}
+
+pub fn start_desktop_capture(gateway: &Gateway, owner: &str) {
+    let response = client_request(
+        gateway.addr,
+        &ClientRequest::post(
+            "/admin/desktop/capture/start",
+            &json!({"minutes": 5}).to_string(),
+        )
+        .header("X-Admin-Control", CONTROL_TOKEN)
+        .header("X-Desktop-Capture-Instance", owner)
+        .header("Content-Type", "application/json"),
+    )
+    .expect("capture start");
+    assert_eq!(response.status, 200);
+}
+
+pub fn wait_capture_record(
+    gateway: &Gateway,
+    owner: &str,
+) -> um_gateway::capture::CaptureRecord {
+    let store = gateway
+        .server
+        .state()
+        .capture
+        .as_ref()
+        .expect("capture store")
+        .clone();
+    let mut record_id = None;
+    wait_until(Duration::from_secs(2), || {
+        let status = client_request(
+            gateway.addr,
+            &ClientRequest::get("/admin/desktop/capture")
+                .header("X-Admin-Control", CONTROL_TOKEN)
+                .header("X-Desktop-Capture-Instance", owner),
+        )
+        .expect("capture status")
+        .json();
+        record_id = status["records"]
+            .as_array()
+            .and_then(|records| records.first())
+            .and_then(|record| record["id"].as_str())
+            .map(str::to_string);
+        record_id.is_some()
+    });
+    let record_id = record_id.expect("capture record id");
+    wait_until(Duration::from_secs(2), || {
+        store
+            .read(owner, &record_id, um_gateway::capture::now_ms())
+            .is_ok_and(|record| record.finished_at_ms.is_some())
+    });
+    store
+        .read(owner, &record_id, um_gateway::capture::now_ms())
+        .expect("capture record")
+}
+
+pub fn wait_interrupted_capture(
+    gateway: &Gateway,
+    owner: &str,
+) -> um_gateway::capture::CaptureRecord {
+    let record = wait_capture_record(gateway, owner);
+    assert_eq!(record.state, "interrupted");
+    record
+}
+
+pub fn assert_upstream_usage(row: &Value, input_tokens: u64, output_tokens: u64) {
+    assert_eq!(row["input_tokens"], json!(input_tokens));
+    assert_eq!(row["output_tokens"], json!(output_tokens));
+    assert_eq!(row["estimated"], json!(false));
+    assert_eq!(row["usage_source"], json!("upstream"));
+}
+
+pub fn assert_estimated_usage(row: &Value, input_tokens: u64, output_tokens: u64) {
+    assert_eq!(row["input_tokens"], json!(input_tokens));
+    assert_eq!(row["output_tokens"], json!(output_tokens));
+    assert_eq!(row["estimated"], json!(true));
+    assert_eq!(row["usage_source"], json!("estimated"));
 }
 
 pub fn start_chat_gateway_with_reauth(

@@ -7,11 +7,13 @@
 //! through the injected [`SettingsSources`], so the GPUI window tests never touch
 //! a live gateway or the real startup registry.
 
+mod appearance;
 mod capture;
-mod navigation;
 mod limits;
 mod migration;
+mod navigation;
 mod retention;
+mod updates;
 
 use navigation::Navigation;
 use std::path::PathBuf;
@@ -19,10 +21,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::app::components::switch::Switch;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
 };
@@ -41,10 +43,12 @@ use crate::app::components::{
     export_button, export_job, icon_button, info_button,
     page_header::PageHeader,
     refresh_button,
-    section_card::SectionCard,
+    selectable::SelectableNotice,
 };
 use crate::app::notify;
-use crate::app::services::Services;
+use crate::app::services::{
+    GatewayInstanceBinding, GatewayInstanceIdentity, GatewayReadTargetError, Services,
+};
 use crate::app::theme;
 use crate::app::SettingsEvent;
 use crate::config::{self, AccentMode, AutoRefresh, SidebarMode, ThemeMode};
@@ -58,6 +62,30 @@ use crate::usage;
 /// [`crate::gateway::GatewaySupervisor`]; the window tests inject a fake.
 pub trait PortSwitchBackend: Send + Sync {
     fn switch_port(&self, port: u16, progress: &mut dyn FnMut(PortSwitchProgress)) -> PortSwitch;
+
+    fn switch_port_observed(
+        &self,
+        _source: Option<GatewayInstanceBinding>,
+        port: u16,
+        progress: &mut dyn FnMut(PortSwitchProgress),
+    ) -> PortSwitchCompletion {
+        PortSwitchCompletion {
+            outcome: self.switch_port(port, progress),
+            publication: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatewayPublication {
+    pub generation: u64,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortSwitchCompletion {
+    pub outcome: PortSwitch,
+    pub publication: Option<GatewayPublication>,
 }
 
 /// The production port switch: the app's own supervisor plus the saved config.
@@ -71,17 +99,46 @@ impl PortSwitchBackend for SupervisorPortSwitch {
         new_port: u16,
         progress: &mut dyn FnMut(PortSwitchProgress),
     ) -> PortSwitch {
-        let current = self.services.port.load(Ordering::SeqCst);
+        self.switch_port_observed(None, new_port, progress).outcome
+    }
+
+    fn switch_port_observed(
+        &self,
+        source: Option<GatewayInstanceBinding>,
+        new_port: u16,
+        progress: &mut dyn FnMut(PortSwitchProgress),
+    ) -> PortSwitchCompletion {
         let mut guard = self
             .services
             .supervisor
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current_binding = self.services.gateway_instance_binding();
+        if source.is_some_and(|source| source != current_binding) {
+            return PortSwitchCompletion {
+                outcome: PortSwitch::Rejected {
+                    from: current_binding.port,
+                    to: new_port,
+                    reason: "网关端口已变化，请重新预览".to_string(),
+                },
+                publication: Some(GatewayPublication {
+                    generation: current_binding.generation,
+                    port: current_binding.port,
+                }),
+            };
+        }
+        let current = self.services.port.load(Ordering::SeqCst);
         let Some(supervisor) = guard.as_mut() else {
-            return PortSwitch::Rejected {
-                from: current,
-                to: new_port,
-                reason: "本机网关监督不可用，无法切换端口".to_string(),
+            return PortSwitchCompletion {
+                outcome: PortSwitch::Rejected {
+                    from: current,
+                    to: new_port,
+                    reason: "本机网关监督不可用，无法切换端口".to_string(),
+                },
+                publication: Some(GatewayPublication {
+                    generation: current_binding.generation,
+                    port: current_binding.port,
+                }),
             };
         };
         let services = Arc::clone(&self.services);
@@ -98,12 +155,28 @@ impl PortSwitchBackend for SupervisorPortSwitch {
             progress,
             &|| false,
         );
-        *self
-            .services
-            .gateway
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = supervisor.status();
-        outcome
+        let status = supervisor.status();
+        let transition = matches!(
+            outcome,
+            PortSwitch::Switched { .. }
+                | PortSwitch::Restored { .. }
+                | PortSwitch::RestoreFailed { .. }
+                | PortSwitch::Unconfirmed { .. }
+        );
+        let changed = self.services.gateway_status() != status
+            || self.services.port.load(Ordering::SeqCst) != status.port;
+        let generation = if transition || changed {
+            self.services.publish_gateway_status(status.clone())
+        } else {
+            self.services.gateway_instance_generation()
+        };
+        PortSwitchCompletion {
+            outcome,
+            publication: Some(GatewayPublication {
+                generation,
+                port: status.port,
+            }),
+        }
     }
 }
 
@@ -166,6 +239,9 @@ pub fn switch_message(outcome: &PortSwitch) -> (String, Tone) {
             format!("无法切换到 {to}：{reason}；恢复 {from} 失败：{restore_error}"),
             Tone::Bad,
         ),
+        PortSwitch::Unconfirmed { to, reason, .. } => {
+            (format!("无法切换到 {to}：{reason}"), Tone::Bad)
+        }
     }
 }
 
@@ -176,24 +252,77 @@ fn save_message(applied: &str, result: Result<(), String>) -> (String, Tone) {
     }
 }
 
+fn access_unavailable(cause: &str, reason: String, tone: Tone) -> AccessInfoView {
+    AccessInfoView {
+        address: String::new(),
+        full_base_url: String::new(),
+        interface_type: format!("不可用（{cause}）"),
+        hints: Vec::new(),
+        status: reason,
+        tone,
+        connected: false,
+        address_available: false,
+        address_note: String::new(),
+    }
+}
+
+fn access_not_running(reason: String, state: &str, detail: &str, port: u16) -> AccessInfoView {
+    let address = format!("http://127.0.0.1:{port}");
+    let (status, address_note) = if state == "已停止" && detail == "本机网关未运行" {
+        (
+            "网关未运行，接入信息未读取".to_string(),
+            "网关未运行，地址为当前配置".to_string(),
+        )
+    } else {
+        (
+            format!("网关未运行（{reason}）"),
+            format!("网关未运行，地址为当前配置；{reason}"),
+        )
+    };
+    AccessInfoView {
+        address: address.clone(),
+        full_base_url: format!("{address}/v1"),
+        interface_type: format!("不可用（本机网关{state}）"),
+        hints: Vec::new(),
+        status,
+        tone: Tone::Neutral,
+        connected: false,
+        address_available: true,
+        address_note,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct GatewaySnapshotKey {
+    identity: Option<GatewayInstanceIdentity>,
+    generation: u64,
+}
+
 pub struct SettingsPage {
     services: Arc<Services>,
     sources: SettingsSources,
     navigation: Navigation,
+    appearance: appearance::Appearance,
     retention: retention::Panel,
     limits: limits::Editor,
     migration: migration::Panel,
     capture: capture::Panel,
+    updates: updates::Panel,
     started: bool,
     saved: LoadOutcome,
     auth: Option<AuthRead>,
-    reading_auth: bool,
+    auth_generation: u64,
+    auth_read: Option<(u64, GatewayInstanceIdentity)>,
+    auth_synced_snapshot: Option<GatewaySnapshotKey>,
     account_message: Option<(String, Tone)>,
-    account_busy: bool,
+    account_generation: u64,
+    account_busy: Option<GatewayInstanceIdentity>,
     clear_confirm: bool,
     access: Option<AccessInfoView>,
     copy_address: Entity<CopyButton>,
     access_generation: u64,
+    access_read: Option<(u64, GatewayInstanceIdentity)>,
+    access_synced_snapshot: Option<GatewaySnapshotKey>,
     port_input: String,
     switching_port: bool,
     port_progress: Arc<Mutex<Option<PortSwitchProgress>>>,
@@ -237,22 +366,29 @@ impl SettingsPage {
             services,
             sources,
             navigation: Navigation::new(cx),
+            appearance: Default::default(),
             retention: Default::default(),
             limits: Default::default(),
             migration: Default::default(),
             capture: Default::default(),
+            updates: Default::default(),
             started: false,
             saved,
             auth: None,
-            reading_auth: false,
+            auth_generation: 0,
+            auth_read: None,
+            auth_synced_snapshot: None,
             account_message: None,
-            account_busy: false,
+            account_generation: 0,
+            account_busy: None,
             clear_confirm: false,
             access: None,
             copy_address: cx.new(|cx| {
                 CopyButton::new("settings-gateway-copy", "", cx).named("复制模型 API 地址")
             }),
             access_generation: 0,
+            access_read: None,
+            access_synced_snapshot: None,
             port_input: port.to_string(),
             switching_port: false,
             port_progress: Arc::new(Mutex::new(None)),
@@ -319,6 +455,7 @@ impl SettingsPage {
             return;
         }
         self.started = true;
+        self.start_updates(cx);
         self.observe_cleanup(cx);
         self.schedule_retention(cx);
         self.check_config(cx);
@@ -371,10 +508,16 @@ impl SettingsPage {
     pub(crate) fn accept_status(
         &mut self,
         status: &crate::account::AuthStatus,
+        instance: &GatewayInstanceIdentity,
         cx: &mut Context<Self>,
     ) {
-        if !self.account_busy && !self.reading_auth {
+        let snapshot = self.gateway_snapshot_key();
+        if snapshot.identity.as_ref() != Some(instance) {
+            return;
+        }
+        if self.account_busy.is_none() && self.auth_read.is_none() {
             self.auth = Some(AuthRead::Status(status.clone()));
+            self.auth_synced_snapshot = Some(snapshot);
             if status.state == crate::account::AuthState::Valid {
                 self.account_message = None;
             }
@@ -383,30 +526,76 @@ impl SettingsPage {
     }
 
     fn refresh_auth(&mut self, cx: &mut Context<Self>) {
-        if self.reading_auth {
+        let snapshot = self.gateway_snapshot_key();
+        if self
+            .auth_read
+            .as_ref()
+            .is_some_and(|(_, identity)| Some(identity) == snapshot.identity.as_ref())
+        {
             return;
         }
-        let token = match self.services.control_token() {
-            Ok(token) => token,
-            Err(reason) => {
-                self.auth = Some(AuthRead::Unavailable(reason));
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        let generation = self.auth_generation;
+        self.auth = None;
+        self.auth_read = None;
+        self.auth_synced_snapshot = None;
+        let target = match self.services.gateway_read_target() {
+            Ok(target) => target,
+            Err(error) => {
+                self.auth = Some(AuthRead::Unavailable(error.reason("认证状态")));
+                self.auth_synced_snapshot = Some(snapshot);
                 cx.notify();
                 return;
             }
         };
-        self.reading_auth = true;
-        let base = self.services.base_url();
+        let token = target.token().clone();
+        let base = target.base_url().to_string();
         let auth = Arc::clone(&self.sources.auth);
+        let services = Arc::clone(&self.services);
+        let read_services = Arc::clone(&services);
+        let read_target = target.clone();
+        self.auth_read = Some((generation, target.identity().clone()));
         cx.spawn(async move |this, cx| {
             let read = cx
-                .background_spawn(async move { auth.read_status(&base, &token) })
+                .background_spawn(async move {
+                    if !read_services.gateway_read_target_is_current(&read_target) {
+                        return None;
+                    }
+                    let read = auth.read_status(&base, &token);
+                    read_services
+                        .gateway_read_target_is_current(&read_target)
+                        .then_some(read)
+                })
                 .await;
             this.update(cx, |page, cx| {
-                page.auth = Some(match read {
-                    Ok(status) => AuthRead::Status(status),
-                    Err(reason) => AuthRead::Unavailable(reason),
+                if page.auth_generation != generation {
+                    return;
+                }
+                let (_, identity, snapshot_generation) = services.gateway_instance_state();
+                let snapshot = GatewaySnapshotKey {
+                    identity,
+                    generation: snapshot_generation,
+                };
+                let current = snapshot.identity.as_ref() == Some(target.identity());
+                page.auth = Some(if !current {
+                    AuthRead::Unavailable("本机网关实例已变化，未读取认证状态".to_string())
+                } else {
+                    match read {
+                        Some(Ok(status)) => AuthRead::Status(status),
+                        Some(Err(reason)) => AuthRead::Unavailable(reason),
+                        None => {
+                            AuthRead::Unavailable("本机网关实例已变化，未读取认证状态".to_string())
+                        }
+                    }
                 });
-                page.reading_auth = false;
+                page.auth_synced_snapshot = current.then_some(snapshot);
+                if page
+                    .auth_read
+                    .as_ref()
+                    .is_some_and(|(read_generation, _)| *read_generation == generation)
+                {
+                    page.auth_read = None;
+                }
                 cx.notify();
             })
             .ok();
@@ -415,46 +604,136 @@ impl SettingsPage {
     }
 
     fn show_access(&mut self, view: AccessInfoView, cx: &mut Context<Self>) {
-        self.copy_address.update(cx, |copy, cx| {
-            copy.set_text(view.address.clone(), cx);
-        });
         self.access = Some(view);
+        self.sync_address_copy(cx);
         cx.notify();
     }
 
+    fn sync_address_copy(&self, cx: &mut Context<Self>) -> Option<&str> {
+        let address = self
+            .access
+            .as_ref()
+            .filter(|view| {
+                !self.switching_port
+                    && view.address_available
+                    && self.access_synced_snapshot.as_ref() == Some(&self.gateway_snapshot_key())
+            })
+            .map(|view| view.address.as_str());
+        let text = address.unwrap_or_default();
+        if self.copy_address.read(cx).text() != text {
+            self.copy_address
+                .update(cx, |copy, cx| copy.set_text(text, cx));
+        }
+        address
+    }
+
     fn refresh_access(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.gateway_snapshot_key();
+        if self
+            .access_read
+            .as_ref()
+            .is_some_and(|(_, identity)| Some(identity) == snapshot.identity.as_ref())
+        {
+            return;
+        }
         self.access_generation += 1;
         let generation = self.access_generation;
-        let port = self.services.port.load(Ordering::SeqCst);
-        let running = self.services.gateway_running();
-        let token = match self.services.control_token() {
-            Ok(token) => token,
-            Err(reason) => {
-                self.show_access(access_info::access_failure(reason, running, port), cx);
+        self.access_read = None;
+        self.access_synced_snapshot = None;
+        self.access = None;
+        self.copy_address
+            .update(cx, |copy, cx| copy.set_text("", cx));
+        let target = match self.services.gateway_read_target() {
+            Ok(target) => target,
+            Err(error) => {
+                let view = self.access_target_error(&error);
+                self.access_synced_snapshot = Some(snapshot);
+                self.show_access(view, cx);
                 return;
             }
         };
-        let base = self.services.base_url();
+        let token = target.token().clone();
+        let base = target.base_url().to_string();
+        let port = target.port();
         let reader = Arc::clone(&self.sources.access_info);
+        let services = Arc::clone(&self.services);
+        let read_services = Arc::clone(&services);
+        let read_target = target.clone();
+        self.access_read = Some((generation, target.identity().clone()));
         cx.spawn(async move |this, cx| {
             let read = cx
-                .background_spawn(
-                    async move { access_info::read_access_info(&*reader, &base, &token) },
-                )
+                .background_spawn(async move {
+                    if !read_services.gateway_read_target_is_current(&read_target) {
+                        return None;
+                    }
+                    let read = access_info::read_access_info(&*reader, &base, &token);
+                    read_services
+                        .gateway_read_target_is_current(&read_target)
+                        .then_some(read)
+                })
                 .await;
             this.update(cx, |page, cx| {
-                if page.access_generation != generation
-                    || page.services.port.load(Ordering::SeqCst) != port
-                {
+                if page.access_generation != generation {
                     return;
                 }
-                let view = read
-                    .unwrap_or_else(|reason| access_info::access_failure(reason, running, port));
+                let (_, identity, snapshot_generation) = services.gateway_instance_state();
+                let snapshot = GatewaySnapshotKey {
+                    identity,
+                    generation: snapshot_generation,
+                };
+                let current = snapshot.identity.as_ref() == Some(target.identity());
+                let view = match read.filter(|_| current) {
+                    Some(Ok(view)) => view,
+                    Some(Err(reason)) => access_info::access_failure(reason, true, port),
+                    None => access_unavailable(
+                        "未确认本机网关",
+                        "本机网关实例已变化，未读取接入信息".to_string(),
+                        Tone::Warn,
+                    ),
+                };
+                page.access_synced_snapshot = current.then_some(snapshot);
                 page.show_access(view, cx);
+                if page
+                    .access_read
+                    .as_ref()
+                    .is_some_and(|(read_generation, _)| *read_generation == generation)
+                {
+                    page.access_read = None;
+                }
+                cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn gateway_snapshot_key(&self) -> GatewaySnapshotKey {
+        let (_, identity, generation) = self.services.gateway_instance_state();
+        GatewaySnapshotKey {
+            identity,
+            generation,
+        }
+    }
+
+    fn access_target_error(&self, error: &GatewayReadTargetError) -> AccessInfoView {
+        let reason = error.reason("接入信息");
+        match error {
+            GatewayReadTargetError::NotRunning {
+                port,
+                state,
+                detail,
+            } => access_not_running(reason, state, detail, *port),
+            GatewayReadTargetError::Unconfirmed { .. }
+            | GatewayReadTargetError::InstanceChanged { .. } => {
+                access_unavailable("未确认本机网关", reason, Tone::Warn)
+            }
+            GatewayReadTargetError::TokenMissing { .. } => {
+                access_unavailable("控制令牌尚未就绪", reason, Tone::Warn)
+            }
+            GatewayReadTargetError::TokenUnreadable { .. } => {
+                access_unavailable("控制令牌不可用", reason, Tone::Bad)
+            }
+        }
     }
 
     fn refresh_launch(&mut self, cx: &mut Context<Self>) {
@@ -471,8 +750,9 @@ impl SettingsPage {
         cx.notify();
     }
 
-    fn apply_clear(&mut self, cx: &mut Context<Self>) {
+    fn apply_clear(&mut self, operation_generation: u64, cx: &mut Context<Self>) {
         let services = Arc::clone(&self.services);
+        let (_, _, credentials) = services.gateway_snapshot();
         let applied = "已清除已保存的账号密码";
         cx.spawn(async move |this, cx| {
             let restarted = cx
@@ -481,36 +761,36 @@ impl SettingsPage {
                         .supervisor
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let supervisor = guard.as_mut()?;
+                    if services.gateway_snapshot().2 != credentials {
+                        return Err("账号已变化，未重启本机网关");
+                    }
+                    let supervisor = guard.as_mut().ok_or("本机网关监督不可用")?;
                     supervisor.set_credentials(None);
-                    Some(supervisor.restart(StopReason::CredentialsChanged))
+                    let status = supervisor.restart(StopReason::CredentialsChanged);
+                    Ok(services.publish_gateway_status(status))
                 })
                 .await;
             this.update(cx, |page, cx| {
-                match restarted {
-                    None => {
-                        page.account_message =
-                            Some((format!("{applied}；本机网关监督不可用"), Tone::Warn));
-                    }
-                    Some(status) => {
-                        *page
-                            .services
-                            .gateway
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
-                        let running = matches!(status.state, GatewayState::Running { .. });
-                        page.account_message = Some((
-                            if running {
-                                format!("{applied}；本机网关已重启")
-                            } else {
-                                format!("{applied}；网关重启失败：{}", status.state.detail())
-                            },
-                            if running { Tone::Good } else { Tone::Bad },
-                        ));
-                        page.refresh_auth(cx);
-                        page.refresh_access(cx);
-                    }
+                if page.account_generation != operation_generation {
+                    return;
                 }
+                let (status, current, account) = page.services.gateway_snapshot();
+                page.account_message = Some(match restarted {
+                    Err(reason) => (format!("{applied}；{reason}"), Tone::Warn),
+                    Ok(published) if published != current || account != credentials => (
+                        "账号或本机网关已变化，请查看当前状态".to_string(),
+                        Tone::Warn,
+                    ),
+                    Ok(_) if page.services.gateway_instance_running() => {
+                        (format!("{applied}；本机网关已重启"), Tone::Good)
+                    }
+                    Ok(_) => (
+                        format!("{applied}；网关重启失败：{}", status.state.detail()),
+                        Tone::Bad,
+                    ),
+                });
+                page.refresh_auth(cx);
+                page.refresh_access(cx);
                 cx.notify();
             })
             .ok();
@@ -531,6 +811,9 @@ impl SettingsPage {
 
     fn confirm_clear(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.clear_confirm = false;
+        self.account_generation = self.account_generation.wrapping_add(1);
+        let generation = self.account_generation;
+        self.account_busy = None;
         match account::clear(&self.credentials_path()) {
             Ok(cleared) => {
                 self.saved = LoadOutcome::Missing;
@@ -543,7 +826,7 @@ impl SettingsPage {
                     },
                     if cleared { Tone::Good } else { Tone::Warn },
                 ));
-                self.apply_clear(cx);
+                self.apply_clear(generation, cx);
             }
             Err(error) => {
                 self.account_message = Some((format!("清除失败：{error}"), Tone::Bad));
@@ -553,33 +836,53 @@ impl SettingsPage {
     }
 
     fn on_demand_login(&mut self, cx: &mut Context<Self>) {
-        if self.account_busy {
+        if self.account_operation_busy() {
             return;
         }
-        let token = match self.services.control_token() {
-            Ok(token) => token,
-            Err(reason) => {
-                self.account_message = Some((format!("无法按需登录：{reason}"), Tone::Bad));
+        let target = match self.services.gateway_read_target() {
+            Ok(target) => target,
+            Err(error) => {
+                self.account_message = Some((
+                    format!("无法按需登录：{}", error.reason("认证状态")),
+                    Tone::Bad,
+                ));
                 cx.notify();
                 return;
             }
         };
+        let token = target.token().clone();
+        let snapshot = self.gateway_snapshot_key();
         let status = match &self.auth {
-            Some(AuthRead::Status(status)) => Some(status.clone()),
+            Some(AuthRead::Status(status))
+                if self.auth_synced_snapshot.as_ref() == Some(&snapshot) =>
+            {
+                Some(status.clone())
+            }
             _ => None,
         };
-        let base = self.services.base_url();
+        let base = target.base_url().to_string();
         let auth = Arc::clone(&self.sources.auth);
-        self.account_busy = true;
+        let services = Arc::clone(&self.services);
+        self.account_generation = self.account_generation.wrapping_add(1);
+        let generation = self.account_generation;
+        self.account_busy = Some(target.identity().clone());
         self.account_message = Some(("正在核验当前凭据…".to_string(), Tone::Warn));
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
-                    account::on_demand_login(&*auth, &base, &token, status.as_ref())
+                    if !services.gateway_read_target_is_current(&target) {
+                        return None;
+                    }
+                    let outcome = account::on_demand_login(&*auth, &base, &token, status.as_ref());
+                    services
+                        .gateway_read_target_is_current(&target)
+                        .then_some(outcome)
                 })
                 .await;
             this.update(cx, |page, cx| {
-                page.account_busy = false;
+                let Some(outcome) = page.finish_account_action(generation, outcome, cx) else {
+                    return;
+                };
                 let (message, tone) = account::on_demand_message(&outcome);
                 page.account_message = Some((message, tone));
                 match &outcome {
@@ -603,27 +906,44 @@ impl SettingsPage {
     }
 
     fn manual_takeover(&mut self, cx: &mut Context<Self>) {
-        if self.account_busy {
+        if self.account_operation_busy() {
             return;
         }
-        let token = match self.services.control_token() {
-            Ok(token) => token,
-            Err(reason) => {
-                self.account_message = Some((format!("无法打开可见登录窗口：{reason}"), Tone::Bad));
+        let target = match self.services.gateway_read_target() {
+            Ok(target) => target,
+            Err(error) => {
+                self.account_message = Some((
+                    format!("无法打开可见登录窗口：{}", error.reason("认证状态")),
+                    Tone::Bad,
+                ));
                 cx.notify();
                 return;
             }
         };
-        let base = self.services.base_url();
+        let token = target.token().clone();
+        let base = target.base_url().to_string();
         let auth = Arc::clone(&self.sources.auth);
-        self.account_busy = true;
+        let services = Arc::clone(&self.services);
+        self.account_generation = self.account_generation.wrapping_add(1);
+        let generation = self.account_generation;
+        self.account_busy = Some(target.identity().clone());
         self.account_message = Some(("正在打开可见登录窗口…".to_string(), Tone::Warn));
         cx.spawn(async move |this, cx| {
             let read = cx
-                .background_spawn(async move { auth.start_visible_login(&base, &token) })
+                .background_spawn(async move {
+                    if !services.gateway_read_target_is_current(&target) {
+                        return None;
+                    }
+                    let read = auth.start_visible_login(&base, &token);
+                    services
+                        .gateway_read_target_is_current(&target)
+                        .then_some(read)
+                })
                 .await;
             this.update(cx, |page, cx| {
-                page.account_busy = false;
+                let Some(read) = page.finish_account_action(generation, read, cx) else {
+                    return;
+                };
                 page.account_message = Some(match read {
                     Ok(status) => {
                         page.auth = Some(AuthRead::Status(status));
@@ -637,6 +957,37 @@ impl SettingsPage {
         })
         .detach();
         cx.notify();
+    }
+
+    fn finish_account_action<T>(
+        &mut self,
+        generation: u64,
+        reply: Option<T>,
+        cx: &mut Context<Self>,
+    ) -> Option<T> {
+        if self.account_generation != generation {
+            return None;
+        }
+        // A same-port restart can occur after the worker returns and before this UI turn.
+        let identity = self.account_busy.take()?;
+        if self.services.gateway_instance_identity().as_ref() == Some(&identity) {
+            if let Some(value) = reply {
+                return Some(value);
+            }
+        }
+        self.account_message = Some((
+            "本机网关实例已变化，本次登录操作结果已丢弃".to_string(),
+            Tone::Warn,
+        ));
+        self.refresh_auth(cx);
+        cx.notify();
+        None
+    }
+
+    fn account_operation_busy(&self) -> bool {
+        self.account_busy.as_ref().is_some_and(|identity| {
+            self.services.gateway_instance_identity().as_ref() == Some(identity)
+        })
     }
 
     fn begin_port_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -674,18 +1025,20 @@ impl SettingsPage {
         let progress = Arc::clone(&self.port_progress);
         let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let outcome = cx
+            let completion = cx
                 .background_spawn(async move {
                     let slot = Arc::clone(&progress);
                     let mut callback = move |step| {
                         *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(step);
                     };
-                    backend.switch_port(port, &mut callback)
+                    backend.switch_port_observed(None, port, &mut callback)
                 })
                 .await;
             let _ = handle.update(cx, |_, window, cx| {
-                this.update(cx, |page, cx| page.finish_port_switch(outcome, window, cx))
-                    .ok();
+                this.update(cx, |page, cx| {
+                    page.finish_port_switch(completion, window, cx)
+                })
+                .ok();
             });
         })
         .detach();
@@ -694,6 +1047,8 @@ impl SettingsPage {
     }
 
     fn watch_port_switch(&self, cx: &mut Context<Self>) {
+        // Manual changes and imported settings share this transition.
+        self.sync_address_copy(cx);
         let progress = Arc::clone(&self.port_progress);
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| loop {
@@ -724,34 +1079,89 @@ impl SettingsPage {
         cx.notify();
     }
 
+    fn reflect_port(&mut self, port: u16, window: &mut Window, cx: &mut Context<Self>) {
+        self.port_input = port.to_string();
+        if let Some(input) = &self.port_input_state {
+            input.update(cx, |input, cx| {
+                input.set_value(self.port_input.clone(), window, cx);
+            });
+        }
+    }
+
     fn finish_port_switch(
         &mut self,
-        outcome: PortSwitch,
+        completion: PortSwitchCompletion,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let PortSwitchCompletion {
+            outcome,
+            publication,
+        } = completion;
         self.switching_port = false;
         self.port_progress_text = None;
         *self
             .port_progress
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        if let PortSwitch::Switched { to, .. } = &outcome {
-            self.services.set_port(*to);
-            self.access = None;
-            self.copy_address
-                .update(cx, |copy, cx| copy.set_text("", cx));
-            self.port_input = to.to_string();
-            if let Some(input) = &self.port_input_state {
-                input.update(cx, |input, cx| {
-                    input.set_value(to.to_string(), window, cx);
-                });
-            }
-            self.services.bump_refresh();
+        let (status, identity, current) = self.services.gateway_instance_state();
+        let snapshot = GatewaySnapshotKey {
+            identity,
+            generation: current,
+        };
+        let actual = status.port;
+        let superseded = publication
+            .is_some_and(|published| current != published.generation || actual != published.port)
+            || match &outcome {
+                PortSwitch::Switched { to, .. } => actual != *to,
+                PortSwitch::Restored { from, .. } | PortSwitch::Rejected { from, .. } => {
+                    actual != *from
+                }
+                PortSwitch::Unchanged { port } => actual != *port,
+                PortSwitch::Unconfirmed { from, .. } => actual != *from,
+                PortSwitch::RestoreFailed { .. } => false,
+            };
+        let changed = matches!(
+            outcome,
+            PortSwitch::Switched { .. }
+                | PortSwitch::Restored { .. }
+                | PortSwitch::RestoreFailed { .. }
+                | PortSwitch::Unconfirmed { .. }
+        );
+        if superseded || changed {
+            self.reflect_port(actual, window, cx);
+        }
+        if changed || superseded || matches!(outcome, PortSwitch::Rejected { .. }) {
+            self.refresh_port_reads_if_needed(&snapshot, cx);
+        }
+        self.sync_address_copy(cx);
+        self.port_status = Some(if superseded {
+            (format!("网关状态已变化，当前端口为 {actual}"), Tone::Warn)
+        } else {
+            switch_message(&outcome)
+        });
+        cx.notify();
+    }
+
+    fn refresh_port_reads_if_needed(
+        &mut self,
+        snapshot: &GatewaySnapshotKey,
+        cx: &mut Context<Self>,
+    ) {
+        let auth_in_flight = self
+            .auth_read
+            .as_ref()
+            .is_some_and(|(_, read)| Some(read) == snapshot.identity.as_ref());
+        if !auth_in_flight && self.auth_synced_snapshot.as_ref() != Some(snapshot) {
+            self.refresh_auth(cx);
+        }
+        let access_in_flight = self
+            .access_read
+            .as_ref()
+            .is_some_and(|(_, read)| Some(read) == snapshot.identity.as_ref());
+        if !access_in_flight && self.access_synced_snapshot.as_ref() != Some(snapshot) {
             self.refresh_access(cx);
         }
-        self.port_status = Some(switch_message(&outcome));
-        cx.notify();
     }
 
     fn open_port_audit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -807,48 +1217,6 @@ impl SettingsPage {
                 self.launch_status = Some((format!("更新开机自启失败：{reason}"), Tone::Bad));
             }
         }
-        cx.notify();
-    }
-
-    fn set_theme(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
-        let mut config = self.services.config_snapshot();
-        let result = config::apply_theme(self.services.config_path.as_deref(), &mut config, mode);
-        self.services.store_config(&config);
-        theme::apply_theme_mode(mode, Some(window), cx);
-        if config.settings.accent == AccentMode::System {
-            theme::apply_accent_mode(config.settings.accent, Some(window), cx);
-        }
-        self.preference_status = Some(save_message("主题已切换", result));
-        cx.emit(SettingsEvent::AppearanceChanged);
-        cx.notify();
-    }
-
-    fn set_accent(&mut self, mode: AccentMode, window: &mut Window, cx: &mut Context<Self>) {
-        let mut config = self.services.config_snapshot();
-        let result = config::apply_accent(self.services.config_path.as_deref(), &mut config, mode);
-        self.services.store_config(&config);
-        theme::apply_accent_mode(mode, Some(window), cx);
-        self.preference_status = Some(save_message("强调色已切换", result));
-        cx.emit(SettingsEvent::AppearanceChanged);
-        cx.notify();
-    }
-
-    fn set_reduce_transparency(
-        &mut self,
-        reduce: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut config = self.services.config_snapshot();
-        let result = config::apply_reduce_transparency(
-            self.services.config_path.as_deref(),
-            &mut config,
-            reduce,
-        );
-        self.services.store_config(&config);
-        window.set_background_appearance(theme::window_background(reduce));
-        self.preference_status = Some(save_message("透明度设置已更新", result));
-        cx.emit(SettingsEvent::AppearanceChanged);
         cx.notify();
     }
 
@@ -984,6 +1352,7 @@ impl SettingsPage {
                 .default_value(export_dir)
         });
         self.init_migration(window, cx);
+        self.init_appearance(window, cx);
         self.port_input_state = Some(port);
         self.export_dir_input = Some(export_dir_input);
         self.subscriptions.push(port_subscription);
@@ -1011,39 +1380,16 @@ impl SettingsPage {
         };
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
-        SectionCard::new("settings-account-card", "UM 账号")
-            .child(
-                v_flex()
-                    .id("settings-account-saved")
-                    .test_support()
-                    .gap_1()
-                    .when(matches!(self.saved, LoadOutcome::Loaded(_)), |row| {
-                        row.child(div().text_xs().text_color(muted).child("本机已保存"))
-                    })
-                    .child(
-                        div()
-                            .id("settings-account-saved-value")
-                            .test_support()
-                            .aria_label(saved.clone())
-                            .font_family(mono.clone())
-                            .text_sm()
-                            .child(saved),
-                    )
-                    .when_some(unavailable, |this, reason| {
-                        this.child(
-                            div()
-                                .id("settings-credential-unavailable")
-                                .test_support()
-                                .aria_label(format!("凭据不可用：{reason}"))
-                                .text_sm()
-                                .text_color(cx.theme().danger)
-                                .child(format!("凭据不可用：{reason}")),
-                        )
-                    }),
-            )
+        let session = h_flex()
+            .min_w_0()
+            .max_w_full()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
             .child(
                 h_flex()
                     .items_center()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         div()
@@ -1077,6 +1423,86 @@ impl SettingsPage {
                         )
                     }),
             )
+            .when(view.can_continue_login, |this| {
+                this.child(
+                    Button::new("settings-account-on-demand")
+                        .compact()
+                        .label("按需登录")
+                        .on_click(cx.listener(|this, _, _, cx| this.on_demand_login(cx))),
+                )
+            })
+            .when(view.manual_takeover, |this| {
+                this.child(
+                    Button::new("settings-account-manual")
+                        .compact()
+                        .label("人工接管")
+                        .on_click(cx.listener(|this, _, _, cx| this.manual_takeover(cx))),
+                )
+            });
+        let stored = h_flex()
+            .min_w_0()
+            .max_w_full()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
+            .child(
+                v_flex()
+                    .id("settings-account-saved")
+                    .min_w_0()
+                    .max_w_full()
+                    .test_support()
+                    .gap_1()
+                    .when(matches!(self.saved, LoadOutcome::Loaded(_)), |row| {
+                        row.child(div().text_xs().text_color(muted).child("本机已保存"))
+                    })
+                    .child(
+                        div()
+                            .id("settings-account-saved-value")
+                            .test_support()
+                            .aria_label(saved.clone())
+                            .when(matches!(self.saved, LoadOutcome::Loaded(_)), |val| {
+                                val.font_family(mono.clone())
+                            })
+                            .whitespace_normal()
+                            .text_sm()
+                            .child(saved),
+                    )
+                    .when_some(unavailable, |this, reason| {
+                        this.child(
+                            div()
+                                .id("settings-credential-unavailable")
+                                .test_support()
+                                .aria_label(format!("凭据不可用：{reason}"))
+                                .text_sm()
+                                .text_color(cx.theme().danger)
+                                .child(format!("凭据不可用：{reason}")),
+                        )
+                    }),
+            )
+            .when(view.can_clear, |this| {
+                this.child(
+                    Button::new("settings-account-clear")
+                        .compact()
+                        .label("清除")
+                        .on_click(cx.listener(|this, _, _, cx| this.begin_clear(cx))),
+                )
+            });
+        v_flex()
+            .id("settings-account-card")
+            .test_support()
+            .aria_label("UM 账号")
+            .w_full()
+            .min_w_0()
+            .gap(px(6.))
+            .child(setting_group_title("登录与恢复", cx))
+            .child(setting_row_card(
+                "settings-account-session-row",
+                IconName::Globe,
+                "当前会话",
+                "本机网关当前的 UM 登录状态",
+                session,
+                cx,
+            ))
             .when(!view.state_detail.is_empty(), |this| {
                 this.child(
                     div()
@@ -1087,39 +1513,19 @@ impl SettingsPage {
                         .child(view.state_detail.clone()),
                 )
             })
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .when(view.can_clear, |this| {
-                        this.child(
-                            Button::new("settings-account-clear")
-                                .compact()
-                                .label("清除")
-                                .on_click(cx.listener(|this, _, _, cx| this.begin_clear(cx))),
-                        )
-                    })
-                    .when(view.can_continue_login, |this| {
-                        this.child(
-                            Button::new("settings-account-on-demand")
-                                .compact()
-                                .label("按需登录")
-                                .on_click(cx.listener(|this, _, _, cx| this.on_demand_login(cx))),
-                        )
-                    })
-                    .when(view.manual_takeover, |this| {
-                        this.child(
-                            Button::new("settings-account-manual")
-                                .compact()
-                                .label("人工接管")
-                                .on_click(cx.listener(|this, _, _, cx| this.manual_takeover(cx))),
-                        )
-                    }),
-            )
+            .child(setting_row_card(
+                "settings-account-storage-row",
+                IconName::User,
+                "UM 账号",
+                "按需登录时使用本机保存的凭据",
+                stored,
+                cx,
+            ))
             .when(self.clear_confirm, |this| {
                 this.child(
                     h_flex()
                         .id("settings-account-clear-confirm")
+                        .flex_wrap()
                         .test_support()
                         .items_center()
                         .gap_2()
@@ -1161,11 +1567,16 @@ impl SettingsPage {
     }
 
     fn gateway_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let address = match self.access.as_ref() {
-            Some(view) if view.address_available => view.address.clone(),
-            Some(_) => "地址不可用".to_string(),
-            None => "读取中…".to_string(),
-        };
+        let switching = self.switching_port;
+        // Import can finish on a different tab. Bind the label and the button
+        // to the same confirmed address when this card becomes visible.
+        let address = match self.sync_address_copy(cx) {
+            Some(address) => address,
+            None if switching => "切换中…",
+            None if self.access.is_none() => "读取中…",
+            None => "地址不可用",
+        }
+        .to_string();
         let access_status = self
             .access
             .as_ref()
@@ -1179,7 +1590,6 @@ impl SettingsPage {
                 (message, view.tone)
             });
         let mono = cx.theme().mono_font_family.clone();
-        let switching = self.switching_port;
 
         v_flex()
             .id("settings-gateway-card")
@@ -1405,8 +1815,6 @@ impl SettingsPage {
 
     fn appearance_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let config = self.services.config_snapshot();
-        let theme = config.theme;
-        let accent = config.settings.accent;
         let sidebar = config.settings.sidebar;
         let reduce = config.settings.reduce_transparency;
 
@@ -1416,12 +1824,64 @@ impl SettingsPage {
             .aria_label("外观")
             .w_full()
             .gap(px(6.))
-            .child(setting_group_title("外观", cx))
+            .child(self.color_settings(&config, cx))
+            .child(setting_row_card(
+                "settings-transparency-row",
+                IconName::Eye,
+                "降低透明",
+                "用纯色背景提高文字对比度。",
+                h_flex()
+                    .gap_1()
+                    .child(info_button(
+                        "settings-transparency-info",
+                        "降低透明说明",
+                        "使用不透明背景。关闭后恢复所选材质。",
+                    ))
+                    .child(
+                        Switch::new("settings-reduce-transparency")
+                            .accessibility_label("降低透明")
+                            .checked(reduce)
+                            .on_change(cx.listener(|this, enabled, window, cx| {
+                                this.update_look("透明度已更新", window, cx, |cfg| {
+                                    cfg.settings.reduce_transparency = *enabled
+                                })
+                            })),
+                    ),
+                cx,
+            ))
+            .child(setting_group_title("布局与缩放", cx))
+            .child(choice_row(
+                "settings-sidebar",
+                IconName::PanelLeftClose,
+                "侧栏默认",
+                "窄窗口自动收起。",
+                [
+                    (
+                        "settings-sidebar-expanded",
+                        "展开",
+                        sidebar == SidebarMode::Expanded,
+                    ),
+                    (
+                        "settings-sidebar-icons",
+                        "仅图标",
+                        sidebar == SidebarMode::IconsOnly,
+                    ),
+                ],
+                cx,
+                |this, index, _, cx| {
+                    let mode = if index == 1 {
+                        SidebarMode::IconsOnly
+                    } else {
+                        SidebarMode::Expanded
+                    };
+                    this.set_sidebar(mode, cx);
+                },
+            ))
             .child(choice_row(
                 "settings-density",
                 IconName::Settings,
                 "信息密度",
-                "",
+                "紧凑模式可在一屏内显示更多内容。",
                 [
                     ("density-standard", "标准", !config.settings.compact),
                     ("density-compact", "紧凑", config.settings.compact),
@@ -1463,110 +1923,13 @@ impl SettingsPage {
                     cx.notify();
                 },
             ))
-            .child(choice_row(
-                "settings-theme",
-                IconName::Moon,
-                "控制台主题",
-                "",
-                [
-                    (
-                        "settings-theme-system",
-                        "跟随系统",
-                        theme == ThemeMode::System,
-                    ),
-                    ("settings-theme-light", "浅色", theme == ThemeMode::Light),
-                    ("settings-theme-dark", "深色", theme == ThemeMode::Dark),
-                ],
-                cx,
-                |this, index, window, cx| {
-                    let mode = match index {
-                        1 => ThemeMode::Light,
-                        2 => ThemeMode::Dark,
-                        _ => ThemeMode::System,
-                    };
-                    this.set_theme(mode, window, cx);
-                },
-            ))
-            .child(choice_row(
-                "settings-accent",
-                IconName::Palette,
-                "强调色",
-                "",
-                [
-                    (
-                        "settings-accent-unified",
-                        "统一克制色",
-                        accent == AccentMode::Unified,
-                    ),
-                    (
-                        "settings-accent-system",
-                        "跟随 Windows",
-                        accent == AccentMode::System,
-                    ),
-                ],
-                cx,
-                |this, index, window, cx| {
-                    let mode = if index == 1 {
-                        AccentMode::System
-                    } else {
-                        AccentMode::Unified
-                    };
-                    this.set_accent(mode, window, cx);
-                },
-            ))
-            .child(setting_row_card(
-                "settings-transparency-row",
-                IconName::Eye,
-                "降低透明",
-                "",
-                h_flex()
-                    .gap_1()
-                    .child(info_button(
-                        "settings-transparency-info",
-                        "降低透明说明",
-                        "开启后关闭 Mica 云母材质，改用纯色背景。",
-                    ))
-                    .child(
-                        Switch::new("settings-reduce-transparency")
-                            .accessibility_label("降低透明")
-                            .checked(reduce)
-                            .on_change(cx.listener(|this, enabled, window, cx| {
-                                this.set_reduce_transparency(*enabled, window, cx)
-                            })),
-                    ),
-                cx,
-            ))
-            .child(choice_row(
-                "settings-sidebar",
-                IconName::PanelLeftClose,
-                "侧栏默认",
-                "窄窗口自动收起。",
-                [
-                    (
-                        "settings-sidebar-expanded",
-                        "展开",
-                        sidebar == SidebarMode::Expanded,
-                    ),
-                    (
-                        "settings-sidebar-icons",
-                        "仅图标",
-                        sidebar == SidebarMode::IconsOnly,
-                    ),
-                ],
-                cx,
-                |this, index, _, cx| {
-                    let mode = if index == 1 {
-                        SidebarMode::IconsOnly
-                    } else {
-                        SidebarMode::Expanded
-                    };
-                    this.set_sidebar(mode, cx);
-                },
-            ))
+            .child(setting_group_title("背景", cx))
+            .child(self.materials(&config, cx))
     }
 
     fn paths_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
         let mono = cx.theme().mono_font_family.clone();
         let instance_dir = self.services.paths.instance_dir.display().to_string();
         let config_path = self
@@ -1589,30 +1952,18 @@ impl SettingsPage {
                     .w_full()
                     .min_w_0()
                     .gap_2()
-                    .child(
-                        div()
-                            .id("settings-data-instance-dir")
-                            .w_full()
-                            .whitespace_normal()
-                            .test_support()
-                            .aria_label(instance_dir.clone())
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child(instance_dir),
-                    )
-                    .child(
-                        div()
-                            .id("settings-data-config-path")
-                            .w_full()
-                            .whitespace_normal()
-                            .test_support()
-                            .aria_label(config_path.clone())
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(muted)
-                            .child(config_path),
-                    ),
+                    .font_family(mono)
+                    .whitespace_normal()
+                    .child(SelectableNotice::new(
+                        "settings-data-instance-dir",
+                        instance_dir,
+                        foreground,
+                    ))
+                    .child(SelectableNotice::new(
+                        "settings-data-config-path",
+                        config_path,
+                        muted,
+                    )),
                 cx,
             ))
     }
@@ -1693,6 +2044,10 @@ impl SettingsPage {
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(window, cx);
+        // The label and three previews have fixed minimum widths. Keep their
+        // budget at small zoom and use the viewport, which stays put during a drag.
+        let side_by_side = theme::metric(cx, 1080., 1080.).max(px(1080.));
+        self.appearance.stack_colors = window.viewport_size().width < side_by_side;
         let access_modal = self.access_modal_open.then(|| {
             div()
                 .id("settings-access-modal-overlay")
@@ -1822,14 +2177,67 @@ fn setting_group_title(title: &'static str, cx: &App) -> impl IntoElement {
         .child(title)
 }
 
+fn setting_label(
+    icon: IconName,
+    title: &'static str,
+    subtitle: &'static str,
+    cx: &App,
+) -> gpui_kit::Div {
+    h_flex()
+        .flex_1()
+        .min_w(px(180.))
+        .max_w_full()
+        .items_center()
+        .gap_3()
+        .child(
+            Icon::from(icon)
+                .size(px(18.))
+                .text_color(cx.theme().muted_foreground)
+                .flex_shrink_0(),
+        )
+        .child(
+            v_flex()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .text_color(cx.theme().foreground)
+                        .child(title),
+                )
+                .when(!subtitle.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(subtitle),
+                    )
+                }),
+        )
+}
+
 fn setting_row_card(
-    id: &'static str,
+    id: impl Into<gpui_kit::SharedString>,
     icon: IconName,
     title: &'static str,
     subtitle: &'static str,
     control: impl IntoElement,
     cx: &App,
 ) -> impl IntoElement {
+    setting_card(id, icon, title, subtitle, control, false, cx)
+}
+
+fn setting_card(
+    id: impl Into<gpui_kit::SharedString>,
+    icon: IconName,
+    title: &'static str,
+    subtitle: &'static str,
+    control: impl IntoElement,
+    stacked: bool,
+    cx: &App,
+) -> impl IntoElement {
+    let id = id.into();
     h_flex()
         .id(id)
         .test_support()
@@ -1837,47 +2245,18 @@ fn setting_row_card(
         .min_w_0()
         .items_center()
         .justify_between()
-        .gap_4()
+        .gap_3()
         .flex_wrap()
+        .when(stacked, |row| {
+            row.flex_col().flex_nowrap().items_start().gap_2()
+        })
         .rounded_lg()
         .border_1()
         .border_color(cx.theme().border)
-        .bg(cx.theme().secondary)
+        .bg(theme::panel_surface(cx))
         .px_4()
         .py_3()
-        .child(
-            h_flex()
-                .flex_1()
-                .min_w(px(200.))
-                .items_center()
-                .gap_3()
-                .child(
-                    Icon::from(icon)
-                        .size(px(18.))
-                        .text_color(cx.theme().muted_foreground)
-                        .flex_shrink_0(),
-                )
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_medium()
-                                .text_color(cx.theme().foreground)
-                                .child(title),
-                        )
-                        .when(!subtitle.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(subtitle),
-                            )
-                        }),
-                ),
-        )
+        .child(setting_label(icon, title, subtitle, cx).when(stacked, |label| label.flex_none()))
         .child(control)
 }
 
@@ -1893,35 +2272,14 @@ fn choice_row<F, const N: usize>(
 where
     F: Fn(&mut SettingsPage, usize, &mut Window, &mut Context<SettingsPage>) + Clone + 'static,
 {
-    let mut row = h_flex()
-        .id(format!("{id}-row"))
-        .test_support()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded_md()
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().background.opacity(0.65))
-        .flex_wrap();
+    let mut row = crate::app::components::segmented::Segmented::new(format!("{id}-row"));
     for (index, (choice_id, choice_label, selected)) in choices.into_iter().enumerate() {
-        let mut button = Button::new(format!("{choice_id}-button"))
-            .compact()
-            .label(choice_label);
-        button = if selected {
-            button.primary()
-        } else {
-            button.ghost()
-        };
         let on_click = on_click.clone();
-        row = row.child(
-            div()
-                .id(choice_id)
-                .test_support()
-                .aria_label(choice_label)
-                .child(button.on_click(
-                    cx.listener(move |this, _, window, cx| on_click(this, index, window, cx)),
-                )),
-        );
+        let button = Button::new(format!("{choice_id}-button"))
+            .compact()
+            .label(choice_label)
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, index, window, cx)));
+        row = row.item(choice_id, choice_label, selected, button);
     }
     setting_row_card(id, icon, label, subtitle, row, cx)
 }
@@ -1969,4 +2327,154 @@ fn port_audit_body(rows: Vec<PortAuditRow>) -> impl IntoElement {
                 .child("只检查已知回环端口；「本实例」不探测，避免把当前网关误报为占用。"),
         )
         .child(list)
+}
+
+#[cfg(test)]
+mod port_callback_tests {
+    use super::*;
+    use crate::config::DesktopConfig;
+    use crate::gateway::{GatewayStatus, InstancePaths, Ownership};
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{size, AppContext, TestAppContext, VisualTestContext};
+
+    #[gpui_kit::test]
+    fn port_completion_keeps_same_instance_reads_and_invalidates_stale_ones(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = InstancePaths::under(dir.path());
+        let (from, to) = (41930, 41931);
+        let status = GatewayStatus {
+            state: GatewayState::Running {
+                ownership: Ownership::Managed,
+            },
+            port: to,
+            base_url: paths.base_url(to),
+            supervision_log: paths.supervision_log.clone(),
+        };
+        let services = Arc::new(Services::new(
+            paths,
+            None,
+            DesktopConfig::default(),
+            LoadOutcome::Missing,
+            Arc::new(Mutex::new(status.clone())),
+            Arc::new(Mutex::new(None)),
+        ));
+        let generation = services.publish_gateway_status(status.clone());
+        let page = cx.new(|cx| SettingsPage::new(cx, services.clone()));
+        let handle = cx.open_window(size(px(1100.), px(900.)), |w, cx| {
+            Root::new(page.clone(), w, cx)
+        });
+        let mut window = VisualTestContext::from_window(handle.into(), cx);
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("page-settings").visible());
+            w.click("settings-nav-gateway", cx);
+            w.render_frame(cx);
+            let view = access_info::parse_connection(&serde_json::json!({
+                "base_url": format!("{}/v1", status.base_url), "port": to
+            }))
+            .unwrap();
+            // The supervisor has published the new instance. A refresh can
+            // finish either read before the port completion reaches the UI.
+            for outcome in [
+                PortSwitch::Switched { from, to },
+                PortSwitch::Rejected {
+                    from: to,
+                    to: from,
+                    reason: "端口冲突".into(),
+                },
+            ] {
+                for (auth_pending, access_pending) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    page.update(cx, |p, cx| {
+                        let snapshot = p.gateway_snapshot_key();
+                        let instance = snapshot.identity.clone().expect("running instance");
+                        p.auth_read = auth_pending.then_some((p.auth_generation, instance.clone()));
+                        p.auth_synced_snapshot = (!auth_pending).then_some(snapshot.clone());
+                        p.access_read = access_pending.then_some((p.access_generation, instance));
+                        p.access_synced_snapshot = (!access_pending).then_some(snapshot);
+                        p.switching_port = true;
+                        if access_pending {
+                            p.access = None;
+                            p.copy_address.update(cx, |b, cx| b.set_text("", cx));
+                        } else {
+                            p.show_access(view.clone(), cx);
+                        }
+                        assert_eq!(p.copy_address.read(cx).text(), "");
+                        assert_eq!(p.access.as_ref(), (!access_pending).then_some(&view));
+                        let before = (p.auth_generation, p.access_generation);
+                        p.finish_port_switch(
+                            PortSwitchCompletion {
+                                outcome: outcome.clone(),
+                                publication: Some(GatewayPublication {
+                                    generation,
+                                    port: to,
+                                }),
+                            },
+                            w,
+                            cx,
+                        );
+                        assert_eq!(
+                            (p.auth_generation, p.access_generation),
+                            before,
+                            "same-instance reads must not restart"
+                        );
+                        assert_eq!(p.auth_read.is_some(), auth_pending);
+                        assert_eq!(p.access_read.is_some(), access_pending);
+                        assert_eq!(p.access.as_ref(), (!access_pending).then_some(&view));
+                        assert_eq!(
+                            p.copy_address.read(cx).text(),
+                            if access_pending { "" } else { &view.address }
+                        );
+                        assert!(!p.switching_port);
+                    });
+                    w.render_frame(cx);
+                    assert!(w.find("settings-gateway-address").visible());
+                    if !access_pending {
+                        assert_eq!(
+                            w.find("settings-gateway-address").label(),
+                            Some(view.address.as_str())
+                        );
+                    }
+                    let button = w.find("settings-gateway-copy-button");
+                    assert!(button.visible());
+                    assert_eq!(button.disabled(), access_pending.then_some(true));
+                }
+            }
+            // A new instance at the same port must not inherit either value.
+            // There is no control file in this fixture, so refresh stops before IO.
+            page.update(cx, |p, cx| {
+                p.show_access(view, cx);
+                let current = services.publish_gateway_status(status);
+                let before = (p.auth_generation, p.access_generation);
+                p.finish_port_switch(
+                    PortSwitchCompletion {
+                        outcome: PortSwitch::Switched { from, to },
+                        publication: Some(GatewayPublication {
+                            generation: current,
+                            port: to,
+                        }),
+                    },
+                    w,
+                    cx,
+                );
+                assert_ne!(p.auth_generation, before.0);
+                assert_ne!(p.access_generation, before.1);
+                assert!(!p
+                    .access
+                    .as_ref()
+                    .is_some_and(|value| value.address_available));
+                assert_eq!(p.copy_address.read(cx).text(), "");
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("settings-gateway-copy-button").disabled(),
+                Some(true)
+            );
+        });
+    }
 }
