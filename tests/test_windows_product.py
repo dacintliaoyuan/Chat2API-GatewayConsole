@@ -90,3 +90,32 @@ class ProductTests(unittest.TestCase):
             product.require_disposable_runner({})
         with self.assertRaisesRegex(ValueError, "Runner"):
             product.require_disposable_runner({"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"})
+
+    def test_candidate_outside_checkout_tmp_rejected_before_compiling(self):
+        with (patch.object(build, "check_source", return_value="1.0.0-rc.2"),
+              patch.object(build, "ROOT", self.root / "repo"),
+              patch.object(build, "compile_binaries", side_effect=AssertionError("开始构建"))):
+            for out in (self.root / "repo/tmp", self.root / "repo/build", self.root / "outside"):
+                with self.subTest(out=out), self.assertRaisesRegex(ValueError, "tmp/"):
+                    build.build("a" * 40, out, self.root / "target", self.root / "inno")
+                self.assertFalse(out.exists())
+
+    def test_runner_uses_same_checkout_temp_for_build_and_proof(self):
+        workflow = (build.ROOT / ".github/workflows/check.yml").read_text(encoding="utf-8")
+        for option in ("--output ", "--candidate ", "Get-Content "):
+            self.assertIn(option + '"tmp/um2api-candidate', workflow)
+        self.assertNotIn("$env:RUNNER_TEMP/um2api-candidate", workflow)
+
+    def test_current_clean_install_also_runs_and_uninstalls(self):
+        with (patch.object(product, "run_dir", return_value=self.root),
+              patch.object(product, "install") as install,
+              patch.object(product, "run_app", return_value={"rebound_port": 7998}) as run,
+              patch.object(product, "uninstall") as uninstall):
+            result = product.fresh_install("latest", self.root, {"expected": "digest"})
+            self.assertEqual(result["rebound_port"], 7998)
+            install.assert_called_once()
+            self.assertEqual(install.call_args.args[0], "latest")
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[2], {"expected": "digest"})
+            uninstall.assert_called_once()
+            self.assertTrue((self.root / "用户文件.txt").is_file())
