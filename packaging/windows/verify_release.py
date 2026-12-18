@@ -151,6 +151,17 @@ def verify_readme(
         license_ok = "许可清单校验通过" in text and "待核对记录" not in text
         if record_count is not None:
             license_ok = license_ok and f"共 {record_count} 项原文记录" in text
+    if version is None or version.channel == "preview":
+        if "仅供本机试用" not in text:
+            raise ValueError("本地预览缺少试用范围说明")
+    else:
+        required = (
+            "设置 → 关于", "Settings → About", "Ed25519", "SHA256SUMS.txt",
+            "https://github.com/dacintliaoyuan/UM2API/releases",
+        )
+        stale = ("尚未完成更新机制", "候选构建尚未签名", "仅供本机试用")
+        if not all(item in text for item in required) or any(item in text for item in stale):
+            raise ValueError("发行包缺少更新与校验说明，或仍含内部预览提示")
     expected_line = f"UM2API {expected_title}　·　Windows x64"
     if (first_line != expected_line
             or not license_ok

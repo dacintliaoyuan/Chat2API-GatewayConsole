@@ -422,6 +422,24 @@ class PackageTests(unittest.TestCase):
         self.assertIn("许可清单校验通过", readme)
         self.assertIn("没有 Windows 代码签名", readme)
         self.assertIn("请勿分发", readme)
+        self.assertNotIn("尚未完成更新机制", readme)
+        self.assertNotIn("候选构建尚未签名", readme)
+        self.assertIn("设置 → 关于", readme)
+        self.assertIn("Settings → About", readme)
+        self.assertIn("Ed25519", readme)
+        self.assertIn("SHA256SUMS.txt", readme)
+        self.assertIn("https://github.com/dacintliaoyuan/UM2API/releases", readme)
+        for stale in (
+            readme.replace("Ed25519", ""),
+            readme.replace("Settings → About", ""),
+            readme.replace("设置 → 关于", ""),
+            readme.replace("SHA256SUMS.txt", ""),
+            readme.replace("github.com/dacintliaoyuan/UM2API", "example.invalid"),
+            readme + "尚未完成更新机制，请勿分发。",
+            readme + "候选构建尚未签名、未发布。",
+        ):
+            with self.assertRaises(ValueError):
+                verify.verify_readme(stale.encode("utf-8-sig"), 0, "1.0.0-rc.1", complete=True)
         with self.assertRaises(ValueError):
             verify.verify_output(self.output)
         with self.assertRaises(ValueError):
@@ -446,6 +464,12 @@ class PackageTests(unittest.TestCase):
                     readme = archive.read("UM2API/Readme.txt").decode("utf-8-sig")
                 self.assertIn(f"UM2API {title}　·　Windows x64", readme)
                 self.assertNotIn("本地预览 4", readme)
+                if "-preview." in version:
+                    self.assertIn("仅供本机试用", readme)
+                    self.assertNotIn("Ed25519", readme)
+                else:
+                    self.assertIn("Ed25519", readme)
+                    self.assertNotIn("尚未完成更新机制", readme)
 
     def test_explicit_version_must_match_desktop_cargo_manifest(self):
         self.make_strict_manifest()

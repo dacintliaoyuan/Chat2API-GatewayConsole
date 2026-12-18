@@ -104,22 +104,38 @@ def _render_readme(
     version: release_versions.ReleaseVersion | None = None,
 ):
     info = (HERE / "preview.txt").read_text(encoding="utf-8")
-    if version is None:
-        title = f"本地预览 {number}"
+    if version is None or version.channel == "preview":
         distribution = (
             "仅供本机试用。安装程序和应用没有 Windows 代码签名。"
-            "尚未完成更新机制、干净系统验收和发布许可核查，请勿分发。"
+            "本地预览不作为公开发行包，请勿分发。"
         )
+    else:
+        distribution = (
+            "更新与校验\n"
+            "在「设置 → 关于」检查更新。你确认安装后，网关会暂停接收新请求，"
+            "等待在途请求结束，再重启应用。\n"
+            "安装程序和应用没有 Windows 代码签名。应用内更新先用 Ed25519 验证更新清单，"
+            "再用 SHA-256 核对下载文件。手动下载时请与发行页的 SHA256SUMS.txt 比对，"
+            "校验失败时请勿分发或运行。\n"
+            "https://github.com/dacintliaoyuan/UM2API/releases\n\n"
+            "English\n"
+            "Install for your Windows user or extract the portable ZIP to a writable folder. "
+            "Keep portable.flag and the data folder beside UM2API.exe. "
+            "Sign in with your UM account and complete Duo in Edge when prompted.\n"
+            "Open Settings → About to check for updates. After you confirm installation, "
+            "UM2API waits for active requests before restarting. "
+            "In-app updates verify an Ed25519 signature and SHA-256 file hashes. "
+            "The Windows binaries have no Authenticode signature. "
+            "Check manual downloads against SHA256SUMS.txt on the release page.\n"
+        )
+    if version is None:
+        title = f"本地预览 {number}"
         license_status = (
             f"清单保留了 {len(manifest['issues'])} 项待核对记录，详见 manifest.json。"
         )
     else:
         records = verify.require_complete_inventory(manifest)
         title = version.readme_title
-        distribution = (
-            "候选构建尚未签名、未发布。安装程序和应用没有 Windows 代码签名。"
-            "尚未完成更新机制、干净系统验收和发布授权，请勿分发。"
-        )
         license_status = (
             f"许可清单校验通过，共 {len(records)} 项原文记录，详见 manifest.json。"
         )
