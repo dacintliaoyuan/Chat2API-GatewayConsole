@@ -44,16 +44,10 @@ fn open(
 }
 
 fn running(world: &FakeWorld, dir: &TempDir) -> GatewaySupervisor {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     let mut supervisor = world.supervisor(dir, port);
-    assert!(matches!(
-        supervisor.start_or_attach().state,
-        GatewayState::Running { .. }
-    ));
+    let state = supervisor.start_or_attach().state;
+    assert!(matches!(state, GatewayState::Running { .. }), "{state:?}");
     supervisor
 }
 

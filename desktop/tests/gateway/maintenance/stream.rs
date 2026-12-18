@@ -86,11 +86,7 @@ fn check_real_stream_exit(cx: &mut TestAppContext, force: bool) {
             std::thread::spawn(move || reply(stream, release));
         }
     });
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     let ledger = paths.usage_log.clone();
     let mut cmd = Command::new(std::env::var_os("UM_DESKTOP_REAL_GATEWAY").unwrap());
     cmd.args(["--mode", "production", "--desktop-instance", "--no-browser"])
