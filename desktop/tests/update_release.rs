@@ -12,9 +12,9 @@ fn installed_release_trusts_the_pinned_update_key() {
         fingerprint,
         "5f52a508ecb934fe22ce2b020376e2b416fa2fa79657f88380a08090fdf8644c"
     );
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.0.0-rc.1");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.0.0-rc.2");
     assert_eq!(
         UpdateVersion::parse_installed(env!("CARGO_PKG_VERSION")).expect("可检查更新的应用版本"),
-        UpdateVersion::parse("1.0.0-rc.1").expect("目标版本")
+        UpdateVersion::parse("1.0.0-rc.2").expect("目标版本")
     );
 }
