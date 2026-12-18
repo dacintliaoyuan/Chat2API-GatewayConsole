@@ -4,17 +4,15 @@
 
 UM2API 为 Windows x64 上的 UM 用户提供本机模型网关和原生桌面控制台。下载安装版或便携版后，登录 UM、复制模型 API 地址，即可在自己的客户端调用模型；普通使用不需要另跑部署脚本，也不需要安装 Python、Node.js 或 Rust 开发工具。
 
-> **Windows x64 候选发行：`v1.0.0-rc.1`**
+> **[Windows x64 候选版 v1.0.0-rc.1](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1)** · [版本说明](docs/um2api-v1/release-candidate.md)
 >
-> 目标发行页：[GitHub Releases v1.0.0-rc.1](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1)
->
-> 目标附件：`UM2API-Setup-x64.exe`（安装版）与 `UM2API-Windows-x64.zip`（便携版）。上传、签名、摘要与验收状态以实际发行页和[候选说明](docs/um2api-v1/release-candidate.md)为准；本页不表示候选包已经上传、签名或完成验收。
+> 选安装版 `UM2API-Setup-x64.exe` 或便携版 `UM2API-Windows-x64.zip` 即可。首次登录需要 Microsoft Edge 和可用的 UM 账号。
 
 [快速开始](#快速开始) · [首次使用](#首次使用) · [客户端接入](#客户端接入) · [UM 登录与 Duo](#um-登录与-duo) · [退出托盘](#退出托盘) · [限制与隐私](#限制与隐私) · [排查](#排查) · [开发运维](#开发运维) · [致谢与许可](#致谢与许可)
 
 ## 快速开始
 
-1. 从[目标发行页](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1)下载 `UM2API-Setup-x64.exe` 或 `UM2API-Windows-x64.zip`，先核对发行页公布的摘要与签名状态。
+1. 在[发行页](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1)选择一个安装包，下载后核对文件摘要。
 2. 安装版按向导安装；便携版把整个压缩包解压到可写目录，保留 `portable.flag` 与 `data/`，再运行 `UM2API.exe`。
 3. 首次启动可「暂时跳过」登录；需要调用模型时，从侧栏底部「UM 账号」登录 UM。
 4. 在总览点「复制模型 API 地址」，把以 `/v1` 结尾的地址填入客户端 Base URL，按「接入配置」复制片段并做本地连通自测。
@@ -27,7 +25,7 @@ UM2API 为 Windows x64 上的 UM 用户提供本机模型网关和原生桌面�
 - **安装版**：`UM2API-Setup-x64.exe` 按当前用户安装，默认目录为 `%LOCALAPPDATA%\Programs\UM2API`，可选择安装目录和快捷方式，不自动启动应用。用户数据单独位于 `%LOCALAPPDATA%\UM2API`，卸载时保留。
 - **便携版**：`UM2API-Windows-x64.zip` 含 `UM2API.exe`、`um-gateway.exe`、`portable.flag`、说明与第三方声明。把整个 `UM2API` 文件夹解压到可写位置，不要只复制 exe，也不要遗漏 `portable.flag` 或 `data/`。
 - 两种版本二选一。桌面程序同一时间只运行一个实例；从一种切换到另一种前，先从托盘选择「退出并停止网关」并等待网关停止。安装目录不要选在便携版目录或其子目录，也不要安装到用户数据目录。
-- 下载后核对发行页公布的 SHA-256（如有 `SHA256SUMS.txt` 则逐项比对）与签名状态；摘要或签名不符时不要运行。当前候选是否已签名、是否完成验收，以发行页和[候选说明](docs/um2api-v1/release-candidate.md)为准。
+- 安装程序和应用没有 Windows Authenticode 代码签名。手动下载后，在 PowerShell 中运行 `Get-FileHash .\UM2API-Setup-x64.exe -Algorithm SHA256`，将结果与同一发行页的 `SHA256SUMS.txt` 对照。使用便携版时换成 ZIP 文件名。摘要不符时请勿运行。
 
 ### 启动与界面
 
@@ -94,15 +92,17 @@ Invoke-RestMethod -Uri "$baseUrl/chat/completions" `
 
 - 面向 Windows x64 本机使用；每个桌面实例只管理一个 UM 账号，不是多账号池，也不是对外分享网关。桌面实例只绑定本机回环地址，不接管本机 `8000/8001` 或云端 `8002/8003`。
 - 使用真实网关，不含演示数据；模型调用会消耗 UM 用量，并取决于账号权限和上游状态。
-- 候选包是否已上传、已签名、完成干净 Windows 实机验收以及真实 UM、Duo 和客户端调用，以实际发行页和[候选说明](docs/um2api-v1/release-candidate.md)为准；本页不代替这些证据。
+- 此版本供试用。升级前请备份数据，反馈问题时请隐去账号、密钥和本机路径。
 - 旧 Chat2API 数据不会被扫描、迁移或删除；保留旧目录，避免混用两套安装。
 
-### 更新目标边界
+### 检查和安装更新
 
-- 应用内更新属于独立集成范围；在最终候选包确认前，不要把检查、下载或安装更新视为当前可用能力。
-- 目标：更新只来自 `dacintliaoyuan/UM2API` 的 GitHub Releases；Stable 默认接收正式版，Preview 默认接收预发布和正式版；默认频道随初装版本确定且可切换。
-- 目标：支持自动与手动检查、更新说明、下载、校验和确认安装，并保护在途请求；更新失败时旧版保持可用。以上是目标边界，不代表本候选已具备或已验证全部能力。
-- 更新清单使用独立的 Ed25519 签名与 SHA-256 校验；它与 Windows Authenticode 代码签名不同，二者不能互相替代。实际签名状态以发行页为准。
+1. 在「设置 → 关于」查看版本，点击「检查更新」。首次安装候选版默认选中「预览版」，可同时接收候选版和正式版。「稳定版」只接收正式版。更新来自 [UM2API 的 GitHub Releases](https://github.com/dacintliaoyuan/UM2API/releases)。
+2. 开启「自动检查更新」后，每天最多自动检查一次。自动检查只会提醒。可先阅读版本说明再点「下载更新」，也可以点「稍后提醒」，24 小时内不会再自动提醒这个版本，仍可手动检查。
+3. 应用先用内置公钥验证更新清单的 Ed25519 签名，再核对下载文件的大小和 SHA-256。安装版和便携版各自下载对应文件。选择「移除并稍后提醒」会同时清理已下载的更新包。
+4. 点击「确认安装并重启」后，网关暂停接收新请求，等待在途请求结束。等待时可取消安装。新版未能确认启动时，应用会尝试恢复原版本。如果无法确认文件完整性，请保留原目录和备份，从发行页重新下载。
+
+更新清单 `UM2API-update.json` 和签名 `UM2API-update.json.sig` 供应用内更新使用，无需手动安装。
 
 ### 数据位置与隐私
 
@@ -115,7 +115,7 @@ Invoke-RestMethod -Uri "$baseUrl/chat/completions" `
 
 | 现象 | 先检查 | 处理 |
 | --- | --- | --- |
-| 发行页没有附件或摘要 | 候选包是否已经上传 | 目标链接不表示已上传；以发行页实际状态和[候选说明](docs/um2api-v1/release-candidate.md)为准。 |
+| 找不到安装包或校验文件 | 是否打开了 `v1.0.0-rc.1` 的发行页 | 展开 **Assets**，找到安装程序或便携 ZIP 和 `SHA256SUMS.txt`。若只看到 Source code，请勿用源码压缩包代替安装包。 |
 | 客户端连接被拒绝 | 总览的网关状态、模型 API 地址和端口 | 确认网关正在运行，重新从总览复制地址；改端口后同步更新客户端。 |
 | 返回 `401` 或 `403` | 总览的访问要求和 UM 登录状态 | 按要求配置调用密钥（如需要），再检查或恢复 UM 登录。 |
 | 模型不存在或参数错误 | 模型 ID 是否来自当前目录 | 重新读取 `/v1/models`，复制精确 ID；确认账号权限与上游状态。 |
@@ -124,7 +124,7 @@ Invoke-RestMethod -Uri "$baseUrl/chat/completions" `
 | 关窗后程序还在 | 托盘图标是否在通知区或隐藏图标中 | 右键托盘选择「退出并停止网关」；托盘不可用或图标丢失时按界面提示恢复窗口。 |
 | 卸载后数据还在 | 安装版会保留用户数据 | 先在托盘退出，再备份或自行删除 `%LOCALAPPDATA%\UM2API`。 |
 | 找不到旧 Chat2API 数据 | 是否期待自动迁移 | 不会迁移；保留旧目录，不要混用两套安装。 |
-| 应用内不能检查更新 | 当前候选是否已集成更新 | 更新属于独立集成范围；以实际软件界面和发行说明为准。 |
+| 检查更新失败 | 「设置 → 关于」中的具体提示 | 检查能否连接 GitHub。遇到访问频率限制请稍后再试。签名或文件校验失败时停止安装，重新从发行页下载。 |
 | 安装版和便携版不能同时打开 | 单实例限制 | 先从托盘退出并等待网关停止，再切换版本。 |
 
 ## 开发运维
@@ -178,4 +178,4 @@ $env:UM_DESKTOP_GATEWAY_BIN = (Resolve-Path 'rust/target/debug/um-gateway-candid
 
 - 根目录 [LICENSE](LICENSE) 是标准 MIT 原文，版权行为 `Copyright (c) 2026 UM2API contributors`，仅覆盖项目自有且有权按 MIT 许可的部分。它不覆盖也不改变历史 `chat2api` 归属、[web/LICENSE](web/LICENSE) 的既有版权声明，以及任何第三方代码、字体、图标和许可原文。
 - 第三方 Rust crates、GPUI Kit、Lucide、MiSans、JetBrains Mono、rolling-number、历史来源和权属尚未确认的材料，仍按各自原目录、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 和发行包实际随附的声明保留；不得把根 MIT 解释为全仓或所有资产的统一许可。
-- 发行前仍需完成最终随包许可材料与严格第三方许可核查；许可问题不构成法律意见，具体义务以各许可证原文为准。
+- 安装目录和便携版文件夹内的 `ThirdParty.zip` 收录项目许可、第三方声明、许可原文与 `manifest.json`。各项材料适用的许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 和随包原文。

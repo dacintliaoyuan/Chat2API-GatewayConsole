@@ -125,7 +125,7 @@
 | `JetBrains Mono` 许可一致性 | `OFL.txt` 实际 4,492 字节与 `source.json` 的 4,399 字节不一致 | 核对上游 `OFL.txt` 版本，统一记录和文件后再打包 |
 | 云端 Python 包原文 | 当前提交树缺少 `requirements.lock` 与 wheelhouse，`dependencies.lock.json` 只记录版本；`install.sh` 在目标机安装 `requests`、`playwright`、`PyYAML`、`cryptography` 及传递包 | 确认锁定 requirements，按目标机实际安装包逐包收集许可原文，离线 wheelhouse 仅在显式使用时另行核验 |
 | 云端 apt 与 Playwright 浏览器原文 | `dependencies.lock.json` 记录 117 个 apt 包与 Chromium 156.0.8078.4，`install.sh` 在目标机下载 Chromium，原文不在仓库 | 在打包票明确安装清单、浏览器分发方式与随包声明 |
-| Windows 运行库 | `runtime-study.md` 记录 `VCRUNTIME140.dll`、UCRT 与 Windows 图形组件直接导入，未决定是否随包复制 | 在干净 Windows x64 环境确认最终依赖和可再分发许可原文 |
+| Windows 运行库 | [早期构建](runtime-study.md)直接导入 `VCRUNTIME140.dll`。候选包按[构建说明](../../packaging/windows/README.md)静态链接 C 运行库，不另附运行库 DLL | 检查两个程序的导入表和启动时实际加载的模块。正式版发布前在另一套干净的 Windows x64 环境复核运行库与再分发要求 |
 | 项目图标权属 | 云图标源图由用户提供，控制台与云端派生图标无第三方许可文件 | 维护者确认创作、委托或授权记录，再决定项目自有 MIT 是否覆盖 |
 | 发行包携带声明 | 初次核对时没有 Windows 打包脚本，云端 `package-release.sh` 不复制根级通知或 Rust 许可原文 | 打包票将 `THIRD_PARTY_NOTICES.md` 与实际适用原文放入最终安装包、便携包和云端包 |
 

@@ -71,4 +71,11 @@ if ($LASTEXITCODE) { throw '独立网关验收失败' }
 
 ## 更新与发布
 
-Windows 候选发行目标是 `v1.0.0-rc.1`，目标附件为 `UM2API-Setup-x64.exe` 与 `UM2API-Windows-x64.zip`；面向用户的说明见[候选说明](../docs/um2api-v1/release-candidate.md)。应用内更新属于独立集成范围，本文件不把检查、下载、校验或安装更新写成当前能力；更新清单的 Ed25519 签名与 Windows Authenticode 代码签名是两套独立机制，实际签名状态以发行页为准。
+Windows x64 候选版 `v1.0.0-rc.1` 提供安装版和便携版。见[候选说明](../docs/um2api-v1/release-candidate.md)和[构建说明](../packaging/windows/README.md)。
+
+1. 在「设置 → 关于」查看版本，点击「检查更新」。首次安装候选版默认选中「预览版」，可同时接收候选版和正式版。「稳定版」只接收正式版。更新来自 [UM2API 的 GitHub Releases](https://github.com/dacintliaoyuan/UM2API/releases)。
+2. 开启「自动检查更新」后，每天最多自动检查一次。自动检查只会提醒。可先阅读版本说明再点「下载更新」，也可以点「稍后提醒」，24 小时内不会再自动提醒这个版本，仍可手动检查。
+3. 应用先用内置公钥验证更新清单的 Ed25519 签名，再核对下载文件的大小和 SHA-256。安装版和便携版各自下载对应文件。选择「移除并稍后提醒」会同时清理已下载的更新包。
+4. 点击「确认安装并重启」后，网关暂停接收新请求，等待在途请求结束。等待时可取消安装。新版未能确认启动时，应用会尝试恢复原版本。如果无法确认文件完整性，请保留原目录和备份，从发行页重新下载。
+
+更新清单 `UM2API-update.json` 和签名 `UM2API-update.json.sig` 供应用内更新使用，无需手动安装。应用内更新要求正确的发行包布局，源码调试程序不提供安装功能。Windows 程序没有 Authenticode 签名。

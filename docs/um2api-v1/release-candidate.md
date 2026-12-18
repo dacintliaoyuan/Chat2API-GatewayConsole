@@ -2,7 +2,7 @@
 
 [简体中文](#简体中文) · [English](#english)
 
-本文件提供面向用户、可直接复用的中英候选发行说明。目标发行页为 [GitHub Releases v1.0.0-rc.1](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1)。本文件不表示附件已上传、已签名或已完成验收；发布状态以实际发行页和验收记录为准。
+[GitHub Releases · v1.0.0-rc.1](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1)
 
 ## 简体中文
 
@@ -12,11 +12,11 @@ UM2API 为 Windows x64 上的 UM 用户提供本机模型网关和原生桌面�
 
 #### 下载与安装
 
-- 目标发行页：https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1
+- [获取 Windows x64 候选版](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1)
 - 安装版：`UM2API-Setup-x64.exe`，按当前用户安装，默认目录为 `%LOCALAPPDATA%\Programs\UM2API`；用户数据保存在 `%LOCALAPPDATA%\UM2API`，卸载时保留。
 - 便携版：`UM2API-Windows-x64.zip`，完整解压到可写目录后运行 `UM2API.exe`，保留 `portable.flag` 与同级 `data/`。
 - 两种版本二选一；同一时间只运行一个桌面实例。切换前先从托盘选择「退出并停止网关」并等待网关停止。
-- 下载前请核对发行页公布的附件、SHA-256 与签名状态。本说明不表示相关附件已上传或已签名；未在发行页实际提供的附件或摘要不应视为可用。
+- 安装程序和应用没有 Windows Authenticode 代码签名。手动下载后，在 PowerShell 中运行 `Get-FileHash .\UM2API-Setup-x64.exe -Algorithm SHA256`，将结果与同一发行页的 `SHA256SUMS.txt` 对照。使用便携版时换成 ZIP 文件名。摘要不符时请勿运行。
 
 #### 首次使用与客户端接入
 
@@ -41,18 +41,20 @@ UM2API 为 Windows x64 上的 UM 用户提供本机模型网关和原生桌面�
 - 日志、账本、令牌、浏览器资料和本机数据可能包含隐私信息。不要提交、上传、公开分享或把已使用的便携目录发给他人。桌面实例只监听本机回环地址。
 - 旧 Chat2API 数据不会被扫描、迁移或删除。应用不会自动注册开机自启；可在「设置 → 常规」手动开启「随 Windows 登录自启」。
 
-#### 更新与签名边界
+#### 检查和安装更新
 
-- 应用内更新属于独立集成范围；本候选说明不承诺当前包已经具备检查、下载、校验或安装更新的能力，具体以最终软件界面和 Release 说明为准。
-- 目标边界：更新只来自 `dacintliaoyuan/UM2API` 的 GitHub Releases；Stable 默认接收正式版，Preview 默认接收预发布和正式版，默认频道随初装版本确定且可切换；目标支持自动与手动检查、更新说明、下载、校验、确认安装、在途请求保护和失败后保留旧版可用。
-- 若本次候选附带更新清单，目标文件为 `UM2API-update.json` 与 `UM2API-update.json.sig`，使用独立 Ed25519 签名与 SHA-256 校验，版本为 `1.0.0-rc.1`、tag 为 `v1.0.0-rc.1` 且为预发行。该签名只用于 UM2API 更新清单，不是 Windows Authenticode 代码签名，二者不能互相替代。
-- Windows Authenticode 是对安装包或可执行文件的 Windows 代码签名，是否使用及结果以实际文件和发行页为准；不能用更新清单签名推断 Windows Authenticode 已完成，也不能反过来替代更新校验。
+1. 在「设置 → 关于」查看版本，点击「检查更新」。首次安装候选版默认选中「预览版」，可同时接收候选版和正式版。「稳定版」只接收正式版。更新来自 [UM2API 的 GitHub Releases](https://github.com/dacintliaoyuan/UM2API/releases)。
+2. 开启「自动检查更新」后，每天最多自动检查一次。自动检查只会提醒。可先阅读版本说明再点「下载更新」，也可以点「稍后提醒」，24 小时内不会再自动提醒这个版本，仍可手动检查。
+3. 应用先用内置公钥验证更新清单的 Ed25519 签名，再核对下载文件的大小和 SHA-256。安装版和便携版各自下载对应文件。选择「移除并稍后提醒」会同时清理已下载的更新包。
+4. 点击「确认安装并重启」后，网关暂停接收新请求，等待在途请求结束。等待时可取消安装。新版未能确认启动时，应用会尝试恢复原版本。如果无法确认文件完整性，请保留原目录和备份，从发行页重新下载。
 
-#### 已知限制与核对
+更新清单 `UM2API-update.json` 和签名 `UM2API-update.json.sig` 供应用内更新使用，无需手动安装。
 
-- 发布前请按实际记录核对：干净 Windows x64 的安装、便携、升级、卸载与设置保留，真实 UM 账号登录与 Duo，真实客户端调用，在途请求保护与失败恢复，以及 Windows Authenticode 状态。
-- 严格第三方许可核查可能仍有缺口；随包声明与许可原文以 `THIRD_PARTY_NOTICES.md`、`ThirdParty.zip` 和最终打包清单为准。在严格核查完成前，不应把候选版描述为已完成许可审核的正式版。
-- 公开附件、说明和截图不应包含个人路径、邮箱、真实账号、凭据或密钥。本候选说明不表示候选版已通过上述验收、已上传或已签名。
+#### 使用限制和许可
+
+- 本候选版在同一台 Windows x64 电脑上隔离验证安装和便携成品。GitHub CI 检查源码与网关进程，未安装成品。正式版发布前另在一套干净的 Windows 上实测。
+- 桌面端仅供本机使用。模型和 Duo 要求取决于 UM 账号及上游服务。升级前请备份数据。
+- 安装目录和便携版文件夹内的 `ThirdParty.zip` 收录项目许可、第三方声明、许可原文与 `manifest.json`。各项材料适用的许可见 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) 和随包原文。
 
 ## English
 
@@ -62,11 +64,11 @@ UM2API gives UM users on Windows x64 a local model gateway and a native desktop 
 
 #### Download and Installation
 
-- Target release page: https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1
+- [Get the Windows x64 release candidate](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1)
 - Installer: `UM2API-Setup-x64.exe` installs for the current user. The default directory is `%LOCALAPPDATA%\Programs\UM2API`; user data stays in `%LOCALAPPDATA%\UM2API` and is preserved on uninstall.
 - Portable: `UM2API-Windows-x64.zip` runs from a fully extracted writable folder with `UM2API.exe`, keeping `portable.flag` and `data/` in the same folder.
 - Choose one package. Only one desktop instance runs at a time. Before switching, choose **退出并停止网关** from the tray and wait for the gateway to stop.
-- Before downloading, verify the assets, SHA-256 values, and signing status published on the release page. This note does not claim that assets have been uploaded or signed; assets or checksums not actually provided on the release page should not be treated as available.
+- The installer and app have no Windows Authenticode signature. For manual downloads, run `Get-FileHash .\UM2API-Setup-x64.exe -Algorithm SHA256` in PowerShell and compare the hash with `SHA256SUMS.txt` on the same release page. Substitute the ZIP filename for the portable edition. Do not run a mismatched file.
 
 #### First Use and Client Setup
 
@@ -91,15 +93,17 @@ UM2API gives UM users on Windows x64 a local model gateway and a native desktop 
 - Logs, ledgers, tokens, browser profiles, and local data may contain private information. Do not commit, upload, or share them publicly, and do not send a used portable folder to anyone else. The desktop instance binds only to a local loopback address.
 - Old Chat2API data is not scanned, migrated, or deleted. The app does not register autostart automatically. To start with Windows, enable **随 Windows 登录自启** manually in **设置 → 常规**.
 
-#### Update and Signing Boundaries
+#### Checking for and installing updates
 
-- In-app updates are a separate integration scope. These candidate notes do not promise that this package can currently check, download, verify, or install updates. The actual capability is governed by the final app interface and release notes.
-- Target boundaries: updates come only from `dacintliaoyuan/UM2API` GitHub Releases. Stable receives stable releases by default; Preview receives prereleases and stable releases by default. The initial package determines the default channel, and the user can switch channels. The target includes automatic and manual checks, release notes, downloads, verification, confirmed installation, protection for in-flight requests, and a usable previous version after a failed update.
-- If this candidate includes an update manifest, the target files are `UM2API-update.json` and `UM2API-update.json.sig`, using independent Ed25519 signatures and SHA-256 verification, with version `1.0.0-rc.1`, tag `v1.0.0-rc.1`, and prerelease status. That signature applies only to the UM2API update manifest and is not Windows Authenticode code signing; neither replaces the other.
-- Windows Authenticode is code signing for installers or executables on Windows. Whether it is used and its result are governed by the actual files and release page. Do not use update manifest signing to infer that Windows Authenticode is complete, or the reverse to replace update verification.
+1. Open **Settings → About** and choose **Check for updates**. A fresh RC installation uses **Preview**, which includes prereleases and stable versions. **Stable** receives stable versions only. Updates come from [UM2API on GitHub Releases](https://github.com/dacintliaoyuan/UM2API/releases).
+2. Automatic checks run at most once a day and only notify you. Read the notes before choosing **Download update**. **Remind me later** pauses reminders for that version for 24 hours. You can still check manually.
+3. The app verifies the Ed25519 signature on the manifest with its built-in public key, then checks the size and SHA-256 hash of the installer or portable ZIP. Deferring a downloaded update removes the downloaded file.
+4. After you confirm installation, the gateway pauses new requests and waits for active ones to finish. You can cancel during this wait. If the new process fails its startup check, the app tries to restore the previous version. If it cannot verify the files, keep the original folder and backups and download a fresh package from Releases.
 
-#### Known Limits and Checks
+The app uses `UM2API-update.json` and its signature `UM2API-update.json.sig` for in-app updates. You do not need to install these files.
 
-- Before release, verify against actual records: installation, portable use, upgrade, uninstall, and settings preservation on clean Windows x64; real UM account sign-in and Duo; real client calls; in-flight request protection and failure recovery; and Windows Authenticode status.
-- The strict third-party license audit may still have gaps. Bundled notices and license texts are governed by `THIRD_PARTY_NOTICES.md`, `ThirdParty.zip`, and the final packaging inventory. Until the strict audit is complete, do not describe the candidate as a stable release that has completed license review.
-- Public assets, notes, and screenshots must not contain personal paths, email addresses, real accounts, credentials, or keys. These candidate notes do not claim that the candidate has passed the checks above, has been uploaded, or has been signed.
+#### Limits and licenses
+
+- The installer and portable package were tested in isolation on one Windows x64 machine. GitHub CI tests the code and gateway processes without installing these packages. A second, clean Windows machine is planned for package testing before the stable release.
+- The desktop gateway is for local use. Model access and Duo requirements depend on your UM account and the upstream service. Back up your data before upgrading.
+- Both packages include `ThirdParty.zip` with the project license, third-party notices, license texts, and `manifest.json`. See [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) and the bundled texts for individual terms.

@@ -4,17 +4,15 @@ English | [简体中文](README.md)
 
 UM2API gives UM users on Windows x64 a local model gateway and a native desktop console. Download the installer or portable package, sign in to UM, copy the model API URL, and call models from your own client. Regular use does not require running deployment scripts or installing Python, Node.js, or Rust development tools.
 
-> **Windows x64 release candidate: `v1.0.0-rc.1`**
+> **[Windows x64 release candidate v1.0.0-rc.1](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1)** · [Release notes](docs/um2api-v1/release-candidate.md#english)
 >
-> Target release page: [GitHub Releases v1.0.0-rc.1](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1)
->
-> Target assets: `UM2API-Setup-x64.exe` (installer) and `UM2API-Windows-x64.zip` (portable). Upload, signing, checksums, and acceptance status are governed by the actual release page and the [release candidate notes](docs/um2api-v1/release-candidate.md). This page does not claim that the candidate assets have been uploaded, signed, or accepted.
+> Choose the installer `UM2API-Setup-x64.exe` or the portable ZIP `UM2API-Windows-x64.zip`. First sign-in requires Microsoft Edge and an active UM account.
 
 [Quick Start](#quick-start) · [First Use](#first-use) · [Client Setup](#client-setup) · [UM Sign-in and Duo](#um-sign-in-and-duo) · [Tray and Exit](#tray-and-exit) · [Limits and Privacy](#limits-and-privacy) · [Troubleshooting](#troubleshooting) · [Development and Operations](#development-and-operations) · [Attribution and Licensing](#attribution-and-licensing)
 
 ## Quick Start
 
-1. Download `UM2API-Setup-x64.exe` or `UM2API-Windows-x64.zip` from the [target release page](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1), and verify the checksums and signing status published there first.
+1. Choose a package on the [release page](https://github.com/dacintliaoyuan/UM2API/releases/tag/v1.0.0-rc.1) and compare its SHA-256 hash after downloading.
 2. Use the installer wizard for the installed build. For the portable build, extract the entire archive to a writable folder, keep `portable.flag` and `data/` together, and run `UM2API.exe`.
 3. You can choose **暂时跳过** on first launch. To call models, sign in to UM from **UM 账号** at the bottom of the sidebar.
 4. In Overview, choose **复制模型 API 地址**, enter the URL ending in `/v1` as your client's Base URL, and use **接入配置** to copy a snippet and run the local connectivity test.
@@ -27,7 +25,7 @@ UM2API gives UM users on Windows x64 a local model gateway and a native desktop 
 - **Installer**: `UM2API-Setup-x64.exe` installs for the current user. The default directory is `%LOCALAPPDATA%\Programs\UM2API`; you can choose the install directory and shortcuts, and the installer does not start the app automatically. User data stays separately in `%LOCALAPPDATA%\UM2API` and is preserved on uninstall.
 - **Portable**: `UM2API-Windows-x64.zip` contains `UM2API.exe`, `um-gateway.exe`, `portable.flag`, the readme, and third-party notices. Extract the entire `UM2API` folder to a writable location. Do not copy only the executable or omit `portable.flag` or `data/`.
 - Choose one package. Only one desktop instance runs at a time. Before switching between packages, choose **退出并停止网关** from the tray and wait for the gateway to stop. Do not place the install directory inside the portable folder or its subfolders, and do not install into the user data directory.
-- After downloading, verify the SHA-256 published on the release page (compare each entry if `SHA256SUMS.txt` is provided) and the signing status. Do not run a package if the checksum or signature does not match. Whether the candidate is signed or has completed acceptance is governed by the actual release page and the [release candidate notes](docs/um2api-v1/release-candidate.md).
+- The installer and app have no Windows Authenticode signature. For manual downloads, run `Get-FileHash .\UM2API-Setup-x64.exe -Algorithm SHA256` in PowerShell and compare the hash with `SHA256SUMS.txt` on the same release page. Substitute the ZIP filename for the portable edition. Do not run a mismatched file.
 
 ### Launch and Interface
 
@@ -94,15 +92,17 @@ After changing the gateway port, copy the updated URL from Overview. Do not gues
 
 - For local use on Windows x64. Each desktop instance manages one UM account; it is not a multi-account pool or a sharing gateway. The desktop instance binds only to a local loopback address and does not take over local `8000/8001` or cloud `8002/8003`.
 - It runs a real gateway with no sample data. Model calls count toward your UM usage and depend on account permissions and upstream status.
-- Whether the candidate assets have been uploaded, signed, have completed clean Windows acceptance, and have passed real UM, Duo, and client tests is governed by the actual release page and the [release candidate notes](docs/um2api-v1/release-candidate.md). This page does not replace that evidence.
+- This is a release candidate. Back up your data before upgrading. Remove account details, keys, and local paths before sharing feedback.
 - Old Chat2API data is not scanned, migrated, or deleted. Keep the old directory and avoid mixing the two installations.
 
-### Update Target Boundaries
+### Checking for and installing updates
 
-- In-app updates are a separate integration scope. Until the final candidate package confirms them, do not treat checking, downloading, or installing updates as available now.
-- Target: updates come only from `dacintliaoyuan/UM2API` GitHub Releases. Stable receives stable releases by default; Preview receives prereleases and stable releases by default. The initial package determines the default channel, and the user can switch channels.
-- Target: automatic and manual checks, release notes, downloads, verification, and confirmed installation, with protection for in-flight requests; a failed update keeps the previous version usable. These are target boundaries and do not mean this candidate already provides or has verified all of them.
-- The update manifest uses independent Ed25519 signatures and SHA-256 verification. This differs from Windows Authenticode code signing; neither replaces the other. Actual signing status is governed by the release page.
+1. Open **Settings → About** and choose **Check for updates**. A fresh RC installation uses **Preview**, which includes prereleases and stable versions. **Stable** receives stable versions only. Updates come from [UM2API on GitHub Releases](https://github.com/dacintliaoyuan/UM2API/releases).
+2. Automatic checks run at most once a day and only notify you. Read the notes before choosing **Download update**. **Remind me later** pauses reminders for that version for 24 hours. You can still check manually.
+3. The app verifies the Ed25519 signature on the manifest with its built-in public key, then checks the size and SHA-256 hash of the installer or portable ZIP. Deferring a downloaded update removes the downloaded file.
+4. After you confirm installation, the gateway pauses new requests and waits for active ones to finish. You can cancel during this wait. If the new process fails its startup check, the app tries to restore the previous version. If it cannot verify the files, keep the original folder and backups and download a fresh package from Releases.
+
+The app uses `UM2API-update.json` and its signature `UM2API-update.json.sig` for in-app updates. You do not need to install these files.
 
 ### Data Locations and Privacy
 
@@ -115,7 +115,7 @@ After changing the gateway port, copy the updated URL from Overview. Do not gues
 
 | Symptom | Check first | What to do |
 | --- | --- | --- |
-| No assets or checksums on the release page | Whether the candidate package has been uploaded | A target link does not mean it has been uploaded. Use the actual release page and the [release candidate notes](docs/um2api-v1/release-candidate.md). |
+| Missing installer or checksums | Check the release tag `v1.0.0-rc.1` | Expand **Assets** and look for the installer or portable ZIP and `SHA256SUMS.txt`. The **Source code** archives contain the project files and cannot be used as installers. |
 | A client cannot connect | Gateway status, model API URL, and port in Overview | Confirm the gateway is running, then copy the URL from Overview again. Update the client after changing the port. |
 | HTTP `401` or `403` | Access requirements and UM sign-in state in Overview | Configure the API key if required, then check or restore UM sign-in. |
 | Model not found or invalid parameters | Whether the model ID came from the current catalog | Read `/v1/models` again and copy an exact ID. Check account permissions and upstream status. |
@@ -124,7 +124,7 @@ After changing the gateway port, copy the updated URL from Overview. Do not gues
 | The app keeps running after closing the window | Whether the tray icon is in the notification area or hidden icons | Right-click the tray icon and choose **退出并停止网关**. If the tray is unavailable or the icon is lost, follow the prompt to restore the window. |
 | Data remains after uninstalling | The installer preserves user data | Exit from the tray first, then back up or delete `%LOCALAPPDATA%\UM2API` yourself. |
 | Old Chat2API data is missing | Whether you expected automatic migration | It is not migrated. Keep the old directory and do not mix the two installations. |
-| In-app update check is unavailable | Whether this candidate has integrated updates | Updates are a separate integration scope. Use the actual app interface and release notes. |
+| Update check failed | Message in Settings → About | Check connectivity to GitHub. If rate limited, try again later. If signature or file verification fails, stop installation and download a fresh package from Releases. |
 | The installed and portable builds cannot run together | Single-instance limit | Exit from the tray and wait for the gateway to stop before switching packages. |
 
 ## Development and Operations
@@ -178,4 +178,4 @@ Existing licenses, third-party code, fonts, icons, historical provenance, and no
 
 - The root [LICENSE](LICENSE) is the standard MIT text with `Copyright (c) 2026 UM2API contributors`. It covers only parts owned by the project that the project is entitled to license under MIT. It does not cover or change historical `chat2api` attribution, the existing copyright notice in [web/LICENSE](web/LICENSE), or any third-party code, fonts, icons, or license texts.
 - Third-party Rust crates, GPUI Kit, Lucide, MiSans, JetBrains Mono, rolling-number, historical sources, and materials whose ownership is not yet confirmed remain under their original directories, [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and the notices actually shipped in release packages. Do not read the root MIT license as a unified license for the whole repository or all assets.
-- Before release, final bundled license materials and the strict third-party license audit still need to be completed. This is not legal advice; specific obligations are governed by each license text.
+- Both packages include `ThirdParty.zip` with the project license, third-party notices, license texts, and `manifest.json`. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the bundled texts for individual terms.
