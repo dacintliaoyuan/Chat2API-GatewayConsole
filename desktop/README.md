@@ -71,7 +71,7 @@ if ($LASTEXITCODE) { throw '独立网关验收失败' }
 
 ## 更新与发布
 
-Windows x64 候选版 `v1.0.0-rc.1` 提供安装版和便携版。见[候选说明](../docs/um2api-v1/release-candidate.md)和[构建说明](../packaging/windows/README.md)。
+已发布的 Windows x64 [RC.1](../docs/um2api-v1/release-candidate.md) 提供安装版和便携版。当前源码对应 RC.2，见[验收记录](../docs/um2api-v1/rc2-validation.md)和[构建说明](../packaging/windows/README.md)。
 
 1. 在「设置 → 关于」查看版本，点击「检查更新」。首次安装候选版默认选中「预览版」，可同时接收候选版和正式版。「稳定版」只接收正式版。更新来自 [UM2API 的 GitHub Releases](https://github.com/dacintliaoyuan/UM2API/releases)。
 2. 开启「自动检查更新」后，每天最多自动检查一次。自动检查只会提醒。可先阅读版本说明再点「下载更新」，也可以点「稍后提醒」，24 小时内不会再自动提醒这个版本，仍可手动检查。

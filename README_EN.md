@@ -8,6 +8,8 @@ UM2API gives UM users on Windows x64 a local model gateway and a native desktop 
 >
 > Choose the installer `UM2API-Setup-x64.exe` or the portable ZIP `UM2API-Windows-x64.zip`. First sign-in requires Microsoft Edge and an active UM account.
 
+The source tree is under validation for RC.2. The download above still points to RC.1. See the [RC.2 validation record](docs/um2api-v1/rc2-validation.md) (in Chinese).
+
 [Quick Start](#quick-start) · [First Use](#first-use) · [Client Setup](#client-setup) · [UM Sign-in and Duo](#um-sign-in-and-duo) · [Tray and Exit](#tray-and-exit) · [Limits and Privacy](#limits-and-privacy) · [Troubleshooting](#troubleshooting) · [Development and Operations](#development-and-operations) · [Attribution and Licensing](#attribution-and-licensing)
 
 ## Quick Start
