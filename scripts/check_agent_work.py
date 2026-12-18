@@ -1,4 +1,4 @@
-"""只读核对并行任务的模型试运行、工作树、提交范围和集成结果。"""
+"""核对交付和集成状态，按需汇总本地测试并保存进度。"""
 
 import argparse
 import json
@@ -281,11 +281,104 @@ def verify_delivery(task, integration, sha, landed=False):
             "integration": integration, "landed_checked": landed}
 
 
+def assignment(plan, checkout):
+    if plan.get("execution", "parallel") == "single":
+        if "pilot" in plan or "model" in plan or any(
+                task["owner"] != plan["lead"] for task in plan["tasks"]):
+            raise ValueError("单人任务只能由负责人执行，不应填写模型试运行")
+        return {"execution": "single"}
+    if plan.get("execution", "parallel") != "parallel":
+        raise ValueError("无效的执行方式")
+    verify_pilot(plan["pilot"], plan["model"], checkout)
+    return {"served": plan["pilot"]["served"], "tool": plan["pilot"]["tool"]}
+
+
+def checked_tasks(plan):
+    check_plan(plan)
+    first = plan["tasks"][0]
+    assignment(plan, {"worktree": first["worktree"], "branch": first["branch"], "head": first["base"]})
+    return plan["tasks"]
+
+
+def operation_in_progress(path):
+    directory = Path(git(path, "rev-parse", "--absolute-git-dir"))
+    return any((directory / marker).exists() for marker in (
+        "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge",
+        "BISECT_START", "sequencer", "index.lock",
+    ))
+
+
+def worktree_status(root, plan):
+    tasks = {Path(task["worktree"]).resolve(): task for task in checked_tasks(plan)} if plan is not None else {}
+    records = git(root, "worktree", "list", "--porcelain", "-z").split("\0\0")
+    for index, record in enumerate(records):
+        if not record:
+            continue
+        info = {key: value for key, _, value in (line.partition(" ") for line in record.split("\0"))}
+        path = Path(info["worktree"]).resolve()
+        branch = info.get("branch", "").removeprefix("refs/heads/")
+        row = dict(worktree=str(path), branch=branch, head=info.get("HEAD"), current=path == root,
+                   locked="locked" in info, dirty=None, ignored=None, delivery="unplanned", cleanup=False)
+        task = tasks.pop(path, None)
+        if task:
+            row["ticket"] = task["ticket"]
+        if "prunable" in info or "bare" in info or not path.is_dir():
+            row["delivery"] = "unavailable"
+            yield row
+            continue
+        try:
+            # 忽略文件也可能是未归档证据。对计划外工作树只查普通状态。
+            flags = ("--ignored=matching",) if task else ()
+            states = git(path, "status", "--porcelain", "--untracked-files=normal", *flags).splitlines()
+            row["dirty"] = any(not state.startswith("!! ") for state in states)
+            if task:
+                row["ignored"] = any(state.startswith("!! ") for state in states)
+                target = plan["integration"]
+                if task["branch"] != branch or not row["head"]:
+                    raise ValueError("不同的分支或未产生提交")
+                if row["dirty"]:
+                    row["delivery"] = "dirty"
+                elif row["head"] == task["base"]:
+                    row["delivery"] = "pending"
+                else:
+                    landed = is_ancestor(root, row["head"], f"refs/heads/{target}")
+                    verified = verify_delivery(task, target, row["head"], landed=landed)
+                    row["files"] = len(verified["files"])
+                    row["busy"] = operation_in_progress(path)
+                    row["delivery"] = "landed" if landed else "ready"
+                    row["cleanup"] = (landed and index > 0 and not row["current"] and not row["locked"]
+                                      and not row["ignored"] and not row["busy"]
+                                      and branch not in ("main", "master", target))
+        except ValueError:
+            row["delivery"] = "invalid"
+        except (OSError, subprocess.CalledProcessError):
+            row["delivery"] = "unavailable"
+        yield row
+    for task in tasks.values():
+        yield dict(worktree=task["worktree"], branch=task["branch"], ticket=task["ticket"],
+                   head=None, delivery="missing", cleanup=False)
+
+
+def summary(args):
+    if __package__:
+        from . import agent_report
+    else:
+        import agent_report
+    root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel")).resolve()
+    plan = json.loads(args.plan.read_text(encoding="utf-8-sig")) if args.plan else None
+    rows = list(worktree_status(root, plan))
+    report = {"worktrees": rows, "logs": [agent_report.log_summary(path) for path in args.log]}
+    if args.save is not None:
+        if not git(root, "check-ignore", "--", "tmp/agent-work/report.json"):
+            raise ValueError("进度目录未被 Git 忽略")
+        agent_report.save(root, args.save, report)
+    return report
+
+
 def preflight(plan):
     check_plan(plan)
     first = plan["tasks"][0]
-    pilot = plan["pilot"]
-    verify_pilot(pilot, plan["model"], probe(first["worktree"]))
+    evidence = assignment(plan, probe(first["worktree"]))
     common = None
     for task in plan["tasks"]:
         actual = checkout_for(task)
@@ -298,13 +391,17 @@ def preflight(plan):
         common = directory
         require_ancestor(root, task["base"], f"refs/heads/{plan['integration']}")
     return {"lead": plan["lead"], "integration": plan["integration"],
-            "served": pilot["served"], "tool": pilot["tool"], "tasks": plan["tasks"]}
+            **evidence, "tasks": plan["tasks"]}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="stage", required=True)
     commands.add_parser("probe").add_argument("--worktree", required=True, type=Path)
+    report = commands.add_parser("summary", help="只核对状态，不清理工作树")
+    report.add_argument("--plan", type=Path)
+    report.add_argument("--log", action="append", type=Path, default=[])
+    report.add_argument("--save", metavar="NAME", help="在 tmp/agent-work/ 下创建新的进度记录")
     for stage in ("preflight", "delivery", "landed"):
         command = commands.add_parser(stage)
         command.add_argument("--plan", type=Path, required=True)
@@ -315,17 +412,14 @@ def main():
     try:
         if args.stage == "probe":
             result = probe(args.worktree)
+        elif args.stage == "summary":
+            result = summary(args)
         else:
             plan = json.loads(args.plan.read_text(encoding="utf-8-sig"))
             if args.stage == "preflight":
                 result = preflight(plan)
             else:
-                check_plan(plan)
-                first = plan["tasks"][0]
-                verify_pilot(plan["pilot"], plan["model"], {
-                    "worktree": first["worktree"], "branch": first["branch"], "head": first["base"],
-                })
-                tasks = {t["ticket"]: t for t in plan["tasks"]}
+                tasks = {t["ticket"]: t for t in checked_tasks(plan)}
                 result = verify_delivery(tasks[args.ticket], plan["integration"], args.sha,
                                          landed=args.stage == "landed")
     except (OSError, ValueError, KeyError, AttributeError, TypeError, subprocess.CalledProcessError) as error:
