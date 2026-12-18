@@ -163,11 +163,13 @@ jobs:
 
   windows-release:
     runs-on: windows-latest
-    timeout-minutes: 50
+    timeout-minutes: 75
     permissions:
       contents: read
     env:
       PYTHONUTF8: "1"
+      CARGO_BUILD_JOBS: "3"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -185,3 +187,18 @@ jobs:
         env:
           UM2API_ISCC: ${{ runner.temp }}/um2api-inno/compiler/ISCC.exe
         run: python scripts/check_release_tests.py --require-windows
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release executables and check strict license inventory
+        shell: pwsh
+        env:
+          UM2API_ISCC: ${{ runner.temp }}/um2api-inno/compiler/ISCC.exe
+        run: |
+          python scripts/build_windows_candidate.py --commit "$env:GITHUB_SHA" --fetch --target-dir "$env:RUNNER_TEMP/um2api-target" --output "$env:RUNNER_TEMP/um2api-candidate"
+      - name: Install, upgrade, exercise both packages, roll back and uninstall
+        shell: pwsh
+        run: |
+          python scripts/check_windows_product.py --candidate "$env:RUNNER_TEMP/um2api-candidate" --target-dir "$env:RUNNER_TEMP/um2api-target" --registered-runner
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $proof = Get-Content "$env:RUNNER_TEMP/um2api-candidate/acceptance.json" -Raw | ConvertFrom-Json
+          "Windows x64 · $($proof.previous) → $($proof.version) · $($proof.commit)" >> $env:GITHUB_STEP_SUMMARY
+          "安装、升级、便携回滚、两种成品流式请求、退出释放、卸载与数据保留通过。" >> $env:GITHUB_STEP_SUMMARY

@@ -43,16 +43,19 @@ def verify_lifecycle(before, current):
             raise RuntimeError(f"本轮未更改启动偏好，但{label}定义发生变化，请核对现场")
 
 
-def prepare(run, parent_env):
+def prepare(run, parent_env, *, portable=False):
     local = run / "Local"
     roaming = run / "Roaming"
-    app = local / "UM2API"
+    app = run / "data" if portable else local / "UM2API"
     local.mkdir()
     (app / "instance").mkdir(parents=True)
     roaming.mkdir()
     config = {"version": 2, "model_api_port": PORT, "intro_dismissed": True,
               "auto_refresh": 0, "notifications": {"enabled": False}}
     (app / "desktop.json").write_text(json.dumps(config), encoding="utf-8")
+    (app / "updates.json").write_text(json.dumps({
+        "version": 1, "channel": "preview", "auto_check": False,
+    }), encoding="utf-8")
     env = {k: v for k, v in parent_env.items() if not k.upper().startswith(("UM_", "CHAT2API_"))}
     # 已由脚本启动本轮网关。若其退出，显式的不存在路径阻止查找任何其他网关。
     env.update(LOCALAPPDATA=str(local), APPDATA=str(roaming),
@@ -61,8 +64,8 @@ def prepare(run, parent_env):
     return env
 
 
-def gateway_args(run, port):
-    root = run / "Local/UM2API/instance"
+def gateway_args(run, port, *, portable=False):
+    root = run / ("data/instance" if portable else "Local/UM2API/instance")
     backend = f"http://{HOST}:{port}"
     (root / "admin-control-token").write_text(secrets.token_hex(32), encoding="ascii")
     (root / "token.json").write_text(json.dumps({
@@ -111,13 +114,15 @@ class Upstream(BaseHTTPRequestHandler):
             self.wfile.write(last)
 
 
-def probe(action, run, app=None, gateway=None, fault_copy=False):
+def probe(action, run, app=None, gateway=None, fault_copy=False, *, packaged=False):
     command = ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(PROBE),
                "-Action", action, "-Run", str(run)]
     if gateway is not None:
         command += ["-GatewayId", str(gateway.pid)]
     if app is not None:
         command += ["-AppId", str(app.pid)]
+    if packaged:
+        command.append("-Packaged")
     if fault_copy:
         command.append("-FaultCopy")
     result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace",
@@ -166,15 +171,23 @@ def check_stream(server, exercise):
         conn.close()
 
 
-def check(app_path, gateway_path, run, fault_copy, watch_cycle=False):
+def check(app_path, gateway_path, run, fault_copy, watch_cycle=False, *, package=False, prepared=None):
     probe("Preflight", run)
     verify_port_free(PORT)
-    env = prepare(run, os.environ)
-    metadata = {"started": datetime.now(timezone.utc).isoformat(),
-                "kind": "fault-copy" if fault_copy else "ordinary"}
-    for src, name in [(app_path, "um-desktop.exe"), (gateway_path, "um-gateway-candidate.exe")]:
-        copy = Path(shutil.copyfile(src, run / name))
-        with copy.open("rb") as reader:
+    portable = package and (run / "portable.flag").is_file()
+    env = prepared if prepared is not None else prepare(run, os.environ, portable=portable)
+    kind = ("portable" if portable else "installed") if package else ("fault-copy" if fault_copy else "ordinary")
+    metadata = {"started": datetime.now(timezone.utc).isoformat(), "kind": kind}
+    app_name, gateway_name = (("UM2API.exe", "um-gateway.exe") if package else
+                              ("um-desktop.exe", "um-gateway-candidate.exe"))
+    for src, name in [(app_path, app_name), (gateway_path, gateway_name)]:
+        exe = run / name
+        if package:
+            if src != exe or exe.resolve(strict=True) != exe or not exe.is_file() or fault_copy:
+                raise ValueError("成品必须来自本轮隔离目录")
+        else:
+            shutil.copyfile(src, exe)
+        with exe.open("rb") as reader:
             metadata[name] = hashlib.file_digest(reader, "sha256").hexdigest()
     report = run / "evidence.json"
     report.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
@@ -183,13 +196,13 @@ def check(app_path, gateway_path, run, fault_copy, watch_cycle=False):
         server.release = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         stack.callback(server.shutdown)
-        args = gateway_args(run, server.server_port)
-        gateway = stack.enter_context(child(run / "um-gateway-candidate.exe", args, env, run))
-        probe("Ready", run, gateway=gateway)
-        app = stack.enter_context(child(run / "um-desktop.exe", [], env, run))
-        check_stream(server, lambda: probe("Exercise", run, app, gateway, fault_copy))
+        args = gateway_args(run, server.server_port, portable=portable)
+        gateway = stack.enter_context(child(run / gateway_name, args, env, run))
+        probe("Ready", run, gateway=gateway, packaged=package)
+        app = stack.enter_context(child(run / app_name, [], env, run))
+        check_stream(server, lambda: probe("Exercise", run, app, gateway, fault_copy, packaged=package))
         quit_started = time.monotonic()
-        probe("Quit", run, app, gateway, fault_copy)
+        probe("Quit", run, app, gateway, fault_copy, packaged=package)
         for proc in (app, gateway):
             if proc.wait(timeout=15) != 0:
                 raise RuntimeError("实机验收进程异常退出")

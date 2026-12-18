@@ -278,7 +278,7 @@ for ($i = 0; $i -lt $taskCommand.CommandElements.Count - 1; $i++) {
 
         self.assertEqual(r"Local\UM2API", inventory["mutex"])
         self.assertIn("UmDesktopTrayWnd", as_list(inventory["tray_classes"]))
-        self.assertEqual(["um-desktop.exe", "um-gateway-candidate.exe"],
+        self.assertEqual(["UM2API.exe", "um-desktop.exe", "um-gateway-candidate.exe", "um-gateway.exe"],
                          sorted(as_list(inventory["child_names"])))
         self.assertEqual([7998], as_list(inventory["listener_ports"]))
         self.assertEqual(["http://127.0.0.1:7998/health"],
