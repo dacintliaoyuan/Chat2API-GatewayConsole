@@ -342,6 +342,48 @@ fn create_file_failure_removes_the_empty_private_stage_and_keeps_the_original_er
     assert!(fs::read_dir(&base).unwrap().next().is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn stage_replaced_during_creation_never_receives_a_download_file() {
+    for replace_at in 0..3 {
+        let test_dir = TestDir::new("stage-directory-replaced");
+        let base = test_dir.path.join("base");
+        fs::create_dir(&base).unwrap();
+        let token = [7u8; 16];
+        let stage = base.join(format!("um2api-update-{}", hex(&token)));
+        let moved = base.join("original");
+        let swap = |step: usize| {
+            if step == replace_at {
+                fs::rename(&stage, &moved).unwrap();
+                fs::create_dir(&stage).unwrap();
+                fs::write(stage.join("foreign"), b"keep").unwrap();
+            }
+        };
+        let result = StagedDownload::create_with_test_directory_hooks(
+            &base,
+            ArtifactKind::Installer,
+            16,
+            || Ok(token),
+            |_| swap(2),
+            |_| {
+                swap(0);
+                Ok(())
+            },
+            |_| {
+                swap(1);
+                Ok(())
+            },
+        );
+        assert!(
+            result.is_err(),
+            "accepted a replacement at step {replace_at}"
+        );
+        assert!(moved.is_dir());
+        assert_eq!(fs::read(stage.join("foreign")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&stage).unwrap().count(), 1);
+    }
+}
+
 #[cfg(not(windows))]
 #[test]
 fn directory_open_failure_reports_unconfirmed_cleanup_and_preserves_replacement() {

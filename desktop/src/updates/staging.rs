@@ -243,6 +243,10 @@ impl StagedDownload {
                 Ok(mut location) => {
                     let file_path = location.file_path(kind.file_name());
                     after_directory(&location.directory_path);
+                    #[cfg(unix)]
+                    if let Err(reason) = location.verify_parent_chain() {
+                        return Err(creation_failure(&mut location, &mut None, reason));
+                    }
                     let mut file = match create_file(&file_path) {
                         Ok(file) => Some(file),
                         Err(reason) => {
@@ -1429,6 +1433,20 @@ mod platform {
                 return Err(CreateDirectoryError::Staging(StagingError::Io(error)));
             }
         }
+        // mkdir 不返回句柄。立即持有目录并以它为准，不能从稍后重查的路径认领替身。
+        let unconfirmed = |error| CreateDirectoryError::CleanupFailed {
+            reason: StagingError::Io(error),
+            cleanup: unconfirmed_cleanup(),
+        };
+        let handle = File::open(directory.join(".")).map_err(unconfirmed)?;
+        let held = handle.metadata().map_err(unconfirmed)?;
+        if !held.is_dir() {
+            return Err(CreateDirectoryError::CleanupFailed {
+                reason: StagingError::UnsafeDirectory,
+                cleanup: unconfirmed_cleanup(),
+            });
+        }
+        let identity = Identity::from_metadata(&held);
         if let Err(reason) = after_create_directory(&directory) {
             return Err(CreateDirectoryError::CleanupFailed {
                 reason,
@@ -1450,7 +1468,12 @@ mod platform {
                 cleanup: CleanupError::IdentityChanged,
             });
         }
-        let identity = Identity::from_metadata(&metadata);
+        if Identity::from_metadata(&metadata) != identity {
+            return Err(CreateDirectoryError::CleanupFailed {
+                reason: StagingError::IdentityChanged,
+                cleanup: CleanupError::IdentityChanged,
+            });
+        }
         if let Err(reason) = after_open_directory(&directory) {
             return Err(cleanup_after_open_failure(&directory, identity, reason));
         }
@@ -1482,16 +1505,6 @@ mod platform {
                 identity: Identity::from_metadata(&metadata),
             });
         }
-        let handle = match File::open(&directory) {
-            Ok(handle) => handle,
-            Err(error) => {
-                return Err(cleanup_after_open_failure(
-                    &directory,
-                    identity,
-                    StagingError::Io(error),
-                ));
-            }
-        };
         chain.push(ChainEntry {
             path: directory.clone(),
             handle: Some(handle),
@@ -1639,7 +1652,7 @@ mod platform {
             Ok(())
         }
 
-        fn verify_parent_chain(&self) -> Result<(), StagingError> {
+        pub(super) fn verify_parent_chain(&self) -> Result<(), StagingError> {
             for (index, entry) in self.chain.iter().enumerate() {
                 let metadata = fs::symlink_metadata(&entry.path).map_err(|error| {
                     if error.kind() == io::ErrorKind::NotFound {

@@ -321,6 +321,8 @@ where
             &mut cleanup_observer,
         ));
     }
+    // Unix 保留首次打开的句柄，直到解压结束，避免目录删除后 inode 被复用。
+    #[cfg(windows)]
     drop(root_guard);
     if let Err(error) = after_root_opened(&root) {
         return Err(created_root_failure(
@@ -946,17 +948,37 @@ impl DirectoryGuard {
     }
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn extraction_guard_binds_the_open_directory_to_its_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("package");
+    let (guard, original) = DirectoryGuard::create_new(&root).unwrap();
+    guard.verify(&original).unwrap();
+    fs::rename(&root, dir.path().join("original")).unwrap();
+    fs::create_dir(&root).unwrap();
+    let other = capture_real_directory(&root, "replacement").unwrap();
+    assert!(guard.verify(&other).is_err());
+    assert!(guard.verify(&original).is_err());
+    assert!(DirectoryGuard::open(&original).is_err());
+    assert!(DirectoryGuard::open_for_delete(&original).is_err());
+}
+
 #[cfg(not(windows))]
-struct DirectoryGuard;
+struct DirectoryGuard(File);
 
 #[cfg(not(windows))]
 impl DirectoryGuard {
-    fn open(_snapshot: &DirectorySnapshot) -> Result<Self, PortableArchiveError> {
-        Ok(Self)
+    fn open(snapshot: &DirectorySnapshot) -> Result<Self, PortableArchiveError> {
+        let guard = Self(File::open(snapshot.path.join(".")).map_err(PortableArchiveError::Io)?);
+        guard
+            .verify(snapshot)
+            .map_err(PortableArchiveError::InvalidDestination)?;
+        Ok(guard)
     }
 
-    fn open_for_delete(_snapshot: &DirectorySnapshot) -> Result<Self, PortableArchiveError> {
-        Ok(Self)
+    fn open_for_delete(snapshot: &DirectorySnapshot) -> Result<Self, PortableArchiveError> {
+        Self::open(snapshot)
     }
 
     fn create_new(root: &Path) -> Result<(Self, DirectorySnapshot), PortableArchiveError> {
@@ -969,17 +991,25 @@ impl DirectoryGuard {
             }
             Err(error) => return Err(PortableArchiveError::Io(error)),
         }
-        let snapshot = capture_real_directory(root, PORTABLE_DIRECTORY).map_err(|reason| {
-            PortableArchiveError::CleanupFailed {
-                cause: Box::new(PortableArchiveError::InvalidDestination(reason)),
-                reason: "无法确认新建根目录身份，未执行清理".to_owned(),
-            }
-        })?;
-        Ok((Self, snapshot))
+        let unconfirmed = |cause| PortableArchiveError::CleanupFailed {
+            cause: Box::new(cause),
+            reason: "无法确认新建根目录身份，未执行清理".to_owned(),
+        };
+        let guard =
+            Self(File::open(root.join(".")).map_err(|e| unconfirmed(PortableArchiveError::Io(e)))?);
+        let snapshot = capture_real_directory(root, PORTABLE_DIRECTORY)
+            .map_err(|reason| unconfirmed(PortableArchiveError::InvalidDestination(reason)))?;
+        guard
+            .verify(&snapshot)
+            .map_err(|reason| unconfirmed(PortableArchiveError::InvalidDestination(reason)))?;
+        Ok((guard, snapshot))
     }
 
-    fn verify(&self, _snapshot: &DirectorySnapshot) -> Result<(), String> {
-        Ok(())
+    fn verify(&self, snapshot: &DirectorySnapshot) -> Result<(), String> {
+        if handle_identity(&self.0) != Some(snapshot.identity) {
+            return Err("目录句柄身份已变化".to_owned());
+        }
+        verify_directory(snapshot)
     }
 }
 
