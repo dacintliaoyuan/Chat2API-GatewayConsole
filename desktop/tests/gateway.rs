@@ -3,9 +3,9 @@ use std::path::Path;
 use um_desktop::account::Credentials;
 use um_desktop::config::DEFAULT_MODEL_API_PORT;
 use um_desktop::gateway::{
-    ensure_control_token, gateway_args, gateway_env, resolve_gateway_binary, status_revision,
-    BinaryError, GatewayProgram, GatewaySetupFailure, GatewayStartFailure, InstancePaths,
-    DEFAULT_INSTANCE_PORT, GOVERNED_PORTS, TEST_INSTANCE_PORT, UPSTREAM_BASE_URL,
+    ensure_control_token, gateway_args, gateway_env, resolve_gateway_binary, BinaryError,
+    GatewayProgram, GatewaySetupFailure, GatewayStartFailure, InstancePaths, DEFAULT_INSTANCE_PORT,
+    GOVERNED_PORTS, TEST_INSTANCE_PORT, UPSTREAM_BASE_URL,
 };
 
 mod common;
@@ -328,13 +328,17 @@ fn supervisor_status_reads_do_not_bump_the_revision() {
     let dir = TempDir::new("gateway-status-revision");
     let world = FakeWorld::new();
     let mut supervisor = world.supervisor(&dir, 7997);
-    let before = status_revision("http://127.0.0.1:7997");
-    let other_before = status_revision("http://127.0.0.1:7996");
+    let other = world.supervisor(&dir, 7996);
+    let same_port = world.supervisor(&dir, 7997);
+    let before = supervisor.status_revision().current();
+    let same_port_before = same_port.status_revision().current();
+    let other_before = other.status_revision().current();
     let _ = supervisor.status();
-    assert_eq!(status_revision("http://127.0.0.1:7997"), before);
+    assert_eq!(supervisor.status_revision().current(), before);
     let _ = supervisor.start_or_attach();
-    assert!(status_revision("http://127.0.0.1:7997") > before);
-    assert_eq!(status_revision("http://127.0.0.1:7996"), other_before);
+    assert!(supervisor.status_revision().current() > before);
+    assert_eq!(other.status_revision().current(), other_before);
+    assert_eq!(same_port.status_revision().current(), same_port_before);
 }
 
 #[test]

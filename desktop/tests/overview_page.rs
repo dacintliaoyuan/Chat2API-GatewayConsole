@@ -33,10 +33,9 @@ use um_desktop::app::services::Services;
 use um_desktop::app::{ConsoleApp, RequestPreset};
 use um_desktop::config::{AutoRefresh, DesktopConfig, RequestResult, TimeRange};
 use um_desktop::gateway::{
-    bump_status_revision, ensure_control_token, resolve_gateway_binary, status_revision,
-    BinaryError, ChildProcess, ControlToken, DrainAction, GatewayHttp, GatewayProgram,
-    GatewaySetupFailure, GatewayState, GatewayStatus, GatewaySupervisor, InstancePaths, Ownership,
-    ProcessExit, ProcessLauncher, ThreadSleeper,
+    ensure_control_token, resolve_gateway_binary, BinaryError, ChildProcess, ControlToken,
+    DrainAction, GatewayHttp, GatewayProgram, GatewaySetupFailure, GatewayState, GatewayStatus,
+    GatewaySupervisor, InstancePaths, Ownership, ProcessExit, ProcessLauncher, ThreadSleeper,
 };
 use um_desktop::maintenance::{self, RecordsView};
 use um_desktop::overview::Probe;
@@ -58,17 +57,17 @@ impl Probe for FakeProbe {
 }
 
 struct StateChangingProbe {
-    gateway: Arc<Mutex<GatewayStatus>>,
+    services: Arc<Services>,
     calls: AtomicUsize,
 }
 
 struct SameStateProbe {
-    gateway: Arc<Mutex<GatewayStatus>>,
+    services: Arc<Services>,
     calls: AtomicUsize,
 }
 
 struct RecoveringPublicationProbe {
-    gateway: Arc<Mutex<GatewayStatus>>,
+    services: Arc<Services>,
     flapping_calls: usize,
     calls: AtomicUsize,
 }
@@ -90,7 +89,7 @@ impl Probe for PortChangingProbe {
             gateway.port = 7996;
             gateway.base_url = self.services.base_url();
             drop(gateway);
-            bump_status_revision("http://127.0.0.1:7999");
+            self.services.status_revision.advance();
             Ok(health(
                 json!({"state": "valid"}),
                 json!({"state": "idle"}),
@@ -119,7 +118,8 @@ impl Probe for SequenceProbe {
 impl Probe for StateChangingProbe {
     fn get_json(&self, _url: &str) -> Result<Value, String> {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            self.gateway
+            self.services
+                .gateway
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .state = GatewayState::SetupFailed {
@@ -127,7 +127,7 @@ impl Probe for StateChangingProbe {
                     .to_string(),
                 kind: GatewaySetupFailure::ProfilePathOccupied,
             };
-            bump_status_revision("http://127.0.0.1:7999");
+            self.services.status_revision.advance();
             Err("连接被拒绝".into())
         } else {
             Ok(health(
@@ -144,6 +144,7 @@ impl Probe for SameStateProbe {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         if call == 0 {
             let mut gateway = self
+                .services
                 .gateway
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -156,7 +157,7 @@ impl Probe for SameStateProbe {
                 supervision_log: gateway.supervision_log.clone(),
             };
             drop(gateway);
-            bump_status_revision("http://127.0.0.1:7999");
+            self.services.status_revision.advance();
         }
         Ok(health(
             json!({"state": "valid"}),
@@ -171,6 +172,7 @@ impl Probe for RecoveringPublicationProbe {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         if call < self.flapping_calls {
             let mut gateway = self
+                .services
                 .gateway
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -178,7 +180,7 @@ impl Probe for RecoveringPublicationProbe {
                 ownership: Ownership::Managed,
             };
             drop(gateway);
-            bump_status_revision("http://127.0.0.1:7999");
+            self.services.status_revision.advance();
             return Err("连接被拒绝".into());
         }
         Ok(health(
@@ -1265,7 +1267,7 @@ fn non_running_to_running_only_reads_after_the_new_publication(cx: &mut TestAppC
         .state = GatewayState::Running {
         ownership: Ownership::Managed,
     };
-    bump_status_revision("http://127.0.0.1:7999");
+    services.status_revision.advance();
     services.bump_refresh();
     read(cx, &page);
     render(&mut window);
@@ -1291,7 +1293,7 @@ fn same_state_running_republication_discards_the_old_probe(cx: &mut TestAppConte
         ownership: Ownership::Managed,
     };
     let probe = Arc::new(SameStateProbe {
-        gateway: Arc::clone(&services.gateway),
+        services: Arc::clone(&services),
         calls: AtomicUsize::new(0),
     });
     let (mut window, page) = open_page(cx, services, sources_with_probe(probe.clone()));
@@ -1313,7 +1315,7 @@ fn unstable_publication_recovers_after_the_bounded_retries(cx: &mut TestAppConte
     services.paths.ensure_dirs().expect("instance directories");
     ensure_control_token(&services.paths.control_token).expect("control token");
     let probe = Arc::new(RecoveringPublicationProbe {
-        gateway: Arc::clone(&services.gateway),
+        services: Arc::clone(&services),
         flapping_calls: 4,
         calls: AtomicUsize::new(0),
     });
@@ -1382,7 +1384,7 @@ fn auto_refresh_off_still_observes_status_publication_revision(cx: &mut TestAppC
     window.cx.run_until_parked();
     assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
 
-    bump_status_revision("http://127.0.0.1:7999");
+    services.status_revision.advance();
     window
         .cx
         .executor()
@@ -1411,7 +1413,7 @@ fn start_action_publishes_safe_failure_and_refreshes_with_auto_refresh_off(
     read(cx, &page);
     render(&mut window);
     let epoch_before = services.refresh_epoch();
-    let revision_before = status_revision("http://127.0.0.1:7996");
+    let revision_before = services.status_revision.current();
     let generation_before = services.gateway_instance_generation();
 
     click(&mut window, "overview-maintenance-toggle-button");
@@ -1421,7 +1423,7 @@ fn start_action_publishes_safe_failure_and_refreshes_with_auto_refresh_off(
     render(&mut window);
 
     assert_eq!(services.refresh_epoch(), epoch_before + 1);
-    assert!(status_revision("http://127.0.0.1:7996") > revision_before);
+    assert!(services.status_revision.current() > revision_before);
     assert!(services.gateway_instance_generation() > generation_before);
     assert_eq!(
         label(&mut window, "overview-status-gateway-value").as_deref(),
@@ -1696,7 +1698,7 @@ fn a_late_probe_cannot_overwrite_a_confirmed_startup_failure(cx: &mut TestAppCon
         ownership: Ownership::Managed,
     };
     let probe = Arc::new(StateChangingProbe {
-        gateway: Arc::clone(&services.gateway),
+        services: Arc::clone(&services),
         calls: AtomicUsize::new(0),
     });
     let login_calls = Arc::new(AtomicUsize::new(0));
@@ -2384,8 +2386,7 @@ fn maintenance_records_from_the_old_port_cannot_overwrite_a_new_port_read(cx: &m
         gateway.port = 7998;
         gateway.base_url = services.base_url();
     }
-    bump_status_revision("http://127.0.0.1:7999");
-    bump_status_revision("http://127.0.0.1:7998");
+    services.status_revision.advance();
     reopen_records_panel(&mut window);
     assert_eq!(reader.calls(), 2);
     let requests = reader.requests();
@@ -2408,6 +2409,39 @@ fn maintenance_records_from_the_old_port_cannot_overwrite_a_new_port_read(cx: &m
         "最近 1 条维护操作记录",
         "旧端口回包不得覆盖新端口结果"
     );
+}
+
+#[gpui_kit::test]
+fn same_address_other_instance_does_not_invalidate_a_pending_read(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let first_dir = TempDir::new("overview-independent-first");
+    let second_dir = TempDir::new("overview-independent-second");
+    let first = services(&first_dir, LoadOutcome::Missing);
+    let second = services(&second_dir, LoadOutcome::Missing);
+    assert_eq!(first.base_url(), second.base_url());
+    first.paths.ensure_dirs().unwrap();
+    ensure_control_token(&first.paths.control_token).unwrap();
+    let (tx, rx) = async_channel::bounded(1);
+    let reader = Arc::new(ScriptedRecordsReader::new(vec![rx]));
+    let (mut window, page) = open_page_with_records(
+        cx,
+        first,
+        sources(Ok(health(
+            json!({"state": "valid"}),
+            json!({"state": "idle"}),
+            json!({"rounds": 0}),
+        ))),
+        reader.clone(),
+    );
+    read(cx, &page);
+    render(&mut window);
+    open_records_panel(&mut window);
+    assert_eq!(reader.calls(), 1);
+    second.publish_gateway_status(second.gateway_status());
+    tx.try_send(records_empty_view()).unwrap();
+    window.cx.run_until_parked();
+    render(&mut window);
+    assert_eq!(records_status(&mut window), "读取范围内没有维护操作记录。");
 }
 
 #[gpui_kit::test]
@@ -2442,7 +2476,7 @@ fn maintenance_records_from_before_a_same_port_restart_keep_the_newer_state(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .state = GatewayState::Stopped;
-    bump_status_revision("http://127.0.0.1:7999");
+    services.status_revision.advance();
     services
         .gateway
         .lock()
@@ -2450,7 +2484,7 @@ fn maintenance_records_from_before_a_same_port_restart_keep_the_newer_state(
         .state = GatewayState::Running {
         ownership: Ownership::Managed,
     };
-    bump_status_revision("http://127.0.0.1:7999");
+    services.status_revision.advance();
 
     reopen_records_panel(&mut window);
     assert_eq!(reader.calls(), 2);
@@ -2494,9 +2528,9 @@ impl AuthAdmin for ReplacedDuringVerification {
         Err("模拟状态不可用".into())
     }
 
-    fn verify(&self, base: &str, _: &ControlToken) -> Result<VerifyReport, String> {
+    fn verify(&self, _base: &str, _: &ControlToken) -> Result<VerifyReport, String> {
         if self.replacement == Replacement::RestartDuringVerify {
-            bump_status_revision(base);
+            self.services.status_revision.advance();
         } else if self.replacement == Replacement::SwitchPort {
             let mut gateway = self.services.gateway.lock().expect("gateway");
             gateway.port = 7998;
@@ -2505,10 +2539,10 @@ impl AuthAdmin for ReplacedDuringVerification {
         VerifyReport::parse(&json!({"verify": "needs_login", "checked_epoch": 1}))
     }
 
-    fn start_visible_login(&self, base: &str, _: &ControlToken) -> Result<AuthStatus, String> {
+    fn start_visible_login(&self, _base: &str, _: &ControlToken) -> Result<AuthStatus, String> {
         self.login_attempts.fetch_add(1, Ordering::SeqCst);
         if self.replacement == Replacement::RestartDuringLogin {
-            bump_status_revision(base);
+            self.services.status_revision.advance();
         }
         Err("原实例登录未完成".into())
     }
@@ -2544,7 +2578,7 @@ fn maintenance_while_restarting(cx: &mut TestAppContext, action: &'static str) {
     // status is still visible until the same-port replacement is ready.
     let replacing = services.supervisor.lock().expect("supervisor");
     let previous = services.gateway.lock().expect("running").clone();
-    bump_status_revision(&services.base_url());
+    services.status_revision.advance();
     click(&mut window, action);
     *services.gateway.lock().expect("replacement") = previous;
     drop(replacing);

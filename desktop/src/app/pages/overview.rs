@@ -201,7 +201,7 @@ impl ReadSnapshot {
         self.base_url == services.base_url()
             && self.gateway_status.confirms_running_at(&self.base_url)
             && *services.gateway.lock().unwrap_or_else(|p| p.into_inner()) == self.gateway_status
-            && self.status_revision == crate::gateway::status_revision(&self.base_url)
+            && self.status_revision == services.status_revision.current()
     }
 
     fn for_maintenance(services: &Services) -> Option<Self> {
@@ -214,7 +214,7 @@ impl ReadSnapshot {
     fn current(services: &Services) -> Option<Self> {
         for _ in 0..3 {
             let base_url = services.base_url();
-            let status_revision = crate::gateway::status_revision(&base_url);
+            let status_revision = services.status_revision.current();
             let service_epoch = services.refresh_epoch();
             let gateway_status = services
                 .gateway
@@ -222,7 +222,7 @@ impl ReadSnapshot {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
             if services.base_url() == base_url
-                && status_revision == crate::gateway::status_revision(&base_url)
+                && status_revision == services.status_revision.current()
                 && service_epoch == services.refresh_epoch()
                 && services
                     .gateway
@@ -474,10 +474,9 @@ impl OverviewPage {
             return;
         }
         self.started = true;
-        let initial_base_url = self.services.base_url();
         let mut last_publication = Some((
-            initial_base_url.clone(),
-            crate::gateway::status_revision(&initial_base_url),
+            self.services.base_url(),
+            self.services.status_revision.current(),
         ));
         self.refresh_now(cx);
 
@@ -502,7 +501,7 @@ impl OverviewPage {
                 let epoch_changed = last_epoch != Some(epoch);
                 last_epoch = Some(epoch);
                 let base_url = services.base_url();
-                let publication = (base_url.clone(), crate::gateway::status_revision(&base_url));
+                let publication = (base_url, services.status_revision.current());
                 let status_changed = last_publication.as_ref() != Some(&publication);
                 last_publication = Some(publication);
                 let retry_pending = entity.update(cx, |page, _| page.pending && !page.reading);
