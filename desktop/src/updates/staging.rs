@@ -606,6 +606,9 @@ fn hex(bytes: &[u8]) -> String {
 pub(crate) use platform::create_locked_directory;
 
 #[cfg(windows)]
+pub(super) use platform::{create_helper_directory, remove_helper_directory};
+
+#[cfg(windows)]
 mod platform {
     use std::ffi::c_void;
     use std::fs::File;
@@ -843,6 +846,43 @@ mod platform {
 
     /// 创建时就取得不可改名的目录句柄，避免先创建再打开时锁住外部替换的空目录。
     pub(crate) fn create_locked_directory(path: &Path) -> io::Result<OwnedHandle> {
+        create_pinned_directory(path, true)
+    }
+
+    pub(crate) fn create_helper_directory(path: &Path) -> io::Result<OwnedHandle> {
+        // 子进程也要打开该目录并阻止改名，所以交接期间不申请删除权限。
+        create_pinned_directory(path, false)
+    }
+
+    pub(crate) fn remove_helper_directory(
+        path: &Path,
+        mut pins: Vec<OwnedHandle>,
+    ) -> io::Result<()> {
+        fn identity(dir: &OwnedHandle) -> io::Result<Identity> {
+            let info =
+                handle_info(dir.as_raw_handle()).map_err(|_| io::ErrorKind::PermissionDenied)?;
+            if !is_directory(&info) || is_reparse(&info) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(Identity::from_info(&info))
+        }
+        let leaf = pins.pop().ok_or(io::ErrorKind::InvalidInput)?;
+        let original = identity(&leaf)?;
+        // 先留一个允许删除的观察句柄，直到删除结束都不能复用原目录的文件 ID。
+        // 祖先保持锁定，换取删除权限后只处置核对过的句柄。
+        let witness = open_directory(path, false, true).map_err(io_error)?;
+        if identity(&witness)? != original {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        drop(leaf);
+        let target = open_directory(path, true, false).map_err(io_error)?;
+        if identity(&target)? != original {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        mark_delete(target.as_raw_handle()).map_err(|_| io::ErrorKind::PermissionDenied.into())
+    }
+
+    fn create_pinned_directory(path: &Path, delete_access: bool) -> io::Result<OwnedHandle> {
         use windows::Win32::Foundation::{
             RtlNtStatusToDosError, HANDLE, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_EXISTS,
             UNICODE_STRING,
@@ -894,7 +934,7 @@ mod platform {
         let status = unsafe {
             NtCreateFile(
                 &mut handle,
-                DELETE.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0,
+                FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0 | if delete_access { DELETE.0 } else { 0 },
                 &object_attributes,
                 &mut io_status,
                 std::ptr::null(),

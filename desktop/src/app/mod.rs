@@ -15,7 +15,7 @@ pub mod theme;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -76,6 +76,7 @@ pub struct ConsoleApp {
     popup: Option<status::Popup>,
     save_error: Option<String>,
     tray_error: Option<String>,
+    update_notice: Option<&'static str>,
     trail: Vec<evidence::Visit>,
     pages: Vec<AnyView>,
     _overview: gpui_kit::Entity<OverviewPage>,
@@ -97,6 +98,12 @@ pub struct ConsoleApp {
 }
 
 impl ConsoleApp {
+    /// 更新回退或清理失败时，仍需立即启动网关、允许用户继续使用应用。
+    pub fn show_update_notice(&mut self, text: &'static str, cx: &mut Context<Self>) {
+        self.update_notice = Some(text);
+        cx.notify();
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>, services: Arc<Services>) -> Self {
         let config = services.config_snapshot();
         theme::apply_appearance(&config, window, cx);
@@ -162,6 +169,7 @@ impl ConsoleApp {
             popup: None,
             save_error: None,
             tray_error: None,
+            update_notice: None,
             trail: Vec::new(),
             pages,
             _overview: overview.clone(),
@@ -1104,6 +1112,35 @@ impl Render for ConsoleApp {
                     .w_full()
                     .flex_1()
                     .min_h_0()
+                    .when_some(self.update_notice, |root, message| {
+                        root.child(
+                            h_flex()
+                                .id("update-restored-notice")
+                                .test_support()
+                                .aria_label(message)
+                                .w_full()
+                                .flex_shrink_0()
+                                .gap_2()
+                                .px_3()
+                                .py_1()
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child(div().flex_1().min_w_0().text_sm().child(message))
+                                .child(
+                                    gpui_kit::component::button::Button::new(
+                                        "dismiss-update-notice",
+                                    )
+                                    .compact()
+                                    .label("知道了")
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.update_notice = None;
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        )
+                    })
                     .children(pages::SettingsPage::capture_banner(&self.settings, cx))
                     .children(self.login_banner(cx))
                     .when(!self.trail.is_empty(), |root| {
