@@ -4762,7 +4762,8 @@ fn advanced_paths_are_selectable_and_copy_with_ctrl_c(cx: &mut TestAppContext) {
         DesktopConfig::default(),
         LoadOutcome::Missing,
     );
-    let (mut window, _) = open_page(cx, svc, isolated_sources());
+    // Use a narrow viewport so both paths wrap independently of the host temp root.
+    let (mut window, _) = open_sized_page(cx, svc, isolated_sources(), 540., 1600.);
     render(&mut window);
     click(&mut window, "settings-nav-advanced");
     render(&mut window);
