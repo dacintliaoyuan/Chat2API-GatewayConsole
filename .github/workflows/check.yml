@@ -44,6 +44,10 @@ jobs:
         if: ${{ !cancelled() && steps.python-deps.outcome == 'success' && steps.web-deps.outcome == 'success' }}
         run: python -m unittest discover -s tests -p "test_*.py"
 
+      - name: Packaging, notices and update signatures
+        if: ${{ !cancelled() && steps.python-deps.outcome == 'success' }}
+        run: python scripts/check_release_tests.py
+
       - name: Install Linux desktop build dependencies
         id: desktop-deps
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}
@@ -156,3 +160,28 @@ jobs:
         run: |
           $env:UM_DESKTOP_REAL_GATEWAY = "$env:RUNNER_TEMP/desktop-cargo/debug/um-gateway-candidate.exe"
           ./scripts/check-desktop-178-acceptance.ps1 -Mode Gateway -CargoTargetDir "$env:RUNNER_TEMP/desktop-cargo"
+
+  windows-release:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Prepare the isolated Windows packaging toolchain
+        shell: pwsh
+        run: |
+          python -m pip install cryptography
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/setup_inno.ps1 -Destination "$env:RUNNER_TEMP/um2api-inno"
+      - name: Packaging, notices, signatures and Windows DPAPI
+        env:
+          UM2API_ISCC: ${{ runner.temp }}/um2api-inno/compiler/ISCC.exe
+        run: python scripts/check_release_tests.py --require-windows
