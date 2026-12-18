@@ -2,7 +2,7 @@
 
 两个包使用同一份桌面程序和网关。安装版默认放在 `%LOCALAPPDATA%\Programs\UM2API`，数据放在 `%LOCALAPPDATA%\UM2API`。便携版要把整个 `UM2API` 文件夹解压到可写位置，保留 `portable.flag`，数据在同级的 `data` 中。安装目录不能位于便携版目录或其子目录。两种版本共用一个运行实例。切换版本前，从托盘退出并等待网关停止。
 
-此流程在本机生成安装版、便携版与 `SHA256SUMS.txt`，不自动签名或发布。请使用干净的候选源码和独立输出目录，避免将已使用的程序目录、用户数据或登录资料打包。真实模型请求会计入 UM 用量。
+默认流程在本机生成安装版、便携版与 `SHA256SUMS.txt`，不自动签名或发布。请使用干净的候选源码和独立输出目录，避免将已使用的程序目录、用户数据或登录资料打包。真实模型请求会计入 UM 用量。
 
 ## 两个入口
 
@@ -11,47 +11,38 @@
 - 显式版本必须与 `desktop/Cargo.toml` 的 `[package].version` 完全一致，包名必须为 `um-desktop`。安装程序在写入前检查内置应用的产品名和版本。
 - 显式版本只接受严格许可清单：`mode="strict"`、顶层和汇总 `complete=true`、`issues` 为空且 `issue_count=0`，并且每种依赖至少有一份真实许可原文。任何缺口、空依赖、摘要不符或清单与文件不一致都会在生成成品前失败。
 
-在检出候选提交的仓库根打开一个新的 PowerShell 窗口。需要 Windows x64 Rust MSVC 工具链、已缓存的锁定依赖、Python 3.14（与仓库的 CI 版本一致）和带简体中文语言文件的 Inno Setup 7。把 `$env:ISCC` 设为本机 `ISCC.exe` 的绝对路径。选择未占用的输出目录，且不要放在许可清单目录内或其子目录中。
+## RC 操作顺序
+
+从仓库根运行 [release_candidate.py](../../scripts/release_candidate.py)。它只处理形如 `1.0.0-rc.2` 的候选，不能公开正式版。Dev 需要相关测试通过。Preview 需要核心功能通过并列出已知缺陷。RC 需要完整验收、更新清单签名和对应提交的绿色 CI，任何例外都要重新确认。Stable 还需独立干净环境验证且无已知阻塞问题。
+
+打包需要 Windows x64、Rust MSVC 工具链、Python 3.14、`cryptography` 和包含中文语言文件的 Inno Setup 7。使用未修改的检出，准备独立的编译目录和未使用过的候选目录。先把上版两个原始附件放入 `tmp/previous`，脚本按 [固定摘要](../../scripts/check_windows_product.py) 核实。下次更换对照版本时要同时更新版本号、文件名与摘要。首次构建可传 `--fetch` 补齐锁定依赖。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$env:CARGO_INCREMENTAL = '0'
-$env:UM2API_ISCC = $env:ISCC
-if (-not (Test-Path -LiteralPath $env:UM2API_ISCC -PathType Leaf)) { throw '未找到 Inno Setup 编译器' }
-$target = 'x86_64-pc-windows-msvc'
-$build = Join-Path $PWD 'tmp/windows-x64-candidate'
-if (Test-Path -LiteralPath $build) { throw '请为本轮构建选择新的空目录' }
-$flags = [Collections.Generic.List[string]]::new()
-foreach ($pair in @(@($HOME, 'C:\build\user'), @($PWD.Path, 'C:\build\UM2API'))) {
-  foreach ($path in @($pair[0], $pair[0].Replace('\', '/'))) {
-    $flags.Add("--remap-path-prefix=$path=$($pair[1])")
-  }
-}
-$flags.Add('-Ctarget-feature=+crt-static')
-$flags.Add('-Clink-arg=/PDBALTPATH:%_PDB%')
-$env:CARGO_ENCODED_RUSTFLAGS = [string]::Join([char]31, $flags)
-$env:CARGO_PROFILE_RELEASE_DEBUG = '0'
-$env:CARGO_PROFILE_RELEASE_STRIP = 'symbols'
-python -B -m unittest discover -s packaging/windows -p "test_*.py"
-if ($LASTEXITCODE) { throw '打包测试失败' }
-cargo build --manifest-path desktop/Cargo.toml --offline --locked --release --bin um-desktop -j 2 `
-  --target $target --target-dir "$build/desktop"
-if ($LASTEXITCODE) { throw '桌面构建失败' }
-cargo build --manifest-path rust/Cargo.toml --offline --locked --release -p um-gateway --bin um-gateway-candidate -j 2 `
-  --target $target --target-dir "$build/gateway"
-if ($LASTEXITCODE) { throw '网关构建失败' }
-python tools/collect_rust_notices.py --output tmp/windows-notices
-if ($LASTEXITCODE) { throw '严格许可清单生成失败' }
-python -B packaging/windows/build_release.py `
-  --desktop "$build/desktop/$target/release/um-desktop.exe" `
-  --gateway "$build/gateway/$target/release/um-gateway-candidate.exe" `
-  --inventory tmp/windows-notices --compiler "$env:ISCC" `
-  --version 1.0.0-rc.1 --output output/UM2API-Windows-1.0.0-rc.1
-if ($LASTEXITCODE) { throw '组包失败' }
-python -B packaging/windows/verify_release.py output/UM2API-Windows-1.0.0-rc.1 `
-  --version 1.0.0-rc.1
-if ($LASTEXITCODE) { throw '成品校验失败' }
+$sha = git rev-parse HEAD
+$dir = "tmp/rc-$($sha.Substring(0,12))"
+$common = @('--commit', $sha, '--candidate', $dir, '--target-dir', 'tmp/rc-target')
+./scripts/setup_inno.ps1 -Destination "$PWD/tmp/rc-inno"
+$env:UM2API_ISCC = "$PWD/tmp/rc-inno/compiler/ISCC.exe"
+python -B scripts/release_candidate.py prepare @common --previous tmp/previous --fetch
+if ($LASTEXITCODE) { throw '候选构建或成品验收失败' }
 ```
+
+`prepare` 先运行打包、许可和签名测试，按提交构建两个程序，收集严格许可，打包并校验。然后用相同载荷重编无注册的隔离安装器，测试全新安装、上版覆盖、便携回滚、两种成品运行和卸载。GitHub 托管 Windows Runner 使用两个原始安装器，作为交叉检查。保留 `build.json`、`acceptance.json` 与所有本地证据。失败时检查第一处错误，另选新目录重建，不能手改结果。
+
+合入后以远端 main 的实际提交重建。以下步骤各自单独调用，只能在获得对应授权后执行。命令行的 `--approve` 用于核对动作和版本，不能代替用户确认。短说明文件为 UTF-8 纯文本。完整发行说明使用已审阅的 Markdown。不要把密钥、日志、临时目录或真实用户信息写进发行说明。
+
+| 动作 | 在 `python -B scripts/release_candidate.py` 后使用的参数 |
+|---|---|
+| 本机签名 | `sign @common --notes-file tmp/changes.txt --approve sign:v1.0.0-rc.2` |
+| 本机重新验签 | `verify @common` |
+| 创建预发行草稿并回下载核对 | `draft @common --body-file tmp/release.md --approve draft:v1.0.0-rc.2` |
+| 重验指定草稿后公开预发行版 | `publish @common --body-file tmp/release.md --approve publish:v1.0.0-rc.2` |
+| 只读复核已公开的预发行版 | `audit @common --body-file tmp/release.md` |
+
+签名、草稿和公开分别核对 GitHub 的 main 提交与 `check.yml` 各项结论。签名只使用当前 Windows 用户在仓库外持有的 DPAPI 密钥。脚本和桌面应用分别验签、核对两个包，确认只有预览频道能接受该 RC。签署的是更新清单，不能替代 Windows Authenticode。远端操作只面向 `dacintliaoyuan/UM2API`，要求已登录且有相应权限的 GitHub CLI。
+
+只上传 `packages/` 的三个文件和 `updates/` 的 `UM2API-update.json`、`UM2API-update.json.sig`。草稿和公开后都对五个附件逐个回下载计算摘要。公开后再通过桌面程序的更新入口从上版检查预览频道。若公开操作已经完成而后续核对失败，先只读运行 `audit`，不要重复公开、覆盖同名资产或移动标签。
 
 候选包按 [Rust 链接说明](https://doc.rust-lang.org/reference/linkage.html#static-and-dynamic-c-runtimes)静态链接 C 运行库。发布前对两个程序分别执行 `dumpbin /dependents`，确认没有直接导入 `VCRUNTIME140.dll` 等需要另装的运行库。仍需在 Windows 上验证启动、图形组件、Edge 和实际调用。不同工作树或版本的构建目录分开使用，防止复用旧产物。
 
