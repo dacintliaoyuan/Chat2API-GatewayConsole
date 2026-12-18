@@ -1,2 +1,4 @@
 *.sh text eol=lf
 desktop/src/updates/update.pub binary
+# 许可清单按上游文件原始字节核对长度、SHA-256 和 Git blob。
+tools/rust_notices/licenses/** -text
