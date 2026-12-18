@@ -112,7 +112,13 @@ impl Client {
         let request = UpdateCheckRequest {
             current_version: installed_version()?,
             desktop_config_path: &self.config,
-            channel: self.preferences()?.channel(),
+            // 手动检查只在偏好缺失或不可读时采用版本默认值，已保存的频道由 flow 优先读取。
+            channel: match trigger {
+                CheckTrigger::Manual => {
+                    UpdateChannel::default_for_version(env!("CARGO_PKG_VERSION"))
+                }
+                CheckTrigger::Automatic => self.preferences()?.channel(),
+            },
             trigger,
             now_unix: now,
             trusted_public_key: BUILTIN_UPDATE_PUBLIC_KEY.as_ref(),
@@ -323,6 +329,40 @@ mod tests {
             Ok(CheckOutcome::NoUpdate { .. })
         ));
         assert_eq!(transport.0.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn manual_checks_still_query_releases_with_damaged_or_unreadable_preferences() {
+        for directory in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let client = fixture(dir.path(), true);
+            let p = update::preferences_path(&client.config).unwrap();
+            if directory {
+                std::fs::create_dir(&p).unwrap();
+            } else {
+                std::fs::write(&p, b"{").unwrap();
+            }
+            let transport = NoNewRelease(AtomicUsize::new(0));
+            let cancel = CancellationToken::new();
+            let check = |trigger| client.check_with(&transport, trigger, 1_800_000_000, &cancel);
+            assert!(client.preferences().is_err());
+            assert!(check(CheckTrigger::Automatic).is_err());
+            assert_eq!(transport.0.load(Ordering::Relaxed), 0);
+            assert!(matches!(
+                check(CheckTrigger::Manual),
+                Ok(CheckOutcome::NoUpdate { .. })
+            ));
+            assert_eq!(transport.0.load(Ordering::Relaxed), 1);
+            assert!(client
+                .change(Change::Automatic(true), 1_800_000_000)
+                .is_err());
+            if directory {
+                assert!(p.is_dir());
+                assert_eq!(std::fs::read_dir(&p).unwrap().count(), 0);
+            } else {
+                assert_eq!(std::fs::read(p).unwrap(), b"{");
+            }
+        }
     }
 
     #[test]
