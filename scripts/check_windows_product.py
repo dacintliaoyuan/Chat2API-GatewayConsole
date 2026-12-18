@@ -135,13 +135,13 @@ def run_app(run, prepared, expected):
     return report
 
 
-def uninstall(run, evidence):
+def uninstall(run, evidence, *, log_name="uninstall.log"):
     before = snapshot(run)
     remove = set(PAYLOAD) | {"unins000.exe", "unins000.dat"}
     kept = {name: sha for name, sha in before.items() if name not in remove}
     if not remove.issubset(before) or "用户文件.txt" not in kept:
         raise RuntimeError("缺少卸载所需文件或用户数据")
-    subprocess.run([run / "unins000.exe", *SILENT, f"/LOG={evidence / 'uninstall.log'}"],
+    subprocess.run([run / "unins000.exe", *SILENT, f"/LOG={evidence / log_name}"],
                    timeout=150, check=True, cwd=evidence)
     # Inno 的临时卸载进程会在启动器退出后清理自身，等待这次异步交接。
     deadline = time.monotonic() + 20
@@ -149,6 +149,18 @@ def uninstall(run, evidence):
         if time.monotonic() >= deadline:
             raise RuntimeError("卸载残留程序文件或改变了用户数据")
         time.sleep(0.2)
+
+
+def fresh_install(setup, evidence, expected):
+    folder = run_dir()
+    print(f"全新安装当前版 {folder}", flush=True)
+    install(setup, folder, evidence / "fresh-current.log")
+    (folder / "用户文件.txt").write_bytes(b"preserve")
+    result = run_app(folder, native.prepare(folder, os.environ), expected)
+    if (folder / "data").exists() or (folder / "用户文件.txt").read_bytes() != b"preserve":
+        raise RuntimeError("首次运行污染了安装目录或改动了用户文件")
+    uninstall(folder, evidence, log_name="uninstall-current.log")
+    return result
 
 
 def verify_run(metadata, packages):
@@ -197,6 +209,9 @@ def exercise(candidate, target, previous, compiler, registered):
         install(new, folder, evidence / f"reject-{mode}.log", rejected=True)
         if snapshot(folder) != before:
             raise RuntimeError("被拒绝的安装改变了目标目录")
+    fresh_result = fresh_install(new, evidence, expected)
+    if registered:
+        require_disposable_runner(os.environ)
     install(old, installed, evidence / "fresh.log")
     old_payload = evidence / "verified-old"
     old_payload.mkdir()
@@ -230,7 +245,7 @@ def exercise(candidate, target, previous, compiler, registered):
     verify_run(info, packages)
     result = {"commit": info["commit"], "version": version.text, "previous": PREVIOUS,
               "packages": info["packages"], "registered": registered,
-              "installed": installed_result, "portable": portable_result,
+              "fresh": fresh_result, "installed": installed_result, "portable": portable_result,
               "rollback": True, "uninstalled": True, "lifecycle_unchanged": True}
     with (candidate / "acceptance.json").open("x", encoding="utf-8") as out:
         json.dump(result, out, ensure_ascii=False, indent=2)

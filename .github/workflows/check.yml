@@ -193,12 +193,12 @@ jobs:
         env:
           UM2API_ISCC: ${{ runner.temp }}/um2api-inno/compiler/ISCC.exe
         run: |
-          python scripts/build_windows_candidate.py --commit "$env:GITHUB_SHA" --fetch --target-dir "$env:RUNNER_TEMP/um2api-target" --output "$env:RUNNER_TEMP/um2api-candidate"
+          python scripts/build_windows_candidate.py --commit "$env:GITHUB_SHA" --fetch --target-dir "$env:RUNNER_TEMP/um2api-target" --output "tmp/um2api-candidate"
       - name: Install, upgrade, exercise both packages, roll back and uninstall
         shell: pwsh
         run: |
-          python scripts/check_windows_product.py --candidate "$env:RUNNER_TEMP/um2api-candidate" --target-dir "$env:RUNNER_TEMP/um2api-target" --registered-runner
+          python scripts/check_windows_product.py --candidate "tmp/um2api-candidate" --target-dir "$env:RUNNER_TEMP/um2api-target" --registered-runner
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $proof = Get-Content "$env:RUNNER_TEMP/um2api-candidate/acceptance.json" -Raw | ConvertFrom-Json
+          $proof = Get-Content "tmp/um2api-candidate/acceptance.json" -Raw | ConvertFrom-Json
           "Windows x64 · $($proof.previous) → $($proof.version) · $($proof.commit)" >> $env:GITHUB_STEP_SUMMARY
           "安装、升级、便携回滚、两种成品流式请求、退出释放、卸载与数据保留通过。" >> $env:GITHUB_STEP_SUMMARY

@@ -77,6 +77,9 @@ def compile_binaries(target, env, fetch):
 
 def build(commit, output, target, compiler, fetch=False):
     version = check_source(commit)
+    # 许可工具限制所有写入都在本次检出下。编译前报告错配，避免等到打包才失败。
+    if ROOT / "tmp" not in output.resolve().parents:
+        raise ValueError("必须使用当前工作树 tmp/ 内的新子目录保存成品")
     if output.is_relative_to(target) or target.is_relative_to(output):
         raise ValueError("成品目录和编译缓存需要分开")
     output.mkdir(parents=True, exist_ok=False)
