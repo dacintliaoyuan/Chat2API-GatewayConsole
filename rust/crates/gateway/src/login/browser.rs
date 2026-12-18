@@ -808,6 +808,11 @@ impl LoginPage for RealPage {
         // Replace the selection with one browser input. Clearing the DOM value
         // first would notify the page of an empty credential, and firing another
         // input/change afterwards can run validation again.
+        let sso_field = selectors == super::UMPASS_ACCOUNT_SELECTORS
+            || selectors == super::UMPASS_PASSWORD_SELECTORS;
+        if sso_field && !super::trusted_umpass_credential_origin(&self.url()) {
+            return Err("unexpected credential origin".into());
+        }
         let prepare = fill_prepare_expression(selectors);
         let prepared = self.evaluate(&prepare)?;
         let target = prepared["target"]
@@ -829,17 +834,38 @@ impl LoginPage for RealPage {
                     json!({"type": "keyUp", "key": "a", "code": "KeyA",
                            "windowsVirtualKeyCode": 65, "modifiers": 2}),
                 )?;
+                // Edge can commit the suggestion and move the caret on key-up.
+                // Select again after it settles, without emitting another input.
                 let focused = format!(
-                    "document.activeElement?.getAttribute('data-um-login-fill-target') === {}",
+                    r#"(() => {{
+                        const el = document.activeElement;
+                        if (el?.getAttribute('data-um-login-fill-target') !== {0} ||
+                            el.readOnly || el.matches(':disabled') ||
+                            el.closest('[aria-disabled="true"]')) return false;
+                        if (el.value) el.select();
+                        return el.isConnected && document.activeElement === el;
+                    }})()"#,
                     json!(target)
                 );
                 if self.evaluate(&focused)? != Value::Bool(true) {
                     return Err("login field lost focus before entry".to_string());
                 }
             }
+            // Focus handlers and protected autofill can navigate or replace the control.
+            // Do not deliver a credential to the next document or its active element.
+            let still_focused = format!(
+                "document.activeElement?.getAttribute('data-um-login-fill-target') === {}",
+                json!(target)
+            );
+            if (sso_field && !super::trusted_umpass_credential_origin(&self.url()))
+                || self.evaluate(&still_focused)? != Value::Bool(true)
+            {
+                return Err("credential target changed before entry".into());
+            }
             self.call("Input.insertText", json!({"text": value}))
         })();
         let settled = self.evaluate(&fill_settle_expression(
+            selectors,
             target,
             inserted.as_ref().ok().map(|_| value),
         ));
@@ -1236,7 +1262,7 @@ fn retry_click(mut attempt: impl FnMut() -> Result<(), ClickFailure>) -> Result<
     Err(last_error)
 }
 
-fn fill_prepare_expression(selectors: &[&str]) -> String {
+fn editable_field_expression(selectors: &[&str]) -> String {
     let selectors = serde_json::to_string(selectors).unwrap_or_else(|_| "[]".to_string());
     format!(
         r#"(function(selectors) {{
@@ -1256,28 +1282,46 @@ fn fill_prepare_expression(selectors: &[&str]) -> String {
             const el = found.values().next().value;
             if (!(el instanceof HTMLInputElement) || el.readOnly ||
                 el.matches(':disabled') || el.closest('[aria-disabled="true"]')) return null;
+            return el;
+        }})({selectors})"#
+    )
+}
+
+fn fill_prepare_expression(selectors: &[&str]) -> String {
+    let field = editable_field_expression(selectors);
+    format!(
+        r#"(function(el) {{
+            if (!el) return null;
             el.focus();
             if (!el.isConnected || document.activeElement !== el) return null;
             el.select();
             if (!el.isConnected || document.activeElement !== el) return null;
             const target = Math.random().toString(36).slice(2);
             el.setAttribute('data-um-login-fill-target', target);
+            document.documentElement.setAttribute('data-um-login-fill', target);
             return {{target, protected: !el.value && el.matches(':-webkit-autofill')}};
-        }})({selectors})"#
+        }})({field})"#
     )
 }
 
-fn fill_settle_expression(target: &str, value: Option<&str>) -> String {
+fn fill_settle_expression(selectors: &[&str], target: &str, value: Option<&str>) -> String {
+    let field = editable_field_expression(selectors);
     let target = json!(target);
     let value = json!(value);
+    // The page may replace the input during its input handler. Verify the unique
+    // editable field in the same document without sending the credential twice.
     format!(
-        r#"(function(target, expected) {{
+        r#"(function(el, target, expected) {{
+            const root = document.documentElement;
             const marker = 'data-um-login-fill-target';
+            if (root?.getAttribute('data-um-login-fill') !== target) return false;
+            root.removeAttribute('data-um-login-fill');
             const matches = Array.from(document.querySelectorAll('[' + marker + ']'))
-                .filter(el => el.getAttribute(marker) === target);
-            for (const el of matches) el.removeAttribute(marker);
-            return expected !== null && matches.length === 1 && matches[0].value === expected;
-        }})({target}, {value})"#
+                .filter(node => node.getAttribute(marker) === target);
+            for (const node of matches) node.removeAttribute(marker);
+            return expected !== null && !!el && el.value === expected &&
+                (!matches.length || (matches.length === 1 && matches[0] === el));
+        }})({field}, {target}, {value})"#
     )
 }
 

@@ -1822,15 +1822,20 @@ fn a_desktop_visible_browser_login_keeps_manual_umpass_input_and_correction_open
 
 #[test]
 fn desktop_credentials_fill_ready_fields_before_the_browser_autofill_deadline() {
-    check_desktop_ready_fields(false);
+    check_desktop_ready_fields(false, false);
 }
 
 #[test]
 fn desktop_credentials_wait_for_protected_autofill_before_writing() {
-    check_desktop_ready_fields(true);
+    check_desktop_ready_fields(true, true);
 }
 
-fn check_desktop_ready_fields(protected: bool) {
+#[test]
+fn stable_protected_desktop_fields_finish_before_the_twenty_second_form_deadline() {
+    check_desktop_ready_fields(true, false);
+}
+
+fn check_desktop_ready_fields(protected: bool, becomes_empty: bool) {
     let temp = TempDir::new("um-ready-credentials-");
     let stub = StubUpstream::start();
     let page = FakePage::new("http://127.0.0.1:9", None);
@@ -1859,7 +1864,7 @@ fn check_desktop_ready_fields(protected: bool) {
             .json_body(&body),
     ).unwrap();
     assert_eq!(started.status, 202);
-    if protected {
+    if protected && becomes_empty {
         wait_until(|| page.protected_reads.load(Ordering::SeqCst) >= 4 || page.fill_calls() != 0);
         assert_eq!(page.fill_calls(), 0, "浏览器仍在预填，不得覆盖");
         page.empty_fields.store(true, Ordering::SeqCst);

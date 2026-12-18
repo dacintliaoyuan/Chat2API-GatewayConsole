@@ -180,10 +180,46 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
           <button id="submit">Sign in</button>
         </form>
         <input id="protected-account" type="email" value="saved-fixture@example.test">
+        <input id="committing" type="text" value="saved">
+        <input id="redrawn" type="text">
+        <input id="wrong-redraw" type="text">
+        <p id="committed-once" hidden>single replacement</p>
         <p id="protected-replaced" hidden>protected account replaced once</p>
         <p id="accepted" hidden>accepted</p>
         <p id="invalid-input" hidden>unexpected empty or synthetic input</p>
         <script>
+          // Simulate a browser committing a protected suggestion at key-up and
+          // moving the caret to the end after Ctrl+A. No extra input events allowed.
+          const committing = document.querySelector('#committing');
+          const nativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+          const match = committing.matches.bind(committing);
+          let visible = false, commits = 0;
+          Object.defineProperty(committing, 'value', {
+            get: () => visible ? nativeValue.get.call(committing) : ''
+          });
+          committing.matches = s => s === ':-webkit-autofill' ? !visible : match(s);
+          committing.addEventListener('keyup', e => {
+            if (!e.isTrusted) return;
+            visible = true;
+            committing.setSelectionRange(committing.value.length, committing.value.length);
+          });
+          committing.addEventListener('input', e => {
+            commits++;
+            document.querySelector('#committed-once').hidden =
+              !e.isTrusted || commits !== 1 || committing.value !== 'chosen';
+          });
+          document.querySelector('#redrawn').addEventListener('input', e => {
+            const field = document.createElement('input');
+            field.id = 'redrawn';
+            field.value = e.target.value;
+            e.target.replaceWith(field);
+          });
+          document.querySelector('#wrong-redraw').addEventListener('input', e => {
+            const field = document.createElement('input');
+            field.id = 'wrong-redraw';
+            field.value = 'different';
+            e.target.replaceWith(field);
+          });
           const protectedAccount = document.querySelector('#protected-account');
           const accountValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
           const nativeMatches = protectedAccount.matches.bind(protectedAccount);
@@ -247,6 +283,16 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
     page.fill(&["#protected-account"], "configured-fixture@example.test")
         .expect("replace, rather than append to, the saved account");
     assert!(page.any_visible(&["#protected-replaced"]));
+    page.fill(&["#committing"], "chosen")
+        .expect("replace after key-up");
+    assert!(page.any_visible(&["#committed-once"]));
+    assert!(page.fill(&["#wrong-redraw"], "chosen").is_err());
+    page.fill(&["#redrawn"], "chosen")
+        .expect("verify the unique replacement input");
+    assert_eq!(
+        page.credential_value(&["#redrawn"]).unwrap().as_deref(),
+        Some("chosen")
+    );
     assert_eq!(page.credential_field(&["#account"]), CredentialField::Filled);
     assert_eq!(page.credential_field(&["#empty"]), CredentialField::Empty);
     for selector in [
@@ -283,6 +329,16 @@ fn real_edge_replaces_credentials_and_submits_without_spurious_input_events() {
     page.goto(&format!("data:text/html,{encoded}%20")).unwrap();
     assert!(page.click(&clicked).is_err(), "replacement page has no selected target");
     assert!(!page.any_visible(&["#accepted"]));
+    page.goto("data:text/html,%3Cinput%20id=userNameInput%3E%3Cinput%20id=passwordInput%20type=password%3E")
+        .unwrap();
+    // A replacement document with the right selectors is still not a trusted origin.
+    for selectors in [
+        um_gateway::login::UMPASS_ACCOUNT_SELECTORS.as_slice(),
+        um_gateway::login::UMPASS_PASSWORD_SELECTORS.as_slice(),
+    ] {
+        assert!(page.fill(selectors, "fixture").is_err());
+        assert_eq!(page.credential_field(selectors), CredentialField::Empty);
+    }
     browser.close().expect("close isolated browser");
 }
 
