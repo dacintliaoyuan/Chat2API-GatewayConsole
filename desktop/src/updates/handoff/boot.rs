@@ -18,7 +18,7 @@ mod recovery;
 
 const PROGRAM_FILES: [&str; 4] = [MAIN, "um-gateway.exe", "ThirdParty.zip", "Readme.txt"];
 const RESUME_MODE: &str = "--update-resume";
-use super::process::{COMMIT_WITH_REPORT, NEED_CLEANUP, RECOVER};
+use super::process::{COMMIT_WITH_REPORT, NEED_CLEANUP, RECOVER, RECOVER_NEEDS_CLEANUP};
 
 fn data_location(exe: &Path) -> io::Result<config::DataLocation> {
     config::resolve_data_location(exe, std::env::var_os("LOCALAPPDATA").as_deref())
@@ -156,7 +156,9 @@ fn resume() -> Result<Launch, &'static str> {
     let clean = removed && crate::updates::staging::remove_helper_directory(&dir, held).is_ok();
     let notice = match (signal, clean) {
         (RECOVER, true) => Some("更新未完成，已重新打开原版本。请稍后重试。"),
-        (RECOVER, false) => Some("更新未完成，已重新打开原版本。安装目录中还有更新临时文件。"),
+        (RECOVER, false) | (RECOVER_NEEDS_CLEANUP, _) => {
+            Some("更新未完成，已重新打开原版本。更新临时文件或旧版备份未能全部清理。")
+        }
         (NEED_CLEANUP, _) | (_, false) => {
             Some("已更新。部分临时文件或旧版备份未能清理，已保留在磁盘上。")
         }
@@ -231,12 +233,15 @@ fn run_helper() -> Result<Launch, &'static str> {
         .map_err(|_| "原程序没有退出，更新未安装。请先退出 UM2API")?;
     let exe = &parent.image;
     let root = exe.parent().ok_or("无法确认安装目录")?;
+    let mut recovery_clean = true;
     let updated = (|| {
         require(installation_kind(exe)? == asset.kind)?;
         verify_channel(exe, &ticket)?;
         drop(old.lock_originals(root)?);
         match asset.kind {
-            AttachmentKind::Installer => recovery::install(root, &path, target, &old),
+            AttachmentKind::Installer => {
+                recovery::install(root, &path, target, &old, &mut recovery_clean)
+            }
             AttachmentKind::Portable => run_portable(root, &file, target),
         }
     })();
@@ -268,7 +273,12 @@ fn run_helper() -> Result<Launch, &'static str> {
             let original =
                 process::ChildGate::start(exe, RESUME_MODE, child::resume_packet(current))
                     .map_err(|_| "更新未完成。原版本已保留，请重新打开应用")?;
-            (original, RECOVER)
+            let code = if recovery_clean && cleaned {
+                RECOVER
+            } else {
+                RECOVER_NEEDS_CLEANUP
+            };
+            (original, code)
         }
     };
     gate.commit(code)

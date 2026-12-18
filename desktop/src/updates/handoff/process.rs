@@ -167,13 +167,16 @@ impl Drop for ChildGate {
 }
 
 pub(super) const RECOVER: u8 = b'B';
+pub(super) const RECOVER_NEEDS_CLEANUP: u8 = b'K';
 pub(super) const NEED_CLEANUP: u8 = b'L';
 pub(super) const COMMIT_WITH_REPORT: u8 = b'P';
 
 // 旧进程只可让安装助手提交。重启的程序还须区分回滚、清理提示和便携版交接。
 fn resume_with(input: &mut impl Read, output: &mut impl Write) -> io::Result<u8> {
     match exchange(input, output)? {
-        code @ (COMMIT | RECOVER | NEED_CLEANUP | COMMIT_WITH_REPORT) => Ok(code),
+        code @ (COMMIT | RECOVER | RECOVER_NEEDS_CLEANUP | NEED_CLEANUP | COMMIT_WITH_REPORT) => {
+            Ok(code)
+        }
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
 }
@@ -265,7 +268,7 @@ mod tests {
             let mut output = Vec::new();
             let result = resume_with(&mut &[code][..], &mut output);
             assert_eq!(output, [READY]);
-            if matches!(code, COMMIT | b'B' | b'L' | b'P') {
+            if matches!(code, COMMIT | b'B' | b'K' | b'L' | b'P') {
                 assert_eq!(result.unwrap(), code);
             } else {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);

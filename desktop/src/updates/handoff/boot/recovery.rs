@@ -64,6 +64,8 @@ impl Backup {
         })();
         if result.is_err() {
             self.preserve();
+        } else if !self.cleanup() {
+            return Err(io::Error::other("原版已恢复，备份目录未能清理"));
         }
         result
     }
@@ -95,8 +97,10 @@ pub(super) fn install(
     path: &Path,
     target: UpdateVersion,
     old: &Snapshot,
+    recovery_clean: &mut bool,
 ) -> io::Result<Restart> {
     let backup = Backup::create(root, old)?;
+    *recovery_clean = false;
     let setup = (|| {
         run_setup(root, path)?;
         let exe = root.join(MAIN);
@@ -110,6 +114,8 @@ pub(super) fn install(
             // 安装器未正常结束时无法证明新文件归属。保持已确认的原件或保留离线副本。
             if old.lock_originals(root).is_err() {
                 backup.preserve();
+            } else {
+                *recovery_clean = backup.cleanup();
             }
             return Err(e);
         }
@@ -124,6 +130,7 @@ pub(super) fn install(
         Ok(report) => Ok(Restart::Accepted(report, backup.cleanup())),
         Err(e) => {
             backup.restore(root, old, &installed)?;
+            *recovery_clean = true;
             Err(e)
         }
     }
@@ -182,6 +189,24 @@ mod tests {
         assert!(backup.restore(&root, &old, &installed).is_err());
         old.lock_originals(&dir).unwrap();
         installed.lock_originals(&root).unwrap();
+    }
+
+    #[test]
+    fn restored_files_still_report_a_locked_backup_directory() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (_scope, root, old, backup, installed) = fixture();
+        let dir = backup.directory.path().to_owned();
+        let _hold = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .custom_flags(0x02000000)
+            .open(&dir)
+            .unwrap();
+        let restored = backup.restore(&root, &old, &installed);
+        old.lock_originals(&root).unwrap();
+        assert!(dir.exists());
+        assert!(restored.is_err(), "恢复后备份目录清理失败需报告");
     }
 
     #[test]
