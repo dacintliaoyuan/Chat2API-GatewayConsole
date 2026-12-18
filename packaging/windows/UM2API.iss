@@ -6,6 +6,15 @@
   #error VersionInfoVersion is required
 #endif
 
+#define PayloadPath AddBackslash(SourcePath) + "payload\UM2API.exe"
+#define PayloadProductName Trim(GetStringFileInfo(PayloadPath, "ProductName"))
+#define PayloadProductVersion Trim(GetStringFileInfo(PayloadPath, "ProductVersion"))
+#if (PayloadProductName == "UM2API") && (PayloadProductVersion == ReleaseVersion)
+  #define PayloadVersionMatches 1
+#else
+  #define PayloadVersionMatches 0
+#endif
+
 [Setup]
 AppId={{049CAC46-17DB-44B8-B241-1BDD26BFFDD6}
 AppName=UM2API
@@ -52,6 +61,8 @@ zhcn.StartMenuShortcut=创建开始菜单快捷方式
 en.StartMenuShortcut=Create a Start menu shortcut
 zhcn.ChooseSeparateFolder=请选择空目录或原 UM2API 安装目录。不能安装到便携版或用户数据目录。
 en.ChooseSeparateFolder=Select an empty folder or the existing UM2API installation. Keep the portable copy and user data separate.
+zhcn.PayloadVersionMismatch=内置主程序 UM2API.exe 的产品名称或版本与安装包不一致，或缺少版本资源。安装已停止，未覆盖文件或用户数据。
+en.PayloadVersionMismatch=The bundled UM2API.exe has a different product name or version than this installer, or its version resource is missing. Setup stopped before overwriting files or user data.
 
 #ifndef IsolatedVerification
 [Tasks]
@@ -70,6 +81,9 @@ Source: "payload\ThirdParty.zip"; DestDir: "{app}"; Flags: ignoreversion
 Source: "payload\Readme.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Code]
+const
+  PayloadVersionMatches = {#PayloadVersionMatches};
+
 function DirectoryInUse(const Folder: String): Boolean;
 var
   Item: TFindRec;
@@ -112,6 +126,11 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Folder, DataDir: String;
 begin
+  if PayloadVersionMatches = 0 then
+  begin
+    Result := CustomMessage('PayloadVersionMismatch');
+    exit;
+  end;
   Folder := AddBackslash(ExpandFileName(ExpandConstant('{app}')));
   DataDir := AddBackslash(ExpandConstant('{localappdata}\UM2API'));
   Result := CustomMessage('ChooseSeparateFolder');

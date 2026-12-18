@@ -234,50 +234,95 @@ function Step-PreviewMenu([IntPtr]$Handle, [int]$Key, [IntPtr]$Owner) {
     throw [TimeoutException]::new("超时未满足条件 菜单离开位置 $previous")
 }
 
-if ($Action -eq 'Quit') {
+function Test-PreviewQuitMenuOpen([IntPtr]$Handle, [IntPtr]$Owner) {
+    $state = [PreviewWindow]::QuitState($Handle, $AppId)
+    return $state -ge 0 -and ($state -band 3) -eq 0 -and
+        [PreviewWindow]::OwnsMenu($AppId, $Handle, $Owner)
+}
+
+function Wait-PreviewQuitMenu([IntPtr]$Owner) {
+    Wait-DesktopCondition '托盘退出项已显示且可操作' {
+        $h = [PreviewWindow]::Find($AppId, '#32768')
+        return Test-PreviewQuitMenuOpen -Handle $h -Owner $Owner
+    }
+    return [PreviewWindow]::Find($AppId, '#32768')
+}
+
+function Assert-PreviewQuitReady([IntPtr]$Handle, [IntPtr]$Owner) {
+    $state = [PreviewWindow]::QuitState($Handle, $AppId)
+    if (![PreviewWindow]::OwnsMenu($AppId, $Handle, $Owner) -or
+        $state -lt 0 -or ($state -band 0x83) -ne 0x80) {
+        throw "未确认退出菜单项 $state"
+    }
+}
+
+function Reset-PreviewUnresponsiveMenu([IntPtr]$Handle, [IntPtr]$Owner) {
+    if ([PreviewWindow]::OwnsMenu($AppId, $Handle, $Owner)) {
+        [PreviewWindow]::Post($AppId, $Owner, 31, 0, 0)
+        Wait-DesktopCondition '本轮未响应的托盘菜单关闭' {
+            ![PreviewWindow]::IsWindowVisible($Handle)
+        } 2
+        return
+    }
+    if ([PreviewWindow]::IsWindowVisible($Handle)) {
+        throw '托盘菜单可见但已失去本轮归属'
+    }
+}
+
+function Send-PreviewQuitEnter([IntPtr]$Handle, [IntPtr]$Owner) {
+    Assert-PreviewQuitReady -Handle $Handle -Owner $Owner
+    [PreviewWindow]::Post($AppId, $Handle, 256, 13, 1)
+    # 回车按下即可关闭原生菜单。原菜单已消失时不向其他窗口补发抬键，
+    # 仍由调用方检查两个进程的实际退出码、端口和计划任务。
+    $keyUpSent = $true
+    try {
+        [PreviewWindow]::Post($AppId, $Handle, 257, 13, 0xc0000001L)
+    } catch {
+        if ([PreviewWindow]::IsWindowVisible($Handle)) { throw }
+        $keyUpSent = $false
+    }
+    return $keyUpSent
+}
+
+function Invoke-PreviewQuitMenu([IntPtr]$Window, [IntPtr]$Tray, [switch]$FaultCopy) {
     # 菜单失去焦点会自行消失。只在原菜单已关闭、且没有发出回车时重新打开一次。
     for ($attempt = 0; $attempt -lt 2; $attempt++) {
-        if ($app.HasExited -or ![PreviewWindow]::Owns($window, $AppId)) { throw '窗口已变化' }
-        [PreviewWindow]::Post($AppId, $tray, 32769, 1, 517)
-        Wait-DesktopCondition '托盘退出项已显示且可操作' {
-            $h = [PreviewWindow]::Find($AppId, '#32768')
-            $state = [PreviewWindow]::QuitState($h, $AppId)
-            return $state -ge 0 -and ($state -band 3) -eq 0
-        }
-        $menu = [PreviewWindow]::Find($AppId, '#32768')
-        # 故障副本同时覆盖菜单已有选中项的情形，只移动高亮，不触发命令。
-        if ($FaultCopy) {
-            foreach ($step in 1..3) { Step-PreviewMenu $menu 40 -Owner $tray }
-        }
-        # 鼠标所在位置可能已让某行高亮。从实际位置向上走，最多走到首项再回到末项。
-        $position = [PreviewWindow]::Highlighted($AppId, $menu)
-        $visited = @($position)
-        for ($left = $position + 1; $left -gt 0; $left--) {
-            $state = [PreviewWindow]::QuitState($menu, $AppId)
-            if ($state -lt 0 -or ($state -band 0x83) -eq 0x80) { break }
-            Step-PreviewMenu $menu 38 -Owner $tray
+        if ($app.HasExited -or ![PreviewWindow]::Owns($Window, $AppId)) { throw '窗口已变化' }
+        [PreviewWindow]::Post($AppId, $Tray, 32769, 1, 517)
+        $menu = Wait-PreviewQuitMenu -Owner $Tray
+        try {
+            # 故障副本同时覆盖菜单已有选中项的情形，只移动高亮，不触发命令。
+            if ($FaultCopy) {
+                foreach ($step in 1..3) { Step-PreviewMenu -Handle $menu -Key 40 -Owner $Tray }
+            }
+            # 鼠标所在位置可能已让某行高亮。从实际位置向上走，最多走到首项再回到末项。
             $position = [PreviewWindow]::Highlighted($AppId, $menu)
-            $visited += $position
-            if ($position -lt 0) { break }
+            $visited = @($position)
+            for ($left = $position + 1; $left -gt 0; $left--) {
+                $state = [PreviewWindow]::QuitState($menu, $AppId)
+                if ($state -lt 0 -or ($state -band 0x83) -eq 0x80) { break }
+                Step-PreviewMenu -Handle $menu -Key 38 -Owner $Tray
+                $position = [PreviewWindow]::Highlighted($AppId, $menu)
+                $visited += $position
+                if ($position -lt 0) { break }
+            }
+        } catch [TimeoutException] {
+            if ($attempt -ne 0) { throw }
+            Reset-PreviewUnresponsiveMenu -Handle $menu -Owner $Tray
+            continue
         }
         $state = [PreviewWindow]::QuitState($menu, $AppId)
         if ($state -eq -1 -and ![PreviewWindow]::IsWindowVisible($menu)) { continue }
-        if (($state -band 0x83) -ne 0x80) { throw "未确认退出菜单项 $state" }
-        [PreviewWindow]::Post($AppId, $menu, 256, 13, 1)
-        # 回车按下即可关闭原生菜单。原菜单已消失时不向其他窗口补发抬键，
-        # 仍由调用方检查两个进程的实际退出码、端口和计划任务。
-        $keyUpSent = $true
-        try {
-            [PreviewWindow]::Post($AppId, $menu, 257, 13, 0xc0000001L)
-        } catch {
-            if ([PreviewWindow]::IsWindowVisible($menu)) { throw }
-            $keyUpSent = $false
-        }
-        @{ positions=$visited; command=1002; attempt=$attempt + 1; keyUpSent=$keyUpSent } |
-            ConvertTo-Json | Set-Content -LiteralPath "$Run/quit.json" -Encoding utf8
-        return
+        $keyUpSent = Send-PreviewQuitEnter -Handle $menu -Owner $Tray
+        return @{ positions=$visited; command=1002; attempt=$attempt + 1; keyUpSent=$keyUpSent }
     }
     throw '托盘菜单在确认退出前关闭'
+}
+
+if ($Action -eq 'Quit') {
+    $quit = Invoke-PreviewQuitMenu -Window $window -Tray $tray -FaultCopy:$FaultCopy
+    $quit | ConvertTo-Json | Set-Content -LiteralPath "$Run/quit.json" -Encoding utf8
+    return
 }
 
 function Wait-PreviewVisible([bool]$Expected) {

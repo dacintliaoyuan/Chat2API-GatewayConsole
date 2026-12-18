@@ -702,15 +702,20 @@ impl ConsoleApp {
         source: Option<&GatewayInstanceIdentity>,
         cx: &mut Context<Self>,
     ) {
+        let current_instance = self.services.gateway_instance_identity();
+        let current_target_failed = match (source, current_instance.as_ref()) {
+            (Some(source), Some(current)) => source.same_instance(current),
+            _ => false,
+        };
         let same_instance = match (self.auth_instance.as_ref(), source) {
             (Some(current), Some(source)) => current.same_instance(source),
             // 初次启动时网关尚未运行，保留引导状态。只有确实存在先前
             // 的认证信息时，失败才会将它变成未知。
             (None, None) => self.auth_status.is_some(),
-            (Some(_), None) => self.services.gateway_instance_identity().is_none(),
+            (Some(_), None) => current_instance.is_none(),
             _ => false,
         };
-        if same_instance {
+        if same_instance || current_target_failed {
             self.auth_status = None;
             self.auth_polled = true;
             self.account_state = Some(AuthState::Unknown);

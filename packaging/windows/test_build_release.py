@@ -129,6 +129,27 @@ class PackageTests(unittest.TestCase):
         build.build_preview(self.desktop, self.gateway, self.inventory, self.output,
                             5, compiler or fake_compiler)
 
+    def build_version(self, compiler=None, version="1.0.0-rc.1"):
+        parsed = versions.parse_release_version(version)
+
+        def fake_compiler(payload, setup, release_version):
+            self.assertEqual(release_version, parsed)
+            self.assertEqual({p.name for p in payload.iterdir()}, set(verify.PAYLOAD))
+            self.assertEqual((payload / "UM2API.exe").read_bytes(), self.desktop.read_bytes())
+            self.assertEqual((payload / "um-gateway.exe").read_bytes(), self.gateway.read_bytes())
+            self.assertNotIn("portable.flag", verify.PAYLOAD)
+            setup.write_bytes(pe())
+
+        build.build_version(
+            self.desktop,
+            self.gateway,
+            self.inventory,
+            self.output,
+            version,
+            compiler or fake_compiler,
+            cargo_manifest=self.cargo_manifest,
+        )
+
     def test_same_allowlist_and_portable_marker_without_user_or_tool_files(self):
         for name in ("credentials.json", "desktop.json", "portable.flag", "gateway.log",
                      "secret.key", "foo.py", "runtime.dll"):
@@ -146,6 +167,66 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(json.loads(notices.read("manifest.json")), self.manifest)
                 self.assertEqual(notices.read(self.record["path"]), b"sample license")
                 self.assertIn("JetBrainsMono/OFL.txt", notices.namelist())
+
+    def test_third_party_archive_includes_root_license_verbatim(self):
+        self.build()
+        expected = (build.PROJECT / "LICENSE").read_bytes()
+        self.assertTrue(expected)
+        with zipfile.ZipFile(self.output / verify.ARCHIVE) as archive:
+            with zipfile.ZipFile(io.BytesIO(archive.read("UM2API/ThirdParty.zip"))) as notices:
+                self.assertEqual(notices.read("LICENSE"), expected)
+                self.assertEqual(
+                    sorted(notices.namelist()),
+                    sorted(
+                        [
+                            "LICENSE",
+                            "manifest.json",
+                            "JetBrainsMono/OFL.txt",
+                            "THIRD_PARTY_NOTICES.md",
+                            *[entry["path"] for entry in verify.inventory_files(self.manifest)],
+                        ]
+                    ),
+                )
+
+    def test_verifier_requires_exact_root_license_and_rejects_tampering(self):
+        self.build()
+        archive_path = self.output / verify.ARCHIVE
+        with zipfile.ZipFile(archive_path) as archive:
+            content = {name: archive.read(name) for name in archive.namelist()}
+        third_party_name = "UM2API/ThirdParty.zip"
+        with zipfile.ZipFile(io.BytesIO(content[third_party_name])) as notices:
+            notice_files = {name: notices.read(name) for name in notices.namelist()}
+        self.assertEqual(
+            notice_files["LICENSE"],
+            (build.PROJECT / "LICENSE").read_bytes(),
+        )
+        for label, mutate in (
+            ("missing", lambda files: files.pop("LICENSE")),
+            ("changed", lambda files: files.__setitem__("LICENSE", files["LICENSE"] + b"changed")),
+        ):
+            with self.subTest(case=label):
+                mutated = dict(notice_files)
+                mutate(mutated)
+                buffer = io.BytesIO()
+                with zipfile.ZipFile(buffer, "w") as notices:
+                    for name, data in mutated.items():
+                        notices.writestr(name, data)
+                rewritten = dict(content)
+                rewritten[third_party_name] = buffer.getvalue()
+                with zipfile.ZipFile(archive_path, "w") as archive:
+                    for name, data in rewritten.items():
+                        archive.writestr(name, data)
+                with self.assertRaisesRegex(ValueError, "LICENSE"):
+                    verify.verify_portable(archive_path)
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            for name, data in content.items():
+                archive.writestr(name, data)
+        other_project = self.root / "other-project"
+        other_project.mkdir()
+        (other_project / "LICENSE").write_bytes(b"different project license")
+        with mock.patch.object(verify, "PROJECT", other_project):
+            with self.assertRaisesRegex(ValueError, "LICENSE"):
+                verify.verify_portable(archive_path)
 
     def test_keeps_licence_and_cargo_license_file_paths(self):
         records = self.manifest["packages"][0]["files"]
