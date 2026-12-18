@@ -36,5 +36,9 @@ gh run view $run --json event,headBranch,headSha,attempt,status,conclusion,jobs,
 
 1. 定位首个失败步骤。运行结束后用 `gh run view $run --job $job --log-failed`。若其他任务还在跑，用 `gh api "repos/{owner}/{repo}/actions/jobs/$job/logs"` 读取已结束任务的日志。
 2. 复现并修复后，按新 SHA 重新核对。用 `gh run watch $run --exit-status` 等待完成。若重跑同一 SHA，保留首轮失败原因和新的尝试编号。
-3. 合入前重新读取 PR 当前头提交。核对该版本的 PR 与分支运行，确认预期任务均已成功。合入后用 `gh pr view $pr --json state,mergeCommit` 取得合并 SHA，再用 `gh run list --workflow check.yml --branch main --commit $mergeSha` 核对主线 `push` 的五项检查，分别记录链接和结果。
+3. 合入前重新读取 PR 当前头提交。核对该版本的 PR 与分支运行，确认预期任务均已成功。合入后用 `gh pr view $pr --json state,mergeCommit` 取得合并 SHA，再用 `gh run list --workflow check.yml --branch main --commit $mergeSha` 核对主线 `push` 的六项检查，分别记录链接和结果。
 4. `main` 受仓库 Ruleset 保护：禁止直接 `git push origin main`，所有改动必须经 Pull Request 并通过必需状态检查后合入。外部首次贡献者的 PR 默认不会自动触发 GitHub Actions，需在 PR 页面批准运行 workflow，或将提交并入站内分支提 PR 触发 CI。
+
+## 版本与验收范围
+
+合入时按 PR 当前的完整提交 SHA 查看 `push` 和 `pull_request` 两组结果。GitHub 为 PR 检出合并预演提交，构建和验收使用各自的 `GITHUB_SHA`。合入后按远端 main 的实际提交复查。仓库中的 [RC 操作顺序](../../packaging/windows/README.md#rc-操作顺序) 会重新核对版本、源码、主分支 CI、本机验收及两种成品的摘要。旧提交的绿灯和只通过单元测试的结果都不能证明新成品可发布。

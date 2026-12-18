@@ -220,6 +220,41 @@ fn explain(error: &FlowError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "公开后从 GitHub 匿名检查更新，需提供同一候选的验收目录"]
+    fn published_preview_reaches_application() {
+        let root = PathBuf::from(std::env::var_os("UM2API_RELEASE_PROOF").expect("候选目录"));
+        let proof: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("acceptance.json")).unwrap()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let request = UpdateCheckRequest {
+            current_version: UpdateVersion::parse(proof["previous"].as_str().unwrap()).unwrap(),
+            desktop_config_path: &temp.path().join("desktop.json"),
+            channel: UpdateChannel::Preview,
+            trigger: CheckTrigger::Manual,
+            now_unix: chrono::Utc::now().timestamp(),
+            trusted_public_key: BUILTIN_UPDATE_PUBLIC_KEY.as_ref(),
+        };
+        let check = flow::check_for_update(&network(&cancel).unwrap(), &request, &cancel).unwrap();
+        let CheckOutcome::UpdateAvailable(candidate) = check else {
+            panic!("预览频道未发现已发布的新候选")
+        };
+        assert_eq!(
+            candidate.version().to_string(),
+            proof["version"].as_str().unwrap()
+        );
+        assert_eq!(
+            candidate.manifest_json(),
+            std::fs::read(root.join("updates/UM2API-update.json")).unwrap()
+        );
+        assert_eq!(
+            candidate.signature().as_slice(),
+            std::fs::read(root.join("updates/UM2API-update.json.sig")).unwrap()
+        );
+    }
+
     use crate::updates::source::{HttpRequest, HttpResponse, TransportFailure};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
