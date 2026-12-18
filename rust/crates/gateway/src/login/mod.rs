@@ -2360,6 +2360,7 @@ fn drive_login(
     let mut next_verification = Instant::now();
     let mut clicks = HashMap::new();
     let mut stage_seen: HashMap<String, Instant> = HashMap::new();
+    let mut protected_pair_since = None;
     let mut manual_reason: Option<String> = None;
     let mut duo_manual_since: Option<Instant> = None;
     let mut duo_manual_published = false;
@@ -2421,6 +2422,7 @@ fn drive_login(
                 if !use_pending_candidate {
                     clicks.clear();
                     stage_seen.clear();
+                    protected_pair_since = None;
                     manual_reason = None;
                     duo_manual_since = None;
                     duo_manual_published = false;
@@ -2616,6 +2618,7 @@ fn drive_login(
             if origin_without_query(&url) != origin_without_query(&last_url) {
                 stage_seen.remove("umpass");
             }
+            protected_pair_since = None;
             last_url = url.clone();
             idle_deadline = Instant::now() + inner.config.idle_timeout;
         }
@@ -2984,13 +2987,22 @@ fn drive_login(
                     );
                 }
             } else if fields != [CredentialField::Filled; 2] {
-                // 只有一对可编辑的空字段才能立即填入。若 Edge 正在预填，
-                // 继续观察，避免在它写入账号和密码之间覆盖字段。
+                // Edge 分步提交预填内容。用同一页两项都处于受保护状态的持续时间，
+                // 避免把短暂过渡当作稳定值。复用既有轮询，不为普通空表单增加等待。
+                let settled_protected_pair = if fields == [CredentialField::ProtectedAutofill; 2] {
+                    protected_pair_since
+                        .get_or_insert_with(Instant::now)
+                        .elapsed()
+                        >= Duration::from_millis(250)
+                } else {
+                    protected_pair_since = None;
+                    false
+                };
                 let ready_to_fill = desktop
                     && trusted_umpass_credential_origin(&url)
                     && !um_account.is_empty()
                     && !um_password.is_empty()
-                    && fields == [CredentialField::Empty; 2];
+                    && (fields == [CredentialField::Empty; 2] || settled_protected_pair);
                 if !ready_to_fill && seen.elapsed() < inner.config.stage_settle_timeout {
                     // 下一轮重新读取字段，避免在表单就绪前写入或误报缺少凭据。
                 } else {
