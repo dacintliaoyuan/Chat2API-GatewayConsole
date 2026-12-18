@@ -1,23 +1,50 @@
 """用独立临时 Git 仓库核验同步集成分支后的票据交付与集成判断。"""
 
 import json
+import os
+from contextlib import contextmanager
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from scripts import check_agent_work as work
 
 
+@contextmanager
+def temporary_env(values):
+    saved = {key: os.environ.get(key) for key in values}
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for key, old in saved.items():
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
+
+
 class SyncedDeliveryChecks(unittest.TestCase):
-    def git(self, *args):
+    def git_in(self, repo, *args):
         return subprocess.check_output(
-            ["git", "-C", str(self.root), "-c", "user.name=Fixture",
+            ["git", "-C", str(repo), "-c", "user.name=Fixture",
              "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
-             "-c", f"core.hooksPath={self.root / 'no-hooks'}", *args],
+             "-c", f"core.hooksPath={repo / 'no-hooks'}", *args],
             encoding="utf-8",
         ).strip()
+
+    def git(self, *args):
+        return self.git_in(self.root, *args)
+
+    def objects_dir(self, repo=None):
+        return Path(self.git_in(repo or self.root, "rev-parse", "--path-format=absolute",
+                               "--git-path", "objects"))
+
+    def object_files(self, objects):
+        return sorted(str(path.relative_to(objects)) for path in objects.rglob("*") if path.is_file())
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -279,6 +306,134 @@ class SyncedDeliveryChecks(unittest.TestCase):
         self.git("branch", "-f", "codex/current-integration", bad)
         with self.assertRaisesRegex(ValueError, "顺序颠倒|第二父|合并树|越界"):
             work.verify_delivery(self.task(), "codex/current-integration", bad, landed=True)
+
+    def test_merge_tree_writes_only_to_temporary_store_and_cleans_up(self):
+        pure = self.commit_file("tests/a.txt", "ticket\n", "票改动")
+        self.switch("codex/current-integration")
+        sync = self.commit_file("integration/note.txt", "integration\n", "集成改动")
+        self.switch("codex/ticket")
+        objects = self.objects_dir()
+        before = self.object_files(objects)
+        with tempfile.TemporaryDirectory() as temp_root:
+            with mock.patch.object(tempfile, "tempdir", temp_root):
+                tree = work.merge_tree(self.root, pure, sync)
+                self.assertEqual([], list(Path(temp_root).iterdir()))
+            self.assertRegex(tree, r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
+        self.assertEqual(before, self.object_files(objects))
+        self.assertEqual(pure, self.git("rev-parse", "HEAD"))
+        self.assertEqual("tree", self.git("cat-file", "-t", f"{pure}^{{tree}}"))
+        missing = subprocess.run(
+            ["git", "-C", str(self.root), "cat-file", "-t", tree],
+            capture_output=True, encoding="utf-8",
+        )
+        self.assertNotEqual(0, missing.returncode)
+
+    def test_merge_tree_cleans_temporary_store_on_conflict(self):
+        pure = self.commit_file("tests/a.txt", "ticket\n", "票改动")
+        self.switch("codex/current-integration")
+        sync = self.commit_file("tests/a.txt", "integration\n", "集成冲突")
+        self.switch("codex/ticket")
+        objects = self.objects_dir()
+        before = self.object_files(objects)
+        with tempfile.TemporaryDirectory() as temp_root:
+            with mock.patch.object(tempfile, "tempdir", temp_root):
+                with self.assertRaisesRegex(ValueError, "冲突"):
+                    work.merge_tree(self.root, pure, sync)
+                self.assertEqual([], list(Path(temp_root).iterdir()))
+        self.assertEqual(before, self.object_files(objects))
+        self.assertEqual(pure, self.git("rev-parse", "HEAD"))
+
+    def test_merge_tree_uses_linked_worktree_objects_and_ignores_external_env(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            main = root / "main"
+            linked = root / "linked"
+            main.mkdir()
+            self.git_in(main, "init", "-q", "-b", "codex/current-integration")
+            (main / "tests").mkdir()
+            (main / "tests" / "a.txt").write_text("base\n", encoding="utf-8")
+            (main / "integration").mkdir()
+            (main / "integration" / "note.txt").write_text("base\n", encoding="utf-8")
+            self.git_in(main, "add", ".")
+            self.git_in(main, "commit", "-qm", "起点")
+            base = self.git_in(main, "rev-parse", "HEAD")
+            self.git_in(main, "worktree", "add", "-q", "-b", "codex/ticket",
+                         str(linked), base)
+            (linked / "tests" / "a.txt").write_text("ticket\n", encoding="utf-8")
+            self.git_in(linked, "add", "--", "tests/a.txt")
+            self.git_in(linked, "commit", "-qm", "票改动")
+            pure = self.git_in(linked, "rev-parse", "HEAD")
+            (main / "integration" / "note.txt").write_text("integration\n", encoding="utf-8")
+            self.git_in(main, "add", "--", "integration/note.txt")
+            self.git_in(main, "commit", "-qm", "集成改动")
+            sync = self.git_in(main, "rev-parse", "HEAD")
+            self.git_in(linked, "merge", "--no-ff", "--no-edit", "-m", "同步",
+                        "codex/current-integration")
+            merged = self.git_in(linked, "rev-parse", "HEAD")
+            objects = self.objects_dir(linked)
+            self.assertEqual(self.objects_dir(main), objects)
+            before = self.object_files(objects)
+            decoy = root / "decoy"
+            decoy.mkdir()
+            self.git_in(decoy, "init", "-q", "-b", "main")
+            (decoy / "a.txt").write_text("decoy\n", encoding="utf-8")
+            self.git_in(decoy, "add", ".")
+            self.git_in(decoy, "commit", "-qm", "诱饵")
+            decoy_objects = self.objects_dir(decoy)
+            decoy_before = self.object_files(decoy_objects)
+            polluted = {
+                "GIT_DIR": str(decoy / ".git"),
+                "GIT_WORK_TREE": str(decoy),
+                "GIT_COMMON_DIR": str(decoy / ".git"),
+                "GIT_INDEX_FILE": str(decoy / ".git" / "index"),
+                "GIT_OBJECT_DIRECTORY": str(decoy_objects),
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(decoy_objects),
+            }
+            with tempfile.TemporaryDirectory() as temp_root:
+                with temporary_env(polluted), mock.patch.object(tempfile, "tempdir", temp_root):
+                    task = {"ticket": "T1", "owner": "worker", "worktree": str(linked),
+                            "branch": "codex/ticket", "base": base, "paths": ["tests"]}
+                    check = work.verify_delivery(task, "codex/current-integration", merged)
+                    self.assertEqual(["tests/a.txt"], check["files"])
+                    self.assertEqual([], list(Path(temp_root).iterdir()))
+            self.assertEqual(before, self.object_files(objects))
+            self.assertEqual(decoy_before, self.object_files(decoy_objects))
+            self.assertEqual(merged, self.git_in(linked, "rev-parse", "HEAD"))
+            self.assertEqual("tree", self.git_in(linked, "cat-file", "-t", f"{merged}^{{tree}}"))
+
+    def test_landed_rejects_fast_forward_integration_with_clear_reason(self):
+        self.commit_file("tests/a.txt", "ticket\n", "票改动")
+        self.switch("codex/current-integration")
+        sync = self.commit_file("integration/note.txt", "integration\n", "集成改动")
+        self.switch("codex/ticket")
+        self.merge("codex/current-integration")
+        after = self.commit_file("tests/b.txt", "ticket2\n", "同步后票改动")
+        self.switch("codex/current-integration")
+        self.git("merge", "codex/ticket")
+        self.assertEqual(after, self.git("rev-parse", "codex/current-integration"))
+        self.switch("codex/ticket")
+        with self.assertRaisesRegex(ValueError, "快进.*--no-ff"):
+            work.verify_delivery(self.task(), "codex/current-integration", after, landed=True)
+        self.switch("codex/current-integration")
+        self.commit_file("integration/later.txt", "later\n", "集成追加")
+        self.switch("codex/ticket")
+        with self.assertRaisesRegex(ValueError, "快进.*--no-ff"):
+            work.verify_delivery(self.task(), "codex/current-integration", after, landed=True)
+        result = self.cli("landed", self.plan(), after)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("快进", result.stderr)
+        self.assertIn("--no-ff", result.stderr)
+        self.switch("codex/current-integration")
+        self.git("reset", "--hard", sync)
+        self.merge("codex/ticket", "合入票")
+        self.switch("codex/ticket")
+        self.assertTrue(work.verify_delivery(
+            self.task(), "codex/current-integration", after, landed=True)["landed_checked"])
+        self.switch("codex/current-integration")
+        self.commit_file("integration/after-land.txt", "after\n", "合入后追加")
+        self.switch("codex/ticket")
+        self.assertTrue(work.verify_delivery(
+            self.task(), "codex/current-integration", after, landed=True)["landed_checked"])
 
 
 if __name__ == "__main__":

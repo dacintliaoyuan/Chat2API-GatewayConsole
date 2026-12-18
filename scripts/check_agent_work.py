@@ -2,14 +2,35 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
+
+
+GIT_LOCATION_ENV = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+)
+
+
+def git_env(**extra):
+    env = {key: value for key, value in os.environ.items() if key not in GIT_LOCATION_ENV}
+    env.update(extra)
+    return env
 
 
 def git(root, *args):
     return subprocess.check_output(
-        ["git", "--no-optional-locks", "-C", str(root), *args], encoding="utf-8"
+        ["git", "--no-optional-locks", "-C", str(root), *args], encoding="utf-8",
+        env=git_env(),
     ).rstrip("\n")
 
 
@@ -74,14 +95,20 @@ def check_plan(plan):
 
 
 def require_ancestor(root, commit, ref):
-    result = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", commit, ref])
+    result = subprocess.run(
+        ["git", "-C", str(root), "merge-base", "--is-ancestor", commit, ref],
+        env=git_env(),
+    )
     if result.returncode == 1:
         raise ValueError(f"{commit} 尚未包含在 {ref}")
     result.check_returncode()
 
 
 def is_ancestor(root, commit, ref):
-    result = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", commit, ref])
+    result = subprocess.run(
+        ["git", "-C", str(root), "merge-base", "--is-ancestor", commit, ref],
+        env=git_env(),
+    )
     if result.returncode == 1:
         return False
     result.check_returncode()
@@ -117,7 +144,7 @@ def require_scope(task, changed, prefix=""):
 
 def git_bytes(root, *args):
     return subprocess.check_output(
-        ["git", "--no-optional-locks", "-C", str(root), *args]
+        ["git", "--no-optional-locks", "-C", str(root), *args], env=git_env()
     )
 
 
@@ -125,6 +152,7 @@ def patch_id(root, patch):
     result = subprocess.run(
         ["git", "--no-optional-locks", "-C", str(root), "patch-id", "--stable"],
         input=patch, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+        env=git_env(),
     )
     fields = result.stdout.decode("ascii", "replace").split()
     return fields[0] if fields else ""
@@ -152,11 +180,15 @@ def diff_preserved(root, old_base, old_tip, new_base, new_tip):
 
 
 def merge_tree(root, left, right):
-    result = subprocess.run(
-        ["git", "--no-optional-locks", "-C", str(root), "merge-tree", "--write-tree",
-         left, right],
-        capture_output=True, encoding="utf-8",
-    )
+    objects = git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+    with tempfile.TemporaryDirectory(prefix="um2api-merge-tree-") as temporary:
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(root), "merge-tree", "--write-tree",
+             left, right],
+            capture_output=True, encoding="utf-8",
+            env=git_env(GIT_OBJECT_DIRECTORY=temporary,
+                         GIT_ALTERNATE_OBJECT_DIRECTORIES=objects),
+        )
     if result.returncode != 0:
         raise ValueError("同步合并存在冲突或无法验证无冲突合并")
     lines = result.stdout.splitlines()
@@ -211,10 +243,6 @@ def verify_delivery(task, integration, sha, landed=False):
         sync = parents[1]
         if is_ancestor(root, sync, tip):
             raise ValueError(f"{task['ticket']} 同步来源已包含在票枝中")
-        if sync not in integration_main:
-            if tip in integration_main:
-                raise ValueError(f"{task['ticket']} 同步合并父提交顺序颠倒")
-            raise ValueError(f"{task['ticket']} 同步合并第二父不是集成分支第一父历史快照")
         require_ancestor(root, baseline, sync)
         if git(root, "merge-base", tip, sync) != baseline:
             raise ValueError(f"{task['ticket']} 同步来源与上次基线不一致")
@@ -228,6 +256,14 @@ def verify_delivery(task, integration, sha, landed=False):
         require_scope(task, after, "同步后")
         if set(before) != set(after) or not diff_preserved(root, baseline, tip, sync, commit):
             raise ValueError(f"{task['ticket']} 同步后的净增量与原票差异不一致")
+        if sync not in integration_main:
+            if commit in integration_main or sha in integration_main:
+                raise ValueError(
+                    f"{task['ticket']} 集成分支以快进方式合入了票枝，缺少 --no-ff 合并提交，无法证明第一父历史"
+                )
+            if tip in integration_main:
+                raise ValueError(f"{task['ticket']} 同步合并父提交顺序颠倒")
+            raise ValueError(f"{task['ticket']} 同步合并第二父不是集成分支第一父历史快照")
         ticket_files.extend(before)
         baseline = sync
         tip = commit
