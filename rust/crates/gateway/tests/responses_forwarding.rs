@@ -346,3 +346,261 @@ fn an_empty_answer_keeps_a_zero_output_estimate() {
     assert_eq!(rows[0]["output_tokens"], json!(0));
     assert_eq!(rows[0]["usage_source"], json!("partial"));
 }
+
+fn messages_json_request() -> ClientRequest {
+    ClientRequest::post(
+        "/v1/responses",
+        &json!({
+            "model": "responses-model",
+            "input": [
+                {"type": "message", "role": "user",
+                 "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "function_call", "call_id": "c1", "name": "shot",
+                 "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1",
+                 "output": [{"type": "input_text", "text": "shot"},
+                             {"type": "input_image",
+                              "image_url": "data:image/png;base64,AAAA"}]},
+            ],
+            "tools": [{"type": "function", "name": "shot",
+                        "parameters": {"type": "object"}}],
+            "max_output_tokens": 64,
+        })
+        .to_string(),
+    )
+    .bearer(SHARE_SECRET)
+    .header("Content-Type", "application/json")
+}
+
+fn run_non_stream_usage(attempt: ChatAttempt, via_messages: bool) -> (Value, Value) {
+    let temp = TempDir::new("um-rust-responses-json-usage-");
+    let stub = ChatStub::start();
+    stub.push(attempt);
+    let ledger = temp.path().join("usage.jsonl");
+    let gateway = start_chat_gateway(&stub, &temp, true, |config| {
+        config.usage_log = Some(ledger.clone());
+        config.request_total = Duration::from_secs(5);
+        config.max_fast_retries = 0;
+        config.max_slow_retries = 0;
+        config.max_physical_attempts = 1;
+    });
+    let request = if via_messages {
+        messages_json_request()
+    } else {
+        request(&json!({"model": "responses-model", "input": "hi"}))
+    };
+    let response = client_request(gateway.addr, &request).expect("responses request");
+    assert_eq!(
+        response.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let payload = response.json();
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1);
+    (payload, rows[0].clone())
+}
+
+#[test]
+fn non_stream_chat_responses_estimate_missing_usage() {
+    let (payload, row) = run_non_stream_usage(
+        ChatAttempt::Json {
+            status: 200,
+            body: json!({
+                "id": "chatcmpl-1",
+                "choices": [{"index": 0, "message": {"role": "assistant",
+                              "content": "TEST_OK"}, "finish_reason": "stop"}],
+            }),
+        },
+        false,
+    );
+    assert_eq!(payload["output"][0]["content"][0]["text"], json!("TEST_OK"));
+    assert_eq!(
+        payload["usage"],
+        json!({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+    );
+    assert_eq!(row["status"], json!("ok"));
+    assert_eq!(row["input_tokens"], json!(5));
+    assert_eq!(row["output_tokens"], json!(1));
+    assert_eq!(row["total_tokens"], json!(6));
+    assert_eq!(row["cached_input_tokens"], json!(0));
+    assert_eq!(row["cache_report_status"], json!("unreported"));
+    assert_eq!(row["estimated"], json!(true));
+    assert_eq!(row["usage_source"], json!("estimated"));
+}
+
+#[test]
+fn non_stream_chat_responses_preserve_partial_and_explicit_zero_usage() {
+    let (_, partial) = run_non_stream_usage(
+        ChatAttempt::Json {
+            status: 200,
+            body: json!({
+                "id": "chatcmpl-1",
+                "choices": [{"index": 0, "message": {"role": "assistant",
+                              "content": "hello"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10},
+            }),
+        },
+        false,
+    );
+    assert_eq!(partial["status"], json!("ok"));
+    assert_eq!(partial["input_tokens"], json!(10));
+    assert_eq!(partial["output_tokens"], json!(1));
+    assert_eq!(partial["total_tokens"], json!(11));
+    assert_eq!(partial["estimated"], json!(false));
+    assert_eq!(partial["usage_source"], json!("partial"));
+
+    let (_, explicit_zero) = run_non_stream_usage(
+        ChatAttempt::Json {
+            status: 200,
+            body: json!({
+                "id": "chatcmpl-1",
+                "choices": [{"index": 0, "message": {"role": "assistant",
+                              "content": ""}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 0, "total_tokens": 10},
+            }),
+        },
+        false,
+    );
+    assert_eq!(explicit_zero["status"], json!("ok"));
+    assert_eq!(explicit_zero["input_tokens"], json!(10));
+    assert_eq!(explicit_zero["output_tokens"], json!(0));
+    assert_eq!(explicit_zero["total_tokens"], json!(10));
+    assert_eq!(explicit_zero["estimated"], json!(false));
+    assert_eq!(explicit_zero["usage_source"], json!("upstream"));
+}
+
+#[test]
+fn non_stream_messages_responses_use_observed_usage_and_cache_state() {
+    let (payload, row) = run_non_stream_usage(
+        ChatAttempt::Json {
+            status: 200,
+            body: json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "um-model",
+                "content": [{"type": "text", "text": "shot"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+            }),
+        },
+        true,
+    );
+    assert_eq!(payload["output"][0]["content"][0]["text"], json!("shot"));
+    assert_eq!(
+        payload["usage"],
+        json!({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+    );
+    assert_eq!(row["status"], json!("ok"));
+    assert_eq!(row["input_tokens"], json!(15));
+    assert_eq!(row["output_tokens"], json!(1));
+    assert_eq!(row["total_tokens"], json!(16));
+    assert_eq!(row["cached_input_tokens"], json!(0));
+    assert_eq!(row["cache_report_status"], json!("unreported"));
+    assert_eq!(row["estimated"], json!(true));
+    assert_eq!(row["usage_source"], json!("estimated"));
+
+    let (payload, row) = run_non_stream_usage(
+        ChatAttempt::Json {
+            status: 200,
+            body: json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "um-model",
+                "content": [{"type": "text", "text": "shot"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": {
+                    "input_tokens": 7,
+                    "output_tokens": 2,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 20,
+                },
+            }),
+        },
+        true,
+    );
+    assert_eq!(
+        payload["usage"],
+        json!({"input_tokens": 27, "output_tokens": 2, "total_tokens": 29})
+    );
+    assert_eq!(row["status"], json!("ok"));
+    assert_eq!(row["input_tokens"], json!(27));
+    assert_eq!(row["output_tokens"], json!(2));
+    assert_eq!(row["total_tokens"], json!(29));
+    assert_eq!(row["cached_input_tokens"], json!(0));
+    assert_eq!(row["cache_report_status"], json!("reported"));
+    assert_eq!(row["estimated"], json!(false));
+    assert_eq!(row["usage_source"], json!("upstream"));
+
+    let (_, row) = run_non_stream_usage(
+        ChatAttempt::Json {
+            status: 200,
+            body: json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "um-model",
+                "content": [{"type": "text", "text": "shot"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": {
+                    "input_tokens": 7,
+                    "cache_read_input_tokens": 1000,
+                    "cache_creation_input_tokens": 20,
+                },
+            }),
+        },
+        true,
+    );
+    assert_eq!(row["status"], json!("ok"));
+    assert_eq!(row["input_tokens"], json!(1027));
+    assert_eq!(row["output_tokens"], json!(1));
+    assert_eq!(row["total_tokens"], json!(1028));
+    assert_eq!(row["cached_input_tokens"], json!(1000));
+    assert_eq!(row["cache_report_status"], json!("reported"));
+    assert_eq!(row["estimated"], json!(false));
+    assert_eq!(row["usage_source"], json!("partial"));
+
+    let (payload, row) = run_non_stream_usage(
+        ChatAttempt::Json {
+            status: 200,
+            body: json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "um-model",
+                "content": [{"type": "text", "text": "shot"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": {
+                    "input_tokens": 7,
+                    "output_tokens": 2,
+                    "cache_read_input_tokens": 1000,
+                    "cache_creation_input_tokens": 20,
+                },
+            }),
+        },
+        true,
+    );
+    assert_eq!(
+        payload["usage"],
+        json!({
+            "input_tokens": 1027,
+            "output_tokens": 2,
+            "total_tokens": 1029,
+            "input_tokens_details": {"cached_tokens": 1000},
+        })
+    );
+    assert_eq!(row["status"], json!("ok"));
+    assert_eq!(row["input_tokens"], json!(1027));
+    assert_eq!(row["output_tokens"], json!(2));
+    assert_eq!(row["total_tokens"], json!(1029));
+    assert_eq!(row["cached_input_tokens"], json!(1000));
+    assert_eq!(row["cache_report_status"], json!("reported"));
+    assert_eq!(row["estimated"], json!(false));
+    assert_eq!(row["usage_source"], json!("upstream"));
+}

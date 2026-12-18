@@ -1403,3 +1403,304 @@ fn a_delivered_response_completed_is_not_overwritten_by_unread_half_close() {
     assert_eq!(rows[0]["protocol"], json!("responses"));
     assert_eq!(stub.attempts(), 1);
 }
+
+fn run_stream_usage(chunks: Vec<Vec<u8>>, via_messages: bool) -> (Vec<(String, Value)>, Value) {
+    let temp = TempDir::new("um-rust-responses-stream-usage-");
+    let stub = ChatStub::start();
+    stub.push(ChatAttempt::Sse {
+        chunks: chunks.into_iter().map(ChatChunk::now).collect(),
+        hold: Duration::ZERO,
+    });
+    let (gateway, ledger) = tracked_gateway(&stub, &temp);
+    let request = if via_messages {
+        image_request()
+    } else {
+        request()
+    };
+    let mut client = StreamingClient::send(gateway.addr, &request).expect("stream request");
+    let raw = client.read_all(Duration::from_secs(5)).expect("read SSE");
+    let events = event_payloads(&raw);
+    let rows = wait_jsonl(&ledger, 1, Duration::from_secs(2));
+    assert_eq!(rows.len(), 1);
+    (events, rows[0].clone())
+}
+
+#[test]
+fn a_chat_stream_without_usage_keeps_the_local_estimate() {
+    let chunks = vec![
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"TEST_OK\"},\"finish_reason\":null}]}\n\n"
+            .to_vec(),
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+            .to_vec(),
+        b"data: [DONE]\n\n".to_vec(),
+    ];
+    let (events, row) = run_stream_usage(chunks, false);
+    let completed = &payload_for(&events, "response.completed")["response"];
+    assert_eq!(
+        completed["usage"],
+        json!({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}),
+        "the client-facing usage shape stays unchanged"
+    );
+    assert_eq!(row["status"], json!("ok"));
+    assert_eq!(row["stream"], json!(true));
+    assert_eq!(row["protocol"], json!("responses"));
+    assert_eq!(row["input_tokens"], json!(5));
+    assert_eq!(row["output_tokens"], json!(1));
+    assert_eq!(row["total_tokens"], json!(6));
+    assert_eq!(row["cached_input_tokens"], json!(0));
+    assert_eq!(row["cache_report_status"], json!("unreported"));
+    assert_eq!(row["estimated"], json!(true));
+    assert_eq!(row["usage_source"], json!("estimated"));
+    assert!(row["first_token_ms"].as_u64().is_some());
+}
+
+#[test]
+fn a_chat_stream_merges_segmented_and_duplicate_usage_snapshots() {
+    let segmented = vec![
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":10}}\n\n"
+            .to_vec(),
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":5}}\n\n"
+            .to_vec(),
+        b"data: [DONE]\n\n".to_vec(),
+    ];
+    let (_, row) = run_stream_usage(segmented, false);
+    assert_eq!(row["status"], json!("ok"));
+    assert_eq!(row["input_tokens"], json!(10));
+    assert_eq!(row["output_tokens"], json!(5));
+    assert_eq!(row["total_tokens"], json!(15));
+    assert_eq!(row["cached_input_tokens"], json!(0));
+    assert_eq!(row["cache_report_status"], json!("unreported"));
+    assert_eq!(row["estimated"], json!(false));
+    assert_eq!(row["usage_source"], json!("upstream"));
+
+    let duplicate_without_cache = vec![
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n\n"
+            .to_vec(),
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":6,\"total_tokens\":18}}\n\n"
+            .to_vec(),
+        b"data: [DONE]\n\n".to_vec(),
+    ];
+    let (_, row) = run_stream_usage(duplicate_without_cache, false);
+    assert_eq!(row["input_tokens"], json!(12));
+    assert_eq!(row["output_tokens"], json!(6));
+    assert_eq!(row["total_tokens"], json!(18));
+    assert_eq!(row["cached_input_tokens"], json!(3));
+    assert_eq!(row["cache_report_status"], json!("reported"));
+    assert_eq!(row["estimated"], json!(false));
+    assert_eq!(row["usage_source"], json!("upstream"));
+
+    let duplicate_with_zero_cache = vec![
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n\n"
+            .to_vec(),
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":6,\"total_tokens\":18,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n"
+            .to_vec(),
+        b"data: [DONE]\n\n".to_vec(),
+    ];
+    let (_, row) = run_stream_usage(duplicate_with_zero_cache, false);
+    assert_eq!(row["cached_input_tokens"], json!(0));
+    assert_eq!(row["cache_report_status"], json!("reported"));
+}
+
+#[test]
+fn a_chat_stream_preserves_partial_and_explicit_zero_usage() {
+    let partial = vec![
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10}}\n\n"
+            .to_vec(),
+        b"data: [DONE]\n\n".to_vec(),
+    ];
+    let (_, row) = run_stream_usage(partial, false);
+    assert_eq!(row["status"], json!("ok"));
+    assert_eq!(row["input_tokens"], json!(10));
+    assert_eq!(row["output_tokens"], json!(1));
+    assert_eq!(row["total_tokens"], json!(11));
+    assert_eq!(row["estimated"], json!(false));
+    assert_eq!(row["usage_source"], json!("partial"));
+
+    let explicit_zero = vec![
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":0,\"total_tokens\":10}}\n\n"
+            .to_vec(),
+        b"data: [DONE]\n\n".to_vec(),
+    ];
+    let (_, row) = run_stream_usage(explicit_zero, false);
+    assert_eq!(row["status"], json!("ok"));
+    assert_eq!(row["input_tokens"], json!(10));
+    assert_eq!(row["output_tokens"], json!(0));
+    assert_eq!(row["total_tokens"], json!(10));
+    assert_eq!(row["estimated"], json!(false));
+    assert_eq!(row["usage_source"], json!("upstream"));
+}
+
+#[test]
+fn an_incomplete_chat_stream_without_usage_keeps_the_local_estimate() {
+    let chunks = vec![
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"length\"}]}\n\n"
+            .to_vec(),
+        b"data: [DONE]\n\n".to_vec(),
+    ];
+    let (events, row) = run_stream_usage(chunks, false);
+    let last = events.last().expect("terminal event");
+    assert_eq!(last.0, "response.incomplete");
+    assert_eq!(
+        last.1["response"]["usage"],
+        json!({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+    );
+    assert_eq!(row["status"], json!("incomplete"));
+    assert_eq!(row["input_tokens"], json!(5));
+    assert_eq!(row["output_tokens"], json!(1));
+    assert_eq!(row["total_tokens"], json!(6));
+    assert_eq!(row["estimated"], json!(true));
+    assert_eq!(row["usage_source"], json!("estimated"));
+}
+
+#[test]
+fn a_messages_stream_without_usage_keeps_the_local_estimate() {
+    let events = anthropic_events_with_usage(json!({}), json!({}));
+    let (events, row) = run_stream_usage(events, true);
+    let completed = &payload_for(&events, "response.completed")["response"];
+    assert_eq!(
+        completed["usage"],
+        json!({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+    );
+    assert_eq!(row["status"], json!("ok"));
+    assert_eq!(row["stream"], json!(true));
+    assert_eq!(row["protocol"], json!("responses"));
+    assert_eq!(row["input_tokens"], json!(15));
+    assert_eq!(row["output_tokens"], json!(3));
+    assert_eq!(row["total_tokens"], json!(18));
+    assert_eq!(row["cached_input_tokens"], json!(0));
+    assert_eq!(row["cache_report_status"], json!("unreported"));
+    assert_eq!(row["estimated"], json!(true));
+    assert_eq!(row["usage_source"], json!("estimated"));
+}
+
+#[test]
+fn messages_stream_settles_only_observed_usage_and_cache_state() {
+    let full = run_stream_usage(cached_anthropic_events(), true).1;
+    assert_cached_upstream_usage(&full, 1027, 2, 1000);
+    assert_eq!(full["estimated"], json!(false));
+
+    let missing_cache = run_stream_usage(anthropic_events(), true).1;
+    assert_upstream_usage(&missing_cache, 7, 2);
+    assert_eq!(missing_cache["cached_input_tokens"], json!(0));
+    assert_eq!(missing_cache["cache_report_status"], json!("unreported"));
+
+    let zero_cache_events = anthropic_events_with_usage(
+        json!({
+            "input_tokens": 7,
+            "output_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 20,
+        }),
+        json!({"output_tokens": 2}),
+    );
+    let zero_cache = run_stream_usage(zero_cache_events, true).1;
+    assert_cached_upstream_usage(&zero_cache, 27, 2, 0);
+    assert_eq!(zero_cache["estimated"], json!(false));
+
+    let partial_events = anthropic_events_with_usage(
+        json!({
+            "input_tokens": 7,
+            "cache_read_input_tokens": 1000,
+            "cache_creation_input_tokens": 20,
+        }),
+        json!({}),
+    );
+    let partial = run_stream_usage(partial_events, true).1;
+    assert_eq!(partial["status"], json!("ok"));
+    assert_eq!(partial["input_tokens"], json!(1027));
+    assert_eq!(partial["output_tokens"], json!(3));
+    assert_eq!(partial["total_tokens"], json!(1030));
+    assert_eq!(partial["cached_input_tokens"], json!(1000));
+    assert_eq!(partial["cache_report_status"], json!("reported"));
+    assert_eq!(partial["estimated"], json!(false));
+    assert_eq!(partial["usage_source"], json!("partial"));
+
+    let multi_segment = vec![
+        event(
+            "message_start",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1", "type": "message", "role": "assistant",
+                    "model": "m", "content": [], "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": {
+                        "input_tokens": 7,
+                        "output_tokens": 0,
+                        "cache_read_input_tokens": 1000,
+                        "cache_creation_input_tokens": 20,
+                    },
+                },
+            }),
+        ),
+        event(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "text", "text": ""}}),
+        ),
+        event(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "text_delta", "text": "hello"}}),
+        ),
+        event(
+            "message_delta",
+            json!({"type": "message_delta",
+                   "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                   "usage": {"output_tokens": 2}}),
+        ),
+        event(
+            "message_delta",
+            json!({"type": "message_delta",
+                   "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                   "usage": {"output_tokens": 3}}),
+        ),
+        event("message_stop", json!({"type": "message_stop"})),
+    ];
+    let multi_segment = run_stream_usage(multi_segment, true).1;
+    assert_cached_upstream_usage(&multi_segment, 1027, 3, 1000);
+    assert_eq!(multi_segment["estimated"], json!(false));
+}
+
+#[test]
+fn an_incomplete_messages_stream_without_usage_keeps_the_local_estimate() {
+    let events = vec![
+        event(
+            "message_start",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1", "type": "message", "role": "assistant",
+                    "model": "m", "content": [], "stop_reason": null,
+                    "stop_sequence": null, "usage": {},
+                },
+            }),
+        ),
+        event(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "text", "text": ""}}),
+        ),
+        event(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "text_delta", "text": "hello"}}),
+        ),
+        event(
+            "message_delta",
+            json!({"type": "message_delta",
+                   "delta": {"stop_reason": "max_tokens", "stop_sequence": null},
+                   "usage": {}}),
+        ),
+        event("message_stop", json!({"type": "message_stop"})),
+    ];
+    let (events, row) = run_stream_usage(events, true);
+    let last = events.last().expect("terminal event");
+    assert_eq!(last.0, "response.incomplete");
+    assert_eq!(row["status"], json!("incomplete"));
+    assert_eq!(row["input_tokens"], json!(15));
+    assert_eq!(row["output_tokens"], json!(1));
+    assert_eq!(row["total_tokens"], json!(16));
+    assert_eq!(row["estimated"], json!(true));
+    assert_eq!(row["usage_source"], json!("estimated"));
+}
