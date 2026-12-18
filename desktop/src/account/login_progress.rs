@@ -51,6 +51,10 @@ impl AuthStatus {
                 "正在检查 Duo 验证状态",
                 "有些设备会自动通过。需要你确认时，这里会提示。",
             ),
+            (Some("receiving_session"), _) => (
+                "正在接收 UM 登录结果",
+                "已返回 UM，页面加载完成后会自动继续。",
+            ),
             (Some("verifying_login"), _) => (
                 "正在核验登录结果",
                 "已收到登录信息，正在确认能否访问 UM 服务。",
@@ -122,6 +126,7 @@ mod tests {
                 "等待你确认 Duo",
                 "手机",
             ),
+            ("receiving_session", None, "接收 UM 登录结果", "自动"),
             ("verifying_login", None, "核验登录结果", "访问"),
             ("browser_input", None, "浏览器中登录", "Edge"),
             (

@@ -35,6 +35,7 @@ use support::{
 };
 
 struct FakePage {
+    control_samples: AtomicUsize,
     control_counts: Mutex<Option<(u64, u64)>>,
     page_without_entry: Mutex<Option<String>>,
     goto_gate: Mutex<Option<Arc<AtomicBool>>>,
@@ -86,6 +87,7 @@ impl FakePage {
             closed: AtomicBool::new(false),
             wait: Duration::from_millis(5),
             drop_calls: AtomicUsize::new(0),
+            control_samples: AtomicUsize::new(0),
             control_counts: Mutex::new(None),
             page_without_entry: Mutex::new(None),
             goto_gate: Mutex::new(None),
@@ -168,6 +170,7 @@ impl FakePage {
 impl LoginPage for FakePage {
     fn observe_controls(&self, selectors: &[&str]) -> Option<ControlObservation> {
         let target = self.one_visible(selectors);
+        self.control_samples.fetch_add(1, Ordering::SeqCst);
         let count = u64::from(target.is_some());
         let (matched, visible) = self.control_counts.lock().unwrap().unwrap_or((count, count));
         Some(ControlObservation { matched, visible, target })
@@ -3702,6 +3705,50 @@ fn duo_timing(config: &mut LoginConfig) {
     config.stage_settle_timeout = Duration::from_secs(2);
     config.click_observe_timeout = Duration::from_millis(50);
     config.poll_interval = Duration::from_millis(5);
+}
+
+#[test]
+fn returning_from_duo_gives_the_landing_page_its_own_settle_window() {
+    let temp = TempDir::new("um-duo-return-");
+    let page = duo_round_page();
+    // 首次访问时按钮尚未渲染。先观察到空页面，再允许唯一的登录按钮出现。
+    page.submit_visible.store(false, Ordering::SeqCst);
+    let sink = Arc::new(FakeSink::default());
+    let settle = Duration::from_millis(400);
+    let (service, factory) = login_service_with(
+        &temp,
+        page.clone(),
+        ScriptedProbe::valid(),
+        sink.clone(),
+        |config| {
+            duo_timing(config);
+            config.stage_settle_timeout = settle;
+            config.desktop_instance = true;
+        },
+    );
+    service.start_explicit(false);
+    wait_until(|| page.control_samples.load(Ordering::SeqCst) > 0);
+    page.submit_visible.store(true, Ordering::SeqCst);
+    wait_for(&service, |s| s["login"]["phase"] == "awaiting_duo");
+    // 手机确认可能比首页的渲染预算更久。回到 UM 后，令牌比页面地址稍晚到达。
+    thread::sleep(settle);
+    page.submit_visible.store(false, Ordering::SeqCst);
+    page.set_url("http://127.0.0.1:9/after-duo");
+    let returned = wait_for(&service, |s| s["login"]["phase"] != "awaiting_duo");
+    assert_eq!(
+        returned["login"]["manual_reason"],
+        Value::Null,
+        "{returned}"
+    );
+    assert_eq!(returned["login"]["phase"], "receiving_session");
+    assert_eq!(returned["label"], "正在接收 UM 登录结果");
+    assert_eq!(returned["state"], "logging_in");
+    page.set_token(Some("duo-return-token"));
+    let status = wait_for(&service, |s| s["state"] == "valid");
+    assert_eq!(status["recovery"]["round"], 1);
+    assert_eq!(page.submit_clicks(), 1);
+    assert_eq!(factory.requests().len(), 1);
+    assert_eq!(sink.published()[0].0, "duo-return-token");
 }
 
 #[test]
