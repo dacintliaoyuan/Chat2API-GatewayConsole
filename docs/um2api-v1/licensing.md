@@ -1,12 +1,27 @@
 # UM2API 第三方许可核查记录
 
+## 最新复核（2026-12-17）
+
+最新复核基于当前票枝起点 `7a6a289a` 和工作树中的 Windows 打包/文档修改；只使用仓库文件、锁文件和离线 Cargo 缓存，未联网、未生成或发行最终安装包。
+
+- 根目录 `LICENSE` 已提交（提交 `09987582`，合入 `7a6a289a`），为 1076 字节标准 MIT 原文，SHA-256 `fe8710db21a5a94bdb8a67ce782aaa1a10ce6f723cc4aad9130456cae1adcf11`，版权行为 `Copyright (c) 2026 UM2API contributors`。它仅覆盖项目自有且有权按 MIT 许可的部分，不覆盖历史 `chat2api`、`web/LICENSE` 或第三方材料。
+- Windows 构建器 `packaging/windows/build_release.py` 读取构建根 `LICENSE` 并原样写入 `ThirdParty.zip` 的 `LICENSE`；`packaging/windows/verify_release.py` 按字节与构建根 `LICENSE` 精确比对。`ThirdParty.zip` 同时包含 `manifest.json`、清单中的许可原文、`THIRD_PARTY_NOTICES.md` 和 `JetBrainsMono/OFL.txt`。本票只用合成夹具验证，未生成、签名或发行最终安装包/便携包。
+- 2026-12-17 在当前票枝工作树根执行 `python -B tools/collect_rust_notices.py --output tmp/notices104`，退出码 `0`，生成 `tmp/notices104/manifest.json`，`complete=true`。汇总为 416 个闭包包（409 个第三方 crate、7 个本地项目包），409 个第三方 crate 中有 31 个 proc-macro，409 个第三方包有许可原文，0 个缺失，共复制 757 份原文；锁定补录 15 个包、25 份原文、2 个仓库地址，`issues=0`。该结果只表示离线机械核对通过，不证明最终二进制覆盖或法律义务已全部满足。
+- `desktop/compat/mac` 是桌面端私有的 MIT 宏兼容包 `mac 0.1.1`，通过 `desktop/Cargo.toml` 的 `[patch.crates-io]` 替换 registry `mac 0.1.1`。其 `LICENSE` 与根 `LICENSE` 字节一致（Git blob `e9ca7fabca98b81a5d4ce4464271fb5ed4fcb56d`），仅适用于该兼容包自身，不是上游 registry `mac 0.1.1` 的许可证原文，也不代表豁免上游缺口。registry `mac` 缺口保留在下方初次核对记录中，已不在最新第三方闭包中。
+- `seahash 4.1.0` 的锁定补录来源为 `https://gitlab.redox-os.org/redox-os/seahash` 的提交 `3088c5c912b70b586d27bf553fbe964e025a2c89`，补录 `LICENSE` 为 1023 字节，SHA-256 `23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3`。署名为锁定原包 `seahash-4.1.0.crate` 的 `Cargo.toml.orig` 中 `package.authors` 记录的 `ticki` 与 `Tom Almeida`。来源与署名分列，原文没有版权行，不推断或杜撰版权人和年份。
+- 初次核对中的 15 个许可原文缺口在当前闭包中已由 14 个锁定补录包和 `desktop/compat/mac` 本地替换覆盖；`gpui-component-macros` 与 `zune-inflate` 的仓库地址缺口由锁定补录的 `repository_evidence` 补足。`gpui-kit` 的 Apache-2.0 原文已有锁定补录；`gpui-kit-assets 0.13.0` 仍只有缓存中的 `LICENSE-LUCIDE`，其 Apache-2.0 原文、12 个保留图标、MiSans CSS 快照、JetBrains Mono `OFL.txt` 哈希差异、云端 Python/Chromium/apt 原文、Windows 运行库及最终发行包覆盖仍需发布前人工核对。
+
+## 初次核查记录（2026-12-17，历史快照 `d2abf1df12c2785dbca8cc7a2b3fec6e4e765673`）
+
 2026-12-17 · 基线 `243f454a895fa471b17e006d27542d8f1b500a65`，事实核对快照 `d2abf1df12c2785dbca8cc7a2b3fec6e4e765673`（相对基线仅新增这两份文档） · 第三方归属清单见 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。
+
+以下各节保留 2026-12-17 初次核对的原始结论；其中“当前”“尚无”等表述均指该历史快照，不代表最新工作树状态。
 
 ## 范围与现有读者
 
-本票只修改 `THIRD_PARTY_NOTICES.md` 与本文件。核查只使用仓库源码、锁文件、随仓第三方许可证文件、本机只读依赖缓存和已注册 Python 3.14 的安装元数据；Cargo 依赖闭包与许可证元数据使用本机缓存 registry 和带 `--locked --offline` 的离线命令核对。未联网，未读取个人配置、私密数据、凭据或运行日志，未使用真实服务，未启动桌面应用，未修改依赖、其他工作树或根目录 `LICENSE`。本记录仅反映上述事实核对快照，不代表相关安装包已生成或发行，新增镜像直接依赖由独立票处理，合入时由主控更新。
+初次核对票只修改 `THIRD_PARTY_NOTICES.md` 与本文件。核查只使用仓库源码、锁文件、随仓第三方许可证文件、本机只读依赖缓存和已注册 Python 3.14 的安装元数据；Cargo 依赖闭包与许可证元数据使用本机缓存 registry 和带 `--locked --offline` 的离线命令核对。未联网，未读取个人配置、私密数据、凭据或运行日志，未使用真实服务，未启动桌面应用，未修改依赖、其他工作树或根目录 `LICENSE`。该记录仅反映上述事实核对快照，不代表相关安装包已生成或发行，新增镜像直接依赖由独立票处理，合入时由主控更新。
 
-基线提交中没有文件引用 `THIRD_PARTY_NOTICES.md` 或 `docs/um2api-v1/licensing.md`，`git grep` 无匹配。根目录没有 `LICENSE`。现有 `web/LICENSE` 为前端目录 MIT 文本，版权行为 `Copyright (c) 2026 LBEILC`，`web/package.json` 的 `license` 为 `MIT`。本次保留这些文件原样，也不把它们解释为全仓许可。
+基线提交中没有文件引用 `THIRD_PARTY_NOTICES.md` 或 `docs/um2api-v1/licensing.md`，`git grep` 无匹配。初次核对时，根目录没有 `LICENSE`。现有 `web/LICENSE` 为前端目录 MIT 文本，版权行为 `Copyright (c) 2026 LBEILC`，`web/package.json` 的 `license` 为 `MIT`。本次保留这些文件原样，也不把它们解释为全仓许可。
 
 现有第三方原文和运维入口保持原处，包括 `web/public/fonts/NOTICE.txt`、`web/public/fonts/MiSans-license.pdf`、`web/public/fonts/misans-webfont-4.3.1/`、`web/public/fonts/jetbrains-mono/`、`web/public/licenses/rolling-number.txt`、[本机网关运维](../../docs/agents/local-gateway.md)、[桌面预览](../../docs/agents/desktop-preview.md) 与 [云端部署说明](../../um-cloud-deploy/README.md)。本票没有修改或删除这些入口。
 
@@ -67,7 +82,7 @@
 
 用只读 AST 扫描 `share/` 与 `um-cloud-deploy/` 的 Python 文件。非标准库、非本地模块导入为 `share/secret_protection.py` 与 `um-cloud-deploy/backup_restore/` 的 `cryptography`，以及 `um-cloud-deploy/cloudflared/check-ingress.py` 的 `yaml`。`um-cloud-deploy/install.sh` 在目标机使用 `/opt/um-share/venv`（不存在时创建），从 `requirements.lock` 安装 `requests`、`playwright`、`PyYAML`、`cryptography` 及传递包，并运行 `playwright install chromium`。`um-cloud-deploy/bootstrap-wsl.sh` 仅用于任务专用 Ubuntu 24.04 WSL2 环境的引导和 `--verify`，其验证块导入 `requests`、`playwright`、`yaml` 与 `cryptography`，不属于云端发布闭包。`rust/crates/gateway/src/login/playwright_worker.py` 是项目自有文件，由 `um-gateway` 通过 `include_str!` 内嵌，只有 Windows 本机生产角色设置 `CHAT2API_LOGIN_PLAYWRIGHT_PYTHON` 时才使用外部 Python `playwright`。
 
-`um-cloud-deploy/dependencies.lock.json` 记录 4 个直接 Python 包、9 个传递 Python 包、117 个 apt 包与 Playwright Chromium 156.0.8078.4。`um-cloud-deploy/install.sh` 在目标机从 `requirements.lock` 安装 Python 包并下载 Chromium。`um-cloud-deploy/verify-release.ps1` 与 `install.sh` 均引用 `um-cloud-deploy/requirements.lock`，当前提交树没有该文件，也没有 wheelhouse，`package-release.sh` 仅在显式传入 `--wheelhouse` 时复制该目录。按本机 `py -3.14` 注册的 `C:\Users\dacint\AppData\Local\Programs\Python\Python314\python.exe`（3.14.10）只读核对解释器级 `Lib\site-packages`（不含用户级 `AppData\Roaming\Python\Python314\site-packages`），直接包 `cryptography 50.0.2`、`PyYAML 6.0.3`、`requests 2.34.2`、`playwright 1.64.0` 中仅 `playwright` 与锁文件 `1.64.1` 不同，传递包 `certifi 2026.10.19` 与锁文件一致。默认 `sys.path` 还会检索用户级目录，其中 `certifi` 为 `2026.10.23`（用户级目录的差异为前次记录，本轮未复核，留待主控复核），因此必须区分路径类别。这些本机安装元数据只能作为线索，不能作为发布包证据。
+`um-cloud-deploy/dependencies.lock.json` 记录 4 个直接 Python 包、9 个传递 Python 包、117 个 apt 包与 Playwright Chromium 156.0.8078.4。`um-cloud-deploy/install.sh` 在目标机从 `requirements.lock` 安装 Python 包并下载 Chromium。`um-cloud-deploy/verify-release.ps1` 与 `install.sh` 均引用 `um-cloud-deploy/requirements.lock`，当前提交树没有该文件，也没有 wheelhouse，`package-release.sh` 仅在显式传入 `--wheelhouse` 时复制该目录。按本机 `py -3.14` 注册的 `%LOCALAPPDATA%\Programs\Python\Python314\python.exe`（3.14.10）只读核对解释器级 `Lib\site-packages`（不含用户级 `%APPDATA%\Python\Python314\site-packages`），直接包 `cryptography 50.0.2`、`PyYAML 6.0.3`、`requests 2.34.2`、`playwright 1.64.0` 中仅 `playwright` 与锁文件 `1.64.1` 不同，传递包 `certifi 2026.10.19` 与锁文件一致。默认 `sys.path` 还会检索用户级目录，其中 `certifi` 为 `2026.10.23`（用户级目录的差异为前次记录，本轮未复核，留待主控复核），因此必须区分路径类别。这些本机安装元数据只能作为线索，不能作为发布包证据。
 
 ## 对应版本与证据
 
@@ -86,7 +101,7 @@
 
 ## 已知边界
 
-- 根目录没有 `LICENSE`。`web/LICENSE` 与 `web/package.json` 的 MIT 只覆盖其所在前端目录的现有声明，本次不改动，也不做全仓授权。
+- 初次核对时，根目录没有 `LICENSE`。`web/LICENSE` 与 `web/package.json` 的 MIT 只覆盖其所在前端目录的现有声明，当时未改动，也不做全仓授权。
 - 当前提交树没有 `chat2api/` 目录，也没有 `chat2api/LICENSE`。`AGENTS.md` 仍保留旧路径说明，`um-cloud-deploy/RELEASE-MANIFEST.json` 仍保留旧 Python 清单，二者不能证明当前源码仍有该闭包。
 - `um-cloud-deploy/dependencies.lock.json` 仍列 `@kitlangton/rolling-number 0.4.1` 与 `playwright 1.64.1`，当前 `web/package-lock.json` 没有前者且记录 `playwright 1.65.0`。锁文件之间存在时间差。
 - `cargo tree -e normal` 只证明当前目标与特性的正常依赖闭包。proc-macro 是主机构建依赖，其他主机构建依赖与测试依赖不计入发布闭包。最终二进制仍可能有链接器裁剪，实际二进制清单仍需打包后核对。
@@ -100,9 +115,9 @@
 
 ## 缺失证据
 
-| 缺失项 | 当前证据 | 最小补齐条件 |
+| 缺失项 | 初次核对证据（历史快照） | 最小补齐条件 |
 |---|---|---|
-| 15 个 Rust crate 的根目录许可文件 | 405 个第三方 crate 中 15 个在本机缓存未发现根目录许可证样式文件 | 从上游取得对应版本的许可原文并随包保存 |
+| 15 个 Rust crate 的根目录许可文件 | 初次核对时 405 个第三方 crate 中 15 个在本机缓存未发现根目录许可证样式文件 | 从上游取得对应版本的许可原文并随包保存 |
 | 按锁定版本固定的上游 `LICENSE` 原文链接 | 当前只记录仓库入口 URL 与本地许可文件名，未联网核验 | 联网或打包核对时按锁文件版本或 commit 固定并核验 `LICENSE` 原文链接 |
 | `gpui-kit` 与 `gpui-kit-assets` 的 Apache-2.0 原文 | 两者 `Cargo.toml` 声明 Apache-2.0，但本机缓存没有该原文，后者只有 `LICENSE-LUCIDE` | 取得 Apache-2.0 原文并随发行包保存 |
 | 12 个保留 GPUI Kit 图标 | README 说明存在，未列出名称或单独许可，`github.svg` 未见 Lucide 标记 | 取得上游清单与许可原文 |
@@ -112,7 +127,7 @@
 | 云端 apt 与 Playwright 浏览器原文 | `dependencies.lock.json` 记录 117 个 apt 包与 Chromium 156.0.8078.4，`install.sh` 在目标机下载 Chromium，原文不在仓库 | 在打包票明确安装清单、浏览器分发方式与随包声明 |
 | Windows 运行库 | `runtime-study.md` 记录 `VCRUNTIME140.dll`、UCRT 与 Windows 图形组件直接导入，未决定是否随包复制 | 在干净 Windows x64 环境确认最终依赖和可再分发许可原文 |
 | 项目图标权属 | 云图标源图由用户提供，控制台与云端派生图标无第三方许可文件 | 维护者确认创作、委托或授权记录，再决定项目自有 MIT 是否覆盖 |
-| 发行包携带声明 | 当前没有 Windows 打包脚本，云端 `package-release.sh` 不复制根级通知或 Rust 许可原文 | 打包票将 `THIRD_PARTY_NOTICES.md` 与实际适用原文放入最终安装包、便携包和云端包 |
+| 发行包携带声明 | 初次核对时没有 Windows 打包脚本，云端 `package-release.sh` 不复制根级通知或 Rust 许可原文 | 打包票将 `THIRD_PARTY_NOTICES.md` 与实际适用原文放入最终安装包、便携包和云端包 |
 
 ## 打包时仍需收集的原文
 
@@ -126,7 +141,7 @@
 
 ## 项目自有部分 MIT 计划的前置条件
 
-[决策记录](decisions.md) 只确定项目自有且有权许可的代码选择 MIT，并要求先核对来源和发行包第三方声明，不对整个仓库一概改许可。`web/LICENSE` 与 `web/package.json` 已有前端 MIT 声明，根目录尚无 `LICENSE`。本票不新增根 `LICENSE`，也不改动现有许可证。
+[决策记录](decisions.md) 只确定项目自有且有权许可的代码选择 MIT，并要求先核对来源和发行包第三方声明，不对整个仓库一概改许可。`web/LICENSE` 与 `web/package.json` 已有前端 MIT 声明；初次核对时根目录尚无 `LICENSE`，当时票未新增根 `LICENSE`，也不改动现有许可证。
 
 落地项目自有部分 MIT 前，至少需要满足以下条件。
 
@@ -138,12 +153,12 @@
 6. 核对贡献者与历史版权记录，确定根 `LICENSE` 的版权人和年份。
 7. 由维护者完成法律或合规复核后再添加根 `LICENSE`，不把本记录当作法律结论。
 
-## 验证结果
+## 初次核对验证结果（2026-12-17，历史快照 `d2abf1df12c2785dbca8cc7a2b3fec6e4e765673`）
 
 以下只读检查在事实核对快照 `d2abf1df12c2785dbca8cc7a2b3fec6e4e765673` 对应的代码、锁文件与依赖内容上执行；本轮只更正这两份文档的计数、版本标识与离线证据表述，未改动源码、锁文件或依赖。工作目录为工作树根（分支 `codex/um2api-s7-licenses`），`cargo` 为 `cargo 1.100.0 (3acc79c0c 2026-11-05)`，`rustc` 为 `rustc 1.100.0 (0ef1bc386 2026-11-09)`。
 
 - 五条离线依赖枚举：`cargo tree --locked --offline -e normal --manifest-path <manifest> --target <target> -p <package> --prefix none --format '{p}|{l}|{r}'`，按 `um-desktop`（`desktop/Cargo.toml`，Windows x64）、`um-gateway` 与 `um-console`（`rust/Cargo.toml`，各跑 Windows x64 与 Linux x64）运行，退出码均为 0。按包名与版本去重并排除本地路径包后得到 405 个第三方 crate，其中 30 个 proc-macro、375 个非 proc-macro；五目标并集共 411 个正常闭包包（405 个第三方 crate、6 个本地项目 crate）。特别许可 61 项（55 个非 proc-macro、6 个 proc-macro）。
 - `cargo metadata --locked --offline --format-version 1 --manifest-path desktop/Cargo.toml`：退出码 101，因本机缓存缺少 `accesskit_atspi_common v0.19.1` 且指定 `--offline` 而停止，未发起网络请求；增加 `--filter-platform x86_64-pc-windows-msvc` 后退出码 0。
-- 在工作树根设置 `$env:Path='C:/Program Files/Git/bin;'+$env:Path` 与 `$env:PYTHONUTF8='1'`，所用 `python` 为 `C:\Users\dacint\AppData\Local\Programs\Python\Python314\python.exe`（3.14.10）：`python scripts/check_docs_references.py` 退出码 0；`python scripts/check_line_endings.py` 退出码 0；`git -c core.whitespace=cr-at-eol diff --check` 退出码 0。
+- 在工作树根将 Git Bash 的 `bin` 目录置于 `PATH` 最前并设置 `$env:PYTHONUTF8='1'`，所用 `python` 为 `%LOCALAPPDATA%\Programs\Python\Python314\python.exe`（3.14.10）：`python scripts/check_docs_references.py` 退出码 0；`python scripts/check_line_endings.py` 退出码 0；`git -c core.whitespace=cr-at-eol diff --check` 退出码 0。
 
 实际改动范围只包含 `THIRD_PARTY_NOTICES.md` 与 `docs/um2api-v1/licensing.md`。未运行应用、桌面、构建、打包、真实服务或联网测试；未验证 Windows 与云端发布包、前端产物、最终二进制符号、随包许可原文、签名与运行库。本轮未重新读取本机 Python 安装元数据（含用户级 `site-packages`），上文「Python 与云端环境」一节的用户级目录差异来自前次记录，仍需复核。

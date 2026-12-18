@@ -41,6 +41,7 @@ def add_notices(folder: Path, target: Path, require_complete: bool = False):
                 raise ValueError("许可文件与原清单不一致")
             archive.writestr(name, data)
         archive.write(PROJECT / "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md")
+        archive.write(PROJECT / "LICENSE", "LICENSE")
         archive.write(PROJECT / "web/public/fonts/jetbrains-mono/OFL.txt", "JetBrainsMono/OFL.txt")
     return manifest
 

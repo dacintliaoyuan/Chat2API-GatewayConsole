@@ -457,8 +457,11 @@ fn import(
             if *guard == *next {
                 return Ok(());
             }
+            let forward = next != &current;
             let mut expected = current.clone();
-            expected.model_api_port = guard.model_api_port;
+            if forward {
+                expected.model_api_port = guard.model_api_port;
+            }
             if *guard != expected {
                 return Err("预览后本机偏好已更改，已保留最新偏好，请重新预览".into());
             }
@@ -522,6 +525,146 @@ fn import(
                 error.message.push_str(&error.rollback_errors.join("。"));
             }
             Err(error.message)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gateway::{GatewayStatus, InstancePaths, Ownership};
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind fixture port")
+            .local_addr()
+            .expect("fixture address")
+            .port()
+    }
+
+    struct DoubleFailureBackend {
+        services: Arc<Services>,
+        path: PathBuf,
+        backup: PathBuf,
+        old_port: u16,
+        new_port: u16,
+        calls: Mutex<Vec<u16>>,
+    }
+
+    impl PortSwitchBackend for DoubleFailureBackend {
+        fn switch_port(
+            &self,
+            port: u16,
+            progress: &mut dyn FnMut(PortSwitchProgress),
+        ) -> PortSwitch {
+            self.switch_port_observed(None, port, progress).outcome
+        }
+
+        fn switch_port_observed(
+            &self,
+            _source: Option<GatewayInstanceBinding>,
+            port: u16,
+            _progress: &mut dyn FnMut(PortSwitchProgress),
+        ) -> PortSwitchCompletion {
+            let first = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(port);
+                calls.len() == 1
+            };
+            if first {
+                let mut next = self.services.config_snapshot();
+                next.model_api_port = port;
+                config::save_to(&self.path, &next).unwrap();
+                self.services.store_config(&next);
+                std::fs::rename(&self.path, &self.backup).unwrap();
+                std::fs::create_dir(&self.path).unwrap();
+                PortSwitchCompletion {
+                    outcome: PortSwitch::Switched {
+                        from: self.old_port,
+                        to: port,
+                    },
+                    publication: None,
+                }
+            } else {
+                std::fs::remove_dir(&self.path).unwrap();
+                std::fs::rename(&self.backup, &self.path).unwrap();
+                PortSwitchCompletion {
+                    outcome: PortSwitch::Rejected {
+                        from: self.new_port,
+                        to: port,
+                        reason: "synthetic rollback failure".into(),
+                    },
+                    publication: None,
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn double_failure_keeps_the_running_port_in_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_port = free_port();
+        let new_port = loop {
+            let port = free_port();
+            if port != old_port {
+                break port;
+            }
+        };
+        let paths = InstancePaths::under(dir.path());
+        let path = dir.path().join("desktop.json");
+        let current = DesktopConfig {
+            model_api_port: old_port,
+            ..DesktopConfig::default()
+        };
+        config::save_to(&path, &current).unwrap();
+        let status = GatewayStatus {
+            state: GatewayState::Running {
+                ownership: Ownership::Managed,
+            },
+            port: old_port,
+            base_url: paths.base_url(old_port),
+            supervision_log: paths.supervision_log.clone(),
+        };
+        let services = Arc::new(Services::new(
+            paths,
+            Some(path.clone()),
+            current.clone(),
+            LoadOutcome::Missing,
+            Arc::new(Mutex::new(status)),
+            Arc::new(Mutex::new(None)),
+        ));
+        let candidate = DesktopConfig {
+            model_api_port: new_port,
+            theme: ThemeMode::Dark,
+            ..current.clone()
+        };
+        let preview =
+            migration::preview_text(&migration::export_json(&candidate).unwrap(), &current)
+                .unwrap();
+        let backend = DoubleFailureBackend {
+            services: Arc::clone(&services),
+            path: path.clone(),
+            backup: dir.path().join("desktop.json.switch"),
+            old_port,
+            new_port,
+            calls: Mutex::new(Vec::new()),
+        };
+
+        let error = import(&services, &backend, None, &preview, &mut |_| {})
+            .expect_err("candidate save and port rollback both failed");
+
+        assert!(error.contains("恢复原端口失败"), "{error}");
+        assert!(error.contains("synthetic rollback failure"), "{error}");
+        assert_eq!(*backend.calls.lock().unwrap(), vec![new_port, old_port]);
+        assert_eq!(services.port.load(Ordering::SeqCst), new_port);
+        let expected = DesktopConfig {
+            model_api_port: new_port,
+            ..current
+        };
+        assert_eq!(services.config_snapshot(), expected);
+        match config::load_from(&path) {
+            config::LoadOutcome::Loaded(loaded) => assert_eq!(loaded, expected),
+            other => panic!("unexpected config load outcome: {other:?}"),
         }
     }
 }
