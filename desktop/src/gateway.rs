@@ -1039,6 +1039,18 @@ enum DrainFailure {
     Unconfirmed(String),
 }
 
+enum ManagedChildCheck {
+    Alive,
+    Stopped,
+    Unknown(String),
+}
+
+enum DrainOwner {
+    Confirmed,
+    Stopped,
+    Unconfirmed { child_unknown: bool, error: String },
+}
+
 fn unconfirmed_drain_reason(detail: &str, error: &str) -> String {
     format!(
         "排空状态未确认：{detail}；租约最长约 {} 秒，期间新请求可能被拒绝（{error}）",
@@ -1780,9 +1792,51 @@ impl GatewaySupervisor {
         self.restore_port(from, new_port, reason, config_restore, progress)
     }
 
+    fn check_managed_child(&mut self, managed_pid: Option<u32>) -> ManagedChildCheck {
+        let Some(pid) = managed_pid else {
+            return ManagedChildCheck::Alive;
+        };
+        let Some(child) = self.child.as_mut() else {
+            return ManagedChildCheck::Unknown("托管网关进程句柄已变更".to_string());
+        };
+        if child.id() != pid {
+            return ManagedChildCheck::Unknown("托管网关进程 PID 已变更".to_string());
+        }
+        match child.try_wait() {
+            Ok(None) => ManagedChildCheck::Alive,
+            Ok(Some(_)) => ManagedChildCheck::Stopped,
+            Err(error) => ManagedChildCheck::Unknown(format!("无法读取托管网关进程状态：{error}")),
+        }
+    }
+
+    fn mark_managed_child_stopped(&mut self) {
+        self.child = None;
+        self.state = GatewayState::Stopped;
+    }
+
     // Port ownership can change while requests drain, even at the same URL.
-    fn confirm_drain_owner(&mut self) -> Result<(), String> {
+    fn confirm_drain_owner(&mut self, managed_pid: Option<u32>) -> DrainOwner {
+        match self.check_managed_child(managed_pid) {
+            ManagedChildCheck::Alive => {}
+            ManagedChildCheck::Stopped => return DrainOwner::Stopped,
+            ManagedChildCheck::Unknown(error) => {
+                return DrainOwner::Unconfirmed {
+                    child_unknown: true,
+                    error,
+                };
+            }
+        }
         let health = self.instance_health();
+        match self.check_managed_child(managed_pid) {
+            ManagedChildCheck::Alive => {}
+            ManagedChildCheck::Stopped => return DrainOwner::Stopped,
+            ManagedChildCheck::Unknown(error) => {
+                return DrainOwner::Unconfirmed {
+                    child_unknown: true,
+                    error,
+                };
+            }
+        }
         match health {
             Ok(()) => {
                 if self.child.is_none()
@@ -1793,15 +1847,16 @@ impl GatewaySupervisor {
                         ownership: Ownership::Attached,
                     };
                 }
-                Ok(())
+                DrainOwner::Confirmed
             }
             Err(error) => {
                 if self.has_attachment() {
                     self.unconfirmed_attachment();
                 }
-                Err(format!(
-                    "无法确认当前请求已经结束：旧端口未通过本机网关校验（{error}）"
-                ))
+                DrainOwner::Unconfirmed {
+                    child_unknown: false,
+                    error: format!("无法确认当前请求已经结束：旧端口未通过本机网关校验（{error}）"),
+                }
             }
         }
     }
@@ -1809,23 +1864,55 @@ impl GatewaySupervisor {
     fn confirm_drain_owner_with_retry(
         &mut self,
         lease_remaining: &mut Duration,
-    ) -> Result<(), String> {
+        managed_pid: Option<u32>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> DrainOwner {
         // A probe can fail transiently after Wait acquired the lease. Retry only
         // inside the server-side lease window so a known owner can be cancelled;
         // an unknown instance never receives a management header.
+        let mut last_unconfirmed = None;
         loop {
-            match self.confirm_drain_owner() {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    if lease_remaining.is_zero() {
-                        return Err(error);
+            if cancelled() {
+                return last_unconfirmed.unwrap_or_else(|| DrainOwner::Unconfirmed {
+                    child_unknown: true,
+                    error: "已取消端口切换".to_string(),
+                });
+            }
+            match self.confirm_drain_owner(managed_pid) {
+                DrainOwner::Confirmed => return DrainOwner::Confirmed,
+                DrainOwner::Stopped => return DrainOwner::Stopped,
+                DrainOwner::Unconfirmed {
+                    child_unknown: true,
+                    error,
+                } => {
+                    return DrainOwner::Unconfirmed {
+                        child_unknown: true,
+                        error,
+                    };
+                }
+                DrainOwner::Unconfirmed {
+                    child_unknown,
+                    error,
+                } => {
+                    if cancelled() || lease_remaining.is_zero() {
+                        return DrainOwner::Unconfirmed {
+                            child_unknown,
+                            error,
+                        };
                     }
                     let step = DRAIN_POLL_INTERVAL.min(*lease_remaining);
                     self.sleeper.sleep(step);
                     *lease_remaining = lease_remaining.saturating_sub(step);
-                    if lease_remaining.is_zero() {
-                        return Err(error);
+                    if cancelled() || lease_remaining.is_zero() {
+                        return DrainOwner::Unconfirmed {
+                            child_unknown,
+                            error,
+                        };
                     }
+                    last_unconfirmed = Some(DrainOwner::Unconfirmed {
+                        child_unknown,
+                        error,
+                    });
                 }
             }
         }
@@ -1844,18 +1931,22 @@ impl GatewaySupervisor {
             progress(PortSwitchProgress::Switching);
             return Ok(());
         }
-        if let Some(child) = self.child.as_mut() {
-            if child
-                .try_wait()
-                .map_err(DrainFailure::BeforeStop)?
-                .is_some()
-            {
-                self.child = None;
-                self.state = GatewayState::Stopped;
-                progress(PortSwitchProgress::Switching);
-                return Ok(());
-            }
-        }
+        let managed_pid = match self.child.as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.mark_managed_child_stopped();
+                    progress(PortSwitchProgress::Switching);
+                    return Ok(());
+                }
+                Ok(None) => Some(child.id()),
+                Err(error) => {
+                    return Err(DrainFailure::Unconfirmed(format!(
+                        "排空状态未确认：无法读取托管网关进程状态（{error}）"
+                    )));
+                }
+            },
+            None => None,
+        };
         let token = self
             .token
             .clone()
@@ -1877,37 +1968,105 @@ impl GatewaySupervisor {
             if started.elapsed() >= DRAIN_TIMEOUT {
                 break Err("等候当前模型请求结束超时，旧端口继续服务".to_string());
             }
-            if let Err(error) = self.confirm_drain_owner() {
-                if let Some(remaining) = lease_remaining.as_mut() {
-                    if let Err(retry_error) = self.confirm_drain_owner_with_retry(remaining) {
-                        return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
-                            "旧网关已取得排空租约，但无法确认其归属",
-                            &retry_error,
+            match self.confirm_drain_owner(managed_pid) {
+                DrainOwner::Confirmed => {}
+                DrainOwner::Stopped => {
+                    self.mark_managed_child_stopped();
+                    progress(PortSwitchProgress::Switching);
+                    return Ok(());
+                }
+                DrainOwner::Unconfirmed {
+                    child_unknown,
+                    error,
+                } => {
+                    if let Some(remaining) = lease_remaining.as_mut() {
+                        match self.confirm_drain_owner_with_retry(remaining, managed_pid, cancelled)
+                        {
+                            DrainOwner::Confirmed => {
+                                match self.check_managed_child(managed_pid) {
+                                    ManagedChildCheck::Alive => {}
+                                    ManagedChildCheck::Stopped => {
+                                        self.mark_managed_child_stopped();
+                                        progress(PortSwitchProgress::Switching);
+                                        return Ok(());
+                                    }
+                                    ManagedChildCheck::Unknown(child_error) => {
+                                        return Err(DrainFailure::Unconfirmed(
+                                            unconfirmed_drain_reason(
+                                                "旧网关已取得排空租约，但无法确认其归属",
+                                                &child_error,
+                                            ),
+                                        ));
+                                    }
+                                }
+                                match self.http.port_switch_drain(
+                                    &base,
+                                    &token,
+                                    &lease,
+                                    DrainAction::Cancel,
+                                ) {
+                                    Ok(0) => return Err(DrainFailure::BeforeStop(error)),
+                                    Ok(_) => {
+                                        return Err(DrainFailure::Unconfirmed(
+                                            unconfirmed_drain_reason(
+                                                "旧网关可能仍在排空，取消排空未返回预期状态",
+                                                "网关未返回 accepting",
+                                            ),
+                                        ));
+                                    }
+                                    Err(cancel_error) => {
+                                        return Err(DrainFailure::Unconfirmed(
+                                            unconfirmed_drain_reason(
+                                                "旧网关可能仍在排空，取消排空未获确认",
+                                                &cancel_error,
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                            DrainOwner::Stopped => {
+                                self.mark_managed_child_stopped();
+                                progress(PortSwitchProgress::Switching);
+                                return Ok(());
+                            }
+                            DrainOwner::Unconfirmed {
+                                error: retry_error, ..
+                            } => {
+                                return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
+                                    "旧网关已取得排空租约，但无法确认其归属",
+                                    &retry_error,
+                                )));
+                            }
+                        }
+                    }
+                    if child_unknown {
+                        return Err(DrainFailure::Unconfirmed(format!(
+                            "排空状态未确认：{error}"
                         )));
                     }
-                    match self
-                        .http
-                        .port_switch_drain(&base, &token, &lease, DrainAction::Cancel)
-                    {
-                        Ok(0) => return Err(DrainFailure::BeforeStop(error)),
-                        Ok(_) => {
-                            return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
-                                "旧网关可能仍在排空，取消排空未返回预期状态",
-                                "网关未返回 accepting",
-                            )));
-                        }
-                        Err(cancel_error) => {
-                            return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
-                                "旧网关可能仍在排空，取消排空未获确认",
-                                &cancel_error,
-                            )));
-                        }
-                    }
+                    return Err(DrainFailure::BeforeStop(error));
                 }
-                return Err(DrainFailure::BeforeStop(error));
             }
             if cancelled() {
                 break Err("已取消端口切换".to_string());
+            }
+            match self.check_managed_child(managed_pid) {
+                ManagedChildCheck::Alive => {}
+                ManagedChildCheck::Stopped => {
+                    self.mark_managed_child_stopped();
+                    progress(PortSwitchProgress::Switching);
+                    return Ok(());
+                }
+                ManagedChildCheck::Unknown(child_error) => {
+                    return Err(DrainFailure::Unconfirmed(if lease_remaining.is_some() {
+                        unconfirmed_drain_reason(
+                            "旧网关已取得排空租约，但无法确认其归属",
+                            &child_error,
+                        )
+                    } else {
+                        format!("排空状态未确认：{child_error}")
+                    }));
+                }
             }
             match self
                 .http
@@ -1936,60 +2095,96 @@ impl GatewaySupervisor {
         }
         // Recheck after the progress callback and immediately before sending
         // either action. Even cancelling a lease sends the control token.
-        if let Err(error) = self.confirm_drain_owner() {
-            if let Some(remaining) = lease_remaining.as_mut() {
-                if let Err(retry_error) = self.confirm_drain_owner_with_retry(remaining) {
-                    return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
-                        "旧网关已取得排空租约，但无法确认其归属",
-                        &retry_error,
+        match self.confirm_drain_owner(managed_pid) {
+            DrainOwner::Confirmed => {}
+            DrainOwner::Stopped => {
+                self.mark_managed_child_stopped();
+                progress(PortSwitchProgress::Switching);
+                return Ok(());
+            }
+            DrainOwner::Unconfirmed {
+                child_unknown,
+                error,
+            } => {
+                if let Some(remaining) = lease_remaining.as_mut() {
+                    match self.confirm_drain_owner_with_retry(remaining, managed_pid, cancelled) {
+                        DrainOwner::Confirmed => {}
+                        DrainOwner::Stopped => {
+                            self.mark_managed_child_stopped();
+                            progress(PortSwitchProgress::Switching);
+                            return Ok(());
+                        }
+                        DrainOwner::Unconfirmed {
+                            error: retry_error, ..
+                        } => {
+                            return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
+                                "旧网关已取得排空租约，但无法确认其归属",
+                                &retry_error,
+                            )));
+                        }
+                    }
+                } else if child_unknown {
+                    return Err(DrainFailure::Unconfirmed(format!(
+                        "排空状态未确认：{error}"
                     )));
+                } else {
+                    return Err(DrainFailure::BeforeStop(error));
                 }
-            } else {
-                return Err(DrainFailure::BeforeStop(error));
             }
         }
         if result.is_err() || cancelled() {
             let reason = result.err().unwrap_or_else(|| "已取消端口切换".to_string());
-            if lease_remaining.is_some() {
-                match self
-                    .http
-                    .port_switch_drain(&base, &token, &lease, DrainAction::Cancel)
-                {
-                    Ok(0) => {}
-                    Ok(_) => {
-                        return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
-                            "旧网关可能仍在排空，取消排空未返回预期状态",
-                            "网关未返回 accepting",
-                        )));
-                    }
-                    Err(cancel_error) => {
-                        return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
-                            "旧网关可能仍在排空，取消排空未获确认",
-                            &cancel_error,
-                        )));
-                    }
+            match self.check_managed_child(managed_pid) {
+                ManagedChildCheck::Alive => {}
+                ManagedChildCheck::Stopped => {
+                    self.mark_managed_child_stopped();
+                    progress(PortSwitchProgress::Switching);
+                    return Ok(());
                 }
-            } else {
-                match self
-                    .http
-                    .port_switch_drain(&base, &token, &lease, DrainAction::Cancel)
-                {
-                    Ok(0) => {}
-                    Ok(_) => {
-                        return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
-                            "旧网关可能仍在排空，取消排空未返回预期状态",
-                            "网关未返回 accepting",
-                        )));
-                    }
-                    Err(cancel_error) => {
-                        return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
-                            "旧网关可能仍在排空，取消排空未获确认",
-                            &cancel_error,
-                        )));
-                    }
+                ManagedChildCheck::Unknown(child_error) => {
+                    return Err(DrainFailure::Unconfirmed(if lease_remaining.is_some() {
+                        unconfirmed_drain_reason(
+                            "旧网关已取得排空租约，但无法确认其归属",
+                            &child_error,
+                        )
+                    } else {
+                        format!("排空状态未确认：{child_error}")
+                    }));
+                }
+            }
+            match self
+                .http
+                .port_switch_drain(&base, &token, &lease, DrainAction::Cancel)
+            {
+                Ok(0) => {}
+                Ok(_) => {
+                    return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
+                        "旧网关可能仍在排空，取消排空未返回预期状态",
+                        "网关未返回 accepting",
+                    )));
+                }
+                Err(cancel_error) => {
+                    return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
+                        "旧网关可能仍在排空，取消排空未获确认",
+                        &cancel_error,
+                    )));
                 }
             }
             return Err(DrainFailure::BeforeStop(reason));
+        }
+        match self.check_managed_child(managed_pid) {
+            ManagedChildCheck::Alive => {}
+            ManagedChildCheck::Stopped => {
+                self.mark_managed_child_stopped();
+                progress(PortSwitchProgress::Switching);
+                return Ok(());
+            }
+            ManagedChildCheck::Unknown(child_error) => {
+                return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
+                    "旧网关已取得排空租约，但无法确认其归属",
+                    &child_error,
+                )));
+            }
         }
         let commit = self
             .http
@@ -1997,8 +2192,21 @@ impl GatewaySupervisor {
         if let Err(commit_error) = commit {
             // A lost reply can mean that the previous listener already stopped.
             // Never send cleanup to a replacement, or force-kill on ambiguity.
-            match self.confirm_drain_owner() {
-                Ok(()) => {
+            match self.confirm_drain_owner(managed_pid) {
+                DrainOwner::Confirmed => {
+                    match self.check_managed_child(managed_pid) {
+                        ManagedChildCheck::Alive => {}
+                        ManagedChildCheck::Stopped => {
+                            self.mark_managed_child_stopped();
+                            return Ok(());
+                        }
+                        ManagedChildCheck::Unknown(child_error) => {
+                            return Err(DrainFailure::Unconfirmed(unconfirmed_drain_reason(
+                                "旧网关已取得排空租约，但无法确认其归属",
+                                &child_error,
+                            )));
+                        }
+                    }
                     match self
                         .http
                         .port_switch_drain(&base, &token, &lease, DrainAction::Cancel)
@@ -2011,7 +2219,17 @@ impl GatewaySupervisor {
                         Ok(_) | Err(_) => {}
                     }
                 }
-                Err(_) => {}
+                DrainOwner::Stopped => {
+                    self.mark_managed_child_stopped();
+                    return Ok(());
+                }
+                DrainOwner::Unconfirmed {
+                    child_unknown: true,
+                    error,
+                } => {
+                    return Err(DrainFailure::Unconfirmed(format!("停止未确认：{error}")));
+                }
+                DrainOwner::Unconfirmed { .. } => {}
             }
             // A lost Commit reply is ambiguous: observe the listener or managed
             // child with a bounded stop wait and never send Cancel to an

@@ -461,12 +461,26 @@ struct SpawnRecord {
     stderr_log: PathBuf,
 }
 
-#[derive(Default)]
 struct FakeProcessState {
+    pid: u32,
     exit: Option<ProcessExit>,
+    try_wait_error: Option<String>,
     killed: bool,
     kill_fails: bool,
     try_wait_calls: usize,
+}
+
+impl Default for FakeProcessState {
+    fn default() -> Self {
+        Self {
+            pid: 4242,
+            exit: None,
+            try_wait_error: None,
+            killed: false,
+            kill_fails: false,
+            try_wait_calls: 0,
+        }
+    }
 }
 
 struct FakeProcess {
@@ -475,12 +489,15 @@ struct FakeProcess {
 
 impl ChildProcess for FakeProcess {
     fn id(&self) -> u32 {
-        4242
+        self.state.lock().unwrap().pid
     }
 
     fn try_wait(&mut self) -> Result<Option<ProcessExit>, String> {
         let mut state = self.state.lock().unwrap();
         state.try_wait_calls += 1;
+        if let Some(error) = state.try_wait_error.clone() {
+            return Err(error);
+        }
         Ok(state.exit)
     }
 
@@ -602,6 +619,7 @@ struct FakeHttp {
     drain_error: Mutex<Option<String>>,
     lose_drain_reply: Mutex<Option<DrainAction>>,
     listener_down_after: AtomicUsize,
+    after_health: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     processes: Arc<Mutex<Vec<Arc<Mutex<FakeProcessState>>>>>,
 }
 
@@ -623,6 +641,7 @@ impl FakeHttp {
             drain_error: Mutex::new(None),
             lose_drain_reply: Mutex::new(None),
             listener_down_after: AtomicUsize::new(usize::MAX),
+            after_health: Mutex::new(None),
             processes,
         }
     }
@@ -637,6 +656,10 @@ impl FakeHttp {
 
     fn stop_listener_after(&self, checks: usize) {
         self.listener_down_after.store(checks, Ordering::SeqCst);
+    }
+
+    fn after_next_health(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.after_health.lock().unwrap() = Some(Box::new(hook));
     }
 
     fn healthy_instance(&self, port: u16) {
@@ -693,6 +716,10 @@ impl GatewayHttp for FakeHttp {
                 .is_ok()
         {
             return Err("fixture: unconfirmed instance".into());
+        }
+        let hook = self.after_health.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
         }
         Ok(())
     }
@@ -1503,7 +1530,11 @@ fn loses_proof_while_draining(switching: bool, quit: bool) {
         }
         other => panic!("an unconfirmed drain lease must be reported, got {other:?}"),
     }
-    assert_eq!(world.sleeper.total(), Duration::from_secs(8));
+    if quit {
+        assert_eq!(world.sleeper.total(), Duration::from_millis(250));
+    } else {
+        assert_eq!(world.sleeper.total(), Duration::from_secs(8));
+    }
     assert!(matches!(
         supervisor.status().state,
         GatewayState::HealthTimeout { .. }
@@ -1747,6 +1778,150 @@ fn drain_lease_owner_retry_stops_at_the_eight_second_ttl() {
         supervisor.status().state,
         GatewayState::HealthTimeout { .. }
     ));
+}
+
+#[test]
+fn drain_lease_retry_stops_when_cancelled_during_retry_sleep() {
+    let dir = TempDir::new("drain-owner-cancel");
+    seed_instance_token(&dir);
+    let world = FakeWorld::new();
+    world.http.healthy_instance(7997);
+    let mut supervisor = world.supervisor(&dir, 7997);
+    supervisor.start_or_attach();
+    *world.http.drain_counts.lock().unwrap() = [1].into();
+    let mut saved = Vec::new();
+    let outcome = supervisor.switch_port_with_progress(
+        7996,
+        &mut |port| {
+            saved.push(port);
+            Ok(())
+        },
+        &mut |step| {
+            if step == (PortSwitchProgress::Waiting { in_flight: 1 }) {
+                world.http.unconfirmed.store(true, Ordering::SeqCst);
+            }
+        },
+        &|| world.sleeper.total() >= Duration::from_millis(500),
+    );
+
+    match outcome {
+        PortSwitch::Unconfirmed { reason, .. } => {
+            assert!(reason.contains("排空状态未确认"), "{reason}");
+        }
+        other => panic!("a cancelled drain retry must be reported, got {other:?}"),
+    }
+    assert_eq!(*world.http.drain_calls.lock().unwrap(), [DrainAction::Wait]);
+    assert_eq!(world.sleeper.total(), Duration::from_millis(500));
+    assert!(saved.is_empty());
+    assert_eq!(supervisor.port(), 7997);
+    assert_eq!(world.launcher.spawn_count(), 0);
+    assert!(matches!(
+        supervisor.status().state,
+        GatewayState::HealthTimeout { .. }
+    ));
+}
+
+#[test]
+fn managed_child_exit_during_health_probe_does_not_send_management_header() {
+    let dir = TempDir::new("managed-child-replaced");
+    let world = FakeWorld::new();
+    let mut supervisor = world.supervisor(&dir, 7997);
+    assert!(matches!(
+        supervisor.start_or_attach().state,
+        GatewayState::Running {
+            ownership: Ownership::Managed
+        }
+    ));
+    let child = world.launcher.process(0);
+    world.http.after_next_health(move || {
+        child.lock().unwrap().exit = Some(ProcessExit { code: Some(0) });
+    });
+    let mut saved = Vec::new();
+    let outcome = supervisor.switch_port(7996, &mut |port| {
+        saved.push(port);
+        Ok(())
+    });
+
+    assert_eq!(
+        outcome,
+        PortSwitch::Switched {
+            from: 7997,
+            to: 7996
+        }
+    );
+    assert!(world.http.drain_calls.lock().unwrap().is_empty());
+    assert!(world.http.shutdown_calls().is_empty());
+    assert!(world.http.health("http://127.0.0.1:7997").is_ok());
+    assert_eq!(saved, [7996]);
+    assert_eq!(supervisor.port(), 7996);
+    assert_eq!(world.launcher.spawn_count(), 2);
+    assert_eq!(world.sleeper.total(), Duration::ZERO);
+    assert_eq!(
+        supervisor.status().state,
+        GatewayState::Running {
+            ownership: Ownership::Managed
+        }
+    );
+}
+
+#[test]
+fn managed_child_pid_change_during_health_probe_does_not_send_management_header() {
+    let dir = TempDir::new("managed-child-pid-change");
+    let world = FakeWorld::new();
+    let mut supervisor = world.supervisor(&dir, 7997);
+    supervisor.start_or_attach();
+    let child = world.launcher.process(0);
+    world.http.after_next_health(move || {
+        child.lock().unwrap().pid = 4243;
+    });
+    let mut saved = Vec::new();
+    let outcome = supervisor.switch_port(7996, &mut |port| {
+        saved.push(port);
+        Ok(())
+    });
+
+    match outcome {
+        PortSwitch::Unconfirmed { reason, .. } => {
+            assert!(reason.contains("排空状态未确认"), "{reason}");
+        }
+        other => panic!("a changed managed child must keep the drain unconfirmed, got {other:?}"),
+    }
+    assert!(world.http.drain_calls.lock().unwrap().is_empty());
+    assert!(saved.is_empty());
+    assert_eq!(supervisor.port(), 7997);
+    assert_eq!(world.launcher.spawn_count(), 1);
+    assert_eq!(world.sleeper.total(), Duration::ZERO);
+}
+
+#[test]
+fn managed_child_state_error_during_health_probe_does_not_send_management_header() {
+    let dir = TempDir::new("managed-child-wait-error");
+    let world = FakeWorld::new();
+    let mut supervisor = world.supervisor(&dir, 7997);
+    supervisor.start_or_attach();
+    let child = world.launcher.process(0);
+    world.http.after_next_health(move || {
+        child.lock().unwrap().try_wait_error = Some("fixture: process state unavailable".into());
+    });
+    let mut saved = Vec::new();
+    let outcome = supervisor.switch_port(7996, &mut |port| {
+        saved.push(port);
+        Ok(())
+    });
+
+    match outcome {
+        PortSwitch::Unconfirmed { reason, .. } => {
+            assert!(reason.contains("排空状态未确认"), "{reason}");
+        }
+        other => {
+            panic!("an unreadable managed child must keep the drain unconfirmed, got {other:?}")
+        }
+    }
+    assert!(world.http.drain_calls.lock().unwrap().is_empty());
+    assert!(saved.is_empty());
+    assert_eq!(supervisor.port(), 7997);
+    assert_eq!(world.launcher.spawn_count(), 1);
+    assert_eq!(world.sleeper.total(), Duration::ZERO);
 }
 
 #[test]
