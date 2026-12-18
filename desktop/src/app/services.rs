@@ -126,6 +126,7 @@ pub struct Services {
     pub config: Mutex<DesktopConfig>,
     pub gateway: Arc<Mutex<GatewayStatus>>,
     pub supervisor: Arc<Mutex<Option<GatewaySupervisor>>>,
+    pub status_revision: crate::gateway::StatusRevision,
     pub capture_startup: Arc<CaptureStartup>,
     pub port: Arc<AtomicU16>,
     pub credentials: Arc<Mutex<LoadOutcome>>,
@@ -170,12 +171,19 @@ impl Services {
     ) -> Self {
         let port = AtomicU16::new(config.model_api_port);
         let retention = RetentionCoordinator::new(paths.clone());
+        let status_revision = supervisor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|owner| owner.status_revision().clone())
+            .unwrap_or_default();
         Self {
             paths,
             config_path,
             config: Mutex::new(config),
             gateway,
             supervisor,
+            status_revision,
             capture_startup,
             port: Arc::new(port),
             credentials: Arc::new(Mutex::new(credentials)),
@@ -232,7 +240,6 @@ impl Services {
     /// Publish a supervisor transition before releasing the supervisor lock.
     /// Ordinary page refreshes must only bump the refresh epoch.
     pub fn publish_gateway_status(&self, status: GatewayStatus) -> u64 {
-        let base_url = status.base_url.clone();
         let port = status.port;
         let mut gateway = self
             .gateway
@@ -244,7 +251,7 @@ impl Services {
             .gateway_instance_generation
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1);
-        crate::gateway::bump_status_revision(&base_url);
+        self.status_revision.advance();
         self.bump_refresh();
         generation
     }

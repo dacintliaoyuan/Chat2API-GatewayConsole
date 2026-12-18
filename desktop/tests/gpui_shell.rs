@@ -2555,3 +2555,30 @@ fn cold_start_without_gateway_keeps_unknown_account_state(cx: &mut TestAppContex
     });
     assert!(window.cx.shown_system_notifications().is_empty());
 }
+
+#[gpui_kit::test]
+fn failed_update_keeps_the_restored_shell_interactive_until_the_notice_is_dismissed(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = TempDir::new("update-recovery");
+    let services = services(&dir, LoadOutcome::Missing);
+    let (mut window, app, _) = open_window(cx, services, size(px(1060.), px(720.)));
+    window.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("update-restored-notice").is_none());
+        app.update(cx, |app, cx| {
+            app.show_update_notice("更新未完成，已重新打开原版本", cx)
+        });
+        w.render_frame(cx);
+        assert!(w.find("update-restored-notice").visible());
+        w.click("nav-settings", cx);
+        w.render_frame(cx);
+        assert!(w.find("settings-nav-about").visible());
+        assert!(w.find("update-restored-notice").visible());
+        w.click("dismiss-update-notice", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("update-restored-notice").is_none());
+        assert!(w.find("settings-nav-about").visible());
+    });
+}

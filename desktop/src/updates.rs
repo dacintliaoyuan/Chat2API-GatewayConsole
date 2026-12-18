@@ -5,6 +5,7 @@ pub mod archive;
 pub mod flow;
 #[cfg(windows)]
 pub mod handoff;
+pub mod replace;
 pub mod runtime;
 pub mod source;
 pub mod staging;

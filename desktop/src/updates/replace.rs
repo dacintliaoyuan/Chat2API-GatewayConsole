@@ -92,7 +92,7 @@ struct FileIdentity {
 struct FileProof {
     identity: FileIdentity,
     len: u64,
-    digest: u64,
+    digest: [u8; 32],
 }
 
 #[derive(Debug)]
@@ -121,6 +121,7 @@ pub struct Replacement {
     portable_root_id: FileIdentity,
     staged_root_id: FileIdentity,
     flag: FileProof,
+    marker: &'static str,
     backup_dir: Option<PathBuf>,
     backup_dir_id: Option<FileIdentity>,
     entries: Vec<Entry>,
@@ -387,6 +388,20 @@ struct DirectoryGuard {
     deletable_index: Option<usize>,
 }
 
+#[cfg(all(windows, test))]
+#[test]
+fn backup_creation_never_adopts_an_existing_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = root.path().join("already-present");
+    fs::create_dir(&backup).unwrap();
+    let sentinel = backup.join("belongs-to-someone-else");
+    fs::write(&sentinel, b"keep").unwrap();
+    let mut guard = DirectoryGuard::open(&[]).unwrap();
+    assert!(guard.track_new_backup(&backup).is_err());
+    assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+    assert!(guard.deletable_index.is_none());
+}
+
 impl DirectoryGuard {
     fn open(pins: &[DirectoryPin<'_>]) -> Result<Self, String> {
         #[cfg(windows)]
@@ -429,8 +444,19 @@ impl DirectoryGuard {
     }
 
     #[cfg(windows)]
-    fn track_new_backup(&mut self, backup_dir: &Path) -> Result<FileIdentity, String> {
-        let (handle, identity) = open_verified_directory_handle(backup_dir, true, None)?;
+    fn track_new_backup(&mut self, backup_dir: &Path) -> Result<FileIdentity, BeginError> {
+        // 直接验证创建时取得的句柄，避免按路径重新打开时接管同名目录。
+        let handle = File::from(super::staging::create_locked_directory(backup_dir).map_err(
+            |error| BeginError::InstallFailed {
+                reason: io_reason("创建备份目录", error),
+                rollback: RollbackOutcome::Success,
+            },
+        )?);
+        let identity =
+            directory_handle_identity(&handle).map_err(|reason| BeginError::InstallFailed {
+                reason,
+                rollback: RollbackOutcome::CleanupFailed("备份目录身份校验失败，已保留".into()),
+            })?;
         self.deletable_index = Some(self.handles.len());
         self.handles.push(handle);
         Ok(identity)
@@ -516,6 +542,63 @@ fn begin_named<F>(
     portable_root: &Path,
     staged_root: &Path,
     backup_name: &str,
+    cancelled: F,
+) -> Result<Replacement, BeginError>
+where
+    F: FnMut() -> bool,
+{
+    begin_checked(portable_root, staged_root, backup_name, None, cancelled)
+}
+
+#[derive(Clone, Copy)]
+struct Recovery<'a> {
+    installed: &'a [(&'static str, [u8; 32])],
+    original: &'a [(&'static str, [u8; 32])],
+}
+
+/// 安装器已写入文件但新版未确认启动时，仍使用同一套按文件身份逐个替换的事务。
+pub(super) fn restore_installed(
+    root: &Path,
+    backup: &Path,
+    installed: &[(&'static str, [u8; 32])],
+    original: &[(&'static str, [u8; 32])],
+) -> Result<Replacement, BeginError> {
+    let name = format!(
+        "{BACKUP_PREFIX}{}-{}",
+        std::process::id(),
+        NEXT_BACKUP.fetch_add(1, Ordering::Relaxed)
+    );
+    begin_checked(
+        root,
+        backup,
+        &name,
+        Some(Recovery {
+            installed,
+            original,
+        }),
+        || false,
+    )
+}
+
+fn check_hashes(proofs: &[FileProof], expected: &[(&str, [u8; 32])]) -> Result<(), BeginError> {
+    if proofs.len() != PAYLOAD_FILES.len()
+        || expected.len() != PAYLOAD_FILES.len()
+        || !proofs
+            .iter()
+            .zip(expected)
+            .zip(PAYLOAD_FILES)
+            .all(|((file, (name, digest)), key)| key == *name && file.digest == *digest)
+    {
+        return Err(invalid("安装文件或恢复副本已改变，未执行覆盖"));
+    }
+    Ok(())
+}
+
+fn begin_checked<F>(
+    portable_root: &Path,
+    staged_root: &Path,
+    backup_name: &str,
+    recovery: Option<Recovery<'_>>,
     mut cancelled: F,
 ) -> Result<Replacement, BeginError>
 where
@@ -556,9 +639,25 @@ where
         },
     ])
     .map_err(invalid)?;
-    let flag = validate_flag(portable_root)?;
+    let (marker, flag) = if recovery.is_some() {
+        const UNINSTALL: &str = "unins000.dat";
+        if !matches!(fs::symlink_metadata(portable_root.join(PORTABLE_FLAG)),Err(e) if e.kind()==io::ErrorKind::NotFound)
+        {
+            return Err(invalid("安装目录意外出现便携标记或无法确认目录类型"));
+        }
+        (
+            UNINSTALL,
+            file_proof(&portable_root.join(UNINSTALL)).map_err(invalid)?,
+        )
+    } else {
+        (PORTABLE_FLAG, validate_flag(portable_root)?)
+    };
     let old = validate_old_files(portable_root, portable_root_id)?;
     let new = validate_new_package(staged_root, staged_root_id)?;
+    if let Some(check) = recovery {
+        check_hashes(&old, check.installed)?;
+        check_hashes(&new, check.original)?;
+    }
     validate_backup_name(backup_name)?;
     let backup_path = portable_root.join(backup_name);
     match fs::symlink_metadata(&backup_path) {
@@ -575,9 +674,7 @@ where
     #[cfg(unix)]
     let mut identity_pins = {
         let mut pins = Vec::with_capacity(2 + old.len() + new.len());
-        pins.push(
-            hold_identity(&portable_root.join(PORTABLE_FLAG), flag.identity).map_err(invalid)?,
-        );
+        pins.push(hold_identity(&portable_root.join(marker), flag.identity).map_err(invalid)?);
         for (root, proofs) in [(portable_root, &old), (staged_root, &new)] {
             for (name, proof) in PAYLOAD_FILES.iter().zip(proofs) {
                 pins.push(hold_identity(&root.join(name), proof.identity).map_err(invalid)?);
@@ -600,6 +697,9 @@ where
         reason,
         rollback: RollbackOutcome::Success,
     })?;
+    #[cfg(windows)]
+    let backup_dir_id = creation_guard.track_new_backup(&backup_path)?;
+    #[cfg(not(windows))]
     if let Err(error) = fs::create_dir(&backup_path) {
         let reason = io_reason("创建备份目录", error);
         return Err(BeginError::InstallFailed {
@@ -607,6 +707,7 @@ where
             rollback: RollbackOutcome::Success,
         });
     }
+    #[cfg(not(windows))]
     let backup_dir_id = match creation_guard.track_new_backup(&backup_path) {
         Ok(identity) => identity,
         Err(reason) => {
@@ -645,6 +746,7 @@ where
         portable_root_id,
         staged_root_id,
         flag,
+        marker,
         backup_dir: Some(backup_path),
         backup_dir_id: Some(backup_dir_id),
         entries,
@@ -674,6 +776,15 @@ enum InstallError {
 impl Replacement {
     /// 确认新文件仍归属本次替换后清理旧备份；清理失败会保留备份。
     pub fn commit(&mut self) -> CommitOutcome {
+        self.commit_after(|| Ok(()))
+    }
+
+    /// 必须先把已核验的交接写入子进程，再释放旧文件。
+    /// 管道断开时仍处于 Pending，调用者可以完整回滚。
+    pub(super) fn commit_after(
+        &mut self,
+        accept: impl FnOnce() -> Result<(), String>,
+    ) -> CommitOutcome {
         // 清理重试也必须重新核对并持有整套新文件，直到最后一份旧备份处理完。
         let _installed = match self.phase {
             Phase::RolledBack => {
@@ -684,6 +795,9 @@ impl Replacement {
                     Ok(installed) => installed,
                     Err(reason) => return CommitOutcome::StateChanged(reason),
                 };
+                if let Err(reason) = accept() {
+                    return CommitOutcome::StateChanged(reason);
+                }
                 self.phase = Phase::Committed;
                 installed
             }
@@ -978,7 +1092,7 @@ impl Replacement {
     }
 
     fn verify_flag(&self) -> Result<(), String> {
-        verify_proof(&self.portable_root.join(PORTABLE_FLAG), self.flag)
+        verify_proof(&self.portable_root.join(self.marker), self.flag)
     }
 
     fn pin_installed(&self) -> Result<(DirectoryGuard, Vec<File>), String> {
@@ -989,7 +1103,7 @@ impl Replacement {
         }])?;
         let mut files = Vec::with_capacity(self.entries.len() + 1);
         files.push(pin_verified_file(
-            &self.portable_root.join(PORTABLE_FLAG),
+            &self.portable_root.join(self.marker),
             self.flag,
         )?);
         for entry in &self.entries {
@@ -1346,7 +1460,7 @@ fn check_regular_metadata(metadata: &Metadata) -> Result<(), String> {
     Ok(())
 }
 
-fn fingerprint(path: &Path, expected: FileIdentity, expected_len: u64) -> Result<u64, String> {
+fn fingerprint(path: &Path, expected: FileIdentity, expected_len: u64) -> Result<[u8; 32], String> {
     let mut file = File::open(path).map_err(|error| io_reason("读取文件", error))?;
     let metadata = file
         .metadata()
@@ -1371,8 +1485,8 @@ fn fingerprint(path: &Path, expected: FileIdentity, expected_len: u64) -> Result
     Ok(digest)
 }
 
-fn hash_stream(file: &mut File) -> Result<u64, String> {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+fn hash_stream(file: &mut File) -> Result<[u8; 32], String> {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let count = file
@@ -1381,12 +1495,12 @@ fn hash_stream(file: &mut File) -> Result<u64, String> {
         if count == 0 {
             break;
         }
-        for byte in &buffer[..count] {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
+        hash.update(&buffer[..count]);
     }
-    Ok(hash)
+    hash.finish()
+        .as_ref()
+        .try_into()
+        .map_err(|_| "SHA-256 摘要长度错误".to_string())
 }
 
 fn directory_identity(path: &Path) -> Result<FileIdentity, String> {
@@ -2011,4 +2125,60 @@ fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod payload_digest_tests {
+    #[test]
+    fn payload_fingerprint_uses_the_same_sha256_as_the_signed_manifest() {
+        use std::io::{Seek, Write};
+        let mut file = tempfile::tempfile().unwrap();
+        let block = [0xa5u8; 65_537];
+        file.write_all(&block).unwrap();
+        file.rewind().unwrap();
+        let result = super::hash_stream(&mut file).unwrap();
+        assert_eq!(
+            result.as_slice(),
+            ring::digest::digest(&ring::digest::SHA256, &block).as_ref()
+        );
+    }
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use super::*;
+
+    #[test]
+    fn child_disconnect_during_commit_preserves_the_old_payload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = tmp.path().join("Original");
+        let staged = tmp.path().join("Staged");
+        for (dir, tag) in [(&original, "old"), (&staged, "new")] {
+            fs::create_dir(dir).unwrap();
+            for name in PAYLOAD_FILES {
+                fs::write(dir.join(name), format!("{tag} {name}")).unwrap();
+            }
+            fs::write(dir.join(PORTABLE_FLAG), b"").unwrap();
+        }
+        let mut swap = begin(&original, &staged, || false).unwrap();
+        let mut sent = false;
+        let result = swap.commit_after(|| {
+            sent = true;
+            Err("relaunch pipe closed".to_string())
+        });
+        assert!(sent);
+        assert!(matches!(result, CommitOutcome::StateChanged(_)));
+        drop(swap);
+        for name in PAYLOAD_FILES {
+            assert_eq!(
+                fs::read_to_string(original.join(name)).unwrap(),
+                format!("old {name}")
+            );
+            assert_eq!(
+                fs::read_to_string(staged.join(name)).unwrap(),
+                format!("new {name}")
+            );
+        }
+        assert_eq!(fs::read_dir(&original).unwrap().count(), 5);
+    }
 }
