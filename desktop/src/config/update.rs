@@ -1330,10 +1330,12 @@ mod tests {
             fs::read(&secret).expect("read secret fixture"),
             secret_bytes
         );
+        assert_eq!(fs::read_link(&path).expect("symlink target"), secret);
         assert_no_temp_or_lock_files(
             path.parent().expect("preferences parent"),
-            &["secret.json", "updates.json"],
+            &["updates.json"],
         );
+        assert_no_temp_or_lock_files(temp.path(), &["instance", "secret.json"]);
     }
 
     #[cfg(windows)]

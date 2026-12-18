@@ -49,19 +49,12 @@ pub(super) struct PrivateDir {
 
 impl PrivateDir {
     pub(super) fn new(root: &Path) -> io::Result<Self> {
-        let _root = protect(root)?;
+        let mut held = protect(root)?;
         let mut id = [0u8; 16];
         getrandom::getrandom(&mut id).map_err(|_| io::ErrorKind::Other)?;
         let id = id.iter().map(|b| format!("{b:02x}")).collect::<String>();
         let path = root.join(format!("{PREFIX}{id}"));
-        fs::create_dir(&path)?;
-        let held = match protect(&path) {
-            Ok(held) => held,
-            Err(error) => {
-                let _ = fs::remove_dir(&path);
-                return Err(error);
-            }
-        };
+        held.push(staging::create_helper_directory(&path)?);
         let dir = Self {
             held,
             path,
@@ -84,9 +77,8 @@ impl PrivateDir {
 
 impl Drop for PrivateDir {
     fn drop(&mut self) {
-        self.held.clear();
         if !self.keep {
-            let _ = fs::remove_dir(&self.path);
+            let _ = staging::remove_helper_directory(&self.path, std::mem::take(&mut self.held));
         }
     }
 }
@@ -291,6 +283,32 @@ mod tests {
         assert!(fs::remove_file(&path).is_err());
         drop(copy);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn private_directory_handoff_accepts_a_second_reader_and_then_cleans_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = PrivateDir::new(temp.path()).unwrap();
+        let path = dir.path().to_owned();
+        let second = protect(&path).unwrap();
+        assert!(fs::rename(&path, temp.path().join("moved")).is_err());
+        drop(second);
+        drop(dir);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn private_directory_cleanup_never_follows_a_mismatched_empty_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut dir = PrivateDir::new(temp.path()).unwrap();
+        let original = dir.path().to_owned();
+        let other = temp.path().join("unrelated");
+        fs::create_dir(&other).unwrap();
+        // 模拟清理时路径已指向另一个目录，句柄仍标识第一次创建的目录。
+        dir.path = other.clone();
+        drop(dir);
+        assert!(other.is_dir());
+        assert!(original.is_dir());
     }
 
     #[test]

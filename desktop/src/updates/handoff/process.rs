@@ -132,7 +132,12 @@ impl ChildGate {
         Ok(gate)
     }
 
-    pub(super) fn commit(mut self, code: u8) -> io::Result<()> {
+    pub(super) fn commit(self, code: u8) -> io::Result<()> {
+        self.commit_with_report(code).map(drop)
+    }
+
+    // 便携版先交接，再删除旧备份。仅保留通向同一子进程的结果管道。
+    pub(super) fn commit_with_report(mut self, code: u8) -> io::Result<ChildStdin> {
         if let Some(status) = self.child.try_wait()? {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -143,7 +148,7 @@ impl ChildGate {
         input.write_all(&[code])?;
         input.flush()?;
         self.committed = true;
-        Ok(())
+        Ok(input)
     }
 }
 
@@ -161,14 +166,34 @@ impl Drop for ChildGate {
     }
 }
 
+pub(super) const RECOVER: u8 = b'B';
+pub(super) const NEED_CLEANUP: u8 = b'L';
+pub(super) const COMMIT_WITH_REPORT: u8 = b'P';
+
+// 旧进程只可让安装助手提交。重启的程序还须区分回滚、清理提示和便携版交接。
+fn resume_with(input: &mut impl Read, output: &mut impl Write) -> io::Result<u8> {
+    match exchange(input, output)? {
+        code @ (COMMIT | RECOVER | NEED_CLEANUP | COMMIT_WITH_REPORT) => Ok(code),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+pub(super) fn resume_ready() -> io::Result<u8> {
+    resume_with(&mut io::stdin().lock(), &mut io::stdout().lock())
+}
+
 fn ready_with(input: &mut impl Read, output: &mut impl Write) -> io::Result<u8> {
+    match exchange(input, output)? {
+        COMMIT => Ok(COMMIT),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+fn exchange(input: &mut impl Read, output: &mut impl Write) -> io::Result<u8> {
     output.write_all(&[READY])?;
     output.flush()?;
     let mut command = [0];
     input.read_exact(&mut command)?;
-    if command[0] != COMMIT {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
     Ok(command[0])
 }
 
@@ -232,6 +257,24 @@ mod tests {
         let parent = Parent::current().unwrap();
         assert!(parent.image.is_absolute());
         assert!(parent.image.is_file());
+    }
+
+    #[test]
+    fn resume_handshake_accepts_only_known_outcomes_without_unlocking_the_installer() {
+        for code in 0u8..=255 {
+            let mut output = Vec::new();
+            let result = resume_with(&mut &[code][..], &mut output);
+            assert_eq!(output, [READY]);
+            if matches!(code, COMMIT | b'B' | b'L' | b'P') {
+                assert_eq!(result.unwrap(), code);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
+            let installer = ready_with(&mut &[code][..], &mut Vec::new());
+            assert_eq!(installer.is_ok(), code == COMMIT);
+        }
+        let eof = resume_with(&mut &[][..], &mut Vec::new()).unwrap_err();
+        assert_eq!(eof.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

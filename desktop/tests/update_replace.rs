@@ -1,5 +1,9 @@
 #[path = "../src/updates/replace.rs"]
 mod replace;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/updates/staging.rs"]
+mod staging;
 
 use std::cell::Cell;
 use std::fs;

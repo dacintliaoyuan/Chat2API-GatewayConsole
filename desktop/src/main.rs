@@ -88,6 +88,11 @@ fn startup_error(reason: String) -> std::io::Error {
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use um_desktop::updates::handoff::{self, Launch};
+    let update_notice = match handoff::entry().map_err(|e| startup_error(e.to_owned()))? {
+        Launch::Finished => return Ok(()),
+        Launch::Desktop(message) => message,
+    };
     let _guard = match instance::open_or_activate(
         instance::APP_MUTEX,
         &instance::Win32Window::new(instance::WINDOW_TITLE),
@@ -235,7 +240,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cx.spawn(async move |cx| {
                 match open.await {
                     Ok((handle, app)) => {
-                        app.update(cx, |app, cx| app.attach_tray(tray, silent, cx));
+                        app.update(cx, |app, cx| {
+                            app.attach_tray(tray, silent, cx);
+                            if let Some(message) = update_notice {
+                                app.show_update_notice(message, cx);
+                            }
+                        });
                         // The native window exists after the open task
                         // resolves; replace the class icon once. GPUI has no
                         // window-created callback, so this waits for the first
