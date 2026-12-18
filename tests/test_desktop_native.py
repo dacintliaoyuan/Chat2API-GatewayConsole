@@ -19,6 +19,21 @@ class NativePreviewTests(unittest.TestCase):
             subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(test), parent],
                            timeout=15, check=True)
 
+    @unittest.skipUnless(shutil.which("pwsh"), "需要 PowerShell 7")
+    def test_tray_menu_probe_recovers_once_without_blind_enter(self):
+        test = Path(__file__).with_name("desktop-tray-menu.Tests.ps1")
+        completed = subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(test)],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=20)
+        self.assertEqual(0, completed.returncode, completed.stderr + completed.stdout)
+
+    def test_tray_probe_never_uses_global_keyboard_or_mouse_input(self):
+        probe = Path(__file__).resolve().parents[1] / "scripts/desktop_tray_probe.ps1"
+        source = probe.read_text(encoding="utf-8")
+        for api in ("SendInput", "keybd_event", "mouse_event", "SetCursorPos",
+                    "GetAsyncKeyState", "SendKeys"):
+            self.assertNotIn(api, source)
+
     def test_existing_watch_can_run_but_cannot_be_replaced_or_left_with_new_entries(self):
         before = {"tasks": {"watch": "a"}, "startup": {"app": "a"},
                   "activity": {"watch": {"last": "a", "next": "b", "result": 0, "state": "Ready"}}}

@@ -132,6 +132,18 @@ impl PollGateway {
     }
 
     fn start_sequence(services: Arc<Services>, responses: Vec<(serde_json::Value, bool)>) -> Self {
+        Self::start_with_responses(services, responses, false)
+    }
+
+    fn start_failing_auth(services: Arc<Services>) -> Self {
+        Self::start_with_responses(services, Vec::new(), true)
+    }
+
+    fn start_with_responses(
+        services: Arc<Services>,
+        responses: Vec<(serde_json::Value, bool)>,
+        fail_auth: bool,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind poll gateway");
         let addr = listener.local_addr().expect("poll gateway address");
         let port = addr.port();
@@ -170,6 +182,16 @@ impl PollGateway {
                                 let request = String::from_utf8_lossy(&buffer);
                                 let line = request.lines().next().unwrap_or_default();
                                 if line.starts_with("GET /admin/auth/status ") {
+                                    if fail_auth {
+                                        respond_json(
+                                            &mut stream,
+                                            "500 Internal Server Error",
+                                            r#"{"error":"synthetic auth failure"}"#,
+                                        );
+                                        responded.store(true, Ordering::SeqCst);
+                                        requests.fetch_add(1, Ordering::SeqCst);
+                                        return;
+                                    }
                                     let (auth_body, restart_same_port) = {
                                         let mut responses = responses.lock().unwrap();
                                         if responses.len() > 1 {
@@ -247,6 +269,14 @@ struct DelayedPollGateway {
 
 impl DelayedPollGateway {
     fn start(services: Arc<Services>) -> Self {
+        Self::start_with(services, false)
+    }
+
+    fn start_failing_auth(services: Arc<Services>) -> Self {
+        Self::start_with(services, true)
+    }
+
+    fn start_with(services: Arc<Services>, fail_auth: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind delayed poll gateway");
         let addr = listener.local_addr().expect("delayed poll gateway address");
         let seen = Arc::new(AtomicBool::new(false));
@@ -286,7 +316,15 @@ impl DelayedPollGateway {
                                     {
                                         std::thread::sleep(Duration::from_millis(1));
                                     }
-                                    respond_json(&mut stream, "200 OK", r#"{"state":"valid"}"#);
+                                    if fail_auth {
+                                        respond_json(
+                                            &mut stream,
+                                            "500 Internal Server Error",
+                                            r#"{"error":"synthetic auth failure"}"#,
+                                        );
+                                    } else {
+                                        respond_json(&mut stream, "200 OK", r#"{"state":"valid"}"#);
+                                    }
                                     responded.store(true, Ordering::SeqCst);
                                 } else if line.starts_with("GET /health ") {
                                     respond_poll_health(&mut stream, &request);
@@ -2386,6 +2424,111 @@ fn an_old_poll_cannot_clear_new_instance_auth(cx: &mut TestAppContext) {
     window.update(|window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("login-banner").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn new_instance_auth_failure_clears_old_valid_account_to_unknown(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_app_identity("Chat2API.UmDesktop", "Chat2API 本机控制台"));
+    let dir = TempDir::new("poll-new-instance-failure");
+    let services = services(&dir, LoadOutcome::Missing);
+    let mut config = services.config_snapshot();
+    config.settings.notifications.0 = [true; 10];
+    services.store_config(&config);
+    services.set_paused(true);
+    write_control_token(&services);
+    let server = PollGateway::start_failing_auth(Arc::clone(&services));
+    let port = server.port();
+    let (mut window, app, _) = open_window(cx, Arc::clone(&services), size(px(1060.), px(720.)));
+    services.publish_gateway_status(running_status(&services, port));
+    let valid =
+        um_desktop::account::AuthStatus::parse(&serde_json::json!({"state": "valid"})).unwrap();
+    app.update(cx, |app, cx| {
+        app.handle_auth_notification(&valid, false, cx);
+    });
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("sidebar-account-status").label(),
+            Some("已登录")
+        );
+    });
+
+    services.publish_gateway_status(running_status(&services, port));
+    window.cx.executor().advance_clock(Duration::from_secs(5));
+    for _ in 0..128 {
+        window.cx.executor().tick();
+        if server.requests() >= 1 {
+            break;
+        }
+    }
+    assert_eq!(server.requests(), 1);
+    window.cx.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("sidebar-account-status").label(),
+            Some("状态未知")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn old_instance_auth_failure_cannot_clear_new_valid_account(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_app_identity("Chat2API.UmDesktop", "Chat2API 本机控制台"));
+    let dir = TempDir::new("poll-old-instance-failure");
+    let services = services(&dir, LoadOutcome::Missing);
+    let mut config = services.config_snapshot();
+    config.settings.notifications.0 = [true; 10];
+    services.store_config(&config);
+    services.set_paused(true);
+    write_control_token(&services);
+    let server = DelayedPollGateway::start_failing_auth(Arc::clone(&services));
+    let port = server.port();
+    let (mut window, app, _) = open_window(cx, Arc::clone(&services), size(px(1060.), px(720.)));
+    services.publish_gateway_status(running_status(&services, port));
+    window.cx.executor().advance_clock(Duration::from_secs(5));
+    for _ in 0..128 {
+        window.cx.executor().tick();
+        if server.seen() {
+            break;
+        }
+    }
+    assert!(server.seen());
+
+    services.publish_gateway_status(running_status(&services, port));
+    let valid =
+        um_desktop::account::AuthStatus::parse(&serde_json::json!({"state": "valid"})).unwrap();
+    app.update(cx, |app, cx| {
+        app.handle_auth_notification(&valid, false, cx);
+    });
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("sidebar-account-status").label(),
+            Some("已登录")
+        );
+    });
+
+    server.release();
+    let started = Instant::now();
+    while !server.responded() && started.elapsed() < Duration::from_secs(2) {
+        window.cx.executor().tick();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(server.responded());
+    for _ in 0..128 {
+        window.cx.executor().tick();
+    }
+    window.cx.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("sidebar-account-status").label(),
+            Some("已登录")
+        );
     });
 }
 
