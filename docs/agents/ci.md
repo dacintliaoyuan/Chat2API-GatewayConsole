@@ -11,7 +11,7 @@ gh run list --workflow check.yml --branch $pull.headRefName --commit $pull.headR
 gh run view $run --json event,headBranch,headSha,attempt,status,conclusion,jobs,url
 ```
 
-[check.yml](../../.github/workflows/check.yml) 监听 `push` 和 `pull_request`。同仓库分支向开放的 PR 推送时，两次运行各有下表的五项检查。按事件、分支和 `headSha` 区分同名任务。PR 运行中实际检出的临时合并提交可能与源分支 SHA 不同，桌面报告会记录实际检出的版本。
+[check.yml](../../.github/workflows/check.yml) 监听 `push` 和 `pull_request`。同仓库分支向开放的 PR 推送时，两次运行各有下表的六项检查。按事件、分支和 `headSha` 区分同名任务。PR 运行中实际检出的临时合并提交可能与源分支 SHA 不同，桌面报告会记录实际检出的版本。
 
 ## 本地复现
 
@@ -25,6 +25,12 @@ gh run view $run --json event,headBranch,headSha,attempt,status,conclusion,jobs,
 | `windows-desktop` | Windows 下按[桌面验收入口](../../desktop/README.md#实机验收)顺序运行 `Full` 和 `Gateway`，分别核对 GPUI 与真实网关。交互桌面的通知区和标题栏另做[原生验收](desktop-preview.md#原生窗口与托盘)。 |
 
 桌面任务的 GitHub Step Summary 列出每个测试程序的退出码、结果完整性和逐项状态。用完整的「套件名 + 用例名」定位缺项，并按故事编号核对[验收矩阵](../../desktop/acceptance/178-matrix.json)。Windows 专有用例和独立网关组见[平台清单](../../desktop/acceptance/platform-cases.json)。`Full` 中默认忽略的真实网关用例必须在 `Gateway` 中单独通过。
+
+### Windows 成品验收
+
+`windows-release` 在临时的 GitHub 托管 Windows Runner 上按本次实际检出的提交构建两个发布程序，严格核对第三方许可并打包。它会下载并校验固定的 RC.1 文件，在临时目录全新安装上版，再用本次原始安装器覆盖。便携包用软件实际的解压与替换模块演练回滚和再次提交。两种成品分别启动，核对进程、路径和文件摘要，使用回环模拟上游跑流式请求。测试验证退出后可独占重绑 7998、相关计划任务与登录启动项不变、卸载后用户文件仍在。只使用测试数据。构建和验收不需要发布凭据或长期签名私钥。
+
+本机使用同一入口，提供 `--previous` 指向本地 RC.1 成品目录，设置 `UM2API_ISCC`，省略 `--registered-runner`。本机重编隔离安装器，使用相同的载荷，禁用卸载注册、快捷方式和启动项改动。完整命令见 [Windows 打包](../../packaging/windows/README.md)。若安装包内容有改动，需重新构建和验收。失败时保留该次运行的首个错误、提交和证据目录。不要把安装包、凭据、运行目录或原始诊断日志写入版本库。
 
 ## 失败处理与合入
 

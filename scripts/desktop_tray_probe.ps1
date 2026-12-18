@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][string]$Run,
     [int]$AppId,
     [int]$GatewayId,
-    [switch]$FaultCopy
+    [switch]$FaultCopy,
+    [switch]$Packaged
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -72,14 +73,22 @@ function Test-PreviewGatewayListener {
         $sockets[0].OwningProcess -ne $GatewayId) { throw '监听进程不属于本轮网关' }
     return $true
 }
-$gateway = Get-PreviewChild $GatewayId 'um-gateway-candidate.exe'
+$gateway = if ($Packaged) {
+    Get-PreviewChild $GatewayId 'um-gateway.exe'
+} else {
+    Get-PreviewChild $GatewayId 'um-gateway-candidate.exe'
+}
 Wait-DesktopCondition '本轮网关独占 7998' { Test-PreviewGatewayListener }
 if ($Action -eq 'Ready') {
     $health = Invoke-RestMethod -NoProxy -TimeoutSec 5 'http://127.0.0.1:7998/health'
     if ($health.status -ne 'ok') { throw '网关健康检查未通过' }
     return
 }
-$app = Get-PreviewChild $AppId 'um-desktop.exe'
+$app = if ($Packaged) {
+    Get-PreviewChild $AppId 'UM2API.exe'
+} else {
+    Get-PreviewChild $AppId 'um-desktop.exe'
+}
 
 Add-Type -TypeDefinition @'
 using System;
