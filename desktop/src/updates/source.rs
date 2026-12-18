@@ -1190,7 +1190,33 @@ mod cancellation_tests {
     #[test]
     fn a_late_connection_cannot_begin_tls_after_cancellation() {
         use std::net::TcpStream;
-        use ureq::TlsConnector;
+        use ureq::{ReadWrite, TlsConnector};
+
+        // Windows 可能用连接重置通知对端关闭。直接拦住读写，避免误把丢失的握手当成从未发送。
+        #[derive(Debug)]
+        struct UnusedSocket(TcpStream);
+
+        impl ReadWrite for UnusedSocket {
+            fn socket(&self) -> Option<&TcpStream> {
+                Some(&self.0)
+            }
+        }
+
+        impl Read for UnusedSocket {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("取消后不应读取 TLS 数据")
+            }
+        }
+
+        impl io::Write for UnusedSocket {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                panic!("取消后不应写出 TLS 握手")
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("取消后不应提交 TLS 数据")
+            }
+        }
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -1209,8 +1235,14 @@ mod cancellation_tests {
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        assert!(connector.connect("localhost", Box::new(stream)).is_err());
+        assert!(connector
+            .connect("localhost", Box::new(UnusedSocket(stream)))
+            .is_err());
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+        match peer.read(&mut [0; 1]) {
+            Ok(n) => assert_eq!(n, 0, "取消后对端不应收到握手数据"),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+            Err(e) => panic!("取消后对端未确认连接关闭：{e}"),
+        }
     }
 }
